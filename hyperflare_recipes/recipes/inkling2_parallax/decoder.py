@@ -1,0 +1,581 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure 1-GPU GB300 (SM103) + Grace Parallax decoder for Inkling-2-Small (FP8 KV + DSpark)."""
+
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from flashinfer.gemm import mm_bf16
+from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+from flashinfer.norm import rmsnorm as fi_rmsnorm
+
+from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+from hyperflare_recipes.components.inkling2_sm103_attention import rotated_ring_table
+from ignition.preparation.persistent import persistent_zeros
+from hyperflare_recipes.components.sm103_nvfp4_csf_moe import (
+    Nvfp4CsfPrefillStager,
+    Nvfp4CsfSharedScaleScratch,
+    PreparedSm103Nvfp4CsfMoE,
+)
+from hyperflare_recipes.recipes.inkling2.decoder import ResidualState
+from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
+from hyperflare_recipes.recipes.inkling2.vocabulary import embedding_rows
+
+from .pool import ContinuationPool, PAGE_TOKENS
+from .sm103_blocks import (
+    PreparedSm103Attention,
+    PreparedSm103Draft,
+    PreparedSm103DraftContext,
+    Sm103LayerCache,
+    Sm103SpeculativePreparation,
+    allocate_sm103_decoder_scratch,
+)
+from .weights import ParallaxLayerWeights, ParallaxModelWeights
+
+VALID_PREFILL_STAGE_MODES = ("selective", "pingpong", "off")
+
+
+class PreparedParallaxLayer(torch.nn.Module):
+    def __init__(
+        self,
+        layer: int,
+        weights: ParallaxLayerWeights,
+        text,
+        pool: ContinuationPool,
+        metadata,
+        *,
+        mode: str,
+        tokens: int,
+        moe_runner: PreparedSm103Nvfp4CsfMoE,
+        mm_workspace: torch.Tensor,
+        cold_mm_workspace: torch.Tensor,
+        shared_attn_scratch: dict[str, torch.Tensor],
+        session,
+        name: str,
+        examples: dict,
+        compute_sms: int | None = None,
+    ):
+        super().__init__()
+        self.layer = layer
+        self.weights = weights
+        self.text = text
+        self.mode = mode
+        self.tokens = tokens
+        self.moe_runner = moe_runner
+        self.mm_ws = mm_workspace
+        self.cold_mm_ws = cold_mm_workspace
+        self._moe_supports_selective = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "selective_stage"
+            for param in inspect.signature(moe_runner.forward_layer).parameters.values()
+        )
+
+        self.attention = PreparedSm103Attention(
+            layer, weights.attention, text, Sm103LayerCache.of(pool, layer), metadata,
+            mode=mode, tokens=tokens, mm_workspace=mm_workspace, shared_attn_scratch=shared_attn_scratch,
+            compute_sms=compute_sms,
+        )
+        self.attention_convolution = PreparedCausalConvolution(
+            weights.attention_convolution, pool.history(layer, "attention_convolution")
+        )
+        self.mlp_convolution = PreparedCausalConvolution(
+            weights.mlp_convolution, pool.history(layer, "mlp_convolution")
+        )
+        source_ex = shared_attn_scratch["res_source_ex"][:tokens]
+        blocks = (layer + text.residual_block - 1) // text.residual_block
+        self.input_mix = (
+            None
+            if weights.attention_query is None
+            else PreparedResidualMix(
+                source_ex, weights.attention_query, weights.input_norms,
+                sources=blocks + 1, eps=text.eps, session=session, name=name + ".attention_input",
+                examples=examples,
+            )
+        )
+        self.mlp_mix = PreparedResidualMix(
+            source_ex, weights.mlp_query, (weights.mlp_norm,),
+            sources=blocks + (2 if layer % text.residual_block == 0 else 1),
+            eps=text.eps, session=session, name=name + ".mlp_input",
+            addend=layer % text.residual_block != 0, examples=examples,
+        )
+        self.mlp_out_buf = shared_attn_scratch["mlp_out"][:tokens]
+        self.router_logits_buf = shared_attn_scratch["router_logits"][:tokens]
+        if weights.router.dtype == torch.float32:
+            self.router_in_f32 = (
+                shared_attn_scratch["router_in_f32"][:tokens]
+                if "router_in_f32" in shared_attn_scratch
+                else torch.empty((tokens, text.hidden), dtype=torch.float32, device=weights.router.device)
+            )
+            self.pref_in_f32 = (
+                shared_attn_scratch["pref_in_f32"][:tokens]
+                if "pref_in_f32" in shared_attn_scratch and tokens <= shared_attn_scratch["pref_in_f32"].shape[0]
+                else (torch.empty((tokens, text.hidden), dtype=torch.float32, device=weights.router.device) if tokens <= 16 else None)
+            )
+        else:
+            self.router_in_f32 = self.pref_in_f32 = None
+
+    def forward(
+        self,
+        state: ResidualState,
+        m,
+        *,
+        global_lengths: torch.Tensor,
+        local_decode_ring: tuple[torch.Tensor, torch.Tensor] | None = None,
+        num_layers: int,
+        use_dekker: bool,
+        prefill_stager: Nvfp4CsfPrefillStager | None,
+        prefill_stage_min_cold: int,
+        selective_stage: bool = False,
+        use_urgent_prefetch: bool,
+    ):
+        t = self.text
+        stage_layer = prefill_stager is not None and self.moe_runner.queue_header is not None
+        is_selective = stage_layer and bool(selective_stage)
+        cur_stage_buf = 0 if is_selective else ((self.layer & 1) if stage_layer else 0)
+
+        # Pre-attention urgent cold-expert prefetch (decode/verify M <= 8) overlapped with attention.
+        # Dedicated cold_mm_ws keeps cold_stream GEMM workspace disjoint from main_stream mm_ws.
+        if use_urgent_prefetch:
+            main_stream = torch.cuda.current_stream(self.mlp_out_buf.device)
+            self.moe_runner.cold_stream.wait_stream(main_stream)
+            with torch.cuda.stream(self.moe_runner.cold_stream):
+                fi_rmsnorm(state.partial, self.weights.mlp_norm, eps=t.eps, out=self.mlp_out_buf)
+                if self.weights.router.dtype == torch.bfloat16:
+                    mm_bf16(
+                        self.mlp_out_buf,
+                        self.weights.router.T,
+                        out=self.router_logits_buf,
+                        out_dtype=torch.float32,
+                        backend="cublaslt",
+                        workspace_buffer=self.cold_mm_ws,
+                    )
+                else:
+                    self.pref_in_f32.copy_(self.mlp_out_buf)
+                    torch.mm(self.pref_in_f32, self.weights.router.T, out=self.router_logits_buf)
+                self.moe_runner.prefetch_pre_attn(
+                    self.router_logits_buf, self.weights.correction, self.weights.experts,
+                    positions=m.positions, max_prefetch=1,
+                )
+
+        if self.input_mix is None:
+            streams = tuple(fi_rmsnorm(state.partial, norm, eps=t.eps) for norm in self.weights.input_norms)
+        else:
+            streams = self.input_mix((*state.blocks, state.partial))
+
+        attention_raw, attention_values = self.attention.attend(
+            streams, m, global_lengths=global_lengths, local_decode_ring=local_decode_ring
+        )
+
+        if use_urgent_prefetch:
+            torch.cuda.current_stream(self.mlp_out_buf.device).wait_stream(self.moe_runner.cold_stream)
+
+        if self.mode == "decode":
+            attention = self.attention_convolution.forward_and_commit(attention_raw, m)
+            attention_previous = None
+        else:
+            attention, attention_previous = self.attention_convolution(attention_raw, m)
+            if self.mode == "prefill":
+                self.attention_convolution.commit(attention_previous, attention_raw, m)
+
+        if self.layer % t.residual_block == 0:
+            mlp_input = self.mlp_mix((*state.blocks, state.partial, attention))[0]
+        else:
+            mlp_input = self.mlp_mix((*state.blocks, state.partial), addend=attention)[0]
+
+        # Ping-pong depth-2 prefill staging launches layer L+1 TMA before waiting on layer L;
+        # selective staging skips main_stream start/wait and stages routed cold experts on cold_stream.
+        if stage_layer and not is_selective:
+            next_layer = self.layer + 1
+            if next_layer < num_layers:
+                prefill_stager.start(
+                    self.moe_runner.queue_header,
+                    next_layer,
+                    buf_idx=cur_stage_buf ^ 1,
+                    min_cold=prefill_stage_min_cold,
+                )
+            prefill_stager.wait(self.moe_runner.queue_header, buf_idx=cur_stage_buf)
+
+        # Router GEMM (exact FP32 logits into preallocated buffer)
+        if self.weights.router.dtype == torch.bfloat16:
+            mm_bf16(
+                mlp_input,
+                self.weights.router.T,
+                out=self.router_logits_buf,
+                out_dtype=torch.float32,
+                backend="cublaslt",
+                workspace_buffer=self.mm_ws,
+            )
+        else:
+            self.router_in_f32.copy_(mlp_input)
+            torch.mm(self.router_in_f32, self.weights.router.T, out=self.router_logits_buf)
+
+        # Verify commit() reads each layer's mlp_raw after all 48 layers finish -> disjoint buffer.
+        mlp_out_dst = torch.empty_like(self.mlp_out_buf) if self.mode == "verify" else self.mlp_out_buf
+        selective_kw = (
+            {"selective_stage": True}
+            if is_selective
+            else ({"selective_stage": False} if self._moe_supports_selective else {})
+        )
+        mlp_raw = self.moe_runner.forward_layer(
+            mlp_input,
+            self.router_logits_buf,
+            self.weights.correction,
+            self.weights.experts,
+            None,
+            mlp_out_dst,
+            use_dekker=use_dekker,
+            prefill_stager=prefill_stager if stage_layer else None,
+            stage_buf_idx=cur_stage_buf,
+            wait_stage=False,
+            positions=m.positions,
+            **selective_kw,
+        )
+
+        # Allocate a disjoint output buffer per layer so tensors retained in state.blocks
+        # (layers 5, 11, ..., 41) or draft taps (layers 4, 10, ..., 40) are never overwritten.
+        next_partial = torch.empty_like(attention)
+        reset_block = self.layer % t.residual_block == 0
+        addend0 = attention if reset_block else state.partial
+        addend1 = None if reset_block else attention
+        if self.mode == "decode":
+            self.mlp_convolution.forward_and_commit(
+                mlp_raw, m, addend0=addend0, addend1=addend1, out=next_partial
+            )
+            mlp_previous = None
+        else:
+            _, mlp_previous = self.mlp_convolution(
+                mlp_raw, m, addend0=addend0, addend1=addend1, out=next_partial
+            )
+            if self.mode == "prefill":
+                self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
+
+        records = (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
+        state = ResidualState((*state.blocks, state.partial) if reset_block else state.blocks, next_partial)
+        return state, records
+
+    def commit(self, records, counts, m):
+        values, attention_previous, attention_raw, mlp_previous, mlp_raw = records
+        self.attention.commit(values, counts, m)
+        self.attention_convolution.commit(attention_previous, attention_raw, m, counts=counts)
+        self.mlp_convolution.commit(mlp_previous, mlp_raw, m, counts=counts)
+
+
+class PreparedParallaxDecoder(torch.nn.Module):
+    """Full 48-layer single-GPU GB300 Parallax Inkling-2-Small decoder."""
+
+    def __init__(
+        self,
+        weights: ParallaxModelWeights,
+        _ignored_runtime,
+        scratch,
+        metadata,
+        pool: ContinuationPool,
+        *,
+        mode: str,
+        session,
+        workspace,
+        name: str,
+        scale_scratch: Nvfp4CsfSharedScaleScratch,
+        kernel_cache: Path,
+        queue_header: torch.Tensor | None = None,
+        prefill_stager: Nvfp4CsfPrefillStager | None = None,
+        prefill_stage_mode: str = "selective",
+        prefill_stage_min_cold: int = 8,
+        prefill_stage_min_tokens: int = 128,
+        hbm_tactics: dict[int, tuple[int, int]] | None = None,
+        cold_host_tactics: dict[int, tuple[int, int]] | None = None,
+        cold_staged_tactics: dict[int, tuple[int, int]] | None = None,
+        shared_scratch: dict[str, torch.Tensor] | None = None,
+        moe_cold_stream: torch.cuda.Stream | None = None,
+        examples: dict | None = None,
+        vocabulary_parallel: bool = False,
+        compute_sms: int | None = None,
+        skip_head: bool = False,
+        **ignored,
+    ):
+        super().__init__()
+        del workspace, ignored
+        if prefill_stage_mode not in VALID_PREFILL_STAGE_MODES:
+            raise ValueError(
+                f"unsupported prefill_stage_mode={prefill_stage_mode!r}; expected one of {VALID_PREFILL_STAGE_MODES}"
+            )
+        self.weights = weights
+        self.pool = pool
+        self.mode = mode
+        self.scratch = scratch
+        self.vocabulary_parallel = vocabulary_parallel
+        self.skip_head = bool(skip_head)
+        tokens = int(metadata.positions.numel())
+        self.tokens = tokens
+        self.queue_header = queue_header
+        self.prefill_stage_mode = prefill_stage_mode
+        self.prefill_stage_min_cold = int(prefill_stage_min_cold)
+        if prefill_stage_mode == "off":
+            self.prefill_stager = None
+            self.selective_stage = False
+        elif prefill_stage_mode == "selective":
+            self.prefill_stager = (
+                prefill_stager
+                if (mode == "prefill" and tokens >= int(prefill_stage_min_tokens) and prefill_stager is not None)
+                else None
+            )
+            self.selective_stage = self.prefill_stager is not None and queue_header is not None
+        else:
+            self.prefill_stager = (
+                prefill_stager
+                if (
+                    mode == "prefill"
+                    and tokens >= int(prefill_stage_min_tokens)
+                    and self.prefill_stage_min_cold > 0
+                    and prefill_stager is not None
+                )
+                else None
+            )
+            self.selective_stage = False
+        self.use_dekker = queue_header is not None
+        self.use_urgent_prefetch = (
+            mode in ("decode", "verify") and tokens <= 8 and self.use_dekker and queue_header is not None
+        )
+        text = weights.config.text
+        device = weights.embedding.device
+        self.first_token = persistent_zeros((1,), torch.int64, device)
+        self.head = SimpleNamespace(gather=SimpleNamespace(runtime=None))
+        self.local_logits = scratch.local_logits if scratch is not None else None
+        assert shared_scratch is not None
+        self.mm_ws = shared_scratch["mm_workspace"]
+        self.cold_mm_ws = (
+            shared_scratch["cold_mm_workspace"]
+            if "cold_mm_workspace" in shared_scratch
+            else torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device)
+        )
+
+        use_staged = self.prefill_stager is not None and queue_header is not None
+        cold_local = self.prefill_stager.max_staged_rows if use_staged else text.experts
+        hbm_tactic = (hbm_tactics or {}).get(tokens)
+        cold_tactic = ((cold_staged_tactics if use_staged else cold_host_tactics) or {}).get(tokens)
+
+        runner_cache = shared_scratch.setdefault("_moe_runner_cache", {})
+        runner_key = (tokens, bool(use_staged), int(cold_local))
+        if runner_key not in runner_cache:
+            runner_cache[runner_key] = PreparedSm103Nvfp4CsfMoE(
+                num_tokens=tokens,
+                num_experts=text.experts,
+                hbm_slots=weights.parallax.hbm_slots,
+                hidden_size=text.hidden,
+                intermediate_size=text.intermediate,
+                top_k=text.experts_per_token,
+                scaling_factor=text.route_scale,
+                scale_scratch=scale_scratch,
+                kernel_cache=kernel_cache,
+                device=device,
+                hbm_tactic=hbm_tactic,
+                cold_tactic=cold_tactic,
+                queue_header=queue_header,
+                rank0_experts=text.experts,
+                num_host_experts=text.experts,
+                cold_local_experts=cold_local,
+                sample_layer=weights.layers[0].experts,
+                shared_scratch=shared_scratch,
+                cold_stream=moe_cold_stream,
+                activation="situ",
+            )
+        self.moe_runner = runner_cache[runner_key]
+        ex = {} if examples is None else examples
+        self.layers = torch.nn.ModuleList([
+            PreparedParallaxLayer(
+                idx, layer_w, text, pool, metadata,
+                mode=mode, tokens=tokens, moe_runner=self.moe_runner,
+                mm_workspace=self.mm_ws, cold_mm_workspace=self.cold_mm_ws,
+                shared_attn_scratch=shared_scratch,
+                session=session, name=f"{name}.layer{idx}", examples=ex,
+                compute_sms=compute_sms,
+            )
+            for idx, layer_w in enumerate(weights.layers)
+        ])
+        self.has_local = any(layer.attention.local for layer in self.layers)
+        requests = metadata.lengths.numel()
+        if mode == "decode" and self.has_local:
+            ring_cols = (text.window + PAGE_TOKENS) // PAGE_TOKENS
+            self.ring_decode_pages = (
+                shared_scratch["ring_decode_pages"][:requests]
+                if "ring_decode_pages" in shared_scratch
+                else torch.empty((requests, ring_cols), dtype=torch.int32, device=device)
+            )
+            self.ring_decode_lengths = (
+                shared_scratch["ring_decode_lengths"][:requests]
+                if "ring_decode_lengths" in shared_scratch
+                else torch.empty((requests,), dtype=torch.int32, device=device)
+            )
+        else:
+            self.ring_decode_pages = self.ring_decode_lengths = None
+        self.auxiliary = (
+            (shared_scratch["auxiliary"][:tokens]
+             if "auxiliary" in shared_scratch
+             else torch.empty((tokens, len(weights.config.draft.taps), text.hidden), dtype=torch.bfloat16, device=device))
+            if weights.draft is not None
+            else None
+        )
+        self.output_mix = (
+            None
+            if (self.skip_head and weights.draft is None)
+            else PreparedResidualMix(
+                shared_scratch["res_source_ex"][:tokens],
+                weights.output_query,
+                (weights.final_norm,),
+                sources=(len(weights.layers) + text.residual_block - 1) // text.residual_block + 1,
+                eps=text.eps,
+                session=session,
+                name=name + ".output_mix",
+                examples=ex,
+            )
+        )
+
+    def release_outputs(self):
+        self.scratch = self.local_logits = self.auxiliary = None
+
+    def __call__(self, metadata):
+        w, t, m = self.weights, self.weights.config.text, metadata
+        # Ping-pong mode kicks off Layer 0 TMA cold-expert staging at prefill entry;
+        # selective mode stages per-layer routed cold experts on cold_stream after routing.
+        if (
+            self.prefill_stager is not None
+            and self.queue_header is not None
+            and not self.selective_stage
+        ):
+            self.prefill_stager.start(
+                self.queue_header, 0, buf_idx=0, min_cold=self.prefill_stage_min_cold
+            )
+        embedded = embedding_rows(w.embedding, m.token_ids, self.first_token)
+        hidden = fi_rmsnorm(embedded, w.embedding_norm, eps=t.eps)
+        hidden = torch.where((m.positions >= 0)[:, None], hidden, 0)
+        state, records, taps = ResidualState((), hidden), [], []
+        global_lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+        local_decode_ring = None
+        if self.mode == "decode" and self.has_local:
+            local_decode_ring = rotated_ring_table(
+                m.starts, m.lengths, m.state_rows,
+                self.ring_decode_pages, self.ring_decode_lengths,
+                ring_len=t.window + PAGE_TOKENS,
+                window=t.window,
+                row_pages=self.pool.ring_row_pages,
+                page_tokens=PAGE_TOKENS,
+            )
+        num_layers = len(self.layers)
+        for idx, layer in enumerate(self.layers):
+            if w.draft is not None and idx in w.config.draft.taps:
+                taps.append(state.partial)
+            state, record = layer(
+                state, m,
+                global_lengths=global_lengths,
+                local_decode_ring=local_decode_ring,
+                num_layers=num_layers,
+                use_dekker=self.use_dekker,
+                prefill_stager=self.prefill_stager,
+                prefill_stage_min_cold=self.prefill_stage_min_cold,
+                selective_stage=self.selective_stage,
+                use_urgent_prefetch=self.use_urgent_prefetch,
+            )
+            if self.mode == "verify":
+                records.append(record)
+            del record
+        if self.skip_head:
+            if w.draft is not None:
+                normalized = self.output_mix((*state.blocks, state.partial))[0]
+                taps.append(normalized)
+                auxiliary = torch.stack(taps, dim=1)
+            else:
+                auxiliary = None
+            return None, None, auxiliary, tuple(records)
+        normalized = self.output_mix((*state.blocks, state.partial))[0]
+        if w.draft is not None:
+            taps.append(normalized)
+        sampled_hidden = normalized[m.sample_indices]
+        raw_logits = torch.empty(
+            (sampled_hidden.shape[0], t.valid_vocabulary), dtype=torch.float32, device=sampled_hidden.device
+        )
+        mm_bf16(
+            sampled_hidden,
+            w.head[: t.valid_vocabulary].T,
+            out=raw_logits,
+            out_dtype=torch.float32,
+            backend="cublaslt",
+            workspace_buffer=self.mm_ws,
+        )
+        logits = t.softcap * torch.tanh(raw_logits / t.softcap)
+        if self.vocabulary_parallel:
+            full = torch.empty((sampled_hidden.shape[0], w.head.shape[0]), dtype=torch.float32, device=logits.device)
+            full[:, : t.valid_vocabulary].copy_(logits)
+            full[:, t.valid_vocabulary :].fill_(float("-inf"))
+            logits = full
+        auxiliary = torch.stack(taps, dim=1) if taps else None
+        return sampled_hidden, logits, auxiliary, tuple(records)
+
+    def commit(self, counts, records, metadata):
+        for layer, record in zip(self.layers, records, strict=True):
+            layer.commit(record, counts, metadata)
+
+
+def allocate_parallax_scratch(
+    *,
+    max_tokens: int,
+    max_requests: int,
+    max_query_tokens: int,
+    text,
+    parallax,
+    device: torch.device,
+    draft=None,
+    decode_tokens: int | None = None,
+    decode_width: int = 8,
+    compute_sms: int | None = None,
+    router_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Allocate shared attention + Parallax MoE scratch buffers reused across all layers and graphs."""
+    bufs = allocate_sm103_decoder_scratch(
+        max_tokens=max_tokens,
+        max_requests=max_requests,
+        max_query_tokens=max_query_tokens,
+        text=text,
+        device=device,
+        draft=draft,
+        decode_tokens=decode_tokens,
+        decode_width=decode_width,
+        compute_sms=compute_sms,
+    )
+    M, H, E, K = int(max_tokens), int(text.hidden), int(text.experts), int(text.experts_per_token)
+    hbm_slots = int(parallax.hbm_slots)
+    sf_rows = (M + 15) // 16 * 16
+    bufs.update({
+        "router_logits": torch.empty((M, E), dtype=torch.float32, device=device),
+        "cold_mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
+        "moe_x_fp4": torch.empty((M, H // 2), dtype=torch.uint8, device=device),
+        "moe_x_sf_raw": torch.empty((sf_rows, H // 16), dtype=torch.uint8, device=device),
+        "moe_route_scratch": torch.zeros((1060,), dtype=torch.int32, device=device),
+        "moe_hbm_ids": torch.empty((M, K), dtype=torch.int32, device=device),
+        "moe_hbm_weights": torch.empty((M, K), dtype=torch.float32, device=device),
+        "moe_cold_ids": torch.empty((M, K), dtype=torch.int32, device=device),
+        "moe_cold_weights": torch.empty((M, K), dtype=torch.float32, device=device),
+        "moe_hbm_active_count": torch.zeros((1,), dtype=torch.int32, device=device),
+        "moe_hbm_src_experts": torch.empty((min(M * K, hbm_slots),), dtype=torch.int32, device=device),
+        "moe_hbm_dst_slots": torch.empty((min(M * K, hbm_slots),), dtype=torch.int32, device=device),
+        "moe_cold_active_count": torch.zeros((1,), dtype=torch.int32, device=device),
+        "moe_cold_src_experts": torch.empty((min(M * K, E),), dtype=torch.int32, device=device),
+        "moe_cold_dst_slots": torch.empty((min(M * K, E),), dtype=torch.int32, device=device),
+        "moe_hbm_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
+        "moe_cold_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
+        "moe_hbm_o1": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
+        "moe_hbm_o1g": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
+        "moe_hbm_o2": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
+        "moe_cold_o1": torch.empty((E,), dtype=torch.float32, device=device),
+        "moe_cold_o1g": torch.empty((E,), dtype=torch.float32, device=device),
+        "moe_cold_o2": torch.empty((E,), dtype=torch.float32, device=device),
+        "moe_hbm_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
+        "moe_cold_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
+    })
+    if router_dtype == torch.float32:
+        bufs["router_in_f32"] = torch.empty((M, H), dtype=torch.float32, device=device)
+        bufs["pref_in_f32"] = torch.empty((min(M, 16), H), dtype=torch.float32, device=device)
+    return bufs
