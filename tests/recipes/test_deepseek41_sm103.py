@@ -366,3 +366,380 @@ def test_merge_image_features_concatenates_valid_groups_and_zeroes_padding():
         [3.0, 0.0, 1.0, 4.0, 0.0, 2.0],
     ])
     assert torch.equal(merged, expected)
+
+
+def test_engram_head_partitioning_enforces_64gb_shard_limit():
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.reference_engram import (
+        MAX_ENGRAM_PLANE_BYTES, ReferenceEngramDelivery, _partition_head_spans,
+    )
+
+    assert MAX_ENGRAM_PLANE_BYTES <= 64_000_000_000
+
+    # Synthetic 24-head 98.31 GB table splits into two balanced 12-head spans <= 60 GB.
+    primes = tuple(16_000_000 + 2 * i + 1 for i in range(24))
+    offsets = []
+    cur = 0
+    for p in primes:
+        offsets.append(cur)
+        cur += p
+    groups = _partition_head_spans(
+        tuple(offsets), primes, cur, row_bytes=256, max_plane_bytes=MAX_ENGRAM_PLANE_BYTES
+    )
+    assert groups == ((0, 12), (12, 24))
+    for start_h, end_h in groups:
+        part_rows = sum(primes[start_h:end_h])
+        assert part_rows * 256 <= MAX_ENGRAM_PLANE_BYTES < 64_000_000_000
+
+    # Small tables remain unsplit unless max_plane_bytes is explicitly lowered.
+    small_primes = (101, 103, 107, 109)
+    small_offsets = (0, 101, 204, 311)
+    small_total = sum(small_primes)
+    assert _partition_head_spans(small_offsets, small_primes, small_total, row_bytes=256,
+                                 max_plane_bytes=MAX_ENGRAM_PLANE_BYTES) == ((0, 4),)
+    assert _partition_head_spans(small_offsets, small_primes, small_total, row_bytes=256,
+                                 max_plane_bytes=60_000) == ((0, 2), (2, 4))
+
+    snapshot_env = os.environ.get("FLARE_DEEPSEEK41_CSF_SNAPSHOT")
+    if snapshot_env and Path(snapshot_env).is_dir():
+        from deepinfer.hugging_face.config import model_config_from_dict
+        from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+        from ignition.preparation.runtime_core import FileSource
+        from hyperflare_recipes.recipes.deepseek41.reference_engram import _EngramPartition
+
+        snap_path = Path(snapshot_env)
+        raw = json.loads((snap_path / "config.json").read_text())
+        raw["quantization_config"] = dict(
+            quant_method="fp8", expert_dtype="fp4", activation_scheme="dynamic",
+            weight_block_size=[32, 32], scale_fmt="ue8m0",
+        )
+        gpt = model_config_from_dict(raw, hf_dir=snap_path).gpt
+        meta = ReferenceEngramDelivery.export_hash_metadata(gpt)
+        assert set(meta["table_hashes"]) == set(gpt.engram.engram_layer_ids)
+
+        manifest = inspect_indexed_checkpoint(snap_path)
+        sources = {}
+        layer_partitions = {}
+        all_parts = []
+        used_wire_layers = set()
+        for layer_id in gpt.engram.engram_layer_ids:
+            w_rec = manifest.tensors[f"layers.{layer_id}.engram.embed.weight"]
+            s_rec = manifest.tensors[f"layers.{layer_id}.engram.embed.scale"]
+            assert w_rec.nbytes > 64_000_000_000  # Raw unsplit table is 98.31 GB.
+            rows = w_rec.shape[0]
+            w_src = FileSource(snap_path / w_rec.shard, w_rec.offset, w_rec.nbytes)
+            s_src = FileSource(snap_path / s_rec.shard, s_rec.offset, s_rec.nbytes)
+            sources[layer_id] = (w_src, s_src)
+            h_meta = meta["table_hashes"][layer_id]
+            groups_real = _partition_head_spans(
+                tuple(h_meta["offsets"]), tuple(h_meta["primes"]), rows,
+                row_bytes=256, max_plane_bytes=MAX_ENGRAM_PLANE_BYTES,
+            )
+            assert groups_real == ((0, 12), (12, 24))
+            parts = []
+            for p_idx, (hs, he) in enumerate(groups_real):
+                r_start = int(h_meta["offsets"][hs])
+                r_cnt = (rows if he == 24 else int(h_meta["offsets"][he])) - r_start
+                wl = int(layer_id) if p_idx == 0 else int(layer_id) + 1000 + p_idx
+                used_wire_layers.add(wl)
+                part = _EngramPartition(
+                    key=f"{layer_id}_p{p_idx}", tag=f"{layer_id}_p{p_idx}",
+                    layer=int(layer_id), wire_layer=wl, interval=len(all_parts),
+                    head_start=hs, head_end=he, row_start=r_start, rows=r_cnt,
+                    weight_source=FileSource(w_src.path, w_src.offset + r_start * 256, r_cnt * 256),
+                    scale_source=FileSource(s_src.path, s_src.offset + r_start * 8, r_cnt * 8),
+                )
+                parts.append(part)
+                all_parts.append(part)
+            layer_partitions[layer_id] = tuple(parts)
+
+        delivery_cpu = object.__new__(ReferenceEngramDelivery)
+        delivery_cpu.sources = sources
+        delivery_cpu.vocabulary = gpt.engram.tokenizer_vocab_size
+        delivery_cpu.heads = 24
+        delivery_cpu.width = 256
+        delivery_cpu.token_map = meta["token_map"]
+        delivery_cpu.pad_token_id = meta["pad_token_id"]
+        delivery_cpu.compressed_vocabulary = meta["compressed_vocabulary"]
+        delivery_cpu.table_hashes = meta["table_hashes"]
+        delivery_cpu._partitions = tuple(all_parts)
+        delivery_cpu._layer_partitions = layer_partitions
+
+        exported = delivery_cpu.export_metadata()
+        assert delivery_cpu.num_tables == 4
+        assert len(exported["tables"]) == 4
+        for idx, tbl in enumerate(exported["tables"]):
+            w_span = tbl["weights"][0]
+            s_span = tbl["scales"][0]
+            assert w_span["nbytes"] <= MAX_ENGRAM_PLANE_BYTES < 64_000_000_000
+            assert s_span["nbytes"] < 2_000_000_000
+            if idx % 2 == 0:
+                assert tbl["hash"]["offsets"][0] == 0
+                assert tbl["hash"]["primes"][12:] == [2] * 12
+                assert tbl["hash"]["offsets"][12:] == [0] * 12
+            else:
+                assert tbl["hash"]["offsets"][12] == 0
+                assert tbl["hash"]["primes"][:12] == [2] * 12
+                assert tbl["hash"]["offsets"][:12] == [0] * 12
+
+
+def test_delivered_fp8_projection_split_validation_contracts():
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.components.delivered_fp8_projection import (
+        DeliveredFP8Projection, DeliveredFP8Rows, DeliveredFP8SplitRows,
+    )
+
+    proj = object.__new__(DeliveredFP8Projection)
+    torch.nn.Module.__init__(proj)
+    proj.register_buffer("weight", torch.zeros((256, 512), dtype=torch.float8_e4m3fn))
+    proj.register_buffer("weight_scales", torch.ones((256, 4), dtype=torch.int32))
+    proj.events = (111, 222)
+    proj.intervals = (0, 1)
+    proj.timings = SimpleNamespace(
+        timestamps=torch.zeros((1, 6), dtype=torch.int64),
+        frame=torch.zeros((1,), dtype=torch.int32),
+    )
+
+    valid = torch.ones((4,), dtype=torch.bool)
+    p0_rows = DeliveredFP8Rows(
+        torch.zeros((4, 256), dtype=torch.float8_e4m3fn),
+        torch.ones((4, 8), dtype=torch.uint8),
+        valid,
+        torch.zeros((4, 2), dtype=torch.int64),
+        torch.zeros((9,), dtype=torch.int64),
+    )
+    with pytest.raises(ValueError, match="DeliveredFP8SplitRows"):
+        proj(p0_rows)
+
+    bad_count = DeliveredFP8SplitRows(
+        (p0_rows.values,), (p0_rows.scale_bytes,), valid, (p0_rows.hashes,), (p0_rows.mailbox,)
+    )
+    with pytest.raises(ValueError, match="prepared partition count"):
+        proj(bad_count)
+
+    bad_width = DeliveredFP8SplitRows(
+        (torch.zeros((4, 128), dtype=torch.float8_e4m3fn), torch.zeros((4, 128), dtype=torch.float8_e4m3fn)),
+        (torch.ones((4, 4), dtype=torch.uint8), torch.ones((4, 4), dtype=torch.uint8)),
+        valid,
+        (torch.zeros((4, 2), dtype=torch.int64), torch.zeros((4, 2), dtype=torch.int64)),
+        (torch.zeros((9,), dtype=torch.int64), torch.zeros((9,), dtype=torch.int64)),
+    )
+    with pytest.raises(ValueError, match="sum to the projection input width"):
+        proj(bad_width)
+
+
+def test_ced_terminal_prefill_contract_and_non_terminal_reference_prefill():
+    from types import SimpleNamespace
+    import torch
+    from ignition.components.state import StateLayout
+    from ignition.preparation.execution import GraphSignature
+    from hyperflare_recipes.recipes.deepseek41 import contract
+    from hyperflare_recipes.recipes.deepseek41.reference_generation import ReferencePrefill
+
+    layout = StateLayout.from_specs((("consumed_tokens", (1,), torch.int64),))
+    page_l2 = torch.zeros((2, 64, 1, 288), dtype=torch.uint8)
+    page_l20 = torch.zeros((2, 128, 1, 288), dtype=torch.uint8)
+    layers = [SimpleNamespace(ratio=0)] * 21
+    layers[2] = SimpleNamespace(ratio=2)
+    layers[20] = SimpleNamespace(ratio=1)
+    pool = SimpleNamespace(
+        pages={"layer2.compressed_kv": page_l2, "layer20.compressed_kv": page_l20},
+        geometry=SimpleNamespace(layers=tuple(layers)),
+        layout=layout,
+    )
+    buffers = {
+        "cache.layer2.compressed_kv": page_l2,
+        "cache.layer20.compressed_kv": page_l20,
+        **{f"engram_hashes_{i}": torch.zeros((16, 12), dtype=torch.int64) for i in range(4)},
+        **{f"engram_weights_{i}": torch.zeros((192, 256), dtype=torch.uint8) for i in range(4)},
+        **{f"engram_scales_{i}": torch.zeros((192, 8), dtype=torch.uint8) for i in range(4)},
+        **{f"engram_requests_{i}": torch.zeros((193,), dtype=torch.int64) for i in range(4)},
+    }
+    signatures = {}
+    for cap in (128, 256, 512, 1024, 2048, 4096, 8192):
+        signatures[f"prefill{cap}"] = GraphSignature("prefill", 1, cap, ("input_tokens",), speculation_enabled=True)
+        if cap > 256:
+            signatures[f"terminal_prefill{cap}"] = GraphSignature(
+                "terminal_prefill", 1, cap, ("input_tokens",), speculation_enabled=True
+            )
+    signatures["decode1"] = GraphSignature("decode", 1, 1, ("input_tokens",), speculation_enabled=False)
+
+    from ignition.preparation import runtime_core_pb2 as p
+
+    result = contract.prepare(signatures, buffers, pool, page_tokens=128, draft_lag=0, embedding_tables=range(4))
+    assert result["version"] == 3
+    by_name = {g["graph"]: g for g in result["graphs"]}
+    pf_caps = {int(name.removeprefix("prefill")) for name, g in by_name.items() if g["kind"] == p.PREFILL}
+    tp_caps = {int(name.removeprefix("terminal_prefill")) for name, g in by_name.items() if g["kind"] == p.TERMINAL_PREFILL}
+    assert pf_caps == {128, 256, 512, 1024, 2048, 4096, 8192}
+    assert tp_caps == {512, 1024, 2048, 4096, 8192}
+    assert max(pf_caps - tp_caps) == 256
+    assert by_name["terminal_prefill512"]["embedding_tables"] == [0, 1, 2, 3]
+    assert by_name["prefill512"]["embedding_tables"] == [0, 1, 2, 3]
+
+    calls = []
+
+    class FakeModel:
+        cfg = SimpleNamespace(vocab_size=129280)
+        model = SimpleNamespace(yoco_boundary_layer_idx=20)
+        yoco_keep_tokens = 144
+
+        def __call__(self, caches, metadata, *, hidden_states=None, speculation_enabled, terminal):
+            calls.append((speculation_enabled, terminal))
+            return None, None, None
+
+    packed_obj = SimpleNamespace(
+        token_ids=torch.zeros((512,), dtype=torch.int64),
+        positions=torch.arange(512, dtype=torch.int64),
+        lengths=torch.tensor([512], dtype=torch.int32),
+    )
+    counts = {"history": 0, "finish": 0, "complete": 0}
+
+    non_terminal = object.__new__(ReferencePrefill)
+    non_terminal.model = FakeModel()
+    non_terminal.vision = None
+    non_terminal.caches = ()
+    non_terminal.batch = SimpleNamespace(
+        validate=lambda: ("ok", True),
+        begin=lambda val, present: packed_obj,
+        finish=lambda p: counts.__setitem__("finish", counts["finish"] + 1),
+    )
+    non_terminal.history = SimpleNamespace(
+        __call__=lambda p, images_seq_mask=None: SimpleNamespace(ngrams=torch.zeros((512, 3), dtype=torch.int64)),
+        commit=lambda p, lengths, prep: counts.__setitem__("history", counts["history"] + 1),
+    )
+    # SimpleNamespace.__call__ must live on the type, so use a tiny callable wrapper.
+    class FakeHistory:
+        def __call__(self, p, *, images_seq_mask=None):
+            return SimpleNamespace(ngrams=torch.zeros((512, 3), dtype=torch.int64))
+
+        def commit(self, p, lengths, prep):
+            counts["history"] += 1
+
+    non_terminal.history = FakeHistory()
+    non_terminal.metadata = lambda p, *, ngram_token_ids, images_seq_mask: SimpleNamespace(is_prompt=True)
+    non_terminal.completion = lambda: counts.__setitem__("complete", counts["complete"] + 1)
+
+    observed = non_terminal.observe()
+    assert observed is packed_obj
+    assert calls == [(False, False)]
+    assert counts == {"history": 1, "finish": 1, "complete": 1}
+
+    bad_batch = SimpleNamespace(shard=SimpleNamespace(world_size=4), mode="prefill", verification_width=1)
+    with pytest.raises(ValueError, match="one GPU and a prefill batch"):
+        ReferencePrefill(FakeModel(), bad_batch, None, None, None, None)
+    no_yoco_model = SimpleNamespace(
+        cfg=SimpleNamespace(vocab_size=129280), model=SimpleNamespace(yoco_boundary_layer_idx=None)
+    )
+    ok_batch = SimpleNamespace(
+        shard=SimpleNamespace(world_size=1), mode="prefill", verification_width=1,
+        requests=SimpleNamespace(vocab_size=129280),
+    )
+    with pytest.raises(ValueError, match="YOCO consumer boundary"):
+        ReferencePrefill(no_yoco_model, ok_batch, None, None, None, None)
+
+
+def test_sm103_16k_prefill_chunk_capacities_and_terminal_window(options, tmp_path):
+    from hyperflare_recipes.recipes.deepseek41 import contract
+    from ignition.components.state import StateLayout
+    from ignition.preparation import runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+    from types import SimpleNamespace
+    import torch
+
+    staged = replace(options, prefill_staging=PrefillExpertStaging(1024, 8))
+    cfg = PreparationConfig(
+        devices=(0,),
+        sm103=staged,
+        kernel_cache=tmp_path,
+        max_active=16,
+        prefill_chunk_size=16384,
+        speculative_widths=tuple(range(1, 9)),
+        speculative_token_capacity=192,
+        speculative_graph_budget=64,
+    )
+    assert cfg.prefill_capacities == (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384)
+    assert cfg.decode_tokens == 128  # C=16 * width 8 == 128 <= 192
+
+    layout = StateLayout.from_specs((("consumed_tokens", (1,), torch.int64),))
+    page_l2 = torch.zeros((2, 64, 1, 288), dtype=torch.uint8)
+    page_l20 = torch.zeros((2, 128, 1, 288), dtype=torch.uint8)
+    layers = [SimpleNamespace(ratio=0)] * 21
+    layers[2] = SimpleNamespace(ratio=2)
+    layers[20] = SimpleNamespace(ratio=1)
+    pool = SimpleNamespace(
+        pages={"layer2.compressed_kv": page_l2, "layer20.compressed_kv": page_l20},
+        geometry=SimpleNamespace(layers=tuple(layers)),
+        layout=layout,
+    )
+    buffers = {"cache.layer2.compressed_kv": page_l2, "cache.layer20.compressed_kv": page_l20}
+    signatures = {}
+    for cap in cfg.prefill_capacities:
+        signatures[f"prefill{cap}"] = GraphSignature("prefill", 1, cap, ("input_tokens",), speculation_enabled=True)
+        if cap > 256:
+            signatures[f"terminal_prefill{cap}"] = GraphSignature(
+                "terminal_prefill", 1, cap, ("input_tokens",), speculation_enabled=True
+            )
+    result = contract.prepare(signatures, buffers, pool, page_tokens=128, draft_lag=0, embedding_tables=range(4))
+    by_name = {g["graph"]: g for g in result["graphs"]}
+    pf_caps = {int(name.removeprefix("prefill")) for name, g in by_name.items() if g["kind"] == p.PREFILL}
+    tp_caps = {int(name.removeprefix("terminal_prefill")) for name, g in by_name.items() if g["kind"] == p.TERMINAL_PREFILL}
+    assert 16384 in pf_caps and 16384 in tp_caps
+    assert len(tp_caps) == 10
+    assert max(pf_caps - tp_caps) == 256
+
+
+def test_reference_vision_partitions_padded_varlen_tail_and_preserves_compute_sms():
+    import pickle
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.recipes.deepseek41.reference_vision import ReferenceVision
+
+    observed = {}
+
+    def fake_visual_encoder(patches, positions, cu, max_seqlen):
+        observed["patches_shape"] = tuple(patches.shape)
+        observed["cu"] = cu.tolist()
+        observed["max_seqlen"] = max_seqlen
+        return torch.ones((patches.shape[0], 16), dtype=torch.float32)
+
+    fake_source = SimpleNamespace(
+        visual_encoder=SimpleNamespace(
+            patch_size=14,
+            rope_table=torch.zeros((4096, 32)),
+            __call__=fake_visual_encoder,
+        ),
+        aligner=SimpleNamespace(
+            cfg=SimpleNamespace(downsample_ratio=3, projector_type="downsample_mlp_gelu"),
+            layers=lambda x: x * 2.0,
+        ),
+    )
+    fake_source.visual_encoder = type(
+        "FakeViT", (), {"patch_size": 14, "rope_table": torch.zeros((4096, 32)), "__call__": staticmethod(fake_visual_encoder)}
+    )()
+    fake_inputs = SimpleNamespace(vision_pixel_values=torch.zeros((576, 588)))
+
+    rv = ReferenceVision(fake_source, fake_inputs, capacity=576, compute_sm_count=144)
+    assert rv._compute_sm_count == 144
+
+    pixels = torch.zeros((576, 588), dtype=torch.float32)
+    positions = torch.zeros((576, 2), dtype=torch.int64)
+    cu = torch.tensor([0, 324], dtype=torch.int32)
+    indices = torch.full((64, 9), -1, dtype=torch.int32)
+    indices[:36] = torch.arange(324, dtype=torch.int32).view(36, 9)
+
+    out = rv(pixels, positions, cu, indices)
+    assert observed["patches_shape"] == (576, 3, 14, 14)
+    assert observed["cu"] == [0, 324, 576]
+    assert observed["max_seqlen"] == 576
+    assert out.shape == (64, 144)
+    assert torch.all(out[:36] == 2.0)
+    assert torch.all(out[36:] == 0.0)
+
+    state = rv.__dict__.copy()
+    restored = ReferenceVision.__new__(ReferenceVision)
+    restored.__setstate__(state)
+    assert restored._compute_sm_count == 144

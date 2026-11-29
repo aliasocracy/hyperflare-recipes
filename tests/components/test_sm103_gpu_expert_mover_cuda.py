@@ -6,6 +6,7 @@
 import ctypes as C
 import os
 from pathlib import Path
+import tempfile
 import time
 
 import pytest
@@ -176,7 +177,7 @@ def test_sm103_indirection_megamoe_bit_exact_under_concurrent_8sm_tma_swaps(sm10
     ROW_SHAPES = (1, 16, 128)
     CLAMP = 7.0
 
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     kernel_cache.mkdir(parents=True, exist_ok=True)
     storage = sm103_storage
     mover = None
@@ -433,7 +434,7 @@ def test_sm103_deepseek41_expert_geometry_tma_bandwidth_and_parity(sm103_storage
     ROWS = 16
     CLAMP = 7.0
 
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     kernel_cache.mkdir(parents=True, exist_ok=True)
     storage = sm103_storage
     mover = None
@@ -585,7 +586,7 @@ def test_sm103_8sm_1d_tma_mover_host_numa_vmm_bandwidth():
 
     dev = torch.device("cuda", 0)
     gc = _GreenCtxPair(0, 8)
-    binding = prepare_mover(Path("/tmp/flare-test-kcache"))
+    binding = prepare_mover(Path(tempfile.gettempdir()) / "flare-test-kcache")
     binding.configure_persistent_mover()
 
     class _Loc(C.Structure):
@@ -717,7 +718,7 @@ def test_sm103_dekker_rcu_blocks_slot_reclamation_while_epoch_odd(sm103_storage)
     device = torch.device("cuda", 0)
     gc = _GreenCtxPair(0, 8)
     E, S_ACTIVE, HBM_SLOTS = 32, 4, 6
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, 4, 256, 256, shared_experts=1)
     tier = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=tuple(range(S_ACTIVE)),
@@ -796,7 +797,7 @@ def test_sm103_indirection_vs_static_megamoe_per_call_latency(sm103_storage):
     device = torch.device("cuda", 0)
     gc = _GreenCtxPair(0, 8)
     E, HBM_ACTIVE, HIDDEN, INTER, TOP_K, ROWS, CLAMP = 384, 288, 5120, 2304, 6, 16, 7.0
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, HIDDEN, INTER, shared_experts=1)
     gen = torch.Generator(device="cpu").manual_seed(777)
 
@@ -911,7 +912,7 @@ def test_sm103_dynamic_prefill_staging_bit_exact_under_concurrent_swaps(sm103_st
     if (props.major, props.minor) != (10, 3):
         pytest.skip("SM103 GB300 required")
 
-    kernel_cache = Path("/tmp/flare-test-sm103-mover-cache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-sm103-mover-cache"
     kernel_cache.mkdir(parents=True, exist_ok=True)
 
     E, HOST_EXPERTS, HBM_ACTIVE, SPARE = 32, 20, 22, 1

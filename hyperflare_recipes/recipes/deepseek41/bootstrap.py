@@ -415,53 +415,52 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         "contract": "deepseek41.reference-sm103.v2",
         "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
     session = RecordedPreparationSession(
-        compile_workers=config.compile_workers, collective_tuning=config.collective_tuning,
-        collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort,
+        compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
         lock_gpu_clocks=config.lock_gpu_clocks, device=device, checkpoint=identity,
         workload_schema="deepseek41-reference-sm103", numerical_policy="reference-checkpoint",
         coordinator=None, headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
 
-    with core_storage.transient():
-        before_weights = allocated_tensor_bytes(device)
-        with phase(progress, "Load reference model and tiered experts"):
-            compute_sm_count = 0
-            if config.sm103.dynamic_mover is not None:
-                import deep_gemm
-                from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
+    before_weights = allocated_tensor_bytes(device)
+    with phase(progress, "Load reference model and tiered experts"):
+        compute_sm_count = 0
+        if config.sm103.dynamic_mover is not None:
+            import deep_gemm
+            from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
 
-                _, compute_sm_count = query_green_context_compute_sms(
-                    device.index, config.sm103.dynamic_mover.worker_sm_count
-                )
-                deep_gemm.set_num_sms(compute_sm_count)
-            parameters = ReferenceParameters(checkpoint)
-            parameters.load_ordinary(device)
-            experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
-                target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
-                kernel_cache=config.kernel_cache, session=session,
-                host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
-                dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count)
-            sequence = torch.zeros(1, dtype=torch.int64, device=device)
-            frame = torch.zeros(1, dtype=torch.int32, device=device)
-            delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
-                capacity=max(config.prefill_chunk_size, config.decode_tokens),
-                sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
-            verification_samples = (config.request_capacity * max(config.speculative_widths)
-                                    if config.packed_verification else config.decode_tokens)
-            execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
-                yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
-                index_memory_limit=max(256 << 20, config.context * 1024),
-                sampler_topk=0, confidence_temperature=1.)
-            model = ReferenceModel(parameters, experts, delivery, execution=execution,
-                context=config.context, request_capacity=config.request_capacity,
-                prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
-                yoco_keep_tokens=yoco_keep_tokens)
+            _, compute_sm_count = query_green_context_compute_sms(
+                device.index, config.sm103.dynamic_mover.worker_sm_count
+            )
+            deep_gemm.set_num_sms(compute_sm_count)
+        parameters = ReferenceParameters(checkpoint)
+        parameters.load_ordinary(device)
+        experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
+            target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
+            kernel_cache=config.kernel_cache, session=session,
+            host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
+            dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count)
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
+            capacity=max(config.prefill_chunk_size, config.decode_tokens),
+            sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
+        verification_samples = (config.request_capacity * max(config.speculative_widths)
+                                if config.packed_verification else config.decode_tokens)
+        execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
+            yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
+            index_memory_limit=max(256 << 20, config.context * 1024),
+            sampler_topk=0, confidence_temperature=1.)
+        model = ReferenceModel(parameters, experts, delivery, execution=execution,
+            context=config.context, request_capacity=config.request_capacity,
+            prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
+            yoco_keep_tokens=yoco_keep_tokens)
+        del parameters
+        gc.collect()
+        release_unused()
+        with core_storage.transient():
             _bind_reference_draft_heads(model, config)
-            del parameters
-            gc.collect()
-            release_unused()
-        weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
+    weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
 
     if progress is not None:
         progress(f"Resident reference tensors: {weights_bytes / (1 << 30):.3f} GiB")
@@ -483,7 +482,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     from ignition.preparation.tensor_metadata import record_numeric_tensor
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
     from .reference_engram import ReferenceEngramHistory
-    from .reference_generation import ReferenceGeneration
+    from .reference_generation import ReferenceGeneration, ReferencePrefill
     from .reference_model import declare_reference_weights
     from .reference_resume import ReferenceResume
     from .reference_speculation import ReferenceSpeculation
@@ -536,9 +535,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             pages = config.kv_pages
         bytes_per_page = sum(shape[0] for _, shape in geometry.pages)
         total_memory = virtual_device_memory(device, None, tuning_replica=config.tuning_replica)
+        max_row_bytes = min(total_memory, 64 << 30)
+        max_page_bytes = min(total_memory, 160 << 30)
         pool = ReferenceCacheStorage.allocate(geometry, state_rows + 1, pages, device,
-            storage=core_storage, maximum_pages=total_memory // bytes_per_page,
-            maximum_rows=total_memory // geometry.continuation.row_bytes,
+            storage=core_storage,
+            maximum_pages=max(pages, max_page_bytes // bytes_per_page),
+            maximum_rows=max(state_rows + 1, max_row_bytes // geometry.continuation.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots))
         session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
@@ -614,8 +616,20 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 raise ValueError("prefill staging requires eligible target host experts")
         model.bind_prefill_staging(expert_stagers, min_rows=1024 if staging is None else staging.min_rows)
 
+    from ignition.preparation import runtime_core_pb2 as _pb2
+
+    reference_terminal_window = 256
+    has_terminal_prefill = (
+        hasattr(_pb2, "TERMINAL_PREFILL")
+        and model.yoco_keep_tokens is not None
+        and config.prefill_chunk_size > reference_terminal_window
+    )
+    terminal_prefill_count = (
+        sum(1 for capacity in config.prefill_capacities if capacity > reference_terminal_window)
+        if has_terminal_prefill else 0
+    )
     forwards, signatures = {}, {}
-    count = (len(modes) * (len(config.prefill_capacities) + 4 * len(config.batch_capacities))
+    count = (len(modes) * (len(config.prefill_capacities) + terminal_prefill_count + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_depth_shapes)
              + (len(config.batch_capacities) if False in modes else 0)
              + (len(PATCH_CAPACITIES) if vision_state is not None else 0))
@@ -641,19 +655,29 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             for kind, mode, capacities in prefill_modes(
                     config.prefill_capacities, () if enabled else config.batch_capacities, None):
                 for capacity in capacities:
-                    rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
-                        mode=mode, shard=shard, pool=pool,
-                        input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                        validate_prefill=vision_state.validate_prefill
-                            if vision_state is not None and mode == "prefill" else None)
-                    forward = ReferenceGeneration(model, batch_op, history, completion, frame, sequence,
-                        session=session, vision=vision_state if mode == "prefill" else None,
-                        speculation_enabled=enabled)
-                    fields = ((*forward_inputs, "vision_token_indices", "vision_feature_slot")
-                              if mode == "prefill" and vision_state is not None else forward_inputs)
-                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+                    variants = (
+                        (("prefill", False), ("terminal_prefill", True))
+                        if has_terminal_prefill and kind == "prefill" and capacity > reference_terminal_window
+                        else ((kind, True),)
+                    )
+                    for graph_kind, terminal in variants:
+                        rows = 1 if mode == "prefill" else capacity
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
+                            mode=mode, shard=shard, pool=pool,
+                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                            validate_prefill=vision_state.validate_prefill
+                                if vision_state is not None and mode == "prefill" else None)
+                        if terminal:
+                            forward = ReferenceGeneration(model, batch_op, history, completion, frame, sequence,
+                                session=session, vision=vision_state if mode == "prefill" else None,
+                                speculation_enabled=enabled)
+                        else:
+                            forward = ReferencePrefill(model, batch_op, history, completion, frame, sequence,
+                                vision=vision_state)
+                        fields = ((*forward_inputs, "vision_token_indices", "vision_feature_slot")
+                                  if mode == "prefill" and vision_state is not None else forward_inputs)
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
 
         if config.dspark:
             rng = SpeculativeRngState.allocate(device, capacity=slots)
@@ -695,7 +719,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         if vision_state is not None:
             for capacity in reversed(PATCH_CAPACITIES):
                 name = f"vision{capacity}"
-                encoder = ReferenceVision(model.vision_language_tuner, vision_inputs, capacity=capacity)
+                encoder = ReferenceVision(
+                    model.vision_language_tuner, vision_inputs, capacity=capacity, compute_sm_count=compute_sm_count
+                )
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
 
@@ -829,7 +855,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "decode", "resume", "speculative", "vision"),
+            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"),
             **capture_kwargs)
         persistent_worker = None
         if experts.mover is not None:
@@ -862,7 +888,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
-            embedding_tables=range(len(delivery.sources)))}
+            embedding_tables=range(delivery.num_tables))}
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -930,6 +956,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             *sm103_decode_resources),
         close_resources=(),
         **worker_kwargs)
+    if experts.mover is not None:
+        from hyperflare_recipes.components.sm103_expert_mover import attach_worker_metrics_to_export_manifest
+
+        attach_worker_metrics_to_export_manifest(
+            prepared, core_storage, control_buffer_name=experts.mover.control_buffer_name
+        )
     if confidence is not None:
         prepared.proposal_confidence = confidence.host_view
     return prepared

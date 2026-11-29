@@ -573,6 +573,7 @@ def dense_serves(rows: int, out_features: int) -> bool:
 
 DENSE_COMPONENT = "flare.sm103.dense_projection"
 _DENSE_BACKENDS = ("cublaslt", "cutlass", "cudnn")
+_DENSE_BF16_BACKENDS = ("cute-dsl", "cublaslt", "cutlass", "cudnn")
 
 
 @dataclass(frozen=True)
@@ -596,16 +597,19 @@ class PreparedDenseProjection:
             raise ValueError("SM103 dense projections take no bias")
         rows = source.numel() // source.shape[-1]
         if rows:
+            kwargs = {"pdl": True} if self.backend == "cute-dsl" else {}
             mm_bf16(source.view(rows, -1), weight.T, out=out.view(rows, -1), out_dtype=out.dtype,
-                    backend=self.backend, workspace_buffer=workspace)
+                    backend=self.backend, workspace_buffer=workspace, **kwargs)
         return out
 
 
 def _dense_backends(query):
-    # CUTLASS's and cuDNN's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape (a one-wide shared-expert gate).
+    # CUTLASS's, cuDNN's, and CuTe-DSL's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape.
     output_bytes = 4 if query.out_dtype == "float32" else 2
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
-    return _DENSE_BACKENDS if aligned else _DENSE_BACKENDS[:1]
+    if not aligned:
+        return _DENSE_BACKENDS[:1]
+    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,
@@ -657,8 +661,13 @@ def _fake_dense_out_workspace(source, weight, out, workspace, plan_handle):
 
 
 LOW_LATENCY_FP8_COMPONENT = "flare.sm103.low_latency_fp8"
-LOW_LATENCY_FP8_MAX_ROWS = 64
+LOW_LATENCY_FP8_MAX_ROWS = 192
 _LOW_LATENCY_GEMM_MAX_ROWS = 8
+
+
+def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
+    """Return int32 element count for FlashInfer F8_128x4 UE8M0 scales across ``rows``."""
+    return ((rows + 127) // 128) * 128 * (cols // 128)
 
 
 @triton.jit
@@ -666,26 +675,27 @@ def _deepgemm_sf_to_f8_128x4(
     Src, Dst, src_stride_col,
     M: tl.constexpr,
     K_TILES: tl.constexpr,
-    BLOCK_M: tl.constexpr,
+    M_PAD: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     tile_k = tl.program_id(0) * BLOCK_K + tl.arange(0, BLOCK_K)
     mask_k = tile_k < K_TILES
-    if M <= 8:
-        for r in tl.static_range(M):
-            val = tl.load(Src + r + tile_k * src_stride_col, mask=mask_k, other=0)
-            tl.store(Dst + tile_k * 128 + r * 4, val, mask=mask_k)
-    else:
-        r = tl.arange(0, BLOCK_M)
-        mask = (r[:, None] < M) & mask_k[None, :]
-        val = tl.load(Src + r[:, None] + tile_k[None, :] * src_stride_col, mask=mask, other=0)
-        dst_off = tile_k[None, :] * 128 + (r[:, None] % 32) * 4 + (r[:, None] // 32)
-        tl.store(Dst + dst_off, val, mask=mask)
+    r = tl.arange(0, M_PAD)
+    mask = (r[:, None] < M) & mask_k[None, :]
+    val = tl.load(Src + r[:, None] + tile_k[None, :] * src_stride_col, mask=mask, other=0x7F7F7F7F)
+    dst_off = (
+        (r[:, None] // 128) * (K_TILES * 128)
+        + tile_k[None, :] * 128
+        + (r[:, None] % 32) * 4
+        + ((r[:, None] % 128) // 32)
+    )
+    tl.store(Dst + dst_off, val, mask=mask_k[None, :])
 
 
 @triton.jit
 def _quantize_bf16_to_f8_128x4(
     X, YFp8, YSf, x_stride_m,
+    M: tl.constexpr,
     H: tl.constexpr,
 ):
     m = tl.program_id(0).to(tl.int64)
@@ -703,8 +713,14 @@ def _quantize_bf16_to_f8_128x4(
     tl.store(YFp8 + m * H + col, q)
     shifts = tl.arange(0, 4) * 8
     packed = tl.sum(exp_u8 << shifts, axis=0)
-    dst_off = kt * 128 + (m % 32) * 4 + (m // 32)
+    m_tile_stride = (H // 128) * 128
+    dst_off = (m // 128) * m_tile_stride + kt * 128 + (m % 32) * 4 + ((m % 128) // 32)
     tl.store(YSf + dst_off, packed)
+    if M % 128 != 0:
+        if m == 0:
+            in_tile = tl.arange(0, 128)
+            tail_off = (M // 128) * m_tile_stride + kt * 128 + (in_tile % 32) * 4 + (in_tile // 32)
+            tl.store(YSf + tail_off, 0x7F7F7F7F, mask=in_tile >= (M % 128))
 
 
 _NATIVE_JITS.update((_deepgemm_sf_to_f8_128x4, _quantize_bf16_to_f8_128x4))
@@ -764,11 +780,18 @@ def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
             candidates.append((_LOW_LATENCY_BACKEND, t))
     inps = [a, b, sf, sf, torch.bfloat16, out, sf]
     cute_valid = tuple(_mxfp8_runner("cute-dsl", target).get_valid_tactics(inps, None))
-    cute_curated = [
-        t for t in cute_valid
-        if t[4] == 1 and t[2] and t[0][0] == 128 and t[0][1] in (8, 16, 32, 64) and t[1] in ((1, 1), (2, 1))
-        and not t[3]
-    ]
+    if rows <= 64:
+        cute_curated = [
+            t for t in cute_valid
+            if t[4] == 1 and t[2] and t[0][0] == 128 and t[0][1] in (8, 16, 32, 64) and t[1] in ((1, 1), (2, 1))
+            and not t[3]
+        ]
+    else:
+        cute_curated = [
+            t for t in cute_valid
+            if t[4] == 1 and not t[2] and t[0][0] == 128 and t[0][1] in (128, 256) and t[1] in ((1, 1), (2, 1))
+            and not t[3]
+        ]
     for t in cute_curated:
         candidates.append(("cute-dsl", t))
     if rows > _LOW_LATENCY_GEMM_MAX_ROWS and n % 32 == 0:
@@ -783,7 +806,7 @@ LOW_LATENCY_FP8_CONTRACT = native_contract(
     component_id=LOW_LATENCY_FP8_COMPONENT,
     query_type=LowLatencyFP8Query,
     tactics=_low_latency_fp8_tactics,
-    semantic_version=3,
+    semantic_version=4,
 )
 
 
@@ -791,13 +814,13 @@ LOW_LATENCY_FP8_CONTRACT = native_contract(
 def compile_low_latency_fp8_swizzle(payload, ordinal):
     query = LowLatencyFP8Query(**payload["query"])
     k_tiles = query.in_features // 128
-    block_m = triton.next_power_of_2(query.rows)
+    m_pad = ((query.rows + 127) // 128) * 128
     block_k = min(64, triton.next_power_of_2(k_tiles))
     grid = (triton.cdiv(k_tiles, block_k), 1, 1)
     with torch.cuda.device(ordinal):
         return (_deepgemm_sf_to_f8_128x4.warmup(
             torch.int32, torch.int32, 16,
-            query.rows, k_tiles, block_m, block_k,
+            query.rows, k_tiles, m_pad, block_k,
             grid=grid, num_warps=4,
         ),)
 
@@ -809,7 +832,7 @@ def compile_low_latency_fp8_bf16_quant(payload, ordinal):
     with torch.cuda.device(ordinal):
         return (_quantize_bf16_to_f8_128x4.warmup(
             torch.bfloat16, torch.float8_e4m3fn, torch.int32, query.in_features,
-            H=query.in_features,
+            M=query.rows, H=query.in_features,
             grid=(query.rows, k_tiles, 1), num_warps=4,
         ),)
 
@@ -820,7 +843,7 @@ class PreparedLowLatencyFP8:
         self.backend, self.tactic = tactic
         self.device = torch.device(device)
         self.k_tiles = query.in_features // 128
-        self.block_m = triton.next_power_of_2(query.rows)
+        self.m_pad = ((query.rows + 127) // 128) * 128
         self.block_k = min(64, triton.next_power_of_2(self.k_tiles))
         self.grid = (triton.cdiv(self.k_tiles, self.block_k), 1, 1)
         self.needs_workspace = self.backend in ("cute-dsl", "cutlass")
@@ -846,7 +869,7 @@ class PreparedLowLatencyFP8:
         else:
             self.swizzle[self.grid](
                 x_sf, sf_scratch, x_sf.stride(1),
-                self.query.rows, self.k_tiles, self.block_m, self.block_k,
+                self.query.rows, self.k_tiles, self.m_pad, self.block_k,
             )
             sf_f8 = sf_scratch.view(torch.uint8)
         ws = workspace if self.needs_workspace else None
@@ -857,7 +880,7 @@ class PreparedLowLatencyFP8:
 
     def run_bf16(self, x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, out, workspace):
         self.bf16_quant[(self.query.rows, self.k_tiles, 1)](
-            x_bf16, x_fp8, sf_scratch, x_bf16.stride(0), self.query.in_features,
+            x_bf16, x_fp8, sf_scratch, x_bf16.stride(0), self.query.rows, self.query.in_features,
         )
         ws = workspace if self.needs_workspace else None
         self.runner(
@@ -924,7 +947,7 @@ def _fake_low_latency_fp8_bf16(x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, 
 
 
 class LowLatencyFP8Linear(nn.Module):
-    """Wrap a DeepInfer FP8 ReplicatedLinear to run tuned SM103 FlashInfer GEMMs for M <= 64."""
+    """Wrap a DeepInfer FP8 ReplicatedLinear to run tuned SM103 FlashInfer GEMMs for M <= 192."""
 
     def __init__(self, base, rows_list, *, session, name: str,
                  pre_swizzled_input: bool = False, bf16_input: bool = False):
@@ -957,6 +980,7 @@ class LowLatencyFP8Linear(nn.Module):
                     out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
                     workspace = (torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
                                  if state.needs_workspace else None)
+                    sf_numel = _f8_128x4_scale_int32_numel(rows, k)
                     if bf16_input:
                         x_bf16 = torch.zeros((rows, k), dtype=torch.bfloat16, device=device)
                         if state.backend == "deep_gemm":
@@ -974,7 +998,7 @@ class LowLatencyFP8Linear(nn.Module):
                                 owners=(base.weight, base.weight.sf, self.weight_sf_f8),
                             )
                         x_fp8 = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
-                        sf_scratch = torch.empty((128 * (k // 128),), dtype=torch.int32, device=device)
+                        sf_scratch = torch.empty((sf_numel,), dtype=torch.int32, device=device)
                         return PreparedCall(
                             run=lambda: state.run_bf16(x_bf16, base.weight, self.weight_sf_f8,
                                                        x_fp8, sf_scratch, out, workspace),
@@ -985,7 +1009,7 @@ class LowLatencyFP8Linear(nn.Module):
 
                     x_fp8 = torch.zeros((rows, k), dtype=torch.float8_e4m3fn, device=device)
                     if pre_swizzled_input and state.backend != "deep_gemm":
-                        x_sf = torch.full((128 * (k // 128) * 4,), 0x7F, dtype=torch.uint8, device=device)
+                        x_sf = torch.full((sf_numel * 4,), 0x7F, dtype=torch.uint8, device=device)
                         sf_scratch = None
 
                         def produce():
@@ -996,7 +1020,7 @@ class LowLatencyFP8Linear(nn.Module):
                         x_sf = torch.empty_strided((rows, k // 128), (1, aligned_m), dtype=torch.int32, device=device)
                         x_sf.fill_(0x7F7F7F7F)
                         sf_scratch = (None if state.backend == "deep_gemm"
-                                      else torch.empty((128 * (k // 128),), dtype=torch.int32, device=device))
+                                      else torch.empty((sf_numel,), dtype=torch.int32, device=device))
 
                         def produce():
                             x_fp8.zero_()
@@ -1041,11 +1065,12 @@ class LowLatencyFP8Linear(nn.Module):
             op_plan = self._plans.get(rows)
             if op_plan is not None:
                 state = require_prepared(op_plan, LOW_LATENCY_FP8_COMPONENT, self.base.weight.device)
+                sf_numel = _f8_128x4_scale_int32_numel(rows, self.input_size)
                 if isinstance(x, torch.Tensor):
                     if (state.backend != "deep_gemm" and self.bf16_input
                             and x.dtype == torch.bfloat16 and x.stride(1) == 1):
                         x_fp8 = torch.empty((rows, self.input_size), dtype=torch.float8_e4m3fn, device=x.device)
-                        sf_scratch = torch.empty((128 * (self.input_size // 128),), dtype=torch.int32, device=x.device)
+                        sf_scratch = torch.empty((sf_numel,), dtype=torch.int32, device=x.device)
                         out = torch.empty((rows, self.output_size), dtype=torch.bfloat16, device=x.device)
                         workspace = None
                         if state.needs_workspace:
@@ -1065,7 +1090,7 @@ class LowLatencyFP8Linear(nn.Module):
                 elif x_fp8.is_contiguous() and (pre_swizzled or (x_sf.dtype == torch.int32 and x_sf.stride(0) == 1)):
                     out = torch.empty((rows, self.output_size), dtype=torch.bfloat16, device=x_fp8.device)
                     sf_scratch = None if pre_swizzled else torch.empty(
-                        (128 * (self.input_size // 128),), dtype=torch.int32, device=x_fp8.device)
+                        (sf_numel,), dtype=torch.int32, device=x_fp8.device)
                     workspace = None
                     if state.needs_workspace:
                         from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE

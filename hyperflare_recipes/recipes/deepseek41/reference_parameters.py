@@ -99,6 +99,13 @@ class ReferenceParameters:
         for name, source in self.coverage.aliases.items():
             if params[name].data_ptr() != params[source].data_ptr():
                 raise RuntimeError(f"reference tied parameter lost its storage owner: {name}")
-        self.model.vision_pipeline.aligner.visual_encoder.materialize_rotary(device)
+        from ignition.preparation.persistent import persistent_copy
+
+        visual_encoder = self.model.vision_pipeline.aligner.visual_encoder
+        visual_encoder.materialize_rotary(device)
+        visual_encoder.rotary_pos_emb.inv_freq = persistent_copy(visual_encoder.rotary_pos_emb.inv_freq)
+        visual_encoder.rope_table = persistent_copy(visual_encoder.rope_table)
+        record_numeric_tensor(visual_encoder.rotary_pos_emb.inv_freq)
+        record_numeric_tensor(visual_encoder.rope_table)
         self.loaded = True
         return result

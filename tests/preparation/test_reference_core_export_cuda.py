@@ -217,9 +217,18 @@ def test_miniature_reference_core_export_and_fresh_process_flare_run(tmp_path):
     from deepinfer.model_executor.models.v4_modules.builder import V41Builder
     from deepinfer.model_executor.parallel_utils.parallel_state import PG
 
+    import ignition
+
     source_snapshot = Path(os.environ["FLARE_DEEPSEEK41_CSF_SNAPSHOT"]).resolve(strict=True)
     repo_root = Path(__file__).resolve().parents[2]
-    flare_bin = repo_root / "flare-cli" / "target" / "release" / "flare"
+    ignition_root = Path(ignition.__file__).resolve().parents[1]
+    flare_override = os.environ.get("FLARE_CLI_BIN")
+    if flare_override:
+        flare_bin = Path(flare_override)
+    elif (repo_root / "flare-cli" / "target" / "release" / "flare").is_file():
+        flare_bin = repo_root / "flare-cli" / "target" / "release" / "flare"
+    else:
+        flare_bin = ignition_root / "flare-cli" / "target" / "release" / "flare"
     assert flare_bin.is_file(), f"missing release flare binary at {flare_bin}"
 
     if PG.world is None:

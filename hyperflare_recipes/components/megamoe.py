@@ -65,6 +65,7 @@ class MegaMoeWorkspace:
                 geometry.hidden, geometry.intermediate, geometry.shared_experts)
             g = self.geometry
             device_sms = torch.cuda.get_device_properties(device).multi_processor_count
+            self.device_sms = device_sms
             prev_sms = self.library.get_num_sms()
             if prev_sms != device_sms:
                 self.library.set_num_sms(device_sms)
@@ -226,14 +227,24 @@ class _State:
                 self.mover_binding.launch_layer_enter(live_slot_map, control, layer_epoch, q.experts)
         binding = SimpleNamespace(buffer=buffer, handle=SimpleNamespace(buffer_ptrs=[buffer.data_ptr()]),
             group=_LocalRank(), num_max_tokens_per_rank=q.capacity, num_experts=q.experts, num_topk=q.top_k)
-        self.workspace.library.fp8_fp4_mega_moe_tiered(
-            output, tuple(matrices[:2]), tuple(matrices[2:4]), binding,
-            shared_l1_weights=shared_gate, shared_l2_weights=shared_down,
-            control=control, host_rows=q.host_rows,
-            hbm_slots=q.hbm_slots if q.indirection else -1,
-            recipe=(1, 1, 32), activation="swiglu", activation_clamp=q.clamp,
-            fast_math=True, shared_first=q.host_shared_first,
-            num_sms=q.compute_sm_count)
+        lib = self.workspace.library
+        device_sms = self.workspace.device_sms
+        prev_sms = lib.get_num_sms()
+        effective_sms = q.compute_sm_count if q.compute_sm_count > 0 else prev_sms
+        if prev_sms != device_sms:
+            lib.set_num_sms(device_sms)
+        try:
+            lib.fp8_fp4_mega_moe_tiered(
+                output, tuple(matrices[:2]), tuple(matrices[2:4]), binding,
+                shared_l1_weights=shared_gate, shared_l2_weights=shared_down,
+                control=control, host_rows=q.host_rows,
+                hbm_slots=q.hbm_slots if q.indirection else -1,
+                recipe=(1, 1, 32), activation="swiglu", activation_clamp=q.clamp,
+                fast_math=True, shared_first=q.host_shared_first,
+                num_sms=effective_sms if 0 < effective_sms < device_sms else 0)
+        finally:
+            if prev_sms != device_sms:
+                lib.set_num_sms(prev_sms)
 
 
 _DYNAMIC_TIERS: WeakValueDictionary = WeakValueDictionary()

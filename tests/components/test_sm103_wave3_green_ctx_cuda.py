@@ -6,6 +6,7 @@
 import math
 import os
 from pathlib import Path
+import tempfile
 import time
 
 import pytest
@@ -29,7 +30,7 @@ def _require_sm103():
 
 
 def _kernel_cache() -> Path:
-    cache = Path("/tmp/flare-test-sm103-decode-cache")
+    cache = Path(tempfile.gettempdir()) / "flare-test-sm103-decode-cache"
     cache.mkdir(parents=True, exist_ok=True)
     return cache
 
@@ -293,14 +294,15 @@ def test_sm103_mhc_overlap_and_low_latency_fp8_projection(megamoe_core_storage):
     hidden = 5120
     eps = 1e-6
 
-    # 1. RMSNorm F8_128x4 kernel parity on M in (1, 8, 32, 64).
+    # 1. RMSNorm F8_128x4 kernel parity on M in (1, 8, 32, 64, 128, 192).
     w_norm = (torch.randn((hidden,), generator=gen) * 0.5 + 1.0).to(torch.bfloat16).to(device)
-    for rows in (1, 8, 32, 64):
+    for rows in (1, 8, 32, 64, 128, 192):
+        row_tiles = (rows + 127) // 128
         q = RMSNormF8Query(rows, hidden, return_bf16=True)
         op = PreparedRMSNormF8(q, 16, device)
         x = (torch.randn((rows, hidden), generator=gen) * 0.5).to(torch.bfloat16).to(device)
         y_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
-        y_sf = torch.empty((128 * (hidden // 128),), dtype=torch.int32, device=device)
+        y_sf = torch.empty((row_tiles * 128 * (hidden // 128),), dtype=torch.int32, device=device)
         y_bf16 = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
         op.run(x, w_norm, y_fp8, y_sf, y_bf16, eps, 1.0)
         torch.cuda.synchronize(device)
@@ -310,9 +312,9 @@ def test_sm103_mhc_overlap_and_low_latency_fp8_projection(megamoe_core_storage):
         ref_bf16 = (xf * rstd * w_norm.float()).to(torch.bfloat16)
         torch.testing.assert_close(y_bf16, ref_bf16, rtol=1e-2, atol=1e-2)
 
-    # 2. MHCSeam 1-pass kernel parity (mode 0 = F8_128x4, mode 1 = MegaMoE routed + shared).
-    for mode, shared_bm in ((0, 0), (1, 16)):
-        rows = 8
+    # 2. MHCSeam 1-pass kernel parity (mode 0 = F8_128x4, mode 1 = MegaMoE routed + shared) up to M=192.
+    for rows, mode, shared_bm in ((8, 0, 0), (8, 1, 16), (192, 0, 0), (192, 1, 32)):
+        row_tiles = (rows + 127) // 128
         q = MHCSeamQuery(rows, hidden, mode=mode, shared_block_m=shared_bm)
         op = PreparedMHCSeam(q, 16, device)
         x = (torch.randn((rows, hidden), generator=gen) * 0.25).to(torch.bfloat16).to(device)
@@ -323,11 +325,13 @@ def test_sm103_mhc_overlap_and_low_latency_fp8_projection(megamoe_core_storage):
         y_bf16 = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
         y_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
         if mode == 0:
-            y_sf = torch.empty((128 * (hidden // 128),), dtype=torch.int32, device=device)
+            y_sf = torch.empty((row_tiles * 128 * (hidden // 128),), dtype=torch.int32, device=device)
             y_shared_sf = None
         else:
             y_sf = torch.empty((rows, hidden // 128), dtype=torch.int32, device=device)
-            y_shared_sf = torch.empty((128, hidden // 128), dtype=torch.int32, device=device)
+            aligned_sbm = ((shared_bm + 127) // 128) * 128
+            blocks = (rows + shared_bm - 1) // shared_bm
+            y_shared_sf = torch.empty((blocks * aligned_sbm, hidden // 128), dtype=torch.int32, device=device)
         op.run(x, res, prev_pre, post_mix, comb, w_norm, y_bf16, y_fp8, y_sf, y_shared_sf, eps, 1.0)
         torch.cuda.synchronize(device)
 
@@ -337,7 +341,7 @@ def test_sm103_mhc_overlap_and_low_latency_fp8_projection(megamoe_core_storage):
         ref_bf16 = (hin * rstd * w_norm.float()).to(torch.bfloat16)
         torch.testing.assert_close(y_bf16, ref_bf16, rtol=1e-2, atol=1e-2)
 
-    # 3. LowLatencyFP8Linear with bf16_input=True and pre_swizzled_input=True across M in (1, 8, 16, 64)
+    # 3. LowLatencyFP8Linear with bf16_input=True and pre_swizzled_input=True across M in (1, 8, 16, 64, 128, 192)
     # captured and replayed inside a 144-SM Green Context.
     from deepinfer.model_executor.layers.linear import ReplicatedLinear, cast_fp8
 
@@ -351,7 +355,7 @@ def test_sm103_mhc_overlap_and_low_latency_fp8_projection(megamoe_core_storage):
         w_param.sf = w_sf
         base = ReplicatedLinear(hidden, out_features, use_fp32_output=False, weight=w_param, bias=None)
 
-        rows_list = (1, 8, 16, 64)
+        rows_list = (1, 8, 16, 64, 128, 192)
         with PreparationSession(device=device, autotune=False) as session:
             ll_bf16 = LowLatencyFP8Linear(
                 base, rows_list, session=session, name="ll_fp8_bf16",

@@ -4,10 +4,11 @@
 """SM103 overlapped shifted-mHC seam and direct F8_128x4 RMSNorm kernels.
 
 For shifted mHC (``hc_shifted == True``), the next sub-layer's pre-mix weights
-are already produced by the preceding sub-layer. During small-batch decode
-(``M <= 64``), the critical path only needs the single-stream pre-mixed input
-normalized and quantized into the consumer's scale layout (``F8_128x4`` for
-SM103 FlashInfer projections or MegaMoE routed/shared scales for experts).
+are already produced by the preceding sub-layer. During decode and packed
+speculative verification (``M <= 192``), the critical path only needs the
+single-stream pre-mixed input normalized and quantized into the consumer's
+scale layout (``F8_128x4`` for SM103 FlashInfer projections or MegaMoE
+routed/shared scales for experts).
 
 ``_mhc_seam_1pass`` produces ``y_bf16``, ``y_fp8``, and consumer scales on the
 main stream in one pass, while ``deep_gemm.mega_mhc`` updates the 4-stream
@@ -37,7 +38,12 @@ from .native_operator import native_contract, native_plan
 
 MHC_SEAM_COMPONENT = "flare.sm103.mhc_seam"
 RMSNORM_F8_COMPONENT = "flare.sm103.rmsnorm_f8_128x4"
-MHC_SEAM_MAX_ROWS = 64
+MHC_SEAM_MAX_ROWS = 192
+
+
+def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
+    """Return int32 element count for FlashInfer F8_128x4 UE8M0 scales across ``rows``."""
+    return ((rows + 127) // 128) * 128 * (cols // 128)
 
 
 @triton.jit
@@ -46,6 +52,7 @@ def _mhc_seam_1pass(
     YBf16, YFp8, YSf, YSharedSf,
     r_sf_stride_m, s_sf_stride_k,
     eps, out_scale,
+    M: tl.constexpr,
     H: tl.constexpr,
     G_PAD: tl.constexpr,
     MODE: tl.constexpr,            # 0 = F8_128x4 uint8 (int32 view), 1 = MegaMoE routed + shared int32
@@ -117,14 +124,26 @@ def _mhc_seam_1pass(
     kt = tl.arange(0, G_PAD // 4)
     kt_mask = kt < (H // 128)
     if MODE == 0:
-        dst_off = kt * 128 + (m % 32) * 4 + (m // 32)
+        m_tile_stride = (H // 128) * 128
+        dst_off = (m // 128) * m_tile_stride + kt * 128 + (m % 32) * 4 + ((m % 128) // 32)
         tl.store(YSf + dst_off, packed, mask=kt_mask)
+        if M % 128 != 0:
+            if m == 0:
+                in_tile = tl.arange(0, 128)
+                tail_off = (
+                    (M // 128) * m_tile_stride
+                    + kt[None, :] * 128
+                    + (in_tile[:, None] % 32) * 4
+                    + (in_tile[:, None] // 32)
+                )
+                tl.store(YSf + tail_off, 0x7F7F7F7F, mask=(in_tile[:, None] >= (M % 128)) & kt_mask[None, :])
     else:
         tl.store(YSf + m * r_sf_stride_m + kt, packed, mask=kt_mask)
         if SHARED_BLOCK_M > 0:
+            aligned_block_m: tl.constexpr = ((SHARED_BLOCK_M + 127) // 128) * 128
             blk = m // SHARED_BLOCK_M
             in_blk = m % SHARED_BLOCK_M
-            dst_row = blk * 128 + (in_blk % 32) * 4 + (in_blk // 32)
+            dst_row = blk * aligned_block_m + (in_blk // 128) * 128 + (in_blk % 32) * 4 + ((in_blk % 128) // 32)
             tl.store(YSharedSf + dst_row + kt * s_sf_stride_k, packed, mask=kt_mask)
 
 
@@ -133,6 +152,7 @@ def _rmsnorm_f8_128x4(
     X, W, YFp8, YSf, YBf16,
     x_stride_m,
     eps, out_scale,
+    M: tl.constexpr,
     H: tl.constexpr,
     G_PAD: tl.constexpr,
     WRITE_BF16: tl.constexpr,
@@ -162,8 +182,19 @@ def _rmsnorm_f8_128x4(
     packed = tl.sum(exp4 << shifts, axis=1)
     kt = tl.arange(0, G_PAD // 4)
     kt_mask = kt < (H // 128)
-    dst_off = kt * 128 + (m % 32) * 4 + (m // 32)
+    m_tile_stride = (H // 128) * 128
+    dst_off = (m // 128) * m_tile_stride + kt * 128 + (m % 32) * 4 + ((m % 128) // 32)
     tl.store(YSf + dst_off, packed, mask=kt_mask)
+    if M % 128 != 0:
+        if m == 0:
+            in_tile = tl.arange(0, 128)
+            tail_off = (
+                (M // 128) * m_tile_stride
+                + kt[None, :] * 128
+                + (in_tile[:, None] % 32) * 4
+                + (in_tile[:, None] // 32)
+            )
+            tl.store(YSf + tail_off, 0x7F7F7F7F, mask=(in_tile[:, None] >= (M % 128)) & kt_mask[None, :])
 
 
 _NATIVE_JITS.update((_mhc_seam_1pass, _rmsnorm_f8_128x4))
@@ -181,13 +212,16 @@ class MHCSeamQuery:
                 or type(self.hidden_size) is not int or self.hidden_size <= 0 or self.hidden_size % 128
                 or self.mode not in (0, 1)
                 or type(self.shared_block_m) is not int or self.shared_block_m < 0):
-            raise ValueError("SM103 mHC seam requires 1..64 rows and 128-aligned hidden size")
+            raise ValueError(
+                f"SM103 mHC seam requires 1..{MHC_SEAM_MAX_ROWS} rows and 128-aligned hidden size"
+            )
 
 
 MHC_SEAM_CONTRACT = native_contract(
     component_id=MHC_SEAM_COMPONENT,
     query_type=MHCSeamQuery,
     tactics=lambda query: (16,),
+    semantic_version=2,
 )
 
 
@@ -201,7 +235,7 @@ def compile_mhc_seam(payload, ordinal):
             torch.bfloat16, torch.bfloat16, torch.float32, torch.float32, torch.float32, torch.bfloat16,
             torch.bfloat16, torch.float8_e4m3fn, torch.int32, torch.int32,
             40, 1024, 1e-20, 1.0,
-            H=query.hidden_size, G_PAD=g_pad, MODE=query.mode, SHARED_BLOCK_M=query.shared_block_m,
+            M=query.rows, H=query.hidden_size, G_PAD=g_pad, MODE=query.mode, SHARED_BLOCK_M=query.shared_block_m,
             grid=(query.rows, 1, 1), num_warps=num_warps,
         ),)
 
@@ -223,7 +257,7 @@ class PreparedMHCSeam:
             x, res, prev_pre, post_mix, comb, w_norm,
             y_bf16, y_fp8, y_sf, shared_ptr,
             r_stride, s_stride, eps, out_scale,
-            q.hidden_size, self.g_pad, q.mode, q.shared_block_m,
+            q.rows, q.hidden_size, self.g_pad, q.mode, q.shared_block_m,
         )
 
 
@@ -364,14 +398,16 @@ class RMSNormF8Query:
         if (type(self.rows) is not int or not 1 <= self.rows <= MHC_SEAM_MAX_ROWS
                 or type(self.hidden_size) is not int or self.hidden_size <= 0 or self.hidden_size % 128
                 or type(self.return_bf16) is not bool):
-            raise ValueError("SM103 RMSNorm F8_128x4 requires 1..64 rows and 128-aligned hidden size")
+            raise ValueError(
+                f"SM103 RMSNorm F8_128x4 requires 1..{MHC_SEAM_MAX_ROWS} rows and 128-aligned hidden size"
+            )
 
 
 RMSNORM_F8_CONTRACT = native_contract(
     component_id=RMSNORM_F8_COMPONENT,
     query_type=RMSNormF8Query,
     tactics=lambda query: (16 if query.hidden_size >= 4096 else 4,),
-    semantic_version=2,
+    semantic_version=3,
 )
 
 
@@ -384,7 +420,7 @@ def compile_rmsnorm_f8_128x4(payload, ordinal):
         return (_rmsnorm_f8_128x4.warmup(
             torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, torch.int32, torch.bfloat16,
             query.hidden_size, 1e-20, 1.0,
-            H=query.hidden_size, G_PAD=g_pad, WRITE_BF16=1 if query.return_bf16 else 0,
+            M=query.rows, H=query.hidden_size, G_PAD=g_pad, WRITE_BF16=1 if query.return_bf16 else 0,
             grid=(query.rows, 1, 1), num_warps=num_warps,
         ),)
 
@@ -403,7 +439,7 @@ class PreparedRMSNormF8:
         self.kernel[(self.query.rows, 1, 1)](
             x, weight, y_fp8, y_sf, bf16_ptr,
             x.stride(0), eps, out_scale,
-            self.query.hidden_size, self.g_pad, self.write_bf16,
+            self.query.rows, self.query.hidden_size, self.g_pad, self.write_bf16,
         )
 
 
@@ -473,7 +509,7 @@ class FastRMSNormF8(nn.Module):
                 def prepare(state):
                     x = torch.zeros((rows, h), dtype=torch.bfloat16, device=device)
                     y_fp8 = torch.empty((rows, h), dtype=torch.float8_e4m3fn, device=device)
-                    y_sf = torch.empty((128 * (h // 128),), dtype=torch.int32, device=device)
+                    y_sf = torch.empty((_f8_128x4_scale_int32_numel(rows, h),), dtype=torch.int32, device=device)
                     y_bf16 = torch.empty((rows, h), dtype=torch.bfloat16, device=device) if ret_bf16 else None
                     return PreparedCall(
                         run=lambda: state.run(x, base.weight, y_fp8, y_sf, y_bf16,
@@ -499,7 +535,8 @@ class FastRMSNormF8(nn.Module):
             op_plan = self._plans.get(rows)
             if op_plan is not None and self.consumer.prefers_f8_128x4_scales(rows):
                 y_fp8 = torch.empty((rows, self.hidden_size), dtype=torch.float8_e4m3fn, device=x.device)
-                y_sf = torch.empty((128 * (self.hidden_size // 128),), dtype=torch.int32, device=x.device)
+                y_sf = torch.empty((_f8_128x4_scale_int32_numel(rows, self.hidden_size),),
+                                   dtype=torch.int32, device=x.device)
                 if self.return_bf16:
                     y_bf16 = torch.empty((rows, self.hidden_size), dtype=torch.bfloat16, device=x.device)
                     _run_rmsnorm_f8_bf16(x, self.base.weight, y_fp8, y_sf, y_bf16,
@@ -535,13 +572,14 @@ def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, sh
                 y_bf16 = torch.empty((rows, h), dtype=torch.bfloat16, device=device)
                 y_fp8 = torch.empty((rows, h), dtype=torch.float8_e4m3fn, device=device)
                 if mode == 0:
-                    y_sf = torch.empty((128 * (h // 128),), dtype=torch.int32, device=device)
+                    y_sf = torch.empty((_f8_128x4_scale_int32_numel(rows, h),), dtype=torch.int32, device=device)
                     y_shared_sf = None
                 else:
                     y_sf = torch.empty((rows, h // 128), dtype=torch.int32, device=device)
                     if sbm > 0:
+                        aligned_sbm = ((sbm + 127) // 128) * 128
                         blocks = (rows + sbm - 1) // sbm
-                        y_shared_sf = torch.empty((blocks * 128, h // 128), dtype=torch.int32, device=device)
+                        y_shared_sf = torch.empty((blocks * aligned_sbm, h // 128), dtype=torch.int32, device=device)
                     else:
                         y_shared_sf = None
                 new_res = torch.empty_like(res)
@@ -703,7 +741,8 @@ class _OverlappedAttnNorm:
                 if consumer is not None and consumer.prefers_f8_128x4_scales(rows):
                     h = hidden_states.shape[1]
                     y_fp8 = torch.empty((rows, h), dtype=torch.float8_e4m3fn, device=hidden_states.device)
-                    y_sf = torch.empty((128 * (h // 128),), dtype=torch.int32, device=hidden_states.device)
+                    y_sf = torch.empty((_f8_128x4_scale_int32_numel(rows, h),),
+                                       dtype=torch.int32, device=hidden_states.device)
                     y_bf16, lazy_data = _run_overlapped_mhc(
                         layer, hidden_states, residual, layer._attn_hc_modules(),
                         plan_handle=op_plan.handle, aux_handle=self.aux_handle,

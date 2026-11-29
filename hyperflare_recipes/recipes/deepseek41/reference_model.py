@@ -249,6 +249,26 @@ def reference_yoco_keep_tokens(n_prefill_layer, num_layers, window_size, verific
     return keep if prefill_tokens > keep else None
 
 
+def _restore_reference_process_globals(compute_sm_count: int = 0) -> None:
+    """Initialize process-global single-rank DeepInfer and DeepGEMM state in compile workers."""
+    try:
+        from deepinfer.model_executor.parallel_utils.parallel_state import PG
+        from deepinfer.timer import cpu_timer, cuda_graph_timer, cuda_timer
+    except ImportError:
+        pass
+    else:
+        cpu_timer.active = cuda_graph_timer.active = cuda_timer.active = False
+        if PG.world is None:
+            PG.initialize_local()
+    if compute_sm_count > 0:
+        try:
+            import deep_gemm
+        except ImportError:
+            pass
+        else:
+            deep_gemm.set_num_sms(compute_sm_count)
+
+
 class ReferenceModel(nn.Module):
     """Own the original computation with Flare expert and Engram storage bindings.
 
@@ -287,6 +307,7 @@ class ReferenceModel(nn.Module):
                 or yoco_keep_tokens >= prefill_tokens):
             raise ValueError("reference YOCO suffix capacity must cover the sliding-window ring within prefill chunks")
         self.yoco_keep_tokens = yoco_keep_tokens
+        self._compute_sm_count = 0
         self.expert_stagers = {}
         self.stage_min_rows = 1024
         self.draft_head = None
@@ -353,7 +374,7 @@ class ReferenceModel(nn.Module):
         self.stage_min_rows = min_rows
 
     def bind_low_latency_fp8_projections(self, *, target_rows, draft_rows=(), session):
-        """Wrap eligible FP8 attention and draft projections with tuned SM103 GEMMs for M <= 64."""
+        """Wrap eligible FP8 attention and draft projections with tuned SM103 GEMMs for M <= 192."""
         from deepinfer.model_executor.layers.linear import ReplicatedLinear
         from hyperflare_recipes.components.sm103_projection import (
             LOW_LATENCY_FP8_MAX_ROWS, LowLatencyFP8Linear, is_sm103,
@@ -424,6 +445,7 @@ class ReferenceModel(nn.Module):
         device = self.lm_head.weight.device
         if not is_sm103(device):
             return ()
+        self._compute_sm_count = int(compute_sm_count)
         resources = []
         small_target = tuple(sorted({r for r in target_rows if 1 <= r <= MHC_SEAM_MAX_ROWS}))
         small_draft = tuple(sorted({r for r in draft_rows if 1 <= r <= MHC_SEAM_MAX_ROWS}))
@@ -485,23 +507,25 @@ class ReferenceModel(nn.Module):
                 resources.append(decoder)
                 attn._decode_attention = _BoundMegaDecodeAttention(attn, decoder)
 
-        if kernel_cache is not None and (small_target or small_draft):
+        router_target = tuple(r for r in small_target if r <= 64)
+        router_draft = tuple(r for r in small_draft if r <= 64)
+        if kernel_cache is not None and (router_target or router_draft):
             router_layers = []
             for index, layer in enumerate(self.model.layers):
                 mlp = layer.mlp
-                if hasattr(mlp, "bind_sm103_router") and small_target:
+                if hasattr(mlp, "bind_sm103_router") and router_target:
                     first_op = next(iter(mlp.operations.values()))
                     g = first_op.workspace.geometry
                     if supports_sm103_router(int(mlp.weight.shape[0]), int(g.hidden), int(g.top_k)):
-                        router_layers.append((mlp, small_target, f"layers.{index}.router"))
-            if self.draft is not None and small_draft:
+                        router_layers.append((mlp, router_target, f"layers.{index}.router"))
+            if self.draft is not None and router_draft:
                 for index, layer in enumerate(self.draft.layers):
                     mlp = layer.mlp
                     if hasattr(mlp, "bind_sm103_router"):
                         first_op = next(iter(mlp.operations.values()))
                         g = first_op.workspace.geometry
                         if supports_sm103_router(int(mlp.weight.shape[0]), int(g.hidden), int(g.top_k)):
-                            router_layers.append((mlp, small_draft, f"mtp.{index}.router"))
+                            router_layers.append((mlp, router_draft, f"mtp.{index}.router"))
             if router_layers:
                 max_router_rows = max(max(rows) for _, rows, _ in router_layers)
                 max_router_experts = max(int(mlp.weight.shape[0]) for mlp, _, _ in router_layers)
@@ -545,14 +569,20 @@ class ReferenceModel(nn.Module):
                     bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_stream, is_draft=True)
         return tuple(resources)
 
-    def forward(self, caches, metadata, hidden_states=None, *, speculation_enabled=True):
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        _restore_reference_process_globals(getattr(self, "_compute_sm_count", 0))
+
+    def forward(self, caches, metadata, hidden_states=None, *, speculation_enabled=True, terminal=True):
         from deepinfer.model_executor.models.deepseek_vl import DeepseekVLForCausalLM
 
+        if type(terminal) is not bool:
+            raise TypeError("terminal must be a boolean")
         if hidden_states is None and metadata.is_prompt:
             hidden_states = DeepseekVLForCausalLM.get_input_embeddings(self, metadata)
-        dflash = self.draft if speculation_enabled else None
+        dflash = self.draft if (speculation_enabled and terminal) else None
         return self.model(caches, metadata, hidden_states=hidden_states, dflash=dflash,
-                          expert_stagers=self.expert_stagers,
+                          terminal=terminal, expert_stagers=self.expert_stagers,
                           stage_min_rows=self.stage_min_rows)
 
 

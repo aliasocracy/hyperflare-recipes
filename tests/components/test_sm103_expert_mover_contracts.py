@@ -32,6 +32,7 @@ from hyperflare_recipes.components.sm103_expert_mover import (
     MoverMetrics,
     PredictorConfig,
     SM103ExpertMoverRuntime,
+    attach_worker_metrics_to_export_manifest,
     build_persistent_worker,
     decode_mover_metrics,
     pack_layer_mover_desc,
@@ -109,7 +110,7 @@ def test_mover_metrics_decoding_and_hit_rate():
 def test_binary_descriptor_and_predictor_state_layouts():
     assert LAYER_DESC_BYTES == 192
     assert LAYER_DESC_PREDICTOR_OFFSET == 136
-    assert QUEUE_HEADER_BYTES == 106944
+    assert QUEUE_HEADER_BYTES == 205248
     assert QUEUE_REQUEST_BYTES == 16
     assert PREDICTOR_STATE_BYTES == 128
 
@@ -352,3 +353,36 @@ def test_pyproject_packages_mover_cuda_source():
     assert f"sizeof(MoverQueueHeader) == {QUEUE_HEADER_BYTES}" in source_text
     assert f"sizeof(MoverRequest) == {QUEUE_REQUEST_BYTES}" in source_text
     assert f"sizeof(PredictorLayerState) == {PREDICTOR_STATE_BYTES}" in source_text
+
+
+def test_attach_worker_metrics_to_export_manifest():
+    class _FakeBuffer:
+        def __init__(self, ptr: int):
+            self._ptr = ptr
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    base_manifest = {
+        "persistent_workers": [
+            {"worker_sm_count": 8, "graph": "sm103_expert_mover", "stop_flag": {"allocation": "host-1", "offset": 64}}
+        ]
+    }
+    prepared = SimpleNamespace(
+        persistent_workers=(object(),),
+        buffers={"sm103_mover_control": _FakeBuffer(0x2000 + 64)},
+        export_manifest=lambda: {
+            "persistent_workers": [dict(w) for w in base_manifest["persistent_workers"]]
+        },
+    )
+    storage = SimpleNamespace(
+        host_regions=(
+            SimpleNamespace(closed=False, address=0x1000, extent=256),
+            SimpleNamespace(closed=False, address=0x2000, extent=256),
+        )
+    )
+    attached = attach_worker_metrics_to_export_manifest(prepared, storage)
+    assert attached == ("host-1", 72)
+    manifest = prepared.export_manifest()
+    assert manifest["persistent_workers"][0]["metrics"] == {"allocation": "host-1", "offset": 72}
+    assert manifest["persistent_workers"][0]["metrics_count"] == 8

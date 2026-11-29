@@ -7,6 +7,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import struct
+import tempfile
 import time
 
 import pytest
@@ -61,7 +62,7 @@ def test_sm103_inline_gpu_predictor_adapts_across_regime_shifts_bit_exact(sm103_
     ROWS = 16
     CLAMP = 7.0
 
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     kernel_cache.mkdir(parents=True, exist_ok=True)
     storage = sm103_pred_storage
     mover = None
@@ -275,7 +276,7 @@ def test_sm103_inline_predictor_mixed_active_and_padded_rows_invariant(sm103_pre
 
     device = torch.device("cuda", 0)
     E, HBM_SLOTS, TOP_K = 384, 130, 6
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
     tier_a = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=tuple(range(128)),
@@ -371,7 +372,7 @@ def test_sm103_predictor_min_age_protection_and_physical_install_birth(sm103_pre
 
     device = torch.device("cuda", 0)
     E, HBM_SLOTS, TOP_K = 16, 5, 4
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
     tier = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
@@ -424,7 +425,8 @@ def test_sm103_predictor_min_age_protection_and_physical_install_birth(sm103_pre
         assert born_after_install[0] == 0
         assert born_after_install[4] == (0x80000000 | step2)
         assert int(bind.last_seen[4].item()) == step2
-        assert int(bind.scores[4].item()) == 0
+        # TinyLFU retains decayed resident frequency across physical install: (256 - (256 >> 6)) + 256 == 508.
+        assert int(bind.scores[4].item()) == 508
 
         # Steps 3..6: hit 1, 2, 3 and cold expert 6 (expert 4 is the ONLY unhit resident, age = 1..4 < 5).
         for expected_age in range(1, 5):
@@ -459,7 +461,7 @@ def test_sm103_predictor_min_age_protection_and_physical_install_birth(sm103_pre
 
 
 def test_sm103_predictor_pure_lru_victim_ordering(sm103_pred_storage):
-    """Verify victim selection uses pure LRU (oldest last_seen) regardless of historical hit count."""
+    """Verify TinyLFU protects high-frequency residents and orders equal-bucket victims by oldest last_seen."""
     from hyperflare_recipes.components.megamoe import MegaMoeGeometry
     from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier
     from hyperflare_recipes.components.megamoe_weights import allocate_mxfp4_weights
@@ -467,7 +469,7 @@ def test_sm103_predictor_pure_lru_victim_ordering(sm103_pred_storage):
 
     device = torch.device("cuda", 0)
     E, HBM_SLOTS, TOP_K = 16, 5, 4
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
     tier = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
@@ -494,26 +496,27 @@ def test_sm103_predictor_pure_lru_victim_ordering(sm103_pred_storage):
             )
             torch.cuda.synchronize()
 
-        # Give expert 2 high hit frequency first, then touch 0, 3, 1 later so LRU order is 2 < 0 < 3 < 1.
+        # Give expert 2 high hit frequency (fb > 0), then touch 0, 3, 1 once each (fb == 0, LRU order 0 < 3 < 1).
         step_rows([[2, 2, 2, 2], [2, 2, 2, 2], [2, 2, 2, 2], [2, 2, 2, 2]])
         step_rows([[0, -1, -1, -1]])
         step_rows([[3, -1, -1, -1]])
         step_rows([[1, -1, -1, -1]])
 
-        # All residents are unhit on this step while cold expert 8 misses -> oldest last_seen is expert 2.
+        # Expert 2 is protected by its TinyLFU bucket; among fb == 0 residents (0, 3, 1), oldest last_seen is 0.
         step_rows([[8, -1, -1, -1]])
         reqs = _read_queue_tail_and_requests(bind.queue_header, bind.queue_ring)
         assert len(reqs) == 1
-        assert reqs[0][:3] == (0, 8, 2)
+        assert reqs[0][:3] == (0, 8, 0)
 
-        # Touch expert 2 to make it MRU while cold expert 9 misses -> next oldest last_seen is expert 0.
-        step_rows([[2, 9, -1, -1]])
+        # Touch expert 0 to make it MRU while cold expert 9 misses -> next oldest last_seen in fb == 0 is expert 3.
+        step_rows([[0, 9, -1, -1]])
         reqs = _read_queue_tail_and_requests(bind.queue_header, bind.queue_ring)
         assert len(reqs) == 2
-        assert reqs[1][:3] == (0, 9, 0)
+        assert reqs[1][:3] == (0, 9, 3)
 
-        # Verify resident scores remain 0 (cold-miss-only scoring).
-        assert bind.scores[:4].cpu().tolist() == [0, 0, 0, 0]
+        # Verify TinyLFU resident score tracks high-frequency expert 2 above single-hit residents.
+        scores = bind.scores[:4].cpu().tolist()
+        assert scores[2] > scores[0] > 0
     finally:
         mover.close()
         for r in tier.regions:
@@ -529,7 +532,7 @@ def test_sm103_predictor_interval_steps_pacing(sm103_pred_storage):
 
     device = torch.device("cuda", 0)
     E, HBM_SLOTS, TOP_K = 16, 5, 4
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
     tier = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
@@ -608,7 +611,7 @@ def test_sm103_inline_predictor_kernel_latency_deepseek41_shape(sm103_pred_stora
 
     device = torch.device("cuda", 0)
     E, HBM_SLOTS, TOP_K = 384, 290, 6
-    kernel_cache = Path("/tmp/flare-test-kcache")
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
     geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
     tier = MegaMoeDynamicHostTier(
         geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=tuple(range(288)),

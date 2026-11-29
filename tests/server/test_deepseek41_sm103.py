@@ -5,9 +5,10 @@
 
 Set FLARE_RUN_CUDA_TESTS=1 and FLARE_DEEPSEEK41_SM103_TEST_URL to an idle
 release Flare service prepared with explicit SM103 placement: concurrency one,
-256-token prefill and seven adaptive drafts, or concurrency sixteen, 8192-token
-prefill and three adaptive drafts. This checks serving integration, not numerical
-agreement with a reference model or other graph capacities.
+256-token prefill and seven adaptive drafts, or concurrency sixteen or
+thirty-two, 8192- or 16384-token prefill and three or seven adaptive drafts.
+This checks serving integration, not numerical agreement with a reference model
+or other graph capacities.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -40,15 +41,15 @@ def test_native_text_replay_and_prefix_reuse():
                 if not line.startswith("#") and len(fields := line.split()) == 2}
 
     model = json.loads(get("/v1/models"))["data"][0]
-    assert "deepseek" in model["id"].lower() and "4.1" in model["id"]
+    assert "deepseek" in model["id"].lower() and ("4.1" in model["id"] or "41" in model["id"])
     concurrency = model["flare"]["max_concurrency"]
     chunk = model["flare"]["prefill_chunk_size"]
-    assert (concurrency, chunk) in ((1, 256), (16, 8192)), model
+    assert (concurrency, chunk) in ((1, 256), (16, 8192), (16, 16384), (32, 8192), (32, 16384)), model
 
     def ask(prompt, barrier=None):
         # Sampling follows the core's declared defaults; only seed is overridden.
         body = dict(model=model["id"], messages=[dict(role="user", content=prompt)],
-                    seed=1234, max_tokens=1536 if concurrency == 16 else 256,
+                    seed=1234, max_tokens=1536 if concurrency >= 16 else 256,
                     enable_thinking=False, return_token_ids=True)
         request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                          {"Content-Type": "application/json"})
@@ -71,7 +72,7 @@ def test_native_text_replay_and_prefix_reuse():
     assert first == repeated == "391"
     assert ids == repeated_ids
 
-    items = 1536 if concurrency == 16 else 96
+    items = 3072 if chunk == 16384 else (1536 if concurrency >= 16 else 96)
     context = " ".join(f"Item {i} records code {i * 17 % 997}." for i in range(items))
     prompt = context + "\nWhat code does item 37 record? Reply with only the integer."
     result, first, ids = ask(prompt)
@@ -85,8 +86,9 @@ def test_native_text_replay_and_prefix_reuse():
     _, answer, _ = ask("Write the integers from 1 through 40 inclusive, separated by commas, with no other text.")
     assert [int(value) for value in re.findall(r"\d+", answer)] == list(range(1, 41)), answer
 
-    if concurrency == 16:
-        barrier = threading.Barrier(concurrency)
+    batch_conc = 16 if concurrency >= 16 else 0
+    if batch_conc:
+        barrier = threading.Barrier(batch_conc)
 
         def concurrent_request(index):
             start = index * 1000 + 1
@@ -96,8 +98,8 @@ def test_native_text_replay_and_prefix_reuse():
             )
             assert [int(value) for value in re.findall(r"\d+", answer)] == list(range(start, start + 240)), answer
 
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            list(executor.map(concurrent_request, range(concurrency)))
+        with ThreadPoolExecutor(max_workers=batch_conc) as executor:
+            list(executor.map(concurrent_request, range(batch_conc)))
 
     deadline = time.monotonic() + 30
     while True:
@@ -106,12 +108,12 @@ def test_native_text_replay_and_prefix_reuse():
             break
         assert time.monotonic() < deadline, {key: after[key] for key in gauges}
         time.sleep(.01)
-    expected_requests = 22 if concurrency == 16 else 6
+    expected_requests = 22 if batch_conc else 6
     assert after["flare_requests_completed_total"] - before["flare_requests_completed_total"] == expected_requests
     assert after["flare_requests_failed_total"] == before["flare_requests_failed_total"]
     assert after["flare_cache_reused_tokens_total"] > before["flare_cache_reused_tokens_total"]
     assert sum(value - before.get(key, 0) for key, value in after.items()
                if key.startswith('flare_speculative_offered_drafts_total{batch="1",')) > 0
-    if concurrency == 16:
+    if batch_conc:
         assert sum(value - before.get(key, 0) for key, value in after.items()
                    if key.startswith('flare_speculative_offered_drafts_total{batch="16",')) > 0

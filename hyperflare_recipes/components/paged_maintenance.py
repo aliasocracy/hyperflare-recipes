@@ -30,6 +30,7 @@ class PreparedMaintenance:
         capacity,
         admission_buffers,
         draft_state=True,
+        excluded_regions=None,
         page_tokens=PAGE_TOKENS,
         trailing_pages=(),
         trailing_tables=None,
@@ -38,7 +39,9 @@ class PreparedMaintenance:
         self.page_tokens = page_tokens
         self.trailing_pages, self.trailing_tables = trailing_pages, trailing_tables
         self.excluded_regions = (
-            () if draft_state else tuple(r.name for r in pool.layout.regions if r.name.startswith("draft"))
+            tuple(excluded_regions)
+            if excluded_regions is not None
+            else (() if draft_state else tuple(r.name for r in pool.layout.regions if r.name.startswith("draft")))
         )
         if mode == "snapshot":
             slots, epochs, count = inputs.row_slot_ids, inputs.row_generations, inputs.live_rows

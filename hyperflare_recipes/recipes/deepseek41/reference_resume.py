@@ -23,8 +23,7 @@ class ReferenceResume:
         example = torch.empty((rows, model.cfg.vocab_size), dtype=torch.float32,
                               device=requests.generation.device)
         self.sampling = PreparedSampling(example, requests, inputs.row_slot_ids[:rows],
-            inputs.row_generations[:rows], inputs.live_rows, completion, frame, sequence,
-            draft_context_lag=0 if speculation_enabled else None)
+            inputs.row_generations[:rows], inputs.live_rows, completion, frame, sequence)
         self.sampling.prepare()
         self.sampling.functional(session=session)
 

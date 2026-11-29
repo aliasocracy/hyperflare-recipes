@@ -149,10 +149,12 @@ def test_sm103_router_geometry_query_and_workspace_contracts():
 
 def test_sm103_mhc_overlap_queries_compile_targets_and_binding_guards():
     seam_q = sm103_mhc_overlap.MHCSeamQuery(rows=8, hidden_size=5120, mode=1, shared_block_m=16)
+    seam_q_192 = sm103_mhc_overlap.MHCSeamQuery(rows=192, hidden_size=5120, mode=0, shared_block_m=0)
     assert sm103_mhc_overlap.MHCSeamQuery(**dict(sm103_mhc_overlap.MHC_SEAM_CONTRACT.encode_query(seam_q))) == seam_q
+    assert sm103_mhc_overlap.MHCSeamQuery(**dict(sm103_mhc_overlap.MHC_SEAM_CONTRACT.encode_query(seam_q_192))) == seam_q_192
     for kwargs in (
         {"rows": 0, "hidden_size": 5120, "mode": 0, "shared_block_m": 0},
-        {"rows": 65, "hidden_size": 5120, "mode": 0, "shared_block_m": 0},
+        {"rows": 193, "hidden_size": 5120, "mode": 0, "shared_block_m": 0},
         {"rows": True, "hidden_size": 5120, "mode": 0, "shared_block_m": 0},
         {"rows": 8, "hidden_size": 5100, "mode": 0, "shared_block_m": 0},
         {"rows": 8, "hidden_size": 5120, "mode": 2, "shared_block_m": 0},
@@ -161,14 +163,14 @@ def test_sm103_mhc_overlap_queries_compile_targets_and_binding_guards():
         with pytest.raises(ValueError, match="SM103 mHC seam"):
             sm103_mhc_overlap.MHCSeamQuery(**kwargs)
 
-    norm_big = sm103_mhc_overlap.RMSNormF8Query(rows=8, hidden_size=5120, return_bf16=True)
+    norm_big = sm103_mhc_overlap.RMSNormF8Query(rows=192, hidden_size=5120, return_bf16=True)
     norm_small = sm103_mhc_overlap.RMSNormF8Query(rows=8, hidden_size=2048, return_bf16=False)
     assert sm103_mhc_overlap.RMSNormF8Query(**dict(sm103_mhc_overlap.RMSNORM_F8_CONTRACT.encode_query(norm_big))) == norm_big
     assert sm103_mhc_overlap.RMSNORM_F8_CONTRACT.parameters(norm_big, None)["tactic"] == (16,)
     assert sm103_mhc_overlap.RMSNORM_F8_CONTRACT.parameters(norm_small, None)["tactic"] == (4,)
     for kwargs in (
         {"rows": 0, "hidden_size": 5120},
-        {"rows": 65, "hidden_size": 5120},
+        {"rows": 193, "hidden_size": 5120},
         {"rows": 8, "hidden_size": 192},
         {"rows": 8, "hidden_size": 5120, "return_bf16": 1},
     ):
@@ -214,13 +216,13 @@ def test_sm103_mhc_overlap_queries_compile_targets_and_binding_guards():
 
 def test_sm103_low_latency_fp8_query_swizzle_and_compile_targets():
     q = sm103_projection.LowLatencyFP8Query(
-        rows=8, in_features=5120, out_features=2048, pre_swizzled_input=True, bf16_input=True,
+        rows=192, in_features=5120, out_features=2048, pre_swizzled_input=True, bf16_input=True,
     )
     assert sm103_projection.LowLatencyFP8Query(**dict(sm103_projection.LOW_LATENCY_FP8_CONTRACT.encode_query(q))) == q
 
     for kwargs in (
         {"rows": 0, "in_features": 128, "out_features": 128},
-        {"rows": 65, "in_features": 128, "out_features": 128},
+        {"rows": 193, "in_features": 128, "out_features": 128},
         {"rows": True, "in_features": 128, "out_features": 128},
         {"rows": 8, "in_features": 192, "out_features": 128},
         {"rows": 8, "in_features": 128, "out_features": 192},

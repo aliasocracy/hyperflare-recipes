@@ -13,19 +13,19 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier
-from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
 from hyperflare_recipes.components.sm103_mover_kernel import prepare as prepare_mover
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import capture_graph, record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from ignition.preparation.execution import PersistentWorker
 
 LAYER_DESC_BYTES = 192
 LAYER_DESC_PREDICTOR_OFFSET = 136
-QUEUE_HEADER_BYTES = 106944
+QUEUE_HEADER_BYTES = 205248
 QUEUE_REQUEST_BYTES = 16
 PREDICTOR_STATE_BYTES = 128
 
@@ -217,6 +217,45 @@ def build_persistent_worker(
     return worker_cls(**kwargs)
 
 
+def attach_worker_metrics_to_export_manifest(
+    prepared: Any,
+    storage: Any,
+    *,
+    control_buffer_name: str = "sm103_mover_control",
+    metrics_offset: int = 8,
+    metrics_count: int = 8,
+) -> tuple[str, int] | None:
+    """Attach mapped-host mover metrics (``host-{idx}+offset``) to ``prepared.export_manifest()``."""
+    if not getattr(prepared, "persistent_workers", ()) or control_buffer_name not in prepared.buffers:
+        return None
+    ctrl_addr = int(prepared.buffers[control_buffer_name].data_ptr())
+    host_alloc_name = None
+    host_metrics_off = None
+    for idx, region in enumerate(getattr(storage, "host_regions", ())):
+        if not region.closed and region.address <= ctrl_addr < region.address + region.extent:
+            host_alloc_name = f"host-{idx}"
+            host_metrics_off = (ctrl_addr - region.address) + metrics_offset
+            break
+    if host_alloc_name is None or host_metrics_off is None:
+        return None
+
+    orig_export_manifest = prepared.export_manifest
+
+    def _export_manifest_with_metrics():
+        manifest = orig_export_manifest()
+        workers = manifest.get("persistent_workers") or []
+        if len(workers) == 1 and "metrics" not in workers[0]:
+            workers[0]["metrics"] = {
+                "allocation": host_alloc_name,
+                "offset": host_metrics_off,
+            }
+            workers[0]["metrics_count"] = metrics_count
+        return manifest
+
+    prepared.export_manifest = _export_manifest_with_metrics
+    return host_alloc_name, host_metrics_off
+
+
 def query_green_context_compute_sms(device_ordinal: int, worker_sm_count: int) -> tuple[int, int]:
     """Query CUDA driver SM green-context split so preparation compiles compute kernels for exact compute SMs."""
     if type(worker_sm_count) is not int or worker_sm_count <= 0:
@@ -275,7 +314,7 @@ class SM103ExpertMoverRuntime:
 
     def __init__(
         self,
-        layers: list[tuple[MegaMoeDynamicHostTier, MegaMoeWeights]] | tuple[tuple[MegaMoeDynamicHostTier, MegaMoeWeights], ...],
+        layers: list[tuple[Any, Any]] | tuple[tuple[Any, Any], ...],
         *,
         storage,
         kernel_cache: Path,
@@ -327,21 +366,34 @@ class SM103ExpertMoverRuntime:
         # Pack immutable per-layer descriptors into persistent HBM storage.
         packed = bytearray()
         for tier, hbm_weights in layers:
-            if not isinstance(tier, MegaMoeDynamicHostTier):
-                raise TypeError("SM103ExpertMoverRuntime requires MegaMoeDynamicHostTier layers")
-            hbm_planes = (*hbm_weights.gate_up, *hbm_weights.down)
+            if not (hasattr(tier, "live_slot_map") and hasattr(tier, "slot_owner") and hasattr(tier, "layer_epoch")):
+                raise TypeError("SM103ExpertMoverRuntime requires dynamic host tier layers")
+            if hasattr(hbm_weights, "gate_up") and hasattr(hbm_weights, "down"):
+                hbm_planes = (*hbm_weights.gate_up, *hbm_weights.down)
+            else:
+                hbm_planes = tuple(hbm_weights)
             host_planes = tuple(tier.device_views)
-            if len(hbm_planes) != 4 or len(host_planes) != 4:
-                raise ValueError("each dynamic MegaMoE layer requires four weight/scale planes")
+            if len(hbm_planes) != 4 or len(host_planes) != 4 or len(tier.plane_row_bytes) != 4:
+                raise ValueError("each dynamic mover layer requires four plane descriptors (unused planes use 0 bytes)")
+            host_ptrs = []
+            hbm_ptrs = []
             for p_idx, (hp, dp, row_b) in enumerate(zip(host_planes, hbm_planes, tier.plane_row_bytes)):
+                if row_b == 0:
+                    host_ptrs.append(0)
+                    hbm_ptrs.append(0)
+                    continue
+                if dp is None or hp is None:
+                    raise ValueError(f"plane {p_idx} has nonzero row_bytes={row_b} with missing tensor")
                 if dp.shape[0] != tier.hbm_slots or hp.shape[0] != tier.rows:
                     raise ValueError(f"plane {p_idx} row counts do not match tier geometry")
                 if dp.stride(0) * dp.element_size() != row_b:
                     raise ValueError(f"plane {p_idx} HBM row stride differs from HOST_NUMA row stride")
+                host_ptrs.append(int(hp.data_ptr()))
+                hbm_ptrs.append(int(dp.data_ptr()))
             packed.extend(
                 pack_layer_mover_desc(
-                    host_plane_ptrs=tuple(int(t.data_ptr()) for t in host_planes),
-                    hbm_plane_ptrs=tuple(int(t.data_ptr()) for t in hbm_planes),
+                    host_plane_ptrs=tuple(host_ptrs),
+                    hbm_plane_ptrs=tuple(hbm_ptrs),
                     plane_row_bytes=tuple(int(b) for b in tier.plane_row_bytes),
                     live_slot_map_ptr=int(tier.live_slot_map.data_ptr()),
                     slot_owner_ptr=int(tier.slot_owner.data_ptr()),
@@ -362,7 +414,7 @@ class SM103ExpertMoverRuntime:
         for tensor in (self.queue_header, self.queue_ring, self.control_region.device_view):
             record_numeric_tensor(tensor)
 
-    def _initial_born_tensor(self, tier: MegaMoeDynamicHostTier) -> torch.Tensor:
+    def _initial_born_tensor(self, tier: Any) -> torch.Tensor:
         # Bit 31 (0x80000000 == -2**31 in int32) marks initially resident movable experts born at step 0.
         resident = tier.live_slot_map[:tier.rows] >= 0
         return torch.where(
@@ -497,6 +549,7 @@ class SM103ExpertMoverRuntime:
                 binding.state[32:40].copy_(
                     torch.tensor(list(struct.pack("<2I", init_clock, 0)), dtype=torch.uint8, device=self.device)
                 )
+        torch.cuda.synchronize(self.device)
 
     def reset_stop_flag(self) -> None:
         self.binding.store_stop_flag_release(self.stop_flag_ptr, 0)

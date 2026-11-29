@@ -277,9 +277,17 @@ class ReferenceSpeculation:
             logits = get_logits(sampled_hidden.flatten(0, 1), self.model.lm_head.weight, self.model.cfg.vocab_size).view(self.rows, width, -1)
         target = self._scratch(self.target, logits.device)
         self.target.run(target, logits, candidates=drafts)
-        acceptance = self.verification.run(self._scratch(self.verification, logits.device),
-            probabilities, target["probabilities"], target["valid"],
-            drafts=drafts, draft_valid=valid, disjoint=True)
+        consume_inputs = not observe
+        verify_scratch = {
+            name: torch.empty(shape, dtype=dtype, device=logits.device)
+            for name, (shape, dtype) in self.verification.scratch_layout(
+                self.rows, width, state.vocab_size, consume_inputs=consume_inputs
+            ).items()
+        }
+        acceptance = self.verification.run(
+            verify_scratch, probabilities, target["probabilities"], target["valid"],
+            drafts=drafts, draft_valid=valid, disjoint=True, consume_inputs=consume_inputs,
+        )
         committed = self.commit(logits, acceptance=acceptance, inputs=candidates)
         counts = committed.emitted_count
         if self.transaction is not None:
