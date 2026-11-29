@@ -556,6 +556,7 @@ def dense_serves(rows: int, out_features: int) -> bool:
 
 DENSE_COMPONENT = "flare.sm103.dense_projection"
 _DENSE_BACKENDS = ("cublaslt", "cutlass", "cudnn")
+_DENSE_BF16_BACKENDS = ("cute-dsl", "cublaslt", "cutlass", "cudnn")
 
 
 @dataclass(frozen=True)
@@ -579,16 +580,19 @@ class PreparedDenseProjection:
             raise ValueError("SM103 dense projections take no bias")
         rows = source.numel() // source.shape[-1]
         if rows:
+            kwargs = {"pdl": True} if self.backend == "cute-dsl" else {}
             mm_bf16(source.view(rows, -1), weight.T, out=out.view(rows, -1), out_dtype=out.dtype,
-                    backend=self.backend, workspace_buffer=workspace)
+                    backend=self.backend, workspace_buffer=workspace, **kwargs)
         return out
 
 
 def _dense_backends(query):
-    # CUTLASS's and cuDNN's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape (a one-wide shared-expert gate).
+    # CUTLASS's, cuDNN's, and CuTe-DSL's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape.
     output_bytes = 4 if query.out_dtype == "float32" else 2
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
-    return _DENSE_BACKENDS if aligned else _DENSE_BACKENDS[:1]
+    if not aligned:
+        return _DENSE_BACKENDS[:1]
+    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,
