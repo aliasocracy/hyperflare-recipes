@@ -303,6 +303,12 @@ class SM103Config:
         plain = {1: RankCosts(plain_row, ref_page, graph_bytes)}
         recipe_updates = dict(ranks=ranks, plain_ranks=plain, verification_rows=0,
                               expert_scale_compression=None)
+        if "row_shard_prefill_world_sizes" in recipe.__dataclass_fields__:
+            recipe_updates["row_shard_prefill_world_sizes"] = ()
+        if "replicated_attention_bytes" in recipe.__dataclass_fields__:
+            recipe_updates["replicated_attention_bytes"] = None
+        if "vocabulary_parallel_world_sizes" in recipe.__dataclass_fields__:
+            recipe_updates["vocabulary_parallel_world_sizes"] = ()
         if "packed_speculative_depths" in recipe.__dataclass_fields__:
             recipe_updates["packed_speculative_depths"] = True
         if self.context is not None:

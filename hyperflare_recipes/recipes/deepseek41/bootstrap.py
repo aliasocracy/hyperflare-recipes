@@ -69,33 +69,20 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None, **k
 
 
 def _forward_factories(mla_compute_mode, *, vision,
-                       draft_vocabulary_runtime=None, examples=None):
+                       draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
+                       row_shard_prefill=False, row_shard_attention=False):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
-    return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode, examples=examples),
+    return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
+                    kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
+                    row_shard_attention=row_shard_attention),
             partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                     mla_compute_mode=mla_compute_mode, examples=examples))
-
-
-def _can_race_contextual_plans(config, signatures, device):
-    if not config.joint_tuning:
-        return False
-    if config.autotune_effort == "off":
-        raise ValueError("--joint-tuning requires --autotune-effort default or audit")
-    from b12x.quantization import mla_norm_mxfp8
-
-    if not mla_norm_mxfp8.is_supported(device):
-        raise ValueError("--joint-tuning requires fused MXFP8 query normalization on the selected device")
-    if not any(signature.kind in ("prefill", "scored_prefill", "decode", "speculative")
-               for signature in signatures.values()):
-        raise ValueError("--joint-tuning requires prepared text graphs")
-    return True
 
 
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     prompt_logprobs: bool = False
     image_concurrency: int | None = None
-    joint_tuning: bool = False
     devices: tuple[int, ...] = (0, 1, 2, 3)
     # Device ordinals are host-local when each rank runs on its own Spark.
     hosts: tuple[str, ...] | None = None
@@ -116,6 +103,8 @@ class PreparationConfig(BasePreparationConfig):
     stream_overlap: bool = True
     expert_scale_compression: str | None = None
     mla_compute_mode: str = "auto"
+    row_shard_prefill: bool = False
+    row_shard_attention: bool = False
     packed_verification: bool | None = None
     draft_prefix_selection: str | None = None
     speculation_reference_graphs: bool = False
@@ -160,6 +149,12 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if type(self.stream_overlap) is not bool:
             raise TypeError("stream_overlap must be a boolean")
+        if type(self.row_shard_prefill) is not bool:
+            raise TypeError("row_shard_prefill must be a boolean")
+        if type(self.row_shard_attention) is not bool:
+            raise TypeError("row_shard_attention must be a boolean")
+        if self.row_shard_attention and not self.row_shard_prefill:
+            raise ValueError("row_shard_attention requires row_shard_prefill")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -169,8 +164,8 @@ class PreparationConfig(BasePreparationConfig):
         if self.sm103 is not None:
             if self.prompt_logprobs:
                 raise ValueError("reference SM103 preparation does not support --prompt-logprobs")
-            if self.joint_tuning:
-                raise ValueError("reference SM103 preparation does not support --joint-tuning")
+            if self.row_shard_prefill:
+                raise ValueError("reference SM103 preparation does not support --row-shard-prefill")
             if self.vocabulary_parallel_sampling:
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -249,7 +244,7 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def all_reduce_tokens(self):
         return max(self.decode_tokens, self.request_capacity * self.draft_tokens,
-                   *(capacity for capacity in self.prefill_capacities if capacity < 128))
+                   *(capacity for capacity in self.prefill_capacities if capacity < 512))
 
     @property
     def completion_token_capacity(self):
@@ -332,9 +327,10 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             hidden_size=5120, gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
         return runtime, runtime, runtime, runtime if layouts else None, runtime if config.dspark else None
     ipc = core_storage.peer_storage
-    collective = create_all_reduce_runtime(group, device, collective_tuning=config.collective_tuning, max_tokens=config.all_reduce_tokens, hidden_size=5120, ipc=ipc)
+    collective = create_all_reduce_runtime(group, device, max_tokens=config.all_reduce_tokens, hidden_size=5120, ipc=ipc)
+    dma_tokens = ((config.prefill_chunk_size * 6 + 4) // 5 + 63) // 64 * 64
     prefill = create_dma_all_reduce_runtime(group, device,
-        max_tokens=config.prefill_chunk_size, hidden_size=5120, ipc=ipc)
+        max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
     vocabulary = create_all_gather_runtime(group, device, max_rows=sample_rows,
         columns=local_vocab * len(config.devices) * 2, ipc=ipc)
@@ -740,8 +736,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         feature_pool.release_backing()
     try:
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
-            tuning = session.tune(show_progress=progress is not None,
-                                  console=stage.console, contextual=None)
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
         release_unused()
@@ -940,6 +935,28 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     return prepared
 
 
+def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
+    """Allocate a peer-to-peer KV gather channel for single-host row-sharded attention."""
+    if (coordinator.spans_hosts
+            or not config.row_shard_attention
+            or len(config.devices) < 2
+            or config.prefill_chunk_size < 1024):
+        return None
+    from b12x.comm.pcie.pcie_dcp_a2a import (
+        DCP_A2A_REQUIRED_SMS, SUPPORTED_WORLD_SIZES as _DCP_WORLD_SIZES,
+    )
+
+    world = len(config.devices)
+    max_kv_shard_rows = config.prefill_chunk_size // (2 * world)
+    if (world not in _DCP_WORLD_SIZES
+            or max_kv_shard_rows <= 0
+            or torch.cuda.get_device_properties(device).multi_processor_count < DCP_A2A_REQUIRED_SMS):
+        return None
+    return create_all_gather_runtime(
+        group, device, max_rows=max_kv_shard_rows,
+        columns=512 * world, ipc=core_storage.peer_storage)
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -955,13 +972,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
+    coordinator = CollectivePreparation(group)
+    load_engram_full = (
+        shard.world_size > 1
+        and not coordinator.spans_hosts
+        and max(config.prefill_capacities, default=0) >= 512
+    )
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                     confidence=config.draft_tokens > 0,
                                     expert_scale_compression=config.expert_scale_compression,
                                     draft_head_quantization=config.draft_head_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
-                                    vocabulary_parallel_sampling=config.vocabulary_parallel_sampling)
+                                    vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+                                    engram_full_projection=load_engram_full,
+                                    row_shard_attention=config.row_shard_attention)
         release_unused()
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
@@ -995,12 +1020,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
-        coordinator = CollectivePreparation(group)
         verification_samples = (slots * max(config.speculative_widths)
                                 if config.packed_verification else config.decode_tokens)
         collective, prefill_collective, vocabulary_collective, result_collective, draft_vocabulary_collective = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             verification_samples=verification_samples)
+        kv_collective = _kv_gather_runtime(
+            config, group, device, coordinator=coordinator, core_storage=core_storage)
         sampling_collective = logprob_collective = None
         if config.vocabulary_parallel_sampling and shard.world_size > 1:
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
@@ -1014,7 +1040,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
-            compile_workers=config.compile_workers, collective_tuning=config.collective_tuning, collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
+            compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
             device=device, checkpoint=identity,
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
@@ -1034,7 +1060,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             candidate_tokens=config.prefill_chunk_size)
             if config.prompt_logprobs else None)
         decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, shard.world_size, device)
-        vision_state = vision_inputs = vision_prefill = vision_storage = feature_pool = None
+        vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
         if weights.vision is not None:
             vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
@@ -1048,7 +1074,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             vision_storage = {}
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
-            draft_vocabulary_runtime=draft_vocabulary_collective, examples=examples)
+            draft_vocabulary_runtime=draft_vocabulary_collective,
+            kv_runtime=kv_collective, examples=examples,
+            row_shard_prefill=config.row_shard_prefill,
+            row_shard_attention=config.row_shard_attention)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -1075,8 +1104,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     del manifest
+    from ignition.preparation import runtime_core_pb2 as _pb2
+
     modes = serving_modes(config.dspark, config.mtp_only)
+    has_terminal_prefill = hasattr(_pb2, "TERMINAL_PREFILL") and weights.config.decoder_start is not None
+    terminal_prefill_count = sum(1 for capacity in config.prefill_capacities if capacity > 128) if has_terminal_prefill else 0
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
+                           + terminal_prefill_count
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
@@ -1105,35 +1139,45 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             for kind, mode, capacities in prefill_modes(
                     config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
                 for capacity in capacities:
-                    rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decoder_storage
-                    if kind == "scored_prefill":
-                        storage = scored_storage
-                    scratch[name] = storage.rows(capacity, rows)
-                    decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
-                        mode=mode,
-                        scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= 128 else collective,
-                        vocabulary_runtime=vocabulary_collective,
-                        coordinator=coordinator, session=session, name=name, workspace=arena)
-                    batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
-                        input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                        validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
-                        )
-                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=PreparedContext if kind == "scored_prefill" else _CONTEXT)
-                    fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
-                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+                    variants = (
+                        (("prefill", True, False), ("terminal_prefill", False, True))
+                        if has_terminal_prefill and kind == "prefill" and capacity > 128
+                        else ((kind, False, True),)
+                    )
+                    for graph_kind, encoder_only, sample in variants:
+                        rows = 1 if mode == "prefill" else capacity
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decoder_storage
+                        if graph_kind == "scored_prefill":
+                            storage = scored_storage
+                        scratch[name] = storage.rows(capacity, rows)
+                        decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
+                            mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
+                            suffix_runtime=collective if mode == "prefill" and capacity >= 512 else None,
+                            vocabulary_runtime=vocabulary_collective,
+                            coordinator=coordinator, session=session, name=name, workspace=arena,
+                            encoder_only=encoder_only)
+                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                            validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                            )
+                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                            context_factory=PreparedContext if graph_kind == "scored_prefill" else _CONTEXT,
+                            sample=sample)
+                        fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
         confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate, device=device)
         if vision_state is not None:
+            vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
             for capacity in reversed(PATCH_CAPACITIES):
                 name = f"vision{capacity}"
-                vision_storage[capacity] = VisionScratch.allocate(capacity, device, hidden=5120)
+                vision_storage[capacity] = vision_max.rows(capacity)
                 encoder = PreparedVision(weights.vision, vision_storage[capacity], vision_inputs,
                     session=session, workspace=arena, name=name)
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
@@ -1158,6 +1202,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     transient.close()
     release_unused()
+    torch.cuda.empty_cache()
     if progress is not None:
         progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
@@ -1171,33 +1216,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        contextual = None
-        if _can_race_contextual_plans(config, signatures, device):
-            from .contextual_selection import CatalogContextualSelection
-
-            contextual = CatalogContextualSelection(forwards, signatures,
-                coordinator=coordinator, collective=collective, device=device,
-                graph_pool=core_storage.graph_pool.id, cache_root=config.kernel_cache,
-                compile_decoder=config.compile_decoder, warmup_storage=core_storage,
-                progress=progress)
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
             tuning = session.tune(show_progress=progress is not None and rank == 0,
-                                  console=stage.console, contextual=contextual)
-        if contextual is not None and progress is not None:
-            from .contextual_selection import contextual_summary
-
-            summary = contextual_summary(tuning["contextual_tuning"])
-            if hasattr(progress, "console"):
-                progress.console.print(summary, markup=False)
-            else:
-                progress(summary)
+                                  console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         if speculation is not None:
             speculation.release_examples()
         metadata.clear()
         scratch.clear()
         examples.clear()
-        vision_storage = None
+        vision_max = vision_storage = None
         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
         arena.release_preparation()
         release_unused()
@@ -1205,7 +1233,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
     finally:
         if feature_pool is not None:
             feature_pool.materialize()
@@ -1234,6 +1262,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
         "expert_scale_compression": config.expert_scale_compression,
         "mla_compute_mode": config.mla_compute_mode,
+        "row_shard_prefill": config.row_shard_prefill,
+        "row_shard_attention": config.row_shard_attention,
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
         "vocabulary_parallel_sampling": config.vocabulary_parallel_sampling,
@@ -1270,7 +1300,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    model = PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'vision', 'draft')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    weight_components = ("embedding", "norm", "head", "vision", "draft")
+    if weights.replicated_attention is not None:
+        weight_components += ("replicated_attention",)
+    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges()),
@@ -1279,10 +1312,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, collective) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, vocabulary_collective, draft_vocabulary_collective, collective) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

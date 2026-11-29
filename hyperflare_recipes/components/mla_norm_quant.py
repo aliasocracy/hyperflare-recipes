@@ -10,7 +10,7 @@ from b12x.quantization import mla_norm_mxfp8, mxfp8
 from hyperflare_recipes.fixtures.projection import input_factory
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_context_plan, register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 
 
 class PreparedMLANormQuant:
@@ -61,7 +61,6 @@ class PreparedMLANormQuant:
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: prepare(state),
             benchmark_call=lambda state: prepare(state, representative())),))
-        register_context_plan(session, name, self)
 
     def functional(self, *, session):
         self.layouts = tuple((tuple(t.shape), t.dtype) for t in (self.query, self.kv, *self.encoded_bases))
@@ -73,7 +72,7 @@ class PreparedMLANormQuant:
 
     def __call__(self, projected):
         if self.query is None:
-            query, kv, *bases = (torch.zeros(shape, dtype=dtype, device=projected.device)
+            query, kv, *bases = (torch.empty(shape, dtype=dtype, device=projected.device)
                                  for shape, dtype in self.layouts)
             mla_norm_mxfp8.run(projected, *self.weights, query, kv, *bases, plan=self.plan)
             return query, kv, tuple(bases)

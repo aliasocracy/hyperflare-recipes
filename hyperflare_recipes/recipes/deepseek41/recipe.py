@@ -7,6 +7,7 @@
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, Speculation
+from .config import replicated_attention_bytes
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -24,11 +25,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         "markov_head_quantization": speculation.markov_head_quantization,
         "vocabulary_parallel_sampling": speculation.vocabulary_parallel_sampling}
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
-        collective_tuning=plan.collective_tuning,
-        collective_ladder=plan.collective_ladder, prompt_logprobs=plan.prompt_logprobs,
+        prompt_logprobs=plan.prompt_logprobs,
         compile_workers=plan.compile_workers, autotune_effort=plan.autotune_effort, tuning_replica=plan.tuning_replica,
         native_dense_activations=plan.native_dense_activations,
-        joint_tuning=plan.joint_tuning,
         lock_gpu_clocks=plan.lock_gpu_clocks and plan.autotune_effort != "off",
         image_concurrency=plan.image_concurrency,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -39,7 +38,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         headroom_bytes=plan.headroom_bytes + plan.reserve_bytes, kernel_cache=kernel_cache,
         dspark=speculation is not None,
         stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
-        mla_compute_mode=plan.mla_compute_mode, sm103=getattr(plan, "sm103", None), **drafting)
+        mla_compute_mode=plan.mla_compute_mode,
+        row_shard_prefill=plan.row_shard_prefill,
+        row_shard_attention=getattr(plan, "row_shard_attention", False),
+        sm103=getattr(plan, "sm103", None), **drafting)
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
@@ -70,7 +72,12 @@ RECIPE = Recipe(
     max_draft_tokens=7, max_images=4, image_bytes=32 << 20,
     # Single-row decode runs the shared expert on an auxiliary stream.
     stream_overlap=True,
-    joint_tuning=True, vocabulary_parallel_world_sizes=(4, 6),
+    vocabulary_parallel_world_sizes=(4, 6),
+    row_shard_prefill_world_sizes=(4,),
+    **({"replicated_attention_bytes": replicated_attention_bytes}
+       if "replicated_attention_bytes" in Recipe.__dataclass_fields__ else {}),
     ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)}),
     plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (3, 4, 6)}),
 )
+if not hasattr(RECIPE, "replicated_attention_bytes"):
+    object.__setattr__(RECIPE, "replicated_attention_bytes", replicated_attention_bytes)
