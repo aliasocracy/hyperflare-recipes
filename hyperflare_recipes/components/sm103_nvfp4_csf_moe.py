@@ -259,6 +259,8 @@ class Nvfp4CsfDynamicHostTier:
         "gate_alpha_cold",
         "input_global_scale",
         "csf_hbm",
+        "w13_scale_hbm",
+        "w2_scale_hbm",
         "host_tier",
         "tier_slot_map",
         "hbm_o1",
@@ -267,11 +269,11 @@ class Nvfp4CsfDynamicHostTier:
         "gate_beta_hbm",
         "gate_beta_cold",
     ),
-    tuned=("w13_hbm", "w2_hbm", "scalars_hbm", "csf_hbm"),
+    tuned=("w13_hbm", "w2_hbm", "scalars_hbm", "csf_hbm", "w13_scale_hbm", "w2_scale_hbm"),
 )
 @dataclass(frozen=True, eq=False)
 class Nvfp4CsfLayerWeights:
-    """One MoE layer's HBM hot pool, Grace mapped-host cold pool, and tier-split CSF scales."""
+    """One MoE layer's HBM hot pool, Grace mapped-host cold pool, and tier-split CSF or pre-expanded HBM scales."""
 
     layer_idx: int
     num_experts: int
@@ -291,8 +293,8 @@ class Nvfp4CsfLayerWeights:
     gate_alpha_cold: torch.Tensor
     # Shared FC1 activation global scale [1] float32
     input_global_scale: torch.Tensor
-    # Tier-split lossless CSF scales: HBM hot pool [hbm_slots, csf_row_bytes] uint8 (plane 3)
-    csf_hbm: torch.Tensor
+    # Tier-split lossless CSF scales: HBM hot pool [hbm_slots, csf_row_bytes] uint8 (None when pre-expanded in HBM)
+    csf_hbm: torch.Tensor | None
     csf_row_bytes: int
     # Mapped Grace host tier (movable experts [0..num_host_experts-1] or static Kuiper Tier 3)
     host_tier: Nvfp4CsfDynamicHostTier
@@ -303,6 +305,9 @@ class Nvfp4CsfLayerWeights:
     hbm_o2: torch.Tensor | None = None
     gate_beta_hbm: torch.Tensor | None = None
     gate_beta_cold: torch.Tensor | None = None
+    # Optional pre-expanded F8_128x4 HBM scale pools maintained on swap by SM103ExpertMoverRuntime
+    w13_scale_hbm: torch.Tensor | None = None
+    w2_scale_hbm: torch.Tensor | None = None
 
     @property
     def num_host_experts(self) -> int:
@@ -310,6 +315,15 @@ class Nvfp4CsfLayerWeights:
 
     @property
     def hbm_mover_planes(self) -> tuple[torch.Tensor | None, ...]:
+        if self.w13_scale_hbm is not None and self.w2_scale_hbm is not None:
+            return (
+                self.w13_hbm,
+                self.w2_hbm,
+                self.scalars_hbm,
+                self.csf_hbm,
+                self.w13_scale_hbm,
+                self.w2_scale_hbm,
+            )
         return (self.w13_hbm, self.w2_hbm, self.scalars_hbm, self.csf_hbm)
 
     @property
@@ -611,12 +625,12 @@ def trtllm_permute_indices(hidden_size: int, intermediate_size: int) -> tuple[to
 
 @dataclass
 class Nvfp4CsfSharedScaleScratch:
-    """Shared across all 75 MoE layers (serialized execution): expanded F8_128x4 scale scratch."""
+    """Shared across all MoE layers (serialized execution): expanded F8_128x4 scale scratch."""
 
-    hbm_w13_scale: torch.Tensor   # [hbm_slots, 2*I, H//16] float8_e4m3fn
-    hbm_w2_scale: torch.Tensor    # [hbm_slots, H, I//16] float8_e4m3fn
-    cold_w13_scale: torch.Tensor  # [num_experts, 2*I, H//16] float8_e4m3fn
-    cold_w2_scale: torch.Tensor   # [num_experts, H, I//16] float8_e4m3fn
+    hbm_w13_scale: torch.Tensor | None  # [hbm_slots, 2*I, H//16] float8_e4m3fn (None when pre-expanded per layer)
+    hbm_w2_scale: torch.Tensor | None   # [hbm_slots, H, I//16] float8_e4m3fn (None when pre-expanded per layer)
+    cold_w13_scale: torch.Tensor        # [num_experts, 2*I, H//16] float8_e4m3fn
+    cold_w2_scale: torch.Tensor         # [num_experts, H, I//16] float8_e4m3fn
 
     @classmethod
     def allocate(
@@ -628,11 +642,22 @@ class Nvfp4CsfSharedScaleScratch:
         device: torch.device,
         *,
         num_host_experts: int | None = None,
+        pre_expanded_hbm: bool = False,
     ):
         cold_rows = num_experts if num_host_experts is None else int(num_host_experts)
+        hbm_s13 = (
+            None
+            if pre_expanded_hbm
+            else persistent_empty((hbm_slots, 2 * intermediate_size, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device)
+        )
+        hbm_s2 = (
+            None
+            if pre_expanded_hbm
+            else persistent_empty((hbm_slots, hidden_size, intermediate_size // 16), dtype=torch.float8_e4m3fn, device=device)
+        )
         return cls(
-            hbm_w13_scale=persistent_empty((hbm_slots, 2 * intermediate_size, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device),
-            hbm_w2_scale=persistent_empty((hbm_slots, hidden_size, intermediate_size // 16), dtype=torch.float8_e4m3fn, device=device),
+            hbm_w13_scale=hbm_s13,
+            hbm_w2_scale=hbm_s2,
             cold_w13_scale=persistent_empty((cold_rows, 2 * intermediate_size, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device),
             cold_w2_scale=persistent_empty((cold_rows, hidden_size, intermediate_size // 16), dtype=torch.float8_e4m3fn, device=device),
         )
@@ -1298,9 +1323,19 @@ class PreparedSm103Nvfp4CsfMoE:
         self.ext = prepare_csf_kernels(kernel_cache)
         self.quantize_fp4 = _fp4_quantizer().fp4_quantize
 
+        hbm_s13_tpl = (
+            sample_layer.w13_scale_hbm
+            if (sample_layer is not None and sample_layer.w13_scale_hbm is not None)
+            else scale_scratch.hbm_w13_scale
+        )
+        hbm_s2_tpl = (
+            sample_layer.w2_scale_hbm
+            if (sample_layer is not None and sample_layer.w2_scale_hbm is not None)
+            else scale_scratch.hbm_w2_scale
+        )
         hbm_tpl = (
-            (sample_layer.w13_hbm, scale_scratch.hbm_w13_scale, sample_layer.w2_hbm, scale_scratch.hbm_w2_scale, sample_layer.gate_alpha_hbm)
-            if sample_layer is not None
+            (sample_layer.w13_hbm, hbm_s13_tpl, sample_layer.w2_hbm, hbm_s2_tpl, sample_layer.gate_alpha_hbm)
+            if (sample_layer is not None and hbm_s13_tpl is not None and hbm_s2_tpl is not None)
             else None
         )
         cold_tpl = (
@@ -1512,7 +1547,7 @@ class PreparedSm103Nvfp4CsfMoE:
             self.cold_active_count,
             self.cold_src_experts,
             self.cold_dst_slots,
-            None if use_staged else self.queue_header,
+            None if use_pingpong_staged else self.queue_header,
             layer.layer_idx,
             layer.hbm_slots,
             self.top_k,
@@ -1633,22 +1668,29 @@ class PreparedSm103Nvfp4CsfMoE:
                 gate_beta=cold_gate_beta,
             )
 
-        # 3c. Hot HBM tier on main stream (Tier-Split CSF expand from csf_hbm[slot] + trtllm_w4a4)
-        self.ext.launch_expand_nvfp4_csf_rows(
-            layer.csf_hbm,
-            layer.csf_row_bytes,
-            self.scale_scratch.hbm_w13_scale,
-            rows13,
-            cols13,
-            self.scale_scratch.hbm_w2_scale,
-            rows2,
-            cols2,
-            self.hbm_active_count,
-            self.hbm_dst_slots,
-            self.hbm_dst_slots,
-            self.max_active_hbm,
-            False,
-        )
+        # 3c. Hot HBM tier on main stream (zero-cost pre-expanded HBM scales or Tier-Split CSF expand + trtllm_w4a4)
+        if layer.w13_scale_hbm is not None and layer.w2_scale_hbm is not None:
+            hbm_w13_scale = layer.w13_scale_hbm
+            hbm_w2_scale = layer.w2_scale_hbm
+        else:
+            assert layer.csf_hbm is not None and self.scale_scratch.hbm_w13_scale is not None and self.scale_scratch.hbm_w2_scale is not None
+            self.ext.launch_expand_nvfp4_csf_rows(
+                layer.csf_hbm,
+                layer.csf_row_bytes,
+                self.scale_scratch.hbm_w13_scale,
+                rows13,
+                cols13,
+                self.scale_scratch.hbm_w2_scale,
+                rows2,
+                cols2,
+                self.hbm_active_count,
+                self.hbm_dst_slots,
+                self.hbm_dst_slots,
+                self.max_active_hbm,
+                False,
+            )
+            hbm_w13_scale = self.scale_scratch.hbm_w13_scale
+            hbm_w2_scale = self.scale_scratch.hbm_w2_scale
         hbm_dst = out if shared_fn is None else self.hbm_out
         self.hbm_runner.run(
             self.x_fp4,
@@ -1656,9 +1698,9 @@ class PreparedSm103Nvfp4CsfMoE:
             self.hbm_ids,
             self.hbm_weights,
             layer.w13_hbm,
-            self.scale_scratch.hbm_w13_scale,
+            hbm_w13_scale,
             layer.w2_hbm,
-            self.scale_scratch.hbm_w2_scale,
+            hbm_w2_scale,
             self.hbm_o1,
             self.hbm_o1g,
             self.hbm_o2,

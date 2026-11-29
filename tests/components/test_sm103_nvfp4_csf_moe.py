@@ -332,7 +332,7 @@ def test_forward_layer_pingpong_and_selective_staging_contracts(monkeypatch):
     names2 = [entry[0] for entry in trace2]
     route_idx = names2.index("launch_glm_route_split")
     route_entry2 = trace2[route_idx]
-    assert route_entry2[2][18] is None
+    assert route_entry2[2][18] is moe2.queue_header
     assert route_entry2[2][26] is None
     assert route_entry2[2][32] is True
 
@@ -459,3 +459,145 @@ def test_stage_seq_wraparound_and_selective_slot_alignment_invariants():
         mapped = compact_map[decoded_e] if decoded_e < host_limit else -1
         resolved_id = mapped if mapped >= 0 else cold_local_experts
         assert resolved_id == cold_local_experts
+
+
+def test_pre_expanded_hbm_scales_skip_main_stream_csf_expand(monkeypatch):
+    from dataclasses import replace
+
+    trace, moe, _, layer, x_bf16, router_logits, correction_bias, out = _setup_fake_moe(monkeypatch)
+    scale_scratch = csf_moe.Nvfp4CsfSharedScaleScratch.allocate(
+        16, 10, 256, 128, torch.device("cpu"), num_host_experts=16, pre_expanded_hbm=True
+    )
+    assert scale_scratch.hbm_w13_scale is None
+    assert scale_scratch.hbm_w2_scale is None
+    moe.scale_scratch = scale_scratch
+    w13_s = torch.zeros((10, 256, 16), dtype=torch.float8_e4m3fn)
+    w2_s = torch.zeros((10, 256, 8), dtype=torch.float8_e4m3fn)
+    layer_pre = replace(layer, csf_hbm=None, w13_scale_hbm=w13_s, w2_scale_hbm=w2_s)
+    assert len(layer_pre.hbm_mover_planes) == 6
+    assert layer_pre.hbm_mover_planes[3] is None
+    assert layer_pre.hbm_mover_planes[4] is w13_s
+    assert layer_pre.hbm_mover_planes[5] is w2_s
+
+    moe.forward_layer(x_bf16, router_logits, correction_bias, layer_pre, None, out)
+    expand_calls = [e for e in trace if e[0] == "launch_expand_nvfp4_csf_rows"]
+    assert len(expand_calls) == 1
+    assert expand_calls[0][1] == "cold"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Requires SM103 GB300 GPU",
+)
+def test_mover_pre_expanded_hbm_csf_swap_bitwise_parity():
+    import numpy as np
+    import time
+    from hyperflare_recipes.components.sm103_expert_mover import PredictorConfig, SM103ExpertMoverRuntime
+    from ignition.preparation.core_storage import CoreStorage
+
+    device = torch.device("cuda:0")
+    num_experts = 6
+    hbm_active = 3
+    spare_slots = 2
+    hbm_slots = hbm_active + spare_slots
+    hidden_size = 512
+    intermediate_size = 256
+    rows13, cols13 = 2 * intermediate_size, hidden_size // 16
+    rows2, cols2 = hidden_size, intermediate_size // 16
+
+    rng = np.random.default_rng(12345)
+    raw_s13 = [rng.integers(0, 240, size=(rows13, cols13), dtype=np.uint8) for _ in range(num_experts)]
+    raw_s2 = [rng.integers(0, 240, size=(rows2, cols2), dtype=np.uint8) for _ in range(num_experts)]
+    csf_rows_np, csf_row_bytes = csf_moe.pack_expert_csf_pair_rows(
+        raw_s13, np.arange(rows13), raw_s2, np.arange(rows2), workers=1
+    )
+
+    torch.cuda.set_device(0)
+    with CoreStorage(world=1) as storage:
+        tier = csf_moe.Nvfp4CsfDynamicHostTier(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            hbm_slots=hbm_slots,
+            initial_hbm_experts=tuple(range(hbm_active)),
+            storage=storage,
+            name="test_tier",
+            csf_row_bytes=csf_row_bytes,
+        )
+        host_w13 = torch.randint(0, 255, (num_experts, rows13, hidden_size // 2), dtype=torch.uint8)
+        host_w2 = torch.randint(0, 255, (num_experts, rows2, intermediate_size // 2), dtype=torch.uint8)
+        host_scalars = torch.randn((num_experts, 4), dtype=torch.float32)
+        tier.w13_host.copy_(host_w13)
+        tier.w2_host.copy_(host_w2)
+        tier.scalars_host.copy_(host_scalars)
+        tier.csf_host.copy_(torch.from_numpy(csf_rows_np))
+
+        w13_hbm = torch.zeros((hbm_slots, rows13, hidden_size // 2), dtype=torch.uint8, device=device)
+        w2_hbm = torch.zeros((hbm_slots, rows2, intermediate_size // 2), dtype=torch.uint8, device=device)
+        scalars_hbm = torch.zeros((hbm_slots, 4), dtype=torch.float32, device=device)
+        w13_scale_hbm = torch.zeros((hbm_slots, rows13, cols13), dtype=torch.float8_e4m3fn, device=device)
+        w2_scale_hbm = torch.zeros((hbm_slots, rows2, cols2), dtype=torch.float8_e4m3fn, device=device)
+
+        kcache = Path("/data/checkpoints/flare-research/kernels-sm103")
+        ext_csf = csf_moe.prepare_csf_kernels(kcache)
+        ref_s13 = torch.zeros((num_experts, rows13, cols13), dtype=torch.float8_e4m3fn, device=device)
+        ref_s2 = torch.zeros((num_experts, rows2, cols2), dtype=torch.float8_e4m3fn, device=device)
+        cnt_t = torch.tensor([num_experts], dtype=torch.int32, device=device)
+        idx_t = torch.arange(num_experts, dtype=torch.int32, device=device)
+        ext_csf.launch_expand_nvfp4_csf_rows(
+            tier.csf_device, csf_row_bytes, ref_s13, rows13, cols13, ref_s2, rows2, cols2,
+            cnt_t, idx_t, idx_t, num_experts, False,
+        )
+        torch.cuda.synchronize()
+        for s in range(hbm_active):
+            w13_hbm[s].copy_(host_w13[s])
+            w2_hbm[s].copy_(host_w2[s])
+            scalars_hbm[s].copy_(host_scalars[s])
+            w13_scale_hbm[s].copy_(ref_s13[s])
+            w2_scale_hbm[s].copy_(ref_s2[s])
+        torch.cuda.synchronize()
+
+        runtime = SM103ExpertMoverRuntime(
+            [(tier, (w13_hbm, w2_hbm, scalars_hbm, None, w13_scale_hbm, w2_scale_hbm))],
+            storage=storage,
+            kernel_cache=kcache,
+            worker_sm_count=8,
+        )
+        runtime.attach_predictors(PredictorConfig(max_enqueues=2))
+        assert runtime.csf_swap_scratch is not None
+        assert runtime.csf_swap_scratch.shape == (1, csf_row_bytes)
+
+        worker_stream = torch.cuda.Stream(device=device)
+        compute_stream = torch.cuda.Stream(device=device)
+        host_map = torch.empty((num_experts,), dtype=torch.int32, pin_memory=True)
+        with torch.cuda.stream(compute_stream):
+            runtime.enqueue_swap(0, 4, 0)
+            runtime.enqueue_swap(0, 5, 1)
+        compute_stream.synchronize()
+        runtime.launch_worker(stream_handle=int(worker_stream.cuda_stream))
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with torch.cuda.stream(compute_stream):
+                    host_map.copy_(tier.live_slot_map, non_blocking=True)
+                compute_stream.synchronize()
+                m_cpu = host_map.tolist()
+                if m_cpu[4] >= 0 and m_cpu[5] >= 0:
+                    break
+                time.sleep(0.005)
+        finally:
+            runtime.signal_stop()
+            worker_stream.synchronize()
+            runtime.close()
+
+        m_cpu = tier.live_slot_map.cpu().tolist()
+        assert m_cpu[4] >= 0 and m_cpu[5] >= 0, f"Cold experts 4 and 5 were not promoted: {m_cpu}"
+        assert m_cpu[0] == -1 and m_cpu[1] == -1
+        for promoted_e in (4, 5):
+            slot = m_cpu[promoted_e]
+            assert torch.equal(w13_hbm[slot].cpu(), host_w13[promoted_e])
+            assert torch.equal(w2_hbm[slot].cpu(), host_w2[promoted_e])
+            assert torch.equal(scalars_hbm[slot].cpu(), host_scalars[promoted_e])
+            assert torch.equal(w13_scale_hbm[slot].view(torch.uint8), ref_s13[promoted_e].view(torch.uint8))
+            assert torch.equal(w2_scale_hbm[slot].view(torch.uint8), ref_s2[promoted_e].view(torch.uint8))
+

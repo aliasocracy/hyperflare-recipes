@@ -41,9 +41,19 @@ struct alignas(64) LayerMoverDesc {
     uint32_t victim_cursor;      // clock-hand cursor in [0, num_hbm_slots)
     uint32_t num_host_experts;   // movable experts in [0, num_host_experts); [num_host_experts, num_experts) pinned HBM-only
     uint64_t predictor_state;    // PredictorLayerState* in HBM (0 if predictor not attached)
+    uint64_t hbm_w13_scale;      // optional pre-expanded F8_128x4 [num_hbm_slots, scale_rows13, scale_cols13]
+    uint64_t hbm_w2_scale;       // optional pre-expanded F8_128x4 [num_hbm_slots, scale_rows2, scale_cols2]
+    uint32_t scale_rows13;       // 2 * intermediate_size (multiple of 128)
+    uint32_t scale_cols13;       // hidden_size / 16 (multiple of 4)
+    uint32_t scale_rows2;        // hidden_size (multiple of 128)
+    uint32_t scale_cols2;        // intermediate_size / 16 (multiple of 4)
+    uint64_t csf_scratch_mode;   // 1 if hbm_planes[3] is a 1-row scratch buffer (dst_row = 0 on swap)
+    uint64_t _pad_tail;          // preserves 192-byte descriptor alignment
 };
 
 static_assert(sizeof(LayerMoverDesc) == 192, "LayerMoverDesc layout mismatch");
+static_assert(offsetof(LayerMoverDesc, predictor_state) == 136, "LayerMoverDesc predictor_state offset mismatch");
+static_assert(offsetof(LayerMoverDesc, hbm_w13_scale) == 144, "LayerMoverDesc hbm_w13_scale offset mismatch");
 
 struct alignas(16) MoverRequest {
     uint32_t layer_idx;
@@ -174,6 +184,117 @@ __device__ __forceinline__ void worker_grid_barrier(MoverQueueHeader* hdr, uint3
         local_sense = target_sense;
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void mover_decode_csf_plane_warp(
+    const uint8_t* __restrict__ row_ptr,
+    uint8_t* __restrict__ output,
+    uint32_t rows,
+    uint32_t columns,
+    uint32_t off_bases,
+    uint32_t off_codes,
+    uint32_t off_page_bases,
+    uint32_t off_offsets,
+    uint32_t off_rec_pos,
+    uint32_t off_rec_val,
+    int32_t dst_slot,
+    uint32_t group,
+    uint32_t groups,
+    uint32_t lane,
+    uint8_t* __restrict__ smem_group
+) {
+    const uint32_t col_groups = columns >> 2;
+    const uint32_t row_group = group / col_groups;
+    const uint32_t base_word = reinterpret_cast<const uint32_t*>(
+        row_ptr + off_bases + static_cast<uint64_t>(row_group) * 128ull)[lane];
+    const uint64_t packed = reinterpret_cast<const uint64_t*>(
+        row_ptr + off_codes + static_cast<uint64_t>(group) * 256ull)[lane];
+
+    uint4 out_vec;
+    uint32_t* vals = reinterpret_cast<uint32_t*>(&out_vec);
+    #pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        const uint32_t raw16 = static_cast<uint32_t>(packed >> (q * 16u));
+        const uint32_t off4 = __byte_perm(raw16, raw16 >> 4u, 0x5140u) & 0x0F0F0F0Fu;
+        const uint32_t b4 = __byte_perm(base_word, base_word, q * 0x1111u);
+        vals[q] = b4 + off4;
+    }
+
+    const uint32_t page = group >> 5;
+    uint32_t begin = 0u, end = 0u;
+    if (lane == 0u) {
+        const uint32_t page_base = reinterpret_cast<const uint32_t*>(
+            row_ptr + off_page_bases + static_cast<uint64_t>(page) * 4ull)[0];
+        const uint16_t* pref_ptr = reinterpret_cast<const uint16_t*>(row_ptr + off_offsets);
+        const uint32_t pref_idx = group + page;
+        begin = page_base + static_cast<uint32_t>(pref_ptr[pref_idx]);
+        end   = page_base + static_cast<uint32_t>(pref_ptr[pref_idx + 1u]);
+    }
+    begin = __shfl_sync(0xFFFFFFFFu, begin, 0);
+    end   = __shfl_sync(0xFFFFFFFFu, end, 0);
+
+    const uint64_t dst_group_byte =
+        (static_cast<uint64_t>(dst_slot) * static_cast<uint64_t>(groups) + group) * 512ull;
+    if (begin == end) {
+        reinterpret_cast<uint4*>(output + dst_group_byte)[lane] = out_vec;
+        return;
+    }
+
+    reinterpret_cast<uint4*>(smem_group)[lane] = out_vec;
+    __syncwarp();
+    const uint16_t* rec_pos = reinterpret_cast<const uint16_t*>(row_ptr + off_rec_pos);
+    const uint8_t*  rec_val = row_ptr + off_rec_val;
+    for (uint32_t idx = begin + lane; idx < end; idx += 32u) {
+        const uint32_t pos = static_cast<uint32_t>(rec_pos[idx]);
+        const uint32_t r = pos >> 2;
+        const uint32_t c = pos & 3u;
+        const uint32_t f8_off = ((r & 31u) << 4) | ((r >> 5) << 2) | c;
+        smem_group[f8_off] = rec_val[idx];
+    }
+    __syncwarp();
+    reinterpret_cast<uint4*>(output + dst_group_byte)[lane] =
+        reinterpret_cast<const uint4*>(smem_group)[lane];
+}
+
+__device__ __forceinline__ void mover_expand_csf_row_grid(
+    const LayerMoverDesc& L,
+    int32_t dst_slot,
+    uint8_t* __restrict__ smem_base
+) {
+    const uint64_t csf_row_off =
+        (L.csf_scratch_mode != 0ull) ? 0ull : (static_cast<uint64_t>(dst_slot) * L.plane_row_bytes[3]);
+    const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(L.hbm_planes[3]) + csf_row_off;
+    const uint32_t* hdr = reinterpret_cast<const uint32_t*>(row_ptr);
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g_warp = blockIdx.x * 8u + warp_id;
+    const uint32_t total_warps = gridDim.x * 8u;
+    uint8_t* smem_group = smem_base + warp_id * 512u;
+
+    const uint32_t groups13 = (L.scale_rows13 >> 7) * (L.scale_cols13 >> 2);
+    uint8_t* out13 = reinterpret_cast<uint8_t*>(L.hbm_w13_scale);
+    for (uint32_t g = g_warp; g < groups13; g += total_warps) {
+        mover_decode_csf_plane_warp(
+            row_ptr, out13, L.scale_rows13, L.scale_cols13,
+            hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5],
+            dst_slot, g, groups13, lane, smem_group
+        );
+    }
+
+    const uint32_t groups2 = (L.scale_rows2 >> 7) * (L.scale_cols2 >> 2);
+    uint8_t* out2 = reinterpret_cast<uint8_t*>(L.hbm_w2_scale);
+    for (uint32_t g = g_warp; g < groups2; g += total_warps) {
+        mover_decode_csf_plane_warp(
+            row_ptr, out2, L.scale_rows2, L.scale_cols2,
+            hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
+            dst_slot, g, groups2, lane, smem_group
+        );
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
 }
 
 __device__ __forceinline__ void store_metric_sys(uint64_t* metrics, uint32_t metrics_count, uint32_t idx, uint64_t value) {
@@ -1704,6 +1825,9 @@ __global__ void sm103_persistent_mover_kernel(
                 } else {
                     p = (expert_ch >= plane_prefix[1]) ? 1 : 0;
                 }
+                if (active_cmd == 1u && p == 3 && L.csf_scratch_mode != 0ull) {
+                    dst_row = 0;
+                }
                 const uint32_t local_ch = expert_ch - plane_prefix[p];
                 const uint64_t row_bytes = L.plane_row_bytes[p];
                 const uint64_t off = static_cast<uint64_t>(local_ch) * kTmaChunkBytes;
@@ -1745,6 +1869,17 @@ __global__ void sm103_persistent_mover_kernel(
         // Step 4: Inter-CTA Barrier #2 ensures all 4 planes are committed in HBM.
         worker_grid_barrier(hdr, local_sense);
 
+        // Step 4.5: Optional inline CSF -> F8_128x4 scale expansion into pre-expanded HBM scale pools.
+        if (active_cmd == 1u && L.hbm_w13_scale != 0ull && L.hbm_w2_scale != 0ull && L.hbm_planes[3] != 0ull) {
+            int32_t exp_spare_slot = 0;
+            asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                         : "=r"(exp_spare_slot) : "l"(&hdr->active_spare_slot) : "memory");
+            if (exp_spare_slot >= 0) {
+                mover_expand_csf_row_grid(L, exp_spare_slot, smem);
+            }
+            worker_grid_barrier(hdr, local_sense);
+        }
+
         // Step 5: CTA 0 publishes completion (prefill stage done_seq or decode swap + Dekker RCU).
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if (active_cmd == 2u) {
@@ -1764,6 +1899,7 @@ __global__ void sm103_persistent_mover_kernel(
                 int32_t* slot_owner = reinterpret_cast<int32_t*>(L.slot_owner);
                 uint32_t* epoch_ptr = reinterpret_cast<uint32_t*>(L.layer_epoch);
 
+                asm volatile("fence.proxy.async.global;" ::: "memory");
                 asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 asm volatile("st.release.gpu.global.s32 [%0], %1;"
                              :: "l"(live_map + victim_expert), "r"(-1) : "memory");

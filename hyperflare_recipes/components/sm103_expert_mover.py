@@ -128,10 +128,17 @@ def pack_layer_mover_desc(
     num_host_experts: int,
     victim_cursor: int = 0,
     predictor_state_ptr: int = 0,
+    hbm_w13_scale_ptr: int = 0,
+    hbm_w2_scale_ptr: int = 0,
+    scale_rows13: int = 0,
+    scale_cols13: int = 0,
+    scale_rows2: int = 0,
+    scale_cols2: int = 0,
+    csf_scratch_mode: int = 0,
 ) -> bytes:
     """Pack one 192-byte LayerMoverDesc matching mover_kernels.cu."""
     entry = struct.pack(
-        "<4Q4Q4Q3Q4IQ",
+        "<4Q4Q4Q3Q4IQ2Q4I2Q",
         *host_plane_ptrs,
         *hbm_plane_ptrs,
         *plane_row_bytes,
@@ -143,9 +150,17 @@ def pack_layer_mover_desc(
         victim_cursor,
         num_host_experts,
         predictor_state_ptr,
+        hbm_w13_scale_ptr,
+        hbm_w2_scale_ptr,
+        scale_rows13,
+        scale_cols13,
+        scale_rows2,
+        scale_cols2,
+        csf_scratch_mode,
+        0,
     )
-    assert len(entry) == LAYER_DESC_PREDICTOR_OFFSET + 8, len(entry)
-    return entry + b"\x00" * (LAYER_DESC_BYTES - len(entry))
+    assert len(entry) == LAYER_DESC_BYTES, len(entry)
+    return entry
 
 
 def pack_predictor_layer_state(
@@ -363,24 +378,54 @@ class SM103ExpertMoverRuntime:
         self.stop_flag_ptr = int(self.control_region.device_view.data_ptr())
         self.metrics_ptr = self.stop_flag_ptr + self.METRICS_OFFSET
 
+        # Allocate a single shared 1-row CSF swap scratch buffer when any layer expands CSF into HBM scales on swap.
+        max_scratch_csf = 0
+        for tier, hbm_weights in layers:
+            if not hasattr(hbm_weights, "gate_up"):
+                seq = tuple(hbm_weights)
+                if len(seq) == 6 and seq[3] is None and seq[4] is not None and len(tier.plane_row_bytes) >= 4:
+                    max_scratch_csf = max(max_scratch_csf, int(tier.plane_row_bytes[3]))
+        self.csf_swap_scratch = (
+            persistent_zeros((1, max_scratch_csf), dtype=torch.uint8, device=self.device)
+            if max_scratch_csf > 0
+            else None
+        )
+        if self.csf_swap_scratch is not None:
+            record_numeric_tensor(self.csf_swap_scratch)
+
         # Pack immutable per-layer descriptors into persistent HBM storage.
         packed = bytearray()
         for tier, hbm_weights in layers:
             if not (hasattr(tier, "live_slot_map") and hasattr(tier, "slot_owner") and hasattr(tier, "layer_epoch")):
                 raise TypeError("SM103ExpertMoverRuntime requires dynamic host tier layers")
+            w13_scale_hbm = None
+            w2_scale_hbm = None
             if hasattr(hbm_weights, "gate_up") and hasattr(hbm_weights, "down"):
                 hbm_planes = (*hbm_weights.gate_up, *hbm_weights.down)
             else:
-                hbm_planes = tuple(hbm_weights)
+                raw_planes = tuple(hbm_weights)
+                if len(raw_planes) == 6:
+                    hbm_planes = raw_planes[:4]
+                    w13_scale_hbm, w2_scale_hbm = raw_planes[4], raw_planes[5]
+                else:
+                    hbm_planes = raw_planes
             host_planes = tuple(tier.device_views)
             if len(hbm_planes) != 4 or len(host_planes) != 4 or len(tier.plane_row_bytes) != 4:
                 raise ValueError("each dynamic mover layer requires four plane descriptors (unused planes use 0 bytes)")
             host_ptrs = []
             hbm_ptrs = []
+            csf_scratch_mode = 0
             for p_idx, (hp, dp, row_b) in enumerate(zip(host_planes, hbm_planes, tier.plane_row_bytes)):
                 if row_b == 0:
                     host_ptrs.append(0)
                     hbm_ptrs.append(0)
+                    continue
+                if p_idx == 3 and dp is None and w13_scale_hbm is not None and self.csf_swap_scratch is not None:
+                    if hp is None or hp.shape[0] != tier.rows:
+                        raise ValueError("plane 3 host CSF view missing or mismatched with tier rows")
+                    host_ptrs.append(int(hp.data_ptr()))
+                    hbm_ptrs.append(int(self.csf_swap_scratch.data_ptr()))
+                    csf_scratch_mode = 1
                     continue
                 if dp is None or hp is None:
                     raise ValueError(f"plane {p_idx} has nonzero row_bytes={row_b} with missing tensor")
@@ -390,6 +435,21 @@ class SM103ExpertMoverRuntime:
                     raise ValueError(f"plane {p_idx} HBM row stride differs from HOST_NUMA row stride")
                 host_ptrs.append(int(hp.data_ptr()))
                 hbm_ptrs.append(int(dp.data_ptr()))
+            s13_ptr = s2_ptr = r13 = c13 = r2 = c2 = 0
+            if w13_scale_hbm is not None or w2_scale_hbm is not None:
+                if w13_scale_hbm is None or w2_scale_hbm is None:
+                    raise ValueError("w13_scale_hbm and w2_scale_hbm must both be provided or both None")
+                if (
+                    w13_scale_hbm.shape[0] != tier.hbm_slots
+                    or w2_scale_hbm.shape[0] != tier.hbm_slots
+                    or not w13_scale_hbm.is_contiguous()
+                    or not w2_scale_hbm.is_contiguous()
+                ):
+                    raise ValueError("HBM scale pools must be contiguous with leading dimension num_hbm_slots")
+                s13_ptr = int(w13_scale_hbm.data_ptr())
+                s2_ptr = int(w2_scale_hbm.data_ptr())
+                r13, c13 = int(w13_scale_hbm.shape[1]), int(w13_scale_hbm.shape[2])
+                r2, c2 = int(w2_scale_hbm.shape[1]), int(w2_scale_hbm.shape[2])
             packed.extend(
                 pack_layer_mover_desc(
                     host_plane_ptrs=tuple(host_ptrs),
@@ -401,6 +461,13 @@ class SM103ExpertMoverRuntime:
                     num_experts=int(tier.experts),
                     num_hbm_slots=int(tier.hbm_slots),
                     num_host_experts=int(tier.rows),
+                    hbm_w13_scale_ptr=s13_ptr,
+                    hbm_w2_scale_ptr=s2_ptr,
+                    scale_rows13=r13,
+                    scale_cols13=c13,
+                    scale_rows2=r2,
+                    scale_cols2=c2,
+                    csf_scratch_mode=csf_scratch_mode,
                 )
             )
 
