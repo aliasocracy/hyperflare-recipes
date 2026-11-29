@@ -379,6 +379,39 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
     return confidence
 
 
+def _prefill_dma_tokens(config) -> int:
+    """Compute the DmaAllReduce token capacity needed across all prepared prefill graphs.
+
+    Non-row-sharded prefill graphs (capacity < 1024, prompt-logprobs scoring,
+    non-overlapping streams, or capacities not divisible by 2 * world * 128)
+    size the DMA buffer to 1.2x capacity (6144 / 5120) so Engram AllGather fits
+    in one transfer. Eligible row-sharded capacities (>= 1024) transfer at most
+    half-chunk [capacity // 2, 5120] per DMA call and chunk Engram via AllToAll.
+    """
+    def _full_tokens(cap: int) -> int:
+        return ((cap * 6 + 4) // 5 + 63) // 64 * 64
+
+    world = len(config.devices)
+    if (
+        not config.row_shard_prefill
+        or not config.stream_overlap
+        or config.prompt_logprobs
+        or world <= 1
+    ):
+        return _full_tokens(config.prefill_chunk_size)
+
+    align = 2 * world * 128
+    needed = 0
+    for cap in config.prefill_capacities:
+        if cap < 512:
+            continue
+        if cap >= 1024 and cap % align == 0:
+            needed = max(needed, cap // 2)
+        else:
+            needed = max(needed, _full_tokens(cap))
+    return needed or _full_tokens(config.prefill_chunk_size)
+
+
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples):
     """Share one RoCE channel across ordered graph collectives on separate hosts."""
     tokens = max(config.prefill_chunk_size, config.decode_tokens, config.request_capacity * config.draft_block_size)
@@ -411,7 +444,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         return runtime, runtime, runtime, runtime if layouts else None, runtime if config.dspark else None
     ipc = core_storage.peer_storage
     collective = create_all_reduce_runtime(group, device, max_tokens=config.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc)
-    dma_tokens = ((config.prefill_chunk_size * 6 + 4) // 5 + 63) // 64 * 64
+    dma_tokens = _prefill_dma_tokens(config)
     prefill = create_dma_all_reduce_runtime(group, device,
         max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)

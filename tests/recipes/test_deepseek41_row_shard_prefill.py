@@ -17,7 +17,7 @@ from hyperflare_recipes.components.moe import RouteRecord, RouterScratch
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention, decoder, engram as ds_engram, recipe as ds_recipe
-from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _prefill_dma_tokens
 from ignition.planning import Gpu, Plan, UsageError
 from ignition.preparation.scratch import ScratchArena
 
@@ -1830,3 +1830,55 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
         "ffn_compute", "eng_finish_0", "eng_finish_1", "mlp_reduce_dep",
     ]
     assert len(eng_state["chunks"]) == 2
+
+
+def test_prefill_dma_tokens_tight_row_shard_and_fallbacks():
+    from ignition.components.capacity import prefill_capacities
+
+    def make_cfg(
+        *,
+        chunk: int = 16384,
+        world: int = 4,
+        row_shard: bool = True,
+        overlap: bool = True,
+        prompt_logprobs: bool = False,
+    ):
+        return SimpleNamespace(
+            prefill_chunk_size=chunk,
+            prefill_capacities=prefill_capacities(chunk),
+            devices=tuple(range(world)),
+            row_shard_prefill=row_shard,
+            stream_overlap=overlap,
+            prompt_logprobs=prompt_logprobs,
+        )
+
+    # Row-sharded 16K and 8K size DMA to half-chunk instead of 1.2x full chunk.
+    assert _prefill_dma_tokens(make_cfg(chunk=16384)) == 8192
+    assert _prefill_dma_tokens(make_cfg(chunk=8192)) == 4096
+    # 1024-token chunk still keeps >= 640 so non-row-sharded prefill512 Engram fits.
+    assert _prefill_dma_tokens(make_cfg(chunk=1024)) == 640
+    # Non-(2*world*128)-aligned capacity falls back to 1.2x full size for that capacity.
+    assert _prefill_dma_tokens(make_cfg(chunk=1536)) == 1856
+    # Non-row-sharded, no-overlap, and prompt-logprobs configs retain full 1.2x sizing.
+    assert _prefill_dma_tokens(make_cfg(chunk=16384, row_shard=False)) == 19712
+    assert _prefill_dma_tokens(make_cfg(chunk=16384, overlap=False)) == 19712
+    assert _prefill_dma_tokens(make_cfg(chunk=16384, prompt_logprobs=True)) == 19712
+    assert _prefill_dma_tokens(make_cfg(chunk=8192, row_shard=False)) == 9856
+
+
+def test_engram_all_to_all_chunk_math_at_tight_dma_tokens():
+    """Verify layer-0->1 Engram defer stays active at half-chunk DMA sizing (8K & 16K)."""
+    world = 4
+    local_eng_cols = 6144 // world
+    for encoder_tokens, dma_tokens in ((8192, 4096), (16384, 8192)):
+        max_bytes = dma_tokens * 5120 * 2
+        shard_capacity = max_bytes // world
+        max_eng_rows = shard_capacity // (local_eng_cols * 2)
+        max_a2a_rows = min(max_eng_rows, max_bytes // (world * local_eng_cols * 2))
+        total_a2a_rows = encoder_tokens // world
+        needed_a2a = max(2, (total_a2a_rows + max_a2a_rows - 1) // max_a2a_rows)
+        # With AllToAll sizing, layer 0->1 fits in 2 chunks (<= 2 * target_count).
+        assert needed_a2a == 2
+        # Old full-AllGather sizing would have falsely rejected defer (needed > 2).
+        needed_ag = max(2, (encoder_tokens + max_eng_rows - 1) // max_eng_rows)
+        assert needed_ag > 2

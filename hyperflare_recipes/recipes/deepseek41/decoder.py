@@ -14,8 +14,8 @@ from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather, ConcurrentAllReduce, ConcurrentAllToAll, ConcurrentGatherShards,
-    ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedChunkedGatherShards,
-    PreparedGatherShards, PreparedReduceScatter, row_shard_surfaces,
+    ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedAllToAll,
+    PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
@@ -2728,6 +2728,12 @@ class PreparedDecoder:
                 next_rt = _layer_runtime(next_idx)
                 local_eng_cols = 6144 // world
                 max_eng_rows = getattr(next_rt, "shard_capacity", 0) // (local_eng_cols * 2)
+                max_bytes = getattr(next_rt, "max_bytes", 0)
+                max_a2a_rows = (
+                    min(max_eng_rows, max_bytes // (world * local_eng_cols * 2))
+                    if PreparedAllToAll is not None and max_bytes > 0
+                    else 0
+                )
                 if next_idx == 1:
                     target_count = 1
                 else:
@@ -2740,7 +2746,11 @@ class PreparedDecoder:
                         and t not in self.engram_overlaps
                     )
                 min_eng_chunks = 2 if next_idx == 1 else 4
-                if max_eng_rows >= 1:
+                if max_a2a_rows >= 1:
+                    total_a2a_rows = encoder_tokens // world
+                    needed_chunks = max(min_eng_chunks, (total_a2a_rows + max_a2a_rows - 1) // max_a2a_rows)
+                    next_engram_defer = needed_chunks <= 2 * target_count
+                elif max_eng_rows >= 1:
                     needed_chunks = max(min_eng_chunks, (encoder_tokens + max_eng_rows - 1) // max_eng_rows)
                     next_engram_defer = needed_chunks <= 2 * target_count
             defer_mlp_b = (pipelined_ffn and (defer or next_engram_defer)
