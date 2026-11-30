@@ -115,6 +115,51 @@ def test_load_mlp_classifies_experts_without_rejecting_a_declaration(monkeypatch
     assert mlp.experts_a4_prefill is a4_prefill
 
 
+@pytest.mark.parametrize("prefill,weights_a4,expected_a4,expected_terms", [
+    (True, True, True, 2),
+    (False, True, False, None),
+    (True, False, False, None),
+    (False, False, False, None),
+])
+def test_glm_moe_uses_two_term_a4_only_during_a4_prefill(
+    monkeypatch, prefill, weights_a4, expected_a4, expected_terms,
+):
+    from hyperflare_recipes.recipes.glm53 import moe
+    from ignition.preparation.scratch import ScratchArena
+
+    captured = {}
+
+    class Stub:
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace()
+
+    def record_experts(*args, **kwargs):
+        captured["a4_prefill"] = kwargs["a4_prefill"]
+        captured["a4_prefill_terms"] = kwargs["a4_prefill_terms"]
+        return Stub()
+
+    monkeypatch.setattr(moe, "UnquantizedProjection", Stub)
+    monkeypatch.setattr(moe, "PreparedRouter", Stub)
+    monkeypatch.setattr(moe, "PreparedMLP", Stub)
+    monkeypatch.setattr(moe, "PreparedRoutedExperts", record_experts)
+    gate = SimpleNamespace(num_group=1, topk_group=1, top_k=8, num_experts=288,
+                           norm_topk_prob=True, routed_scaling_factor=2.5)
+    weights = SimpleNamespace(
+        router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+        correction=torch.zeros(288),
+        shared=None,
+        experts_a4_prefill=weights_a4,
+        experts=SimpleNamespace(num_experts=288, hidden_size=4096, intermediate_size=512),
+    )
+    source = torch.zeros((4, 4096), dtype=torch.bfloat16)
+    moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, weights, moe.MoeScratch.allocate(4, 4, "cpu"),
+        session=None, name="moe", workspace=ScratchArena("cpu", overlap=False), prefill=prefill,
+    )
+    assert captured == {"a4_prefill": expected_a4, "a4_prefill_terms": expected_terms}
+
+
 class ProceededPastRefusal(Exception):
     pass
 

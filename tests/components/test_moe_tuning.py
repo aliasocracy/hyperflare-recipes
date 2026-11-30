@@ -186,6 +186,46 @@ def test_expert_precision_reaches_the_canonical_execution_query(monkeypatch, tok
     assert len(finalizers) == 1
 
 
+@pytest.mark.parametrize("a4_prefill_terms,expected", [(None, 1), (1, 1), (2, 2)])
+def test_expert_a4_prefill_terms_reaches_the_canonical_execution_query(monkeypatch, a4_prefill_terms, expected):
+    from b12x.moe.fused_moe._impl import B12XFP4ExpertWeights, _PreparedWeightRepresentation
+    from b12x.moe.fused_moe.weights import PreparedExperts
+
+    api = moe.fused_moe
+    weight_plan = api.plan_weights(
+        source=api.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=api.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16, a4_prefill=True),
+        geometry=api.MoEGeometry(num_experts=2, hidden_size=256, intermediate_size=256))
+    w13 = torch.empty((2, 512, 128), dtype=torch.uint8, device="meta")
+    w2 = torch.empty((2, 256, 128), dtype=torch.uint8, device="meta")
+    scales13 = torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn, device="meta")
+    scales2 = torch.empty((2, 256, 16), dtype=torch.float8_e4m3fn, device="meta")
+    global_scales = torch.empty(2, device="meta")
+    representation = _PreparedWeightRepresentation(quant_mode="w4a16",
+        layout=weight_plan._impl.required_weight_layout("w4a16"),
+        value=SimpleNamespace(w13=w13, w2=w2, w13_scale=scales13, w2_scale=scales2))
+    experts = PreparedExperts(plan=weight_plan, _impl=B12XFP4ExpertWeights(
+        plan=weight_plan._impl, w1_fp4=w13, w2_fp4=w2,
+        w1_blockscale=scales13, w2_blockscale=scales2, w1_alphas=global_scales,
+        w2_alphas=global_scales, a1_gscale=global_scales, a2_gscale=global_scales,
+        representation=representation, a4_prefill_scales=True))
+    declarations, finalizers = [], []
+    session = SimpleNamespace(prepare=lambda requests: declarations.extend(requests))
+    monkeypatch.setattr(moe, "register_finalizer", lambda _, callback, **kwargs: finalizers.append(callback))
+    source = torch.empty((128, 256), dtype=torch.bfloat16, device="meta")
+    operation = moe.PreparedRoutedExperts(source, experts,
+        torch.empty((128, 1), dtype=torch.int32, device="meta"),
+        torch.empty((128, 1), dtype=torch.float32, device="meta"), torch.empty_like(source),
+        session=session, name="experts", a4_prefill=True, a4_prefill_terms=a4_prefill_terms,
+        routing=api.RoutingSpec(deterministic_output=False))
+    assert operation.plan.query.a4_prefill is True
+    assert operation.plan.query.controls["w4a16_a4_prefill_terms"] == expected
+    if a4_prefill_terms is None:
+        assert "a4_prefill_terms" not in operation.plan.invocation
+    else:
+        assert operation.plan.invocation["a4_prefill_terms"] == a4_prefill_terms
+
+
 def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatch):
     tokens = 4
     source = torch.zeros((tokens, 32), dtype=torch.float8_e4m3fn)
@@ -257,3 +297,92 @@ def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatc
     )
     moe_req.benchmark_call(moe_state)
     assert bound["a_scales"] is fixture.a_scales
+
+
+def test_a4_prefill_terms_reaches_execution_invocation_only_and_validates(monkeypatch):
+    source = torch.zeros((16, 32), dtype=torch.bfloat16)
+    ids = torch.zeros((16, 4), dtype=torch.int32)
+    weights = torch.zeros((16, 4), dtype=torch.float32)
+    output = torch.zeros_like(source)
+    planes = {name: torch.zeros(16, dtype=torch.uint8) for name in
+              ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+               "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
+    active_buf = torch.zeros(16, dtype=torch.uint8)
+
+    def make_experts(*, outer_scale="tensor", csf=True):
+        return SimpleNamespace(
+            num_experts=16,
+            has_csf_blocks=csf,
+            plan=SimpleNamespace(activation=SimpleNamespace(outer_scale=outer_scale)),
+            _impl=SimpleNamespace(
+                **planes,
+                representation=None,
+                nvfp4_csf=SimpleNamespace(
+                    first=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
+                    second=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
+                    active=active_buf,
+                    indexed_scales=(),
+                ) if csf else None,
+            ),
+        )
+
+    specs = (ScratchBufferSpec(name="workspace", shape=(16,), dtype=torch.uint8, device=torch.device("cpu")),)
+    seen = {}
+    session = SimpleNamespace(prepare=lambda declarations: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda session, callback, **kwargs: seen.setdefault("finalizers", []).append(callback))
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_scale_expansion",
+        lambda *args, **kwargs: seen.setdefault("scale_invocation", kwargs["invocation"]) and SimpleNamespace(
+            request=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_execution",
+        lambda **kwargs: seen.setdefault("exec_invocation", kwargs["invocation"]) and SimpleNamespace(
+            scratch_specs=lambda: specs, request=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr(moe.fused_moe, "bind", lambda plan, **kwargs: seen.setdefault("bind_kwargs", kwargs) and SimpleNamespace(**kwargs))
+
+    arena = ScratchArena("cpu")
+    arena.reserve(256)
+    arena.freeze()
+    moe.PreparedRoutedExperts(
+        source, make_experts(), ids, weights, output,
+        session=session, name="prefill.layer3.experts", workspace=arena,
+        a4_prefill=True, a4_prefill_terms=2,
+    )
+    assert "a4_prefill_terms" not in seen["scale_invocation"]
+    assert seen["exec_invocation"]["a4_prefill"] is True
+    assert seen["exec_invocation"]["a4_prefill_terms"] == 2
+    for finalize in seen["finalizers"]:
+        finalize()
+    assert seen["bind_kwargs"]["a4_prefill"] is True
+    assert "a4_prefill_terms" not in seen["bind_kwargs"]
+
+    with pytest.raises(TypeError, match="integer"):
+        moe.PreparedRoutedExperts(
+            source, make_experts(csf=False), ids, weights, output,
+            session=session, name="bad.bool", workspace=arena,
+            a4_prefill=True, a4_prefill_terms=True,
+        )
+    with pytest.raises(ValueError, match="1 or 2"):
+        moe.PreparedRoutedExperts(
+            source, make_experts(csf=False), ids, weights, output,
+            session=session, name="bad.range", workspace=arena,
+            a4_prefill=True, a4_prefill_terms=3,
+        )
+    with pytest.raises(ValueError, match="requires a4_prefill=True"):
+        moe.PreparedRoutedExperts(
+            source, make_experts(csf=False), ids, weights, output,
+            session=session, name="bad.disabled", workspace=arena,
+            a4_prefill=False, a4_prefill_terms=2,
+        )
+    with pytest.raises(ValueError, match="requires a4_prefill=True"):
+        moe.PreparedRoutedExperts(
+            source, make_experts(outer_scale="token", csf=False), ids, weights, output,
+            session=session, name="bad.token_outer", workspace=arena,
+            a4_prefill=True, a4_prefill_terms=2,
+        )

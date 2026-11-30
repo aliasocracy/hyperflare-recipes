@@ -64,10 +64,14 @@ class PreparedGlmMoe:
         self.shared = PreparedMLP(source, weights.shared, scratch.shared.gate_up, scratch.shared.intermediate,
             scratch.shared.output, session=session, name=f"{name}.shared", workspace=workspace,
             swiglu_limit=module.config.swiglu_limit)
+        use_a4_prefill = prefill and weights.experts_a4_prefill
+        # Two-term residual FP4 activation quantization keeps A4 prefill accuracy
+        # close to W4A16 across all routed layers.
         self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids,
             scratch.router.weights, scratch.routed, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan,
-            a4_prefill=prefill and weights.experts_a4_prefill,
+            a4_prefill=use_a4_prefill,
+            a4_prefill_terms=2 if use_a4_prefill else None,
             reserve_sms=reserve_sms)
         self.concurrent_shared = None
         if source.shape[0] <= 256 and workspace.overlap:
