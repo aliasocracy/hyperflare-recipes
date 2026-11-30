@@ -1659,3 +1659,174 @@ def test_prepared_decoder_boundary_roce_encoder_only_and_terminal():
     assert c_out.shape == (128, 4, 4) and torch.all(c_out == 2.5)
     assert n_out.shape == (128, 5120)
     assert attn_mix.shape == (128, 4) and torch.all(attn_mix == 0.5)
+
+
+def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram():
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention, PreparedCompressor
+
+    # 1. PreparedAttention._run overlaps cr_window_gather with _project_q_b_with_rope before window_writer.
+    attn_events = []
+    attn = object.__new__(PreparedAttention)
+    attn.mode = "prefill"
+    attn.owns_window_metadata = False
+    attn.ratio = 0
+    attn.dfly_indexed = False
+    attn.window_page_size = 132
+    attn.window = torch.zeros((1, 128 * 528), dtype=torch.uint8)
+    attn.shard_rows = None
+    attn.use_compressed_rope = False
+    attn.fused_qkv_norm_rope = False
+    attn.norm_quant = None
+    attn.concurrent_query = None
+    attn.projections = {"qkv_a": lambda src: torch.ones((src.shape[0], 1280 + 512), dtype=torch.bfloat16)}
+    attn.query_norm = lambda x: x
+    attn.window_norm = lambda x: x
+    attn.angles = SimpleNamespace(apply=lambda wv, ang: attn_events.append("angles"))
+    attn._project_q_b_with_rope = lambda ql, ang, encoded_bases=None: attn_events.append("q_b") or ql
+
+    class FakeWinGather:
+        def start(self, wv):
+            attn_events.append("win_start")
+            return ("pending_win", wv)
+
+        def finish(self, pending, dep):
+            attn_events.append("win_finish")
+            return pending[1].repeat(2, 1)
+
+    attn.cr_window_gather = FakeWinGather()
+    attn.window_gather = None
+    attn.window_writer = lambda wv, slots, **kw: attn_events.append("win_write")
+    attn.attention = lambda q, wi, wl, **kw: attn_events.append("mla") or q
+    attn.output_projection = lambda a, **kw: a
+    attn.token_offsets = torch.zeros(2, dtype=torch.int64)
+    attn.commit = lambda *args: None
+
+    md = Metadata.allocate(4, 1, 2, "cpu")
+    indices = SimpleNamespace(
+        window_indices=torch.zeros((2, 4), dtype=torch.int32),
+        window_lengths=torch.zeros(2, dtype=torch.int32),
+        window_slots=torch.zeros(4, dtype=torch.int64),
+        angles={(False, 0): torch.zeros((2, 64), dtype=torch.float32)},
+    )
+    attn(torch.ones((2, 5120), dtype=torch.bfloat16), md, (None, None, None),
+         indices=indices, window_cache=torch.zeros((1, attn.window_page_size * 528), dtype=torch.uint8))
+    assert attn_events == ["angles", "win_start", "q_b", "win_finish", "win_write", "mla"]
+
+    # 2. PreparedCompressor.__call__ overlaps cr_gates_gather with project_values strictly before values_gather.
+    comp_events = []
+    comp = object.__new__(PreparedCompressor)
+    comp.ratio = 2
+    comp.total = 4
+    comp.values_gather = lambda v: comp_events.append("values_gather") or v.repeat(2, 1)
+    comp.state_ids = torch.arange(1, dtype=torch.int64)
+    comp.pool = SimpleNamespace(region=lambda name: torch.zeros((1, 512), dtype=torch.float32 if "position" not in name else torch.int64))
+    comp.layer = 2
+    comp.weight = torch.ones(512, dtype=torch.bfloat16)
+    comp.deferred = True
+    comp.plan = SimpleNamespace(handle=0)
+    comp.project_gates = lambda src: comp_events.append("proj_gates") or torch.ones((2, 512), dtype=torch.float32)
+    comp.project_values = lambda src: comp_events.append("proj_values") or torch.ones((2, 512), dtype=torch.float32)
+
+    class FakeGatesGather:
+        def start(self, g):
+            comp_events.append("gates_start")
+            return ("pending_gates", g)
+
+        def finish(self, pending, dep):
+            comp_events.append("gates_finish")
+            return pending[1].repeat(2, 1)
+
+    comp.cr_gates_gather = FakeGatesGather()
+    comp.gates_gather = object()
+    import b12x.attention.mla_compress._impl as mla_compress_impl
+    orig_run_ratio2 = mla_compress_impl._run_ratio2
+    try:
+        mla_compress_impl._run_ratio2 = lambda *args: comp_events.append("compress_ratio2")
+        comp(torch.ones((2, 5120), dtype=torch.bfloat16), md, torch.arange(4, dtype=torch.int64))
+    finally:
+        mla_compress_impl._run_ratio2 = orig_run_ratio2
+    assert comp_events == ["proj_gates", "gates_start", "proj_values", "gates_finish", "values_gather", "compress_ratio2"]
+
+    # 3. PreparedLayer._run_row_shard_roce overlaps cr_ffn_vals and ffn_engram_overlaps,
+    #    calling lookup_local before start, joining before mlp_reduce, and passing dependencies to mlp_reduce.
+    roce_events = []
+    layer = decoder.PreparedLayer.__new__(decoder.PreparedLayer)
+    layer.row_shard_dma = False
+    layer.row_shard_roce = True
+    layer.row_shard_attn = True
+    layer.shard_tokens = 128
+    layer.shard_rows = torch.arange(128, dtype=torch.int64)
+    layer.shard_offset = torch.tensor([0], dtype=torch.int32)
+    layer.engram = None
+    layer.has_image_mask = False
+    layer.ffn_quantizer_plan = None
+    layer.ffn_local_shapes = None
+    layer.ffn_meta_scale_cols = 0
+    layer.ffn_packed_gather = False
+    layer.attention_hc = lambda src, *, pre_mix, pre_out: (src, torch.zeros(128, 4), torch.zeros(128, 4, 4), src[:, 0, :])
+    layer.attention = lambda norm_sh, md, sel, **kw: (norm_sh, None, sel)
+    layer.ffn_hc = lambda att, res, post, comb, *, pre_mix, pre_out: (res, post, comb, att)
+    layer.router_projection = lambda norm: roce_events.append("router_proj") or torch.zeros((128, 16))
+    layer.router = lambda logits, **kw: roce_events.append("router") or SimpleNamespace(
+        ids=torch.zeros((128, 2), dtype=torch.int32), weights=torch.ones((128, 2), dtype=torch.float32))
+
+    class FakeCrFfnVals:
+        def start(self, vals, clone=True):
+            roce_events.append("ffn_vals_start")
+            return SimpleNamespace(output=vals)
+
+        def finish(self, pending, dep):
+            roce_events.append("ffn_vals_finish")
+            return pending.output.repeat(4, 1)
+
+    layer.cr_ffn_vals = FakeCrFfnVals()
+    layer.ffn_vals_gather = None
+    layer.ffn_meta_gather = lambda meta_sh: roce_events.append("ffn_meta_gather") or meta_sh.repeat(4, 1)
+    layer._run_ffn_gathered = lambda vals, meta: roce_events.append("ffn_compute") or (vals, None)
+
+    def fake_mlp_reduce(partial, *, dependencies=()):
+        assert len(dependencies) == 1
+        roce_events.append("mlp_reduce_dep")
+        return partial[:128]
+
+    layer.mlp_reduce = fake_mlp_reduce
+    layer.post = lambda mlp_sh, res, post, comb: res
+
+    eng_state = {"partial": None, "chunks": []}
+
+    class FakeEngram:
+        def lookup_local(self, src, md):
+            roce_events.append("engram_lookup")
+            return torch.ones((512, 16), dtype=torch.bfloat16)
+
+        def slice_exchange_chunk(self, partial, b, e):
+            return partial[b:e]
+
+    class FakeCrEngram:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def start(self, src, dependencies=()):
+            roce_events.append(f"eng_start_{self.tag}")
+            return SimpleNamespace(output=src.repeat(4, 1))
+
+        def finish(self, pending, dep):
+            roce_events.append(f"eng_finish_{self.tag}")
+            return pending.output
+
+    prep_eng = FakeEngram()
+    overlaps = (
+        (prep_eng, FakeCrEngram(0), (0, 256), eng_state, True),
+        (None, FakeCrEngram(1), (256, 512), eng_state, True),
+    )
+    inc = torch.ones((128, 4, 8), dtype=torch.bfloat16)
+    pm = torch.zeros((128, 4), dtype=torch.float32)
+    roce_md = Metadata.allocate(512, 1, 2, "cpu")
+    roce_md.live_counts[0] = 512
+    layer._run_row_shard_roce((inc,), pm, roce_md, "idx", (None, None, None), ffn_engram_overlaps=overlaps)
+    assert roce_events == [
+        "ffn_vals_start", "router_proj", "router", "ffn_vals_finish", "ffn_meta_gather",
+        "engram_lookup", "eng_start_0", "eng_start_1",
+        "ffn_compute", "eng_finish_0", "eng_finish_1", "mlp_reduce_dep",
+    ]
+    assert len(eng_state["chunks"]) == 2

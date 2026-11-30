@@ -434,7 +434,7 @@ class PreparedDecoderBoundary:
             indices=source_indices, examples=examples,
             proj_tokens=self.shard_tokens if self.shard_csa1 else None,
             compress_tokens=self.half_tokens if self.shard_csa1 else None,
-            row_shard=global_kv_row_shard, runtime=runtime, coordinator=coordinator)
+            row_shard=global_kv_row_shard, runtime=runtime, coordinator=coordinator, workspace=workspace)
         if self.shard_csa1:
             dev = source.residual.device
             h, s = self.half_tokens, self.shard_tokens
@@ -1230,6 +1230,27 @@ class PreparedLayer:
                 workspace=workspace, swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
                 encoded=ffn_shared_encoded)
             self.concurrent_shared = None
+            self.ffn_compute_plans = tuple(p for p in (
+                self.experts.plan,
+                getattr(self.experts, "scale_plan", None),
+                self.shared.up_projection.plan,
+                getattr(self.shared.up_projection, "quantizer_plan", None),
+                self.shared.activation_plan,
+                self.shared.down_projection.plan,
+                getattr(self.shared.down_projection, "quantizer_plan", None),
+            ) if p is not None)
+            self.cr_ffn_vals = None
+            if isinstance(workspace, ScratchArena) and workspace.overlap and not self.ffn_vals_gather.single:
+                router_plans = tuple(p for p in (self.router_projection.plan, self.router.plan) if p is not None)
+                if router_plans:
+                    self.cr_ffn_vals = _make_concurrent(
+                        ConcurrentGatherShards,
+                        self.ffn_vals_gather,
+                        workspace=workspace,
+                        session=session,
+                        parallel_plans=router_plans,
+                        copy_input=False,
+                    )
             self.mlp_reduce = PreparedReduceScatter(s.mlp_partial, s.mlp_output[:st], runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".mlp_rs")
             self.post = None if defer_post else PreparedMHCPost(s.mlp_output[:st], ffn_hc_scratch.residual,
@@ -1397,7 +1418,10 @@ class PreparedLayer:
                 self.attn_gather.functional(session=session)
             if self.attention_reduce is not None:
                 self.attention_reduce.functional(session=session)
-            self.ffn_vals_gather.functional(session=session)
+            if getattr(self, "cr_ffn_vals", None) is not None:
+                self.cr_ffn_vals.functional(session=session)
+            else:
+                self.ffn_vals_gather.functional(session=session)
             self.ffn_meta_gather.functional(session=session)
             self.mlp_reduce.functional(session=session)
         elif self.pipelined_ffn:
@@ -2022,10 +2046,16 @@ class PreparedLayer:
         return incoming, next_mix, records, selection
 
     def _run_row_shard_roce(self, incoming, pre_mix, metadata, indices, selection, *,
-                            window_cache=None, image_mask=None):
+                            window_cache=None, image_mask=None, engram_projected=None,
+                            engram_gathered=None, ffn_engram_overlaps=None):
         s_tok = self.shard_tokens
         if self.engram is not None:
-            incoming = (self.engram(incoming[0], metadata),)
+            if engram_gathered is not None:
+                incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
+            elif engram_projected is not None:
+                incoming = (self.engram.mix(incoming[0], engram_projected, metadata),)
+            else:
+                incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
         if self.row_shard_attn:
@@ -2046,11 +2076,64 @@ class PreparedLayer:
         else:
             mask_sh = None
         valid_sh = (metadata.live_counts[:1] - self.shard_offset).clamp(0, s_tok).to(torch.int32)
-        vals_sh, meta_sh = self._prepare_ffn_shard(ffn_norm_sh, mask_sh, valid_sh)
-        vals_full = self.ffn_vals_gather(vals_sh)
-        meta_full = self.ffn_meta_gather(meta_sh)
+        if getattr(self, "cr_ffn_vals", None) is not None and not getattr(self, "ffn_packed_gather", False):
+            if self.ffn_quantizer_plan is not None:
+                from b12x.quantization import mxfp8
+
+                local_vals = torch.empty(self.ffn_local_shapes[0], dtype=torch.float8_e4m3fn, device=ffn_norm_sh.device)
+                local_srows = torch.empty(self.ffn_local_shapes[1], dtype=torch.uint8, device=ffn_norm_sh.device)
+                local_smma = torch.empty(self.ffn_local_shapes[2], dtype=torch.uint8, device=ffn_norm_sh.device)
+                mxfp8.quantize_dense_rows(ffn_norm_sh, local_vals, local_srows, local_smma, plan=self.ffn_quantizer_plan)
+                vals_sh = local_vals.view(torch.bfloat16)
+                p_vals = self.cr_ffn_vals.start(vals_sh, clone=False)
+            else:
+                p_vals = self.cr_ffn_vals.start(ffn_norm_sh)
+            logits = self.router_projection(ffn_norm_sh)
+            route = self.router(logits, image_mask=mask_sh, num_valid_tokens=valid_sh)
+            packed_routes = RouteRecord.empty(route.ids.shape[0], route.ids.shape[1], route.ids.device)
+            packed_routes.write(route.ids, route.weights)
+            if self.ffn_quantizer_plan is not None:
+                meta_sh = torch.cat(
+                    (local_srows.view(ffn_norm_sh.shape[0], -1).view(torch.bfloat16), packed_routes.packed),
+                    dim=1,
+                )
+            else:
+                meta_sh = packed_routes.packed
+            vals_full = self.cr_ffn_vals.finish(p_vals, meta_sh)
+            meta_full = self.ffn_meta_gather(meta_sh)
+        else:
+            vals_sh, meta_sh = self._prepare_ffn_shard(ffn_norm_sh, mask_sh, valid_sh)
+            vals_full = self.ffn_vals_gather(vals_sh)
+            meta_full = self.ffn_meta_gather(meta_sh)
+        pending_engrams = []
+        if ffn_engram_overlaps:
+            for prep_e, cr_e, _, st_e, use_g in ffn_engram_overlaps:
+                if prep_e is not None:
+                    st_e["engram"] = prep_e
+                    st_e["partial"] = (
+                        prep_e.lookup_local(meta_full, metadata)
+                        if use_g else prep_e.project(meta_full, metadata).view(-1, 5120)
+                    )
+            eng_dep = meta_full
+            for _, cr_e, (b_e, e_e), st_e, _ in ffn_engram_overlaps:
+                slice_fn = getattr(st_e.get("engram"), "slice_exchange_chunk", None)
+                eng_src = (
+                    slice_fn(st_e["partial"], b_e, e_e)
+                    if slice_fn is not None else st_e["partial"][b_e:e_e]
+                )
+                p_eng = _start_concurrent(cr_e, eng_src, dependencies=(eng_dep,), copy_input=False)
+                pending_engrams.append((cr_e, p_eng, st_e))
+                eng_dep = p_eng.output
         partial, _ = self._run_ffn_gathered(vals_full, meta_full)
-        mlp_sh = self.mlp_reduce(partial)
+        if pending_engrams:
+            mlp_dep = partial
+            for cr_e, p_eng, st_e in pending_engrams:
+                eng_chunk = cr_e.finish(p_eng, mlp_dep)
+                st_e["chunks"].append(eng_chunk)
+                mlp_dep = eng_chunk
+            mlp_sh = self.mlp_reduce(partial, dependencies=(mlp_dep,))
+        else:
+            mlp_sh = self.mlp_reduce(partial)
         incoming = ((self.post(mlp_sh, residual, post, comb),) if self.post is not None
                     else (mlp_sh, residual, post, comb))
         return incoming, next_mix, records, selection
@@ -2065,7 +2148,9 @@ class PreparedLayer:
                 ffn_engram_overlaps=ffn_engram_overlaps, shard_inputs=shard_inputs)
         if getattr(self, "row_shard_roce", False):
             return self._run_row_shard_roce(incoming, pre_mix, metadata, indices, selection,
-                window_cache=window_cache, image_mask=image_mask)
+                window_cache=window_cache, image_mask=image_mask,
+                engram_projected=engram_projected, engram_gathered=engram_gathered,
+                ffn_engram_overlaps=ffn_engram_overlaps)
         if self.engram is not None:
             if engram_gathered is not None:
                 incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
@@ -2660,10 +2745,13 @@ class PreparedDecoder:
             defer_mlp_b = (pipelined_ffn and (defer or next_engram_defer)
                            and index + 1 < len(active_layers)
                            and layer_pipelined[index + 1] and not next_has_boundary)
-            overlap_engram = (can_overlap and _is_dma_runtime(layer_runtime)
-                              and layer.engram is not None and weights.shard.world_size > 1
-                              and (index >= 1 if layer_row_shard_dma else index >= 8)
-                              and ((self.packing is None and not self.encoder_only) or index < decoder_start))
+            overlap_engram = (
+                can_overlap
+                and (_is_dma_runtime(layer_runtime) or (layer_row_shard_roce and row_shard_surfaces(layer_runtime)))
+                and layer.engram is not None and weights.shard.world_size > 1
+                and (index >= 1 if (layer_row_shard_dma or layer_row_shard_roce) else index >= 8)
+                and ((self.packing is None and not self.encoder_only) or index < decoder_start)
+            )
             engram_min_chunks = (2 if index == 1 else 4) if (overlap_engram and layer_row_shard_dma) else 1
             layer_kv_factor = 1
             if pipelined_attn == "mla_wo" and "compressor" in layer.attention:
@@ -2726,21 +2814,31 @@ class PreparedDecoder:
                     parts = engram.gather_parts
                     bounds = engram.gather_bounds
                     cr_engram_cls = (
-                        ConcurrentAllToAll
-                        if getattr(engram, "use_all_to_all", False) and ConcurrentAllToAll is not None
-                        else ConcurrentAllGather
+                        ConcurrentGatherShards
+                        if parts and isinstance(parts[0], PreparedGatherShards)
+                        else (
+                            ConcurrentAllToAll
+                            if getattr(engram, "use_all_to_all", False) and ConcurrentAllToAll is not None
+                            else ConcurrentAllGather
+                        )
                     )
                     placed = False
-                    if layer_row_shard_dma:
+                    if layer_row_shard_dma or layer_row_shard_roce:
                         prev_engram_idx = max(
                             (i for i in range(index) if weights.layers[i].engram is not None),
                             default=-1,
                         )
-                        start_target = 0 if index == 1 else max(2, prev_engram_idx + 1)
-                        stop_target = index if index == 1 else index - 1
+                        if layer_row_shard_dma:
+                            start_target = 0 if index == 1 else max(2, prev_engram_idx + 1)
+                            stop_target = index if index == 1 else index - 1
+                            target_attr = "row_shard_dma"
+                        else:
+                            start_target = max(0, prev_engram_idx + 1)
+                            stop_target = index
+                            target_attr = "row_shard_roce"
                         ffn_targets = [
                             t for t in range(start_target, stop_target)
-                            if getattr(self.layers[t], "row_shard_dma", False)
+                            if getattr(self.layers[t], target_attr, False)
                             and getattr(self.layers[t], "ffn_compute_plans", ())
                             and t not in self.ffn_engram_overlaps
                             and t not in self.engram_overlaps

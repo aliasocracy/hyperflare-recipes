@@ -407,7 +407,8 @@ def test_dma_dispatch_and_dependency_custom_op_selection(prepared_dma):
         assert len(chained.args[2]) == 1 and chained.args[2][0].target == torch.ops.aten.empty_strided.default
 
 
-def test_roce_row_shard_calls_reject_non_empty_dependencies(prepared):
+def test_roce_row_shard_calls_dependencies_contract(prepared):
+    from torch.fx.experimental.proxy_tensor import make_fx
     from hyperflare_recipes.components.collectives import (
         PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter,
     )
@@ -428,8 +429,20 @@ def test_roce_row_shard_calls_reject_non_empty_dependencies(prepared):
         coordinator=SimpleNamespace(hosts=()), name="roce.chunked",
     )
 
-    with pytest.raises(ValueError, match="does not accept graph-ordering dependencies"):
-        reduce(source, dependencies=(dep,))
+    assert reduce(source, dependencies=(dep,)) is shard
+    assert runtime.calls == [("reduce_scatter", (8, 8), (2, 8))]
+    reduce_fx = PreparedReduceScatter(source, shard, runtime=runtime, session=object(),
+                                      coordinator=SimpleNamespace(hosts=()), name="roce.rs.fx").functional(
+        session=object()
+    )
+
+    def traced_reduce(x, ordering):
+        return reduce_fx(x, dependencies=(ordering,))
+
+    graph = make_fx(traced_reduce, tracing_mode="fake")(source, dep).graph
+    targets = [node.target for node in graph.nodes if node.op == "call_function"]
+    assert torch.ops.flare.roce_reduce_scatter_dep.default in targets
+
     with pytest.raises(ValueError, match="does not accept graph-ordering dependencies"):
         gather(shard, dependencies=(dep,))
     with pytest.raises(ValueError, match="does not accept graph-ordering dependencies"):
@@ -462,15 +475,36 @@ def test_concurrent_row_shard_validation_and_scratch_checks(
     arena = ScratchArena("cpu", overlap=True)
     arena._auxiliary_stream = SimpleNamespace(cuda_stream=17)
 
-    # Single-rank and RoCE operations are rejected.
+    # Single-rank operations are rejected.
     single_op = op(src, src.clone(), runtime=None, session=None, coordinator=None, name="single")
-    with pytest.raises(ValueError, match="requires a prepared PCIe DMA channel"):
+    expected_msg = (
+        "requires a prepared PCIe DMA or RoCE row-shard channel"
+        if is_gather
+        else "requires a prepared PCIe DMA channel"
+    )
+    with pytest.raises(ValueError, match=expected_msg):
         wrapper(single_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
 
     roce_op = op(src, dst.clone(), runtime=_runtime(), session=object(),
                  coordinator=SimpleNamespace(hosts=()), name="roce")
-    with pytest.raises(ValueError, match="requires a prepared PCIe DMA channel"):
-        wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
+    if is_gather:
+        roce_op.plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+        roce_send = src.clone()
+        roce_concurrent = wrapper(roce_op, workspace=arena, session=object(),
+                                  parallel_plans=(local_plan,), send_buffer=roce_send)
+        assert roce_concurrent.stream_handle == 17
+        assert roce_op.concurrent_input is roce_send
+        assert arena._parallel_plans == [(roce_op.plan, local_plan)]
+        roce_concurrent.validate_scratch()
+        arena._parallel_plans.clear()
+        finalizers.clear()
+        monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: False)
+        with pytest.raises(ValueError, match=expected_msg):
+            wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
+        monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: True)
+    else:
+        with pytest.raises(ValueError, match=expected_msg):
+            wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
 
     # Non-arena workspace, overlap=False, and empty parallel_plans are rejected.
     dma_op = op(src, dst.clone(), runtime=_FakeDmaAllReduce(), session=object(),
@@ -496,6 +530,27 @@ def test_concurrent_row_shard_validation_and_scratch_checks(
     dma_op.plan.scratch_nbytes = 256
     with pytest.raises(ValueError, match="requires a plan without caller scratch"):
         concurrent.validate_scratch()
+
+
+def test_concurrent_gather_shards_dispatches_roce_exec(monkeypatch, prepared):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import (
+        ConcurrentGatherShards, PreparedGatherShards, _gather_shards_exec,
+    )
+    from ignition.preparation.scratch import ScratchArena
+
+    monkeypatch.setattr(collectives, "register_finalizer", lambda session, fn: None)
+    runtime = _runtime(world=4)
+    shard = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8)
+    full = torch.zeros(8, 8, dtype=torch.bfloat16)
+    gather = PreparedGatherShards(shard, full, runtime=runtime, session=object(),
+                                  coordinator=SimpleNamespace(hosts=()), name="roce.concurrent_gs")
+    arena = ScratchArena("cpu", overlap=True)
+    arena._auxiliary_stream = SimpleNamespace(cuda_stream=23)
+    concurrent = ConcurrentGatherShards(gather, workspace=arena, session=object(), parallel_plans=(object(),))
+    assert concurrent.functional(session=object()) is concurrent
+    _gather_shards_exec(gather, shard, full)
+    assert runtime.calls == [("gather_shards", (2, 8), (8, 8))]
 
 
 def test_prepared_all_to_all_fits_single_rank_dispatch_and_fx(prepared_dma):

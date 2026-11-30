@@ -513,6 +513,19 @@ def _fake_reduce_scatter(source, output, handle):
     pass
 
 
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collective.
+@torch.library.custom_op("flare::roce_reduce_scatter_dep", mutates_args=("output",))
+def _reduce_scatter_dep(source: torch.Tensor, output: torch.Tensor,
+                        dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
+
+
+@_reduce_scatter_dep.register_fake
+def _fake_reduce_scatter_dep(source, output, dependencies, handle):
+    pass
+
+
 def _dma_reduce_scatter_exec(owner, source, output):
     owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
 
@@ -710,8 +723,9 @@ class PreparedReduceScatter:
                 _pcie_reduce_scatter(source, output, self.handle)
         else:
             if dependencies:
-                raise ValueError("RoCE reduce-scatter does not accept graph-ordering dependencies")
-            _reduce_scatter(source, output, self.handle)
+                _reduce_scatter_dep(source, output, list(dependencies), self.handle)
+            else:
+                _reduce_scatter(source, output, self.handle)
         return output
 
 
@@ -754,10 +768,17 @@ def _fake_pcie_gather_shards_dep(source, output, dependencies, handle):
     pass
 
 
+def _gather_shards_exec(owner, source, output):
+    if owner.pcie:
+        _dma_gather_shards_exec(owner, source, output)
+    else:
+        owner.runtime.gather_shards(source, out=output, plan=owner.plan)
+
+
 @torch.library.custom_op("flare::start_gather_shards", mutates_args=("output",))
 def _start_gather_shards(source: torch.Tensor, output: torch.Tensor, dependencies: list[torch.Tensor],
                          handle: int, stream: int) -> None:
-    _launch_auxiliary(source, output, handle, stream, _dma_gather_shards_exec)
+    _launch_auxiliary(source, output, handle, stream, _gather_shards_exec)
 
 
 @_start_gather_shards.register_fake
@@ -784,14 +805,14 @@ class PendingGatherShards:
 
 
 class ConcurrentGatherShards:
-    """Overlap a prepared PCIe DMA row-shard gather with local compute on an auxiliary stream."""
+    """Overlap a prepared PCIe DMA or RoCE row-shard gather with local compute on an auxiliary stream."""
 
     def __init__(self, gather, *, workspace, session, parallel_plans, send_buffer=None):
         from ignition.preparation.scratch import ScratchArena
 
         plans = tuple(parallel_plans)
-        if gather.single or not gather.pcie:
-            raise ValueError("concurrent shard gather requires a prepared PCIe DMA channel")
+        if gather.single or (not gather.pcie and not row_shard_surfaces(gather.runtime)):
+            raise ValueError("concurrent shard gather requires a prepared PCIe DMA or RoCE row-shard channel")
         if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
             raise ValueError("concurrent shard gather requires an overlap arena and local plans")
         self.gather = gather

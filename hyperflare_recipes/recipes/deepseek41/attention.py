@@ -15,7 +15,7 @@ from b12x.attention import mla_compress
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
-from hyperflare_recipes.components.collectives import PreparedGatherShards
+from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter, PreparedCompressedMLA
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.dense_epilogues import (
@@ -315,7 +315,7 @@ def _commit_ratio2_pending(
 class PreparedCompressor:
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
                  deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
-                 row_shard=False, runtime=None, coordinator=None):
+                 row_shard=False, runtime=None, coordinator=None, workspace=None):
         self.pool, self.layer = pool, layer
         self.weight = weights["norm"]
         self.deferred = deferred
@@ -362,6 +362,7 @@ class PreparedCompressor:
             positions=metadata.starts, state_ids=self.state_ids, destination_slots=slots[:c_tokens],
             live_counts=metadata.live_counts, out=self.output, emitted=self.emitted, emitted_slots=self.slots)
         self.gates_gather = None
+        self.cr_gates_gather = None
         if ratio == 2:
             self.gates = declaration_tensor(examples, "compressor.gates",
                 self.values.shape, self.values.dtype, device)
@@ -377,6 +378,13 @@ class PreparedCompressor:
             )
             self.project_gates = UnquantizedProjection(source[:p_tokens], weights["gates"], self.local_gates,
                 session=session, name=f"{name}.gates").functional(session=session)
+            if (self.gates_gather is not None
+                    and isinstance(workspace, ScratchArena) and workspace.overlap
+                    and not self.gates_gather.single
+                    and self.project_values.plan is not None):
+                self.cr_gates_gather = ConcurrentGatherShards(
+                    self.gates_gather, workspace=workspace, session=session,
+                    parallel_plans=(self.project_values.plan,))
             self.pending = {key: zeros((rows, 512) if key != "pending_position" else (rows,),
                 torch.float32 if key != "pending_position" else torch.int64)
                 for key in ("pending_values", "pending_gates", "pending_position")}
@@ -402,7 +410,9 @@ class PreparedCompressor:
         register_finalizer(session, self.release_examples)
         if self.values_gather is not None:
             self.values_gather.functional(session=session)
-        if self.gates_gather is not None:
+        if getattr(self, "cr_gates_gather", None) is not None:
+            self.cr_gates_gather.functional(session=session)
+        elif self.gates_gather is not None:
             self.gates_gather.functional(session=session)
         return self
 
@@ -483,9 +493,14 @@ class PreparedCompressor:
             gather_rows_three(tuple(self.pool.region(f"layer{self.layer}.{key}") for key in pending),
                               m.state_rows, tuple(pending.values()))
             gates = self.project_gates(source)
-            if self.gates_gather is not None:
-                gates = self.gates_gather(gates.view(torch.bfloat16)).view(torch.float32)
-            values = self.project_values(source)
+            if getattr(self, "cr_gates_gather", None) is not None:
+                p_gates = self.cr_gates_gather.start(gates.view(torch.bfloat16))
+                values = self.project_values(source)
+                gates = self.cr_gates_gather.finish(p_gates, values).view(torch.float32)
+            else:
+                if self.gates_gather is not None:
+                    gates = self.gates_gather(gates.view(torch.bfloat16)).view(torch.float32)
+                values = self.project_values(source)
             if self.values_gather is not None:
                 values = self.values_gather(values.view(torch.bfloat16)).view(torch.float32)
             _run_ratio2(self.plan.handle, values, gates, self.weight, m.query_start_loc, m.starts,
@@ -534,7 +549,7 @@ class PreparedGlobalKV:
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *,
                  session, name, indices, deferred=False, examples=None,
                  proj_tokens=None, compress_tokens=None,
-                 row_shard=False, runtime=None, coordinator=None):
+                 row_shard=False, runtime=None, coordinator=None, workspace=None):
         self.rotary = rotary
         self.ratio = pool.config.text["compress_ratios"][layer]
         total = metadata.positions.numel() if row_shard else source.shape[0]
@@ -546,7 +561,7 @@ class PreparedGlobalKV:
         self.compressor = PreparedCompressor(layer, weights["compressor"], source, metadata,
             pool, slots, session=session, name=f"{name}.compress", deferred=deferred,
             examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens,
-            row_shard=row_shard, runtime=runtime, coordinator=coordinator)
+            row_shard=row_shard, runtime=runtime, coordinator=coordinator, workspace=workspace)
         self.index_key = UnquantizedProjection(self.compressor.output, weights["index_k"],
             scratch.index_keys[:c_tokens], session=session, name=f"{name}.index_key").functional(session=session)
         self.eps = pool.config.text["rms_norm_eps"]
@@ -946,7 +961,7 @@ class PreparedAttention:
                 examples=examples,
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
                 compress_tokens=self.half_tokens if self.row_shard_attention else None,
-                row_shard=sharded, runtime=runtime, coordinator=coordinator)
+                row_shard=sharded, runtime=runtime, coordinator=coordinator, workspace=workspace)
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
         self.candidate_source = config.text["candidate_source_layer_id"]
         self.indexer_query_rows = indexer_query_rows_for_layer(layer, self.candidate_source)
@@ -1063,8 +1078,19 @@ class PreparedAttention:
             self.query_norm = self.query_norm.functional()
             self.window_norm = self.window_norm.functional()
         self.output_projection.functional(session=session)
+        self.cr_window_gather = None
         if self.window_gather is not None:
-            self.window_gather.functional(session=session)
+            q_b_plans = tuple(
+                p for p in (self.projections["q_b"].plan, getattr(self.projections["q_b"], "quantizer_plan", None))
+                if p is not None
+            )
+            if (self.concurrent_query is None and isinstance(workspace, ScratchArena)
+                    and workspace.overlap and not self.window_gather.single and q_b_plans):
+                self.cr_window_gather = ConcurrentGatherShards(
+                    self.window_gather, workspace=workspace, session=session, parallel_plans=q_b_plans
+                ).functional(session=session)
+            else:
+                self.window_gather.functional(session=session)
         self.window_writer.functional(session=session, cache=None)
         self.attention.functional(session=session, window=None)
         if self.selectors and not overlap_indexer:
@@ -1514,9 +1540,14 @@ class PreparedAttention:
             if self.window_norm is not None:
                 window_values = self.window_norm(projected[:, 1280:])
             self.angles.apply(window_values, layer_angles)
+        p_win = None
+        if getattr(self, "cr_window_gather", None) is not None and self.concurrent_query is None:
+            p_win = self.cr_window_gather.start(window_values)
         if self.concurrent_query is None:
             query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-        if getattr(self, "window_gather", None) is not None:
+        if p_win is not None:
+            window_values = self.cr_window_gather.finish(p_win, query)
+        elif getattr(self, "window_gather", None) is not None:
             window_values = self.window_gather(window_values)
         self.window_writer(window_values, indices.window_slots,
                            history_rows=m.state_rows if self.mode in ("verify", "draft") else None, cache=window_cache)
