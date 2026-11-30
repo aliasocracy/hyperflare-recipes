@@ -104,10 +104,12 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
         ipc=core_storage.peer_storage)
 
 
-def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None, **kwargs):
+def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
+                   logit_slice=None, backbone=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
-    return PreparedDraft(*args, vocabulary_runtime=runtime, **kwargs)
+    return PreparedDraft(*args, vocabulary_runtime=runtime,
+                         logit_slice=logit_slice, backbone=backbone, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
@@ -329,6 +331,12 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
 
+def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
+    if batch < 1 or packed_tokens <= batch or max_drafts < 1:
+        raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
+    return min(max_drafts, packed_tokens - 1)
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device):
     if speculation is None:
@@ -351,14 +359,38 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         )
         packed_batches = {batch for batch, _ in config.packed_speculative_shapes}
         proposals = {}
-        for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
-            if batch not in packed_batches:
-                continue
-            name = f"proposal{batch}x{depth + 1}"
-            source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
-                proposal_only=True)
-            source.prepare()
-            proposals[batch] = source
+        if config.is_dfly2:
+            for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
+                if batch not in packed_batches:
+                    continue
+                name = f"proposal{batch}x{depth + 1}"
+                source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
+                    proposal_only=True)
+                source.prepare()
+                proposals[(batch, depth)] = source
+        else:
+            for batch in sorted(packed_batches, reverse=True):
+                depths = sorted(
+                    {
+                        _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+                        for b, packed_tokens in config.packed_speculative_shapes
+                        if b == batch
+                    },
+                    reverse=True,
+                )
+                widest = depths[0]
+                widest_name = f"proposal{batch}x{widest + 1}"
+                source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
+                    proposal_only=True)
+                source.prepare()
+                proposals[(batch, widest)] = source
+                backbone = getattr(source, "draft", None)
+                for eff_drafts in depths[1:]:
+                    name = f"proposal{batch}x{eff_drafts + 1}"
+                    narrower = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
+                        proposal_only=True, draft_backbone=backbone)
+                    narrower.prepare()
+                    proposals[(batch, eff_drafts)] = narrower
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
@@ -367,15 +399,21 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
     for batch, packed_tokens in sorted(config.packed_speculative_shapes,
             key=lambda shape: (shape[1], shape[0]), reverse=True):
         logical_width = max(config.speculative_widths)
-        target_name = f"verification{batch}x{logical_width}-tokens{packed_tokens}"
-        target = PreparedParallelDraftRound(speculation, batch, logical_width, target_name,
+        eff_drafts = (
+            config.draft_tokens
+            if config.is_dfly2
+            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+        )
+        eff_width = eff_drafts + 1
+        target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
+        target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens)
         target.prepare()
-        name = f"packed-speculative{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
-        forward = PreparedPackedSpeculativeRound(proposals[batch], target, prefix_limits, confidence.device_view,
+        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
             name=name)
         add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=config.draft_tokens)
+            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     return confidence
 
 

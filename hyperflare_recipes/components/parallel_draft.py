@@ -28,6 +28,13 @@ def _supports_compact_logits(decoder_factory) -> bool:
         return False
 
 
+def _draft_accepts_param(draft_factory, param_name: str) -> bool:
+    try:
+        return param_name in inspect.signature(draft_factory).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def prepare_sampling_broadcasts(proposals, verification, *, collectives, session, name, result_runtime=None):
     """Synchronize proposals before dependent work and acceptance before state commits."""
     operations = [(f"proposal{index}", proposal) for index, proposal in enumerate(proposals)]
@@ -63,7 +70,7 @@ class PreparedParallelDraftRound:
     """
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
-                 target_token_capacity=None, forwards=None, verification_dummy=None):
+                 target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         self.name = name
@@ -131,10 +138,15 @@ class PreparedParallelDraftRound:
         )
         block = o.block_size
         self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
-        self.draft = (
-            None
-            if w == 1 or not generate_proposals
-            else forwards.draft(
+        if w == 1 or not generate_proposals:
+            self.draft = None
+        else:
+            draft_extra = {}
+            if _draft_accepts_param(forwards.draft, "logit_slice"):
+                draft_extra["logit_slice"] = (o.logit_offset, o.logit_offset + w - 1)
+            if draft_backbone is not None and _draft_accepts_param(forwards.draft, "backbone"):
+                draft_extra["backbone"] = draft_backbone
+            self.draft = forwards.draft(
                 o.weights,
                 o.draft_scratch.rows(b * block, b * block),
                 self.draft_metadata,
@@ -144,8 +156,8 @@ class PreparedParallelDraftRound:
                 workspace=o.workspace,
                 **o.collectives,
                 **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
+                **draft_extra,
             )
-        )
         self.selector = getattr(self.draft, "selector", None)
         self.draft_inputs = torch.full(
             (b, block), o.weights.config.draft.noise_token, dtype=torch.int64, device=device
@@ -171,6 +183,10 @@ class PreparedParallelDraftRound:
                                                   session=o.session, name=name + ".markov")
         self.shortlisted_selector = (self.selector if self.markov is None
             and callable(getattr(self.selector, "prepare_shortlists", None)) else None)
+        if (getattr(self.draft, "logit_pre_sliced", False)
+                and (self.selector is not None or self.shortlisted_selector is not None
+                     or getattr(self.draft, "shortlist_output", False))):
+            raise ValueError("pre-sliced draft logits cannot be combined with proposal selectors or shortlists")
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
@@ -265,14 +281,20 @@ class PreparedParallelDraftRound:
                 proposal.bind_shortlist(shortlist_example[:, index + o.logit_offset])
             elif (self.draft is not None and self.selector is None
                     and (self.markov is None or bias is not None)):
-                block = self.draft_inputs.shape[1]
-                proposal.bind_logits(draft_logits_example.view(b, block, -1)[:, index + o.logit_offset],
-                    bias)
+                if getattr(self.draft, "logit_pre_sliced", False):
+                    proposal.bind_logits(draft_logits_example.view(b, w - 1, -1)[:, index], bias)
+                else:
+                    block = self.draft_inputs.shape[1]
+                    proposal.bind_logits(draft_logits_example.view(b, block, -1)[:, index + o.logit_offset],
+                        bias)
             proposal.prepare()
         if fuse_markov:
             from .markov_sampling import PreparedMarkovProposals, PreparedDraftTokenBroadcast
 
-            base = draft_logits_example.view(b, -1, draft_logits_example.shape[-1])[:, o.logit_offset:o.logit_offset + w - 1]
+            if getattr(self.draft, "logit_pre_sliced", False):
+                base = draft_logits_example.view(b, w - 1, -1)
+            else:
+                base = draft_logits_example.view(b, -1, draft_logits_example.shape[-1])[:, o.logit_offset:o.logit_offset + w - 1]
             self.full_proposal = PreparedMarkovProposals(base, o.weights.draft.markov_embedding, head,
                 self.markov_token, self.drafts, self.probabilities, self.valid, o.requests,
                 o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
@@ -376,6 +398,9 @@ class PreparedParallelDraftRound:
             if getattr(self.draft, "recurrent_only", False):
                 base = torch.empty((b, w - 1, self.probability_shape[-1]), dtype=self.draft.local_logit_dtype,
                                    device=o.requests.histogram.device)
+            elif getattr(self.draft, "logit_pre_sliced", False):
+                base = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
+                                   device=o.requests.histogram.device).view(b, w - 1, -1)
             else:
                 local = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
                                     device=o.requests.histogram.device).view(b, o.block_size, -1)
@@ -534,6 +559,9 @@ class PreparedParallelDraftRound:
                         base = None
                         scores = torch.empty((b, w - 1, self.probability_shape[-1]),
                             dtype=self.draft.local_logit_dtype, device=device)
+                    elif getattr(self.draft, "logit_pre_sliced", False):
+                        base = draft_logits
+                        scores = torch.empty_like(draft_logits)
                     else:
                         base = draft_logits[:, o.logit_offset:o.logit_offset + w - 1]
                         scores = torch.empty_like(draft_logits)[:, o.logit_offset:o.logit_offset + w - 1]
@@ -557,12 +585,14 @@ class PreparedParallelDraftRound:
                             **conf_kw, **step_gate_kwargs)
                         markov_token = drafts[:, index].clone()
                 elif self.vocabulary_parallel:
-                    base = draft_logits[:, o.logit_offset:o.logit_offset + w - 1]
+                    base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
+                            else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
                     self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,
                         probabilities=probabilities, valid=valid, tokens=drafts,
                         tile_masses=draft_tile_masses, token_limits=limits, **conf_kw)
                 else:
-                    base = draft_logits[:, o.logit_offset:o.logit_offset + w - 1]
+                    base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
+                            else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
                     self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset)
                 positions = torch.arange(w - 1, device=device)
                 valid = valid & active[:, None] & (positions[None, :] < limits[:, None] - 1)
@@ -570,11 +600,12 @@ class PreparedParallelDraftRound:
                 markov_token = sampled
             elif self.proposal_block is not None:
                 block_state = self.proposal_block.begin(device)
+            pre_sliced = getattr(self.draft, "logit_pre_sliced", False)
             for i, sampler in enumerate(proposals):
                 position = i + o.logit_offset
                 bias = self.markov(markov_token) if self.markov is not None else None
                 shortlist_scores = None
-                source_logits = None if draft_logits is None else draft_logits[:, position]
+                source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
                 if getattr(sampler, "has_shortlist_scores", False):
                     proposal_logits = None
                     shortlist_scores = self.shortlisted_selector.score_shortlist(

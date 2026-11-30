@@ -425,3 +425,10 @@
 [ ] Qualify `deepseek-v4.1-flash` valid-token MoE routing at TP3 and TP6.
     Close when TP3 and TP6 compiled-layer replay and signed serving pass
     validation with padded rows.
+
+[ ] Narrow packed speculative proposal and target widths to
+    `min(draft_tokens, packed_tokens - 1)` in `minimax_m3`
+    (`hyperflare_recipes/recipes/minimax_m3/bootstrap.py` and `draft.py`).
+    Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
+    rejected by pre-sliced draft logit indexing until selector-aware slicing
+    is implemented and qualified on MiniMax M3 checkpoints.
