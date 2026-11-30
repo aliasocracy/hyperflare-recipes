@@ -321,6 +321,23 @@ def prefill_graph_count(prefills, scoring):
     return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring))
 
 
+def terminal_prefill_capacities(
+    prefill_capacities: tuple[int, ...],
+    *,
+    has_terminal_op: bool,
+) -> tuple[int, ...]:
+    """Select chunk capacities above 128 that split into non-terminal and terminal_prefill graphs.
+
+    Keeping every capacity above 128 in the terminal catalog bounds Helios's inferred
+    tail-protection window to 128 tokens, preserving non-terminal prefill optimization
+    (such as PLE lookahead) until the final 128-token tail and avoiding multi-fold tail
+    padding after a deferred non-terminal chunk.
+    """
+    if not has_terminal_op or not prefill_capacities:
+        return ()
+    return tuple(capacity for capacity in prefill_capacities if capacity > 128)
+
+
 @triton.jit
 def _begin_scoring(Slots, Epochs, Live, Generations, Budget, Status):
     slot = tl.program_id(0)

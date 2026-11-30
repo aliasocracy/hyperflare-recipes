@@ -16,7 +16,11 @@ import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
-    PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_graph_count,
+    prefill_modes,
+    terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
 from ignition.parameters import (
@@ -87,13 +91,6 @@ def _default_parameters() -> Qwen38Parameters:
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     )
-
-
-def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
-    """Select chunk capacities that split into non-terminal prefill and terminal_prefill graphs."""
-    if not has_terminal_op or not prefill_capacities or prefill_capacities[-1] < 512:
-        return ()
-    return (prefill_capacities[-1],)
 
 
 @dataclass(frozen=True)

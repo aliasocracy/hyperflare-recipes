@@ -16,6 +16,7 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
@@ -656,9 +657,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 
     modes = serving_modes(config.dspark, config.mtp_only)
     has_terminal_prefill = hasattr(_pb2, "TERMINAL_PREFILL") and weights.config.decoder_start is not None
-    terminal_prefill_count = sum(1 for capacity in config.prefill_capacities if capacity > 128) if has_terminal_prefill else 0
+    terminal_capacities = frozenset(
+        terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
+    )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                           + terminal_prefill_count
+                           + len(terminal_capacities)
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
@@ -689,7 +692,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 for capacity in capacities:
                     variants = (
                         (("prefill", True, False), ("terminal_prefill", False, True))
-                        if has_terminal_prefill and kind == "prefill" and capacity > 128
+                        if kind == "prefill" and capacity in terminal_capacities
                         else ((kind, False, True),)
                     )
                     for graph_kind, encoder_only, sample in variants:

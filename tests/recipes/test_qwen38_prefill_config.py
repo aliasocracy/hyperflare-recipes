@@ -144,16 +144,20 @@ def test_ranks_on_separate_hosts_may_share_a_local_device_ordinal():
 
 @pytest.mark.parametrize("chunk, expected_terminal", [
     (64, ()),
-    (256, ()),
-    (512, (512,)),
-    (2048, (2048,)),
-    (3072, (3072,)),
-    (4096, (4096,)),
-    (8192, (8192,)),
+    (256, (256,)),
+    (512, (256, 512)),
+    (2048, (256, 512, 1024, 1536, 2048)),
+    (3072, (256, 512, 1024, 1536, 2048, 2560, 3072)),
+    (4096, (256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096)),
+    (8192, (256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)),
 ])
 def test_terminal_prefill_catalog_split(chunk, expected_terminal):
     from hyperflare_recipes.recipes.qwen38.bootstrap import _terminal_prefill_capacities
 
     caps = _cfg(prefill_chunk_size=chunk).prefill_capacities
     assert _terminal_prefill_capacities(caps, has_terminal_op=False) == ()
-    assert _terminal_prefill_capacities(caps, has_terminal_op=True) == expected_terminal
+    terminal = _terminal_prefill_capacities(caps, has_terminal_op=True)
+    assert terminal == expected_terminal
+    if terminal:
+        inferred_window = max((c for c in caps if c not in terminal), default=0)
+        assert inferred_window == 128
