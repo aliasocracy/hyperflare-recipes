@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 import torch
 from b12x.norm import mhc
-from b12x.norm.mhc import _impl, _ops
 from b12x.preparation.types import require_prepared
 from b12x.preparation import PreparedCall
 
@@ -154,9 +153,10 @@ class PreparedMHC:
             options = dict(declaration_options)
             if fixture is not None and pre_mix is not None:
                 options["pre_mix"] = fixture.pre_mix
-            entry = getattr(_impl, f"_b12x_mhc_{self.operation}_impl")
             return PreparedCall(
-                run=lambda: entry(*values, *parameters, **options, binding=binding, _state=state),
+                run=lambda: mhc.run_prepared(
+                    self.operation, *values, *parameters, **options, binding=binding, state=state
+                ),
                 produce=None if fixture is None else fixture.produce,
                 output=tuple(buffers.bind_args().values()),
                 owners=(*prime_owners(workspace, storage, binding), fixture))
@@ -204,7 +204,7 @@ class PreparedMHC:
         buffers = [partials, normalized, post, comb, output]
         if pre_out is not None:
             buffers.append(pre_out)
-        _ops._bound([*inputs, self.weights.fn, self.weights.scale, self.weights.base], buffers,
+        mhc.bound_op([*inputs, self.weights.fn, self.weights.scale, self.weights.base], buffers,
             self.weights.norm, pre_mix, None, self.operation,
             self.plan.handle, None, self.options["rms_eps"], self.options["hc_eps"],
             self.options["sinkhorn_iters"], self.options["norm_eps"])
@@ -220,8 +220,8 @@ class PreparedMHCPost:
         declare(session, (self.plan.request(
             name=name,
             prepare_call=lambda state: PreparedCall(
-                run=lambda: _impl._b12x_mhc_post_impl(
-                    source, residual, post, comb, out=output, _state=state),
+                run=lambda: mhc.run_prepared(
+                    "post", source, residual, post, comb, out=output, state=state),
                 output=output),
         ),))
 
@@ -231,7 +231,7 @@ class PreparedMHCPost:
 
     def __call__(self, source, residual, post, comb, out=None):
         out = torch.empty_like(residual) if out is None else out
-        _ops.post(source, residual, post, comb, out, self.plan.handle)
+        mhc.post_op(source, residual, post, comb, out, self.plan.handle)
         return out
 
 

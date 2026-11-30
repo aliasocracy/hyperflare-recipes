@@ -6,11 +6,15 @@
 from dataclasses import dataclass, replace
 
 import torch
-from b12x._lib.compile_plan import attach_programs, compile_only_launches, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import scratch_buffer_spec
-from b12x.preparation import PreparedCall
+from b12x.attention import paged
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    attach_programs,
+    load_programs,
+    program_cache,
+    scratch_buffer_spec,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.persistent import persistent_empty
@@ -84,24 +88,23 @@ CONTRACT = native_contract(component_id="flare.window_gqa", query_type=Query, ta
 
 @program_cache(scope="preparation")
 def compile_attention(payload, tactic, ordinal):
-    from b12x.attention.paged._selected_forward import _compile, launch_sparse_gqa_merge
-
     q = Query(**dict(payload))
     query, _key, _value, history_key, history_value, requests, _positions, _starts, _begins, _states, output = map(metadata_tensor, q.operands)
     splits, warps = tactic
     gate = metadata_tensor(q.output_gate) if q.output_gate is not None else None
-    with torch.cuda.device(ordinal), compile_only_launches():
-        _, raw = _compile(query=query, key_cache=history_key, value_cache=history_value,
-            request_ids=requests, direct_output=splits == 1, return_lse=splits != 1,
-            kv_warps=warps, selection_width=history_key.shape[1], first_position=q.first_position,
-            output_gate=gate if splits == 1 else None)
-        programs = {"attention": raw}
-        if splits > 1:
-            partial = torch.empty((query.shape[0], splits, *query.shape[1:]), device="meta", dtype=torch.float32)
-            lse = torch.empty(partial.shape[:-1], device="meta", dtype=torch.float32)
-            programs["merge"] = launch_sparse_gqa_merge(partial_output=partial, partial_lse=lse,
-                output=output, output_lse=None, rows=q.rows, splits=splits, output_gate=gate)
-        return programs
+    return paged.compile_window_attention(
+        query=query,
+        history_key=history_key,
+        history_value=history_value,
+        requests=requests,
+        output=output,
+        rows=q.rows,
+        splits=splits,
+        warps=warps,
+        first_position=q.first_position,
+        output_gate=gate,
+        device_ordinal=ordinal,
+    )
 
 
 @dataclass(frozen=True)
@@ -112,41 +115,25 @@ class State:
 
 
 def _run(query, key, value, history_key, history_value, requests, positions, starts, begins, states, output, output_gate, descale, scratch, state):
-    from b12x.attention.paged._selected_forward import (
-        BFloat16,
-        Float32,
-        Float8E4M3FN,
-        Int32,
-        Int64,
-        _fake_pointer,
-        _pointer,
-        current_cuda_stream,
-        run_compiled,
-    )
-
     splits, _ = state.tactic
-    rows, heads, dim = query.shape
-    partial, lse = _fake_pointer(Float32), _fake_pointer(Float32)
-    if splits > 1:
-        size = rows * splits * heads * dim
-        storage = scratch.view(torch.float32)
-        partial, lse = _pointer(storage[:size], Float32), _pointer(storage[size:], Float32)
-    kv_type = Float8E4M3FN if history_key.dtype == torch.float8_e4m3fn else BFloat16
-    continuation = tuple(_pointer(t, dtype) for t, dtype in zip((key, value, starts, begins, states),
-        (BFloat16, BFloat16, Int64, Int32, Int64), strict=True))
-    run_compiled(state.programs["attention"], (
-        _pointer(query, BFloat16), _pointer(history_key, kv_type), _pointer(history_value, kv_type),
-        _pointer(descale, Float32), _pointer(descale, Float32), _fake_pointer(Int32),
-        _pointer(requests, Int64), _fake_pointer(Int32), _pointer(positions, Int64), partial, lse,
-        _pointer(output, BFloat16),
-        _pointer(output_gate, BFloat16) if output_gate is not None else _fake_pointer(BFloat16),
-        continuation, history_key.shape[0], starts.numel(), 0,
-        dim ** -.5, rows, splits, current_cuda_stream()))
-    if splits > 1:
-        run_compiled(state.programs["merge"], (partial, lse, _pointer(output, BFloat16),
-            _fake_pointer(Float32),
-            _pointer(output_gate, BFloat16) if output_gate is not None else _fake_pointer(BFloat16),
-            rows, splits, current_cuda_stream()))
+    paged.run_window_attention(
+        state.programs,
+        splits=splits,
+        query=query,
+        key=key,
+        value=value,
+        history_key=history_key,
+        history_value=history_value,
+        requests=requests,
+        positions=positions,
+        starts=starts,
+        begins=begins,
+        states=states,
+        output=output,
+        output_gate=output_gate,
+        descale=descale,
+        scratch=scratch,
+    )
 
 
 @torch.library.custom_op("flare::window_gqa", mutates_args=("output", "scratch"))
@@ -186,9 +173,7 @@ class PreparedWindowAttention:
         if proposal is not None:
             key, value = (t.flatten(0, 1) for t in proposal[:2])
         self.arguments = query, key, value, history_key, history_value, m.requests, m.positions, m.starts, m.query_start_loc, m.state_rows, output
-        from b12x.attention.paged._selected_forward import _output_gate_stride
-
-        _output_gate_stride(output_gate, query)
+        paged.validate_output_gate(output_gate, query)
         self.output_gate = output_gate
         self.descale = persistent_empty((1,), torch.float32, query.device).fill_(1)
         q = Query(tuple(tensor_facts(x) for x in self.arguments), first_position,

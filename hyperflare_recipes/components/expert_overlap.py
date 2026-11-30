@@ -170,7 +170,7 @@ class ConcurrentSharedExpert:
 
     def __init__(self, mlp, *, parallel_plans, session, workspace: ScratchArena,
                  gate_projection=None, defer_launch=False):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
 
         if not isinstance(workspace, ScratchArena) or not parallel_plans:

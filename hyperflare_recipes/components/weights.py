@@ -194,7 +194,7 @@ def _record_iq2_expert_provenance(prepared, *, prefixes, sources, projection_nam
                                   weight_name, first, last, hidden_size, local, codec):
     """Record IQ2 tiled descriptor and metadata-plane coordinates."""
     import torch
-    from b12x._lib.quant.block_codec import block_codec
+    from b12x.quantization import block_codec
     from ignition.preparation import provenance
 
     if codec not in ('iq2_xs', 'iq2_xxs'):
@@ -208,9 +208,8 @@ def _record_iq2_expert_provenance(prepared, *, prefixes, sources, projection_nam
         w13, w13_meta = prepared.w13, prepared.w13_scale
         w2, w2_meta = prepared.w2, prepared.w2_scale
     else:
-        impl = prepared._impl
-        w13, w13_meta = impl.w1_fp4, impl.w1_blockscale
-        w2, w2_meta = impl.w2_fp4, impl.w2_blockscale
+        w13, w13_meta = prepared.w1_fp4, prepared.w1_blockscale
+        w2, w2_meta = prepared.w2_fp4, prepared.w2_blockscale
     if any(tensor is None or tensor.element_size() not in (1, 4) for tensor in (w13, w2, w13_meta, w2_meta)):
         return
     if first % block or local % block or hidden_size % block:
@@ -336,11 +335,9 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
     transformed = bool(transforms & {'w4a16_packed', 'w4a8_qmma'})
     flipped = False
     if not ungated and w13_ok and s13_ok:
-        try:
-            from b12x.moe.fused_moe._impl import _W13_NORMALIZED_STORAGES
-            flipped = (w13.data_ptr(), s13.data_ptr()) in _W13_NORMALIZED_STORAGES
-        except ImportError:
-            flipped = False
+        from b12x.moe import fused_moe as moe
+
+        flipped = moe.is_w13_normalized(w13, s13)
     # An unflipped w31 owner may be normalized later by graph execution; its
     # provenance would then describe bytes that no longer exist.
     gate_first = not ungated and str(w13_layout).lower() in ('w31', 'gate_up')
@@ -566,8 +563,8 @@ def record_final_fp4_expert_provenance_all():
 def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     """Convert a BF16 projection to b12x MXFP8 storage during loading."""
     import torch
-    from b12x.gemm._shared.wo_mxfp8 import quantize_mxfp8_rows_torch
-    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 
     if (weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda
             or min(weight.shape) <= 0 or weight.shape[1] % 32):
@@ -715,7 +712,7 @@ class DirectWeightLoader:
 
     def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
         import torch
-        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.quantization import swizzle_block_scale
         from b12x.gemm.blockscaled import pack_weight
         from ignition.preparation import provenance
 
@@ -1081,7 +1078,7 @@ class DirectWeightLoader:
         if fmt == "nvfp4":
             return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
         if fmt in ("iq2_xxs", "q8_0"):
-            from b12x._lib.quant.block_codec import block_codec
+            from b12x.quantization import block_codec
 
             codec = block_codec(fmt)
             sources = []
@@ -1139,7 +1136,7 @@ class DirectWeightLoader:
             offset = end
         self._session.flush()
         if fp4:
-            from b12x._lib.intrinsics.reference import swizzle_block_scale
+            from b12x.quantization import swizzle_block_scale
 
             return replace(pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="mxfp4", allocate=allocate),
                            in_features=columns)
@@ -1150,7 +1147,7 @@ class DirectWeightLoader:
                                  activation="relu2"):
         """Retile ungated GGML expert blocks without expanding or requantizing weights."""
         import torch
-        from b12x._lib.quant.block_codec import block_codec
+        from b12x.quantization import block_codec
         from b12x.moe import fused_moe as moe
         from ignition.preparation.quantization import expert_format
 
@@ -1329,7 +1326,7 @@ class DirectWeightLoader:
                           intermediate_range=None, activation="silu"):
         """Prepare an EXL3 extent in persistent storage and return its experts and Trellis side tables."""
         import torch
-        from b12x._lib.quant.lut_e4m3 import lut_e4m3_direct_table
+        from b12x.quantization import lut_e4m3_direct_table
         from b12x.moe import fused_moe as moe
         from b12x.moe.checkpoints.exl3 import read_exl3_layer, trellis_from_exl3
         from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -1356,7 +1353,7 @@ class DirectWeightLoader:
                 allocate=persistent_empty)
             direct_lut = lut_e4m3_direct_table(self.device, allocate=persistent_empty)
             record_numeric_tensor(direct_lut)
-        representation = prepared._impl.representation
+        representation = prepared.representation
         if representation is None or representation.value.trellis is None:
             raise ValueError("EXL3 preparation did not retain its Trellis scale tables")
         return prepared, representation.value.trellis
@@ -1383,7 +1380,7 @@ class DirectWeightLoader:
         """
         import torch
         from b12x.moe import fused_moe as moe
-        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.quantization import swizzle_block_scale
         from .sm103 import is_sm103
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -1807,7 +1804,7 @@ class DirectWeightLoader:
                 geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
             )
         if expand:
-            from b12x._lib.quant._csf_prepare import expand_source_scales, validate_source
+            from b12x.quantization import expand_source_scales, validate_csf_source as validate_source
 
             # SM103's kernels take row-major scales; b12x takes the native swizzled F8_128x4 grid.
             native = ((count, 2 * local, hidden_size // 16), (count, hidden_size, local // 16))
@@ -1849,7 +1846,7 @@ class DirectWeightLoader:
         return prepared
 
     def _queue_csf_sources(self, prefixes, *, rows, columns, quantization="nvfp4", temporary=False, **selection):
-        from b12x.loader._csf_source import stage_csf_sources
+        from b12x.loader import stage_csf_sources
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         encoding = "csf_32x2_v1" if f"{prefixes[0]}.csf32_bases" in self._sources else "csf"
@@ -1881,7 +1878,10 @@ def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):
         return True, packing == "mma_packed"
     if n64_repack:
         return True, True
-    from b12x.moe.fused_moe._impl import _w4a8_rp_shape, _w4a8_sfb_shape
+    from b12x.moe.fused_moe import (
+        w4a8_rp_shape as _w4a8_rp_shape,
+        w4a8_sfb_shape as _w4a8_sfb_shape,
+    )
 
     return (prod(_w4a8_rp_shape(rows, columns)) * 4 == rows * columns // 2,
             prod(_w4a8_sfb_shape(rows, columns)) * 4 == rows * columns // 32)

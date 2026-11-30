@@ -38,7 +38,7 @@ def projection_fixture(monkeypatch):
         assert isinstance(tensor, torch.Tensor) and tensor.device.type == "cpu", name
 
     monkeypatch.setattr(_linear, "_check_gpu_tensor", check_fixture_tensor)
-    monkeypatch.setattr(_a16, "_weight_parts", lambda value: (values, None, None, False))
+    monkeypatch.setattr(linear.blockscaled, "weight_parts", lambda value: (values, None, None, False))
     monkeypatch.setattr(linear.blockscaled, "query_from_call", lambda *args, **kwargs: Query())
     plan = SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs),
                            memory_requirements=lambda: SimpleNamespace(scratch_nbytes=12))

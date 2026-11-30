@@ -13,9 +13,9 @@ import torch
 from b12x.gemm.blockscaled import Weight
 from b12x.preparation import PreparationSession
 from b12x.sequence import gdn_decode, gdn_prefill, short_conv
-from b12x.sequence.gdn_decode._kernels import _gdn_decode_op as gdn_decode_out
-from b12x.sequence.gdn_prefill._ops import gdn_prefill_out
-from b12x.sequence.short_conv.api import _pipeline as short_conv_out
+from b12x.sequence.gdn_decode import gdn_decode_out
+from b12x.sequence.gdn_prefill import gdn_prefill_out
+from b12x.sequence.short_conv import short_conv_out
 
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -280,7 +280,7 @@ class PreparedGDN:
         if set(projections) != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
 
-        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+        from b12x.gemm.blockscaled import MXFP8LinearWeight
 
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None

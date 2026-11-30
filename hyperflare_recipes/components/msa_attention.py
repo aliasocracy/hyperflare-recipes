@@ -8,11 +8,14 @@ from dataclasses import dataclass, replace
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.compile_plan import attach_programs, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
 from b12x.attention.dsa_indexer import MSACaps, plan_msa, run_msa
-from b12x.preparation import PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    attach_programs,
+    load_programs,
+    program_cache,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.persistent import persistent_empty
@@ -180,7 +183,7 @@ def _constants(tensors, q):
 
 @program_cache(scope="preparation")
 def compile_packed(payload, warps, ordinal):
-    from b12x.sequence.ple_hash._preparation import _CompilePointer
+    from b12x.sequence.ple_hash import CompilePointer as _CompilePointer
 
     q = PackedQuery(**dict(payload))
     tensors = tuple(map(metadata_tensor, q.operands))

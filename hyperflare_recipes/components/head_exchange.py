@@ -111,7 +111,18 @@ def merge(received, partial, lse, output, rank, world):
             DIM=dim, num_warps=4)
 
 
-def create_head_exchange(group, device, *, max_rows, heads, head_dim, query_head_dim=None, ipc=None):
+def create_head_exchange(
+    group,
+    device,
+    *,
+    max_rows,
+    heads,
+    head_dim,
+    query_head_dim=None,
+    ipc=None,
+    threads=None,
+    block_limit=None,
+):
     """Allocate b12x staging for all-gathering head shards and LSE-combining partial attention.
 
     Queries may be wider than the combined values: latent attention gathers absorbed queries of
@@ -124,8 +135,18 @@ def create_head_exchange(group, device, *, max_rows, heads, head_dim, query_head
     query_head_dim = head_dim if query_head_dim is None else query_head_dim
     if world_size < 2 or max_rows <= 0 or heads % world_size or head_dim % 8 or query_head_dim % 8:
         raise ValueError("head exchanges require multiple equal head shards and positive capacity")
-    return DcpAllToAll.from_exchange_group(exchange_group=group, device=device, max_batch_size=max_rows,
-        total_heads=heads, head_dim=head_dim, query_head_dim=query_head_dim, stream_affine=False, ipc=ipc)
+    return DcpAllToAll.from_exchange_group(
+        exchange_group=group,
+        device=device,
+        max_batch_size=max_rows,
+        total_heads=heads,
+        head_dim=head_dim,
+        query_head_dim=query_head_dim,
+        stream_affine=False,
+        ipc=ipc,
+        threads=threads,
+        block_limit=block_limit,
+    )
 
 
 import itertools as _itertools

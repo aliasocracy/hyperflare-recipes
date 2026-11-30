@@ -447,7 +447,7 @@ class PreparedContext:
         self._gather_starts = []
         self._gather_ends = []
         if self._overlap_supported or self._main_overlap_supported:
-            from b12x.gemm.blockscaled._a16 import _weight_parts
+            from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
             kinds = ("none", "multiplier", "reciprocal")
             m_vals, m_scales, m_gain, m_fp4 = _weight_parts(self._main_proj_op.weight)

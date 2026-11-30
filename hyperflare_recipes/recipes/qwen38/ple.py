@@ -13,7 +13,7 @@ from dataclasses import dataclass, fields
 import torch
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import ple_embedding, short_conv
-from b12x.sequence.short_conv.api import _pipeline as short_conv_out
+from b12x.sequence.short_conv import short_conv_out
 from safetensors import safe_open
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -137,7 +137,7 @@ class PLETable:
 
     @classmethod
     def load(cls, manifest, device, *, tokens, progress=None, host_allocator=None):
-        from b12x.sequence._shared.disk_table import MappedHostAllocation
+        from b12x.sequence import MappedHostAllocation
         from ignition.preparation.runtime_core import FileSource
         from ignition.preparation.persistent import persistent_empty
 

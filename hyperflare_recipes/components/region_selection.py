@@ -7,19 +7,21 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import torch
-from b12x._lib.compile_plan import attach_programs, compile_only_launches, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
 from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
-from b12x.attention.qsa._score_cute import (
+from b12x.attention.qsa import (
     compile_score_representatives,
-    launch_score_representatives,
-)
-from b12x.attention.qsa._stable_select_cute import (
     compile_stable_selection,
+    launch_score_representatives,
     launch_stable_selection,
 )
-from b12x.preparation import PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    attach_programs,
+    compile_only_launches,
+    load_programs,
+    program_cache,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.scratch import planned_scratch, prime_owners

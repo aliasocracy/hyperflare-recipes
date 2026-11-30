@@ -11,32 +11,16 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-from b12x.comm.pcie.island_row import prepared_rows, reduce_rows, select_row_protocol
-from b12x.comm.pcie._island_rs_cute import (
-    get_island_norm3584_launcher,
-    get_island_resnorm7168_launcher,
+from b12x.comm.pcie import (
+    get_tp8_ro_mix7168_launcher,
+    get_tp8_ro_norm3584_launcher,
+    get_tp8_ro_resnorm7168_launcher,
+    run_island_mix7168,
+    run_island_norm3584,
+    run_island_resnorm7168,
+    supports_island_fused_rows,
 )
-from b12x.comm.pcie._island_v4_mix import get_island_mix7168_launcher
-try:
-    from b12x.comm.pcie._tp8_ro_fused_cute import (
-        get_tp8_ro_mix7168_launcher,
-        get_tp8_ro_norm3584_launcher,
-        get_tp8_ro_resnorm7168_launcher,
-    )
-except ImportError:
-    get_tp8_ro_mix7168_launcher = None
-    get_tp8_ro_norm3584_launcher = None
-    get_tp8_ro_resnorm7168_launcher = None
-try:
-    from b12x.comm.pcie._island_v4_wide import (
-        get_island_mix7168_wide_launcher,
-        get_island_norm3584_wide_launcher,
-        get_island_resnorm7168_wide_launcher,
-    )
-except ImportError:
-    get_island_mix7168_wide_launcher = None
-    get_island_norm3584_wide_launcher = None
-    get_island_resnorm7168_wide_launcher = None
+from b12x.comm.pcie.island_row import prepared_rows, reduce_rows, select_row_protocol
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.collectives import _all_reduce
@@ -292,7 +276,7 @@ def _norm_rows(
         )
     if (
         layout.width == 3584
-        and 1 <= layout.rows <= (64 if get_island_norm3584_wide_launcher is not None else 32)
+        and supports_island_fused_rows(owner, layout.rows)
         and out.shape == (layout.rows, 224)
         and source.is_contiguous()
         and out.is_contiguous()
@@ -302,26 +286,14 @@ def _norm_rows(
         and weight.data_ptr() % 16 == 0
         and begin.dtype == torch.int32
     ):
-        if layout.rows <= 32:
-            launcher = get_island_norm3584_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
-            )
-        else:
-            launcher = get_island_norm3584_wide_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
-            )
-        launcher(
-            owner._slab_ptrs,
-            source.data_ptr(),
-            weight.data_ptr(),
-            out.data_ptr(),
-            begin.data_ptr(),
-            owner.stage_offset,
-            owner.part_offset,
-            owner.final_offset,
-            owner.quarter_capacity,
-            float(eps),
-            owner.blocks,
+        run_island_norm3584(
+            owner,
+            source,
+            weight,
+            out,
+            begin,
+            rows=layout.rows,
+            eps=float(eps),
         )
         return
     protocol = select_row_protocol(layout.rows, layout.width)
@@ -471,13 +443,11 @@ def _mix_rows(
             f"TP8 fused 7168-column mix reduction does not support layout width={layout.width}, "
             f"rows={layout.rows}, mode={spec.mode}, sources={spec.sources}"
         )
-    ab = 8
     if (
         layout.width == 7168
-        and 1 <= layout.rows <= (64 if get_island_mix7168_wide_launcher is not None else 32)
+        and supports_island_fused_rows(owner, layout.rows, mix_active_blocks=8)
         and spec.mode in (ADD, REPLACE)
         and 0 <= spec.sources <= 8
-        and (layout.rows > 32 or owner.blocks >= ab + layout.rows)
         and source.is_contiguous()
         and source.data_ptr() % 16 == 0
         and add_tensor.is_contiguous()
@@ -501,52 +471,24 @@ def _mix_rows(
         and tap.stride(0) % 8 == 0
         and tap.data_ptr() % 16 == 0
     ):
-        if layout.rows <= 32:
-            launcher = get_island_mix7168_launcher(
-                owner.rank,
-                layout.rows,
-                spec.sources,
-                spec.write,
-                spec.mode,
-                mixture is not None,
-                has_addend,
-                owner.device.index or 0,
-                blocks=owner.blocks,
-            )
-        else:
-            launcher = get_island_mix7168_wide_launcher(
-                owner.rank,
-                layout.rows,
-                spec.sources,
-                spec.write,
-                spec.mode,
-                mixture is not None,
-                has_addend,
-                owner.device.index or 0,
-                blocks=owner.blocks,
-            )
-        launcher(
-            owner._slab_ptrs,
-            source.data_ptr(),
-            add_tensor.data_ptr(),
-            prefix.data_ptr(),
-            blocks.data_ptr(),
-            score.data_ptr(),
-            norm.data_ptr(),
-            out.data_ptr(),
-            tap.data_ptr(),
-            owner.stage_offset,
-            owner.part_offset,
-            owner.final_offset,
-            owner.quarter_capacity,
-            prefix.stride(0),
-            blocks.stride(0),
-            blocks.stride(1),
-            out.stride(0),
-            tap.stride(0),
-            float(eps),
-            float(output_eps),
-            owner.blocks,
+        run_island_mix7168(
+            owner,
+            source,
+            add_tensor,
+            prefix,
+            blocks,
+            score,
+            norm,
+            out,
+            tap,
+            rows=layout.rows,
+            sources=spec.sources,
+            write=spec.write,
+            mode=spec.mode,
+            has_mixture=mixture is not None,
+            has_addend=has_addend,
+            eps=float(eps),
+            output_eps=float(output_eps),
         )
         return
     tile, warps = TILES[min(spec.sources, len(TILES) - 1)]
@@ -673,7 +615,7 @@ def _residual_norm_rows(
         )
     if (
         layout.width == 7168
-        and 1 <= layout.rows <= (64 if get_island_resnorm7168_wide_launcher is not None else 32)
+        and supports_island_fused_rows(owner, layout.rows)
         and source.is_contiguous()
         and weight.is_contiguous()
         and residual.stride(1) == 1
@@ -688,30 +630,15 @@ def _residual_norm_rows(
         and residual_out.data_ptr() % 16 == 0
         and norm_out.data_ptr() % 16 == 0
     ):
-        if layout.rows <= 32:
-            launcher = get_island_resnorm7168_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
-            )
-        else:
-            launcher = get_island_resnorm7168_wide_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
-            )
-        launcher(
-            owner._slab_ptrs,
-            source.data_ptr(),
-            residual.data_ptr(),
-            weight.data_ptr(),
-            residual_out.data_ptr(),
-            norm_out.data_ptr(),
-            owner.stage_offset,
-            owner.part_offset,
-            owner.final_offset,
-            owner.quarter_capacity,
-            residual.stride(0),
-            residual_out.stride(0),
-            norm_out.stride(0),
-            float(eps),
-            owner.blocks,
+        run_island_resnorm7168(
+            owner,
+            source,
+            residual,
+            weight,
+            residual_out,
+            norm_out,
+            rows=layout.rows,
+            eps=float(eps),
         )
         return
     protocol = select_row_protocol(layout.rows, layout.width)

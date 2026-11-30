@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from ignition.preparation.triton import launch_triton, warmup_triton
-from b12x.gemm.blockscaled._quantize import _scale_offset
+from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
 
 
 @triton.jit

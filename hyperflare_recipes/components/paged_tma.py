@@ -4,8 +4,7 @@ from dataclasses import dataclass
 import math
 
 import torch
-from b12x.preparation import PreparedCall
-from b12x._lib.scratch import scratch_buffer_spec
+from b12x.preparation import PreparedCall, scratch_buffer_spec
 
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer

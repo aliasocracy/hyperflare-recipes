@@ -34,7 +34,7 @@ policy = configure_environment(sys.argv[1], sys.argv[2], [SimpleNamespace(uuid='
 assert policy['recipe'] == 'kimi31'
 assert policy['recipe_b12x'] == dict(RECIPE.b12x_environment)
 assert policy['autotune_effort'] == 'default'
-assert policy['effective_b12x']['B12X_PCIE_DCP_BLOCK_LIMIT'] == '8'
+assert policy['effective_b12x']['B12X_W4A16_SMALL_M_HOST_BARRIER_RESET'] == '0'
 assert policy['effective_b12x']['B12X_COMPILE_CACHE_DIR'].endswith('/kernels/b12x')
 assert os.environ['CUDA_VISIBLE_DEVICES'] == 'GPU-selected'
 assert not torch.cuda.is_initialized()

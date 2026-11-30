@@ -725,7 +725,7 @@ class PreparedLayer:
         source = s.engram_residual if self.engram is not None else s.residual
         options = dict(rms_eps=text["rms_norm_eps"], norm_eps=text["rms_norm_eps"], hc_eps=text["hc_eps"],
                        sinkhorn_iters=text["hc_sinkhorn_iters"])
-        from b12x.norm.mhc._split_lagged import supports_split_lagged
+        from b12x.norm.mhc import supports_split_lagged
 
         self.split_mhc = (
             mode in ("decode", "verify", "draft")
@@ -789,7 +789,7 @@ class PreparedLayer:
             dev = s.attention_hc.normalized.device
             hidden = s.attention_hc.normalized.shape[1]
             if dev.type == "cuda" and st % 128 == 0 and h % 128 == 0 and h > 28 and hidden % 128 == 0:
-                from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+                from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from b12x.quantization import mxfp8
                 from hyperflare_recipes.components import sm103_projection
 
@@ -947,7 +947,7 @@ class PreparedLayer:
             ffn_shared_encoded = None
             if (dev.type == "cuda" and st % 128 == 0 and h % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
-                from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+                from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from hyperflare_recipes.components import sm103_projection
 
                 experts_plan = getattr(weights.experts.experts, "plan", None)
@@ -1163,7 +1163,7 @@ class PreparedLayer:
             ffn_shared_encoded = None
             if (dev.type == "cuda" and st % 128 == 0 and tokens % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
-                from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+                from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from hyperflare_recipes.components import sm103_projection
 
                 experts_plan = getattr(weights.experts.experts, "plan", None)

@@ -68,7 +68,7 @@ class ConcurrentAttention:
     """
 
     def __init__(self, attention, *, session, workspace):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         self.attention, self.arena = attention, workspace
         self.projections = tuple(attention.projections[key]

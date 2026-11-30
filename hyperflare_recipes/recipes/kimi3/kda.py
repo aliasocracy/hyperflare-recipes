@@ -7,16 +7,17 @@
 from types import SimpleNamespace
 
 import torch
+from b12x.preparation import PreparedCall
 from b12x.sequence import gdn_decode, kda_prefill, short_conv
+from b12x.sequence.gdn_decode import gdn_decode_out as kda_decode_out
+from b12x.sequence.kda_prefill import kda_prefill_out
 
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 from hyperflare_recipes.components.kda_speculation import _record, _record_fused, register_recording
 from .examples import declaration_tensor
-from ignition.preparation.tuning import register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.components.recurrent import run_short_conv
-from b12x.sequence.gdn_decode._kernels import _gdn_decode_op as kda_decode_out
-from b12x.sequence.kda_prefill._ops import _run as kda_prefill_out
 
 from .projections import prepare_projection
 
@@ -112,6 +113,30 @@ class PreparedKDA:
         prepare_sequence_binding(plan, args, session=session, name=name + ".recurrence", mode=mode,
             public_bind=bind, bind_method=method, workspace=workspace, run_options=self.options,
             set_binding=lambda binding: setattr(self, "recurrence", binding))
+        self.fused_plan = None
+        if self.recording:
+            try:
+                self.fused_plan = gdn_decode.plan_kda_fused_verify(
+                    self.plan,
+                    self.conv_plan,
+                    conv_weight=weights["convolution"],
+                    norm_weight=weights["norm"],
+                    conv_state=state.convolution,
+                )
+            except ValueError as error:
+                import warnings
+
+                warnings.warn(f"KDA fused verify disabled for this layer: {error}", stacklevel=2)
+            else:
+                declare(
+                    session,
+                    (
+                        self.fused_plan.request(
+                            name=name + ".fused_verify",
+                            prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                        ),
+                    ),
+                )
         for projection in self.projections.values():
             projection.functional(session=session)
         if mode == "prefill":
@@ -123,10 +148,14 @@ class PreparedKDA:
     def _finalize(self):
         self.conv_bytes = self.conv_plan.scratch_specs()[0].nbytes
         self.recurrence_bytes = sum(spec.nbytes for spec in self.plan.scratch_specs())
-        if self.recording:
+        if self.recording and self.fused_plan is not None:
             try:
                 self.fused = gdn_decode.prepare_kda_fused_verify(
-                    self.recurrence, self.convolution, retain_examples=False)
+                    self.recurrence,
+                    self.convolution,
+                    retain_examples=False,
+                    plan=self.fused_plan,
+                )
             except ValueError as error:
                 import warnings
 
@@ -147,7 +176,8 @@ class PreparedKDA:
     def all_plans(self):
         forget = self.projections["forget"]
         forget_plans = tuple(p for p in (forget.plan, getattr(forget, "quantizer_plan", None)) if p is not None)
-        return (*self.input_plans(), *self.output_plans(), *forget_plans, self.conv_plan, self.plan)
+        fused = (self.fused_plan,) if self.fused_plan is not None else ()
+        return (*self.input_plans(), *self.output_plans(), *forget_plans, self.conv_plan, self.plan, *fused)
 
     def project_input_chunk(self, source_chunk):
         return self.projections["input"](source_chunk)

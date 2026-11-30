@@ -22,7 +22,11 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.runtime.jit import MockTensor
-from b12x.moe.fused_moe._token_outer import _clear, _pack, _tasks
+from b12x.moe.fused_moe import (
+    token_outer_clear as _clear,
+    token_outer_pack as _pack,
+    token_outer_tasks as _tasks,
+)
 
 from ignition.preparation.triton import prepare_triton, launch_triton
 from hyperflare_recipes.components.four_six_quantization import _quantize_block

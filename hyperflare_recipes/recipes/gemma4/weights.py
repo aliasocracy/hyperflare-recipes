@@ -243,7 +243,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
         return dequantized
 
     def _load_compressed_nvfp4_linear(self, prefix: str, *, rows=None, columns=None):
-        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.quantization import swizzle_block_scale
         from b12x.gemm.blockscaled import pack_weight
 
         source = self._sources[f"{prefix}.weight_packed"]

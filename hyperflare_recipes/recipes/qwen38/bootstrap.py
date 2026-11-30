@@ -757,7 +757,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculation.rebind_pages_for_preparation(pages)
 
         if compile_decoder:
-            from b12x._lib.compile_plan import compile_only_launches
+            from b12x.preparation import compile_only_launches
 
             mode = deferred_mode()
             with compile_only_launches():

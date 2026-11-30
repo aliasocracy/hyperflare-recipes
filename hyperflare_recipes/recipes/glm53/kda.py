@@ -8,8 +8,8 @@ from dataclasses import dataclass, fields
 
 import torch
 from b12x.sequence import gdn_decode, kda_prefill, short_conv
-from b12x.sequence.gdn_decode._kernels import _gdn_decode_op as kda_decode_out
-from b12x.sequence.kda_prefill._ops import _run as kda_prefill_out
+from b12x.sequence.gdn_decode import gdn_decode_out as kda_decode_out
+from b12x.sequence.kda_prefill import kda_prefill_out
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.kda_speculation import KDARecords, _record, register_recording

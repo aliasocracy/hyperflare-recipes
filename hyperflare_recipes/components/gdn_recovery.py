@@ -28,7 +28,9 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from b12x.sequence._short_conv import _speculative_decode_short_conv_kernel
+from b12x.sequence.short_conv import (
+    speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel,
+)
 
 from ignition.preparation.triton import launch_triton, warmup_triton
 

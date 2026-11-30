@@ -33,13 +33,14 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import qsa
-from b12x.attention.qsa._contract import _STABLE_TOPK_BLOCK, _run_attention
-from b12x.attention.qsa._kernels import (
+from b12x.attention.qsa import (
+    STABLE_TOPK_BLOCK as _STABLE_TOPK_BLOCK,
     launch_prepare_index_query,
     launch_score_representatives_tiled,
     launch_stabilize_topk,
     launch_stage_topk_carry,
     launch_topk_groups,
+    run_sharded_attention as _run_attention,
 )
 from b12x.preparation import PreparedCall
 

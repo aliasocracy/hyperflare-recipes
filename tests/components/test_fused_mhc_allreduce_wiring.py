@@ -243,8 +243,8 @@ def _install_mock_b12x_fused(
     reverse_rank_order: bool = False,
 ):
     """Patch b12x fused mHC-AR entry points with a deterministic CPU multi-rank emulator."""
-    from b12x._lib import compile_plan
-    from b12x.norm.mhc import _split_lagged
+    from b12x import preparation as compile_plan
+    from b12x.norm import mhc as _split_lagged
 
     def fake_supports(device, max_tokens, hidden_size, norm_dtype, world_size):
         return (
@@ -399,7 +399,7 @@ def test_fits_accepts_supported_single_channel_oneshot_geometries(
 
 
 def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
-    from b12x.norm.mhc import _split_lagged
+    from b12x.norm import mhc as _split_lagged
 
     runtime = _MockPCIeAllReduceRuntime()
     for attr in (
@@ -460,7 +460,7 @@ def test_fits_rejects_roce_dma_hierarchical_multichannel_and_invalid_shapes(monk
 
 
 def test_finalize_precompiles_all_slot_phases_and_tracks_live_epoch(monkeypatch):
-    from b12x.moe.fused_moe import _binding_ops
+    from b12x.moe import fused_moe as _binding_ops
 
     compiled_log: list = []
     loaded_log: list = []
@@ -773,7 +773,7 @@ def test_negative_sensitivity_catches_noncanonical_order_addend_and_pre_mix(monk
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
 @pytest.mark.parametrize("carry", [False, True])
 def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows, mode, carry):
-    from b12x.norm.mhc import _split_lagged
+    from b12x.norm import mhc as _split_lagged
 
     _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
     monkeypatch.setattr(
@@ -1377,8 +1377,8 @@ def test_runtime_operand_validation_rejects_bad_layout_dtype_and_alignment(monke
 
 def test_transport_selection_forwarding_and_runner_cache_key_isolation(monkeypatch):
     """_transport forwards transport when supported and keeps (cs=8, oneshot) distinct from (cs=8, rsag)."""
-    from b12x._lib import compile_plan
-    from b12x.norm.mhc import _split_lagged
+    from b12x import preparation as compile_plan
+    from b12x.norm import mhc as _split_lagged
     from hyperflare_recipes.components import mhc_overlap
 
     before_runners = dict(mhc_overlap._SPLIT_MHC_RUNNERS)
@@ -1466,8 +1466,8 @@ def test_transport_selection_forwarding_and_runner_cache_key_isolation(monkeypat
 
 def test_allreduce_cluster_size_uses_b12x_selector_and_fallback_while_split_lagged_keeps_non_ar(monkeypatch):
     """Fused mHC AllReduce uses cluster_allreduce_cluster_size with fallback while SplitLaggedMHC keeps split_lagged_cluster_size."""
-    from b12x._lib import compile_plan
-    from b12x.norm.mhc import _split_lagged
+    from b12x import preparation as compile_plan
+    from b12x.norm import mhc as _split_lagged
     from hyperflare_recipes.components import mhc_overlap
 
     before_runners = dict(mhc_overlap._SPLIT_MHC_RUNNERS)
@@ -1594,7 +1594,7 @@ def test_allreduce_cluster_size_uses_b12x_selector_and_fallback_while_split_lagg
         # 2. Without cluster_allreduce_cluster_size: falls back cleanly to _cluster_size_for_tokens.
         ar_compiled.clear()
         mhc_overlap._SPLIT_MHC_RUNNERS.clear()
-        monkeypatch.delattr(_split_lagged, "cluster_allreduce_cluster_size", raising=False)
+        monkeypatch.setattr(_split_lagged, "cluster_allreduce_cluster_size", None, raising=False)
         assert mhc_overlap._allreduce_cluster_size_for_tokens(4) == 8
         assert mhc_overlap._allreduce_cluster_size_for_tokens(8) == 8
         assert mhc_overlap._allreduce_cluster_size_for_tokens(32) == 4

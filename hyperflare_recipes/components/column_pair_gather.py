@@ -168,7 +168,7 @@ class PreparedColumnPairGather:
             max_rows = runtime.shard_capacity // (columns * 2) if columns > 0 else 0
         elif self.island:
             columns = first.shape[1] + 2 * second.shape[1]
-            max_rows = (runtime._island_rs.max_elements // world) // columns if columns > 0 else 0
+            max_rows = (runtime.island_rs.max_elements // world) // columns if columns > 0 else 0
         else:
             columns = runtime.heads_per_rank * runtime.query_head_dim
             max_rows = runtime.max_batch_size

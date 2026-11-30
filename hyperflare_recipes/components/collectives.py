@@ -32,7 +32,18 @@ _HANDLES = itertools.count()
 VARLEN_BANK_BYTES = 4 << 20
 
 
-def create_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=None, element_bytes=2):
+def create_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+    algorithm_override=None,
+    hierarchical_deferred_consumption=None,
+    hierarchical_threads=None,
+):
     """Allocate one b12x IPC channel for the largest hidden activation.
 
     Every rank supplies identical capacities before preparing graph variants.
@@ -47,11 +58,22 @@ def create_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=Non
     nbytes = max_tokens * hidden_size * element_bytes
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
-    return AllReduce.from_exchange_group(exchange_group=group, device=device, single_channel=True,
-                                         max_size=nbytes, eager_buffer_bytes=nbytes, ipc=ipc)
+    return AllReduce.from_exchange_group(
+        exchange_group=group,
+        device=device,
+        single_channel=True,
+        max_size=nbytes,
+        eager_buffer_bytes=nbytes,
+        ipc=ipc,
+        algorithm_override=algorithm_override,
+        hierarchical_deferred_consumption=hierarchical_deferred_consumption,
+        hierarchical_threads=hierarchical_threads,
+    )
 
 
-def create_all_gather_runtime(group, device, *, max_rows, columns, ipc=None):
+def create_all_gather_runtime(
+    group, device, *, max_rows, columns, ipc=None, threads=None, block_limit=None
+):
     """Allocate b12x staging for serial BF16 column gathers in prepared graphs."""
     import torch.distributed as dist
     from b12x.comm.pcie import DcpAllToAll
@@ -60,8 +82,17 @@ def create_all_gather_runtime(group, device, *, max_rows, columns, ipc=None):
     if (world_size < 2 or type(max_rows) is not int or max_rows <= 0
             or type(columns) is not int or columns <= 0 or columns % (world_size * 64)):
         raise ValueError("column gathers require positive rows and 64-column-aligned rank partitions")
-    return DcpAllToAll.from_exchange_group(exchange_group=group, device=device,
-        max_batch_size=max_rows, total_heads=columns // 64, head_dim=64, stream_affine=False, ipc=ipc)
+    return DcpAllToAll.from_exchange_group(
+        exchange_group=group,
+        device=device,
+        max_batch_size=max_rows,
+        total_heads=columns // 64,
+        head_dim=64,
+        stream_affine=False,
+        ipc=ipc,
+        threads=threads,
+        block_limit=block_limit,
+    )
 
 
 def create_varlen_gather_runtime(group, device, *, ipc=None):
@@ -396,7 +427,7 @@ class PreparedAllReduce:
                 raise ValueError("RoCE reductions require contiguous BF16 16-byte packs within the runtime's capacity")
             self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
-            group = runtime._group
+            group = runtime.group
             zero_addend = torch.zeros_like(source) if self.fused_addend else None
 
             def prepare(state):
@@ -410,23 +441,21 @@ class PreparedAllReduce:
                                     owners=(runtime,))
         elif isinstance(runtime, pcie.DmaAllReduce):
             # Copy-engine ring for prefill-sized activations.
-            from b12x.comm.pcie._dma_preparation import query_from_metadata
-
-            self.plan = pcie.plan(query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
-                                  runtime=runtime)
+            self.plan = pcie.plan(
+                pcie.dma_query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
+                runtime=runtime,
+            )
             group = runtime.group
 
             def prepare(state):
                 return PreparedCall(run=lambda: state.run(source, out=output), output=output,
                                     owners=(runtime,))
         elif runtime.algorithm == "hierarchical":
-            from b12x.comm.pcie._owner_preparation import prepared_call
-
             self.plan = runtime.plan(source, out=output)
             group = runtime.for_stream().group
 
             def prepare(state):
-                return prepared_call(state, inp=source, out=output)
+                return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
             if (runtime.world_size < 2 or runtime.algorithm != "oneshot"
                     or not runtime.single_channel):
@@ -434,7 +463,7 @@ class PreparedAllReduce:
             channel = runtime.for_stream()
             plan_options = {}
             if (has_addend and source.dtype == torch.bfloat16
-                    and getattr(channel, "_eager_ptrs", None) is not None):
+                    and pcie.channel_has_eager_ptrs(channel)):
                 plan_options["has_addend"] = True
                 self.fused_addend = True
             self.plan = runtime.plan(source, out=output, **plan_options)
@@ -443,17 +472,17 @@ class PreparedAllReduce:
 
             def prepare(state):
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
-                    from b12x.comm.pcie._twoshot_preparation import prepared_call
-
                     if zero_addend is not None:
-                        call = prepared_call(state, payload=source, out=output, addend=zero_addend)
+                        call = pcie.twoshot_prepared_call(
+                            state, payload=source, out=output, addend=zero_addend
+                        )
                         return PreparedCall(
                             run=call.run,
                             output=call.output,
                             capture_safe=call.capture_safe,
                             owners=(*call.owners, runtime, zero_addend),
                         )
-                    return prepared_call(state, payload=source, out=output)
+                    return pcie.twoshot_prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
                 return PreparedCall(
                     run=((lambda: state.run_plain(source, output, addend=zero_addend))
@@ -515,8 +544,7 @@ def _island_row_shard(runtime):
 
     return (
         isinstance(runtime, pcie.AllReduce)
-        and getattr(runtime, "_island_rs", None) is not None
-        and getattr(runtime, "_algorithm_override", None) != "hierarchical"
+        and runtime.supports_island_rs_row_shard
         and hasattr(runtime, "should_reduce_scatter")
         and hasattr(runtime, "should_all_gather")
     )
@@ -527,7 +555,7 @@ def _row_shard_capacity_bytes(runtime):
     if _dma(runtime):
         return runtime.max_bytes
     if _island_row_shard(runtime):
-        return runtime._island_rs.max_elements * 2
+        return runtime.island_rs_max_bytes
     return runtime.pipe_bytes
 
 
@@ -539,9 +567,9 @@ def row_shard_surfaces(runtime):
         return True
     if not _roce(runtime):
         return False
-    from b12x.comm.roce._proxy import ABI_VERSION
+    from b12x.comm.roce import PROXY_ABI_VERSION
 
-    return (ABI_VERSION >= 11
+    return (PROXY_ABI_VERSION >= 11
             and hasattr(runtime, "should_reduce_scatter") and hasattr(runtime, "should_gather_shards"))
 
 
@@ -686,27 +714,28 @@ class PreparedReduceScatter:
         self.pcie = self.dma or island
         if self.dma:
             from b12x.comm import pcie
-            from b12x.comm.pcie._dma_preparation import query_from_metadata
 
-            self.plan = pcie.plan(query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
-                                  runtime=runtime)
+            self.plan = pcie.plan(
+                pcie.dma_query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
+                runtime=runtime,
+            )
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
             def prepare(state):
                 return PreparedCall(run=lambda: state.run_reduce_scatter(source, out=output), output=output,
                                     owners=(runtime,))
         elif island:
-            from b12x.comm.pcie._owner_preparation import prepared_call
+            from b12x.comm import pcie
 
             plan_kwargs = {"transport": "ce_local"} if concurrent else {}
             self.plan = runtime.plan(source, operation="reduce_scatter", out=output, **plan_kwargs)
-            ranks = tuple(dist.get_process_group_ranks(runtime._island_rs.group))
+            ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
             def prepare(state):
-                return prepared_call(state, inp=source, out=output)
+                return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
-            ranks = tuple(dist.get_process_group_ranks(runtime._group))
+            ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
             def prepare(state):
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
@@ -901,10 +930,9 @@ class PreparedGatherShards:
         self.pcie = self.dma or island
         if self.dma:
             from b12x.comm import pcie
-            from b12x.comm.pcie._dma_preparation import query_from_metadata
 
             self.plan = pcie.plan(
-                query_from_metadata(runtime, shape=(runtime.world_size, *source.shape), dtype=source.dtype),
+                pcie.dma_query_from_metadata(runtime, shape=(runtime.world_size, *source.shape), dtype=source.dtype),
                 runtime=runtime,
             )
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
@@ -915,15 +943,15 @@ class PreparedGatherShards:
                     output=output, owners=(runtime,),
                 )
         elif island:
-            from b12x.comm.pcie._owner_preparation import prepared_call
+            from b12x.comm import pcie
 
             out_view = output.view(runtime.world_size, *source.shape)
             plan_kwargs = {"transport": "ce_local"} if concurrent else {}
             self.plan = runtime.plan(source, operation="all_gather", out=out_view, **plan_kwargs)
-            ranks = tuple(dist.get_process_group_ranks(runtime._island_rs.group))
+            ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
             def prepare(state):
-                call = prepared_call(state, inp=source, out=out_view)
+                call = pcie.owner_prepared_call(state, inp=source, out=out_view)
                 return PreparedCall(
                     run=call.run,
                     output=output,
@@ -932,7 +960,7 @@ class PreparedGatherShards:
                 )
         else:
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.gather_shards")
-            ranks = tuple(dist.get_process_group_ranks(runtime._group))
+            ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
             def prepare(state):
                 return PreparedCall(run=lambda: state.gather_shards(source, out=output), output=output,
@@ -1240,7 +1268,6 @@ class PreparedAllToAll:
     def __init__(self, source, output, *, runtime, session, coordinator, name):
         import torch.distributed as dist
         from b12x.comm import pcie
-        from b12x.comm.pcie._dma_preparation import query_from_metadata
 
         self.runtime, self.output = runtime, output
         self.dma = False
@@ -1264,8 +1291,10 @@ class PreparedAllToAll:
             # for the DMA metadata query without changing the executed tensor dtype.
             slice_bytes = source.numel() * source.element_size() // runtime.world_size
             meta_shape, meta_dtype = (runtime.world_size, slice_bytes // 2), torch.bfloat16
-        self.plan = pcie.plan(query_from_metadata(runtime, shape=meta_shape, dtype=meta_dtype),
-                              runtime=runtime)
+        self.plan = pcie.plan(
+            pcie.dma_query_from_metadata(runtime, shape=meta_shape, dtype=meta_dtype),
+            runtime=runtime,
+        )
         ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
         def prepare(state):
@@ -1346,14 +1375,14 @@ class PreparedRowToColAllToAll:
             return
         if not self.fits(runtime, source, output):
             raise ValueError("row-to-column all-to-all requires contiguous BF16 matrices within island capacity")
-        from b12x.comm.pcie._owner_preparation import prepared_call
+        from b12x.comm import pcie
 
         self.pcie = True
         self.plan = runtime.plan(source, operation="row_to_col_all_to_all", out=output)
-        ranks = tuple(dist.get_process_group_ranks(runtime._island_rs.group))
+        ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
         def prepare(state):
-            return prepared_call(state, inp=source, out=output)
+            return pcie.owner_prepared_call(state, inp=source, out=output)
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
@@ -1566,14 +1595,12 @@ class PreparedAllReduceRMSNorm:
         from b12x.comm import pcie
 
         if isinstance(source, WeightedGroupSource):
-            from b12x.comm.pcie._oneshot_preparation import _grouped_inputs, _state
-
             if not isinstance(runtime, pcie.AllReduce) or runtime.algorithm != "oneshot" or not runtime.single_channel:
                 return False
-            channel = runtime._runtime._prepared_channel_for_stream(None, None)
-            if _state(channel).eager_tables is None:
+            channel = runtime.prepared_channel_for_stream(None, None)
+            if not pcie.oneshot_has_eager_tables(channel):
                 return False
-            source, *_ = _grouped_inputs(source.values, **source.arguments())
+            source, *_ = pcie.oneshot_grouped_inputs(source.values, **source.arguments())
         return (isinstance(runtime, pcie.AllReduce) and runtime.algorithm == "oneshot"
                 and runtime.single_channel and source.ndim == 2 and source.shape[0] > 0
                 and source.is_contiguous() and source.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -1583,7 +1610,7 @@ class PreparedAllReduceRMSNorm:
     def __init__(self, source, residual, weight, output, *, eps, runtime, session, coordinator, name,
                  zero_centered=False, reduction_dtype=None, input_addend=None):
         import torch.distributed as dist
-        from b12x.comm.pcie._oneshot_preparation import _prepare_fused_call
+        from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
         if not self.fits(runtime, source):
             raise ValueError("fused all-reduce RMSNorm requires a single-channel one-shot runtime within its capacity")
@@ -1648,7 +1675,7 @@ class PreparedAllReduceAdd:
     def __init__(self, source, residual, *, runtime, session, coordinator, name,
                  reduction_dtype=None, input_addend=None):
         import torch.distributed as dist
-        from b12x.comm.pcie._oneshot_preparation import _prepare_fused_call
+        from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
         if not self.fits(runtime, source):
             raise ValueError("residual reduction requires a single-channel one-shot runtime within capacity")
@@ -1990,10 +2017,10 @@ class PreparedAllGather:
                     or not output.is_contiguous()):
                 raise ValueError("DMA all-gather requires contiguous aligned input within shard capacity "
                                  "and matching [world, *source] output")
-            from b12x.comm.pcie._dma_preparation import query_from_metadata
-
-            self.plan = pcie.plan(query_from_metadata(runtime, shape=tuple(output.shape), dtype=output.dtype),
-                                  runtime=runtime)
+            self.plan = pcie.plan(
+                pcie.dma_query_from_metadata(runtime, shape=tuple(output.shape), dtype=output.dtype),
+                runtime=runtime,
+            )
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
             declare(session, (self.plan.request(name=name,
                 prepare_call=lambda state: PreparedCall(
@@ -2017,20 +2044,20 @@ class PreparedAllGather:
                 raise ValueError("RoCE gathers require BF16 or FP32 column partitions within the byte capacity")
             self.gated = bool(has_gate and _accepts_keyword(getattr(runtime, "all_gather", None), "gate"))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_gather")
-            ranks = tuple(dist.get_process_group_ranks(runtime._group))
+            ranks = tuple(dist.get_process_group_ranks(runtime.group))
             one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
             # Priming runs before the plan is published, so it launches the materialized gather directly.
             def prepare_gather(state):
-                if one_gate is not None and _accepts_keyword(getattr(runtime, "_run_prepared_all_gather", None), "gate"):
+                if one_gate is not None and _accepts_keyword(getattr(runtime, "run_prepared_all_gather", None), "gate"):
                     return PreparedCall(
-                        run=lambda: runtime._run_prepared_all_gather(
+                        run=lambda: runtime.run_prepared_all_gather(
                             transport_source, prepared=state, dim=-1, out=transport_output, gate=one_gate,
                         ),
                         output=output,
                         owners=(runtime, one_gate),
                     )
                 return PreparedCall(
-                    run=lambda: runtime._run_prepared_all_gather(
+                    run=lambda: runtime.run_prepared_all_gather(
                         transport_source, prepared=state, dim=-1, out=transport_output,
                     ),
                     output=output,
@@ -2135,7 +2162,7 @@ class PreparedVarlenGather:
         import torch.distributed as dist
 
         roce = _roce(runtime)
-        ranks = tuple(dist.get_process_group_ranks(runtime._group if roce else runtime.exchange_group))
+        ranks = tuple(dist.get_process_group_ranks(runtime.group if roce else runtime.exchange_group))
         if (output.shape[0] != len(ranks) or not output.is_contiguous() or counts.shape != (len(ranks),)
                 or counts.dtype != torch.int64 or output[0].numel() * output.element_size() % 16):
             raise ValueError("variable-length gathers require one contiguous 16-byte-multiple row per rank")
@@ -2148,7 +2175,7 @@ class PreparedVarlenGather:
 
             def prepare_call(state):
                 return PreparedCall(
-                    run=lambda: runtime._run_prepared_all_gather_varlen(self.source, counts, prepared=state, out=output),
+                    run=lambda: runtime.run_prepared_all_gather_varlen(self.source, counts, prepared=state, out=output),
                     output=output, owners=(runtime, self.source, counts, output))
         else:
             from b12x.comm import pcie

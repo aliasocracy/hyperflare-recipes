@@ -42,6 +42,7 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
                "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
     experts = SimpleNamespace(num_experts=512, has_csf_blocks=False,
                               plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="tensor")),
+                              **planes, representation=None, nvfp4_csf=None,
                               _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None))
     arena = ScratchArena("cpu")
     arena.reserve(256)
@@ -197,19 +198,23 @@ def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatc
               ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
                "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
     active_buf = torch.zeros(16, dtype=torch.uint8)
+    csf = SimpleNamespace(
+        first=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
+        second=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
+        active=active_buf,
+        indexed_scales=(),
+    )
     experts = SimpleNamespace(
         num_experts=16,
         has_csf_blocks=True,
         plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        **planes,
+        representation=None,
+        nvfp4_csf=csf,
         _impl=SimpleNamespace(
             **planes,
             representation=None,
-            nvfp4_csf=SimpleNamespace(
-                first=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
-                second=SimpleNamespace(fixed=None, exceptions=None, task_offsets=None, value_lut=None),
-                active=active_buf,
-                indexed_scales=(),
-            ),
+            nvfp4_csf=csf,
         ),
     )
     arena = ScratchArena("cpu")
@@ -226,7 +231,7 @@ def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatc
     monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
     monkeypatch.setattr(moe_fixtures, "benchmark_resource", lambda _s, k, f: resources.setdefault(k, f()))
     monkeypatch.setattr(
-        "b12x.preparation._measurement.capture_benchmark_call",
+        "b12x.preparation.capture_benchmark_call",
         lambda call: call,
     )
 

@@ -855,7 +855,7 @@ def test_prepared_context_make_fx_tracing(monkeypatch):
 
 
 def test_prepared_context_roce_main_proj_overlap_and_fx_ordering(monkeypatch):
-    from b12x.gemm.blockscaled import _a16
+    from b12x.gemm import blockscaled
     from ignition.preparation.scratch import ScratchArena
 
     _patch_cpu_context_ops(monkeypatch)
@@ -906,7 +906,7 @@ def test_prepared_context_roce_main_proj_overlap_and_fx_ordering(monkeypatch):
     finalizers = []
     monkeypatch.setattr(dspark, "QuantizedProjection", _FakeQuantizedProjection)
     monkeypatch.setattr(dspark, "register_finalizer", lambda session, fn: finalizers.append(fn))
-    monkeypatch.setattr(_a16, "_weight_parts", lambda w: (w, torch.ones((1,), dtype=torch.uint8), None, False))
+    monkeypatch.setattr(blockscaled, "weight_parts", lambda w: (w, torch.ones((1,), dtype=torch.uint8), None, False))
 
     roce_runtime = _SimulatedGatherRuntime(world, max_batch_size=1, max_gather_bytes=1 << 20, roce=True)
     arena = _FakeScratchArena()

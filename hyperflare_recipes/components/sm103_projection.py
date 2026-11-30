@@ -30,11 +30,16 @@ from dataclasses import dataclass, fields
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.compile_plan import _NATIVE_JITS
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import scratch_buffer_spec
-from b12x.preparation import MemoryRequirements, PersistentMemory, Plan
+from b12x.preparation import (
+    CompileJob,
+    MemoryRequirements,
+    PersistentMemory,
+    Plan,
+    custom_plan,
+    program_cache,
+    register_native_triton_jit,
+    scratch_buffer_spec,
+)
 from b12x.preparation.tuning import BackendConfig, Knob, TuningContract
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -257,7 +262,7 @@ def _expand_mxfp8(W, S, OUT, K: tl.constexpr, STORED_K: tl.constexpr, GROUPS: tl
 
 
 # In-process preparation resolves Triton programs it recognizes as native; flare's own kernels register.
-_NATIVE_JITS.update((_expand_nvfp4, _expand_mxfp8))
+register_native_triton_jit(_expand_nvfp4, _expand_mxfp8)
 
 
 def _expand_grid(query):
@@ -296,10 +301,10 @@ def compile_programs(query_payload, ordinal):
                              (_expand_mxfp8, (torch.uint8, torch.uint8, torch.bfloat16)))
             return {"expand": kernel.warmup(*types, **dict(zip(names, _expand_constants(query))),
                                             grid=_expand_grid(query), num_warps=4)}
-        from b12x.gemm.blockscaled import _quantize
+        from b12x.gemm import blockscaled
 
         names = ("INPUT_K", "K", "FP4", "RECIPROCAL", "GROUP", "CHUNKS")
-        return {"quantize": _quantize._quantize.warmup(
+        return {"quantize": blockscaled.quantize_warmup(
             torch.bfloat16, torch.float8_e4m3fn, torch.uint8, torch.float32, torch.float32, torch.float32,
             query.rows, **dict(zip(names, _quantize_constants(query))), grid=_quantize_grid(query, query.rows),
             num_warps=4, num_stages=1, enable_fp_fusion=False)}
@@ -324,7 +329,12 @@ class PreparedPackedProjection:
 
     def run(self, source, values, scales, global_scale, *, activation_scale=None,
             out=None, workspace=None, stream=None):
-        from b12x.gemm.blockscaled._a16 import _check_tensor, _overlap, _stream_context, scale_storage
+        from b12x.gemm.blockscaled import (
+            check_tensor as _check_tensor,
+            overlap as _overlap,
+            scale_storage,
+            stream_context as _stream_context,
+        )
 
         q = self.query
         nvfp4 = q.recipe == "nvfp4"
@@ -412,7 +422,7 @@ class PreparedPackedProjection:
 
 
 def query_for(source, weight, output, *, workspace_form) -> PackedProjectionQuery:
-    from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight, _weight_parts
+    from b12x.gemm.blockscaled import NVFP4LinearWeight, weight_parts as _weight_parts
 
     values, _, _, fp4 = _weight_parts(weight)
     if isinstance(weight, NVFP4LinearWeight):
@@ -479,7 +489,7 @@ def plan(query: PackedProjectionQuery, *, weight=None) -> Plan:
             runner = _mxfp8_runner(backend, resolved)
         expanded = values = None
         if query.resident:
-            from b12x.gemm.blockscaled._a16 import scale_storage
+            from b12x.gemm.blockscaled import scale_storage
             from b12x.preparation import current_prepared_state
 
             values, scales = weight
@@ -502,8 +512,14 @@ def plan(query: PackedProjectionQuery, *, weight=None) -> Plan:
         return (CompileJob.create("hyperflare_recipes.components.sm103_projection:compile_programs",
                                   TUNING.encode_query(query), device.ordinal),)
 
-    return Plan(contract=TUNING, query=query, shared=not query.resident, _compile_jobs=jobs,
-                _memory_requirements=memory, _materialize=materialize)
+    return custom_plan(
+        contract=TUNING,
+        query=query,
+        shared=not query.resident,
+        compile_jobs=jobs,
+        memory_requirements=memory,
+        materialize=materialize,
+    )
 
 
 def owns(plan_handle: int) -> bool:
@@ -535,7 +551,7 @@ def packed_out_workspace(source, values, scales, global_scale, activation_scale,
             raise ValueError("SM103 packed projections run on the current stream without an activation scale")
         run(source, values, scales, global_scale, out, workspace, plan_handle)
         return
-    from b12x.gemm.blockscaled._ops import _out_workspace
+    from b12x.gemm.blockscaled import out_workspace as _out_workspace
 
     _out_workspace(source, values, scales, global_scale, activation_scale, out, workspace,
                    global_scale_kind, stream, plan_handle, required_mode)

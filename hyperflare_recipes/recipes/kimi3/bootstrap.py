@@ -385,15 +385,23 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         channel_rows = max(min(max_tokens, base_reduce_rows), config.decode_tokens)
         reduce_rows = max(min(max_tokens, 2 * REDUCE_ROWS if config.row_shard_prefill else base_reduce_rows),
                           config.decode_tokens)
+        dcp_threads = 0 if weights.config.dsa is not None else 512
+        dcp_block_limit = 0 if weights.config.dsa is not None else 8
+        all_reduce_kwargs = dict(
+            algorithm_override="island_rs",
+            hierarchical_deferred_consumption=True,
+            hierarchical_threads=256,
+        )
+        dcp_kwargs = dict(threads=dcp_threads, block_limit=dcp_block_limit)
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
-            hidden_size=weights.config.hidden, ipc=core_storage.peer_storage)
+            hidden_size=weights.config.hidden, ipc=core_storage.peer_storage, **all_reduce_kwargs)
         prefill_collective = None
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
-            columns=weights.config.vocabulary, ipc=core_storage.peer_storage)
+            columns=weights.config.vocabulary, ipc=core_storage.peer_storage, **dcp_kwargs)
         # Prefill rows beyond a channel's capacity gather in chunks, as they reduce.
         embedding_collective = create_all_gather_runtime(group, device, max_rows=channel_rows,
-            columns=weights.config.hidden, ipc=core_storage.peer_storage)
+            columns=weights.config.hidden, ipc=core_storage.peer_storage, **dcp_kwargs)
         context_collective = markov_collective = draft_context_collective = convolution_collective = None
         if drafting:
             # Embedding lookup and accepted-feature projection run serially,
@@ -402,27 +410,28 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             if isinstance(weights.config.draft, DFlash2Config):
                 draft_context_collective = create_head_exchange(group, device, max_rows=channel_rows,
                     heads=shard.world_size, head_dim=(weights.config.draft.layers*576//shard.world_size+7)//8*8,
-                    ipc=core_storage.peer_storage)
+                    ipc=core_storage.peer_storage, **dcp_kwargs)
                 convolution_collective = create_head_exchange(group, device,
                     max_rows=slots*(config.draft_tokens+1), heads=shard.world_size,
-                    head_dim=4*weights.config.hidden//16//shard.world_size, ipc=core_storage.peer_storage)
+                    head_dim=4*weights.config.hidden//16//shard.world_size, ipc=core_storage.peer_storage,
+                    **dcp_kwargs)
             elif config.markov_head_quantization is None:
                 markov_collective = create_all_gather_runtime(group, device, max_rows=slots,
-                    columns=2 * weights.config.vocabulary, ipc=core_storage.peer_storage)
+                    columns=2 * weights.config.vocabulary, ipc=core_storage.peer_storage, **dcp_kwargs)
         router_collective = (None if shard.world_size > 1 else
             create_all_gather_runtime(group, device, max_rows=channel_rows,
                 columns=2 * shard.world_size * ((weights.config.text["num_experts"] // shard.world_size + 31) // 32 * 32),
-                ipc=core_storage.peer_storage))
-        route_collective = (create_route_runtime(group, device, ipc=core_storage.peer_storage)
+                ipc=core_storage.peer_storage, **dcp_kwargs))
+        route_collective = (create_route_runtime(group, device, ipc=core_storage.peer_storage, **dcp_kwargs)
                             if shard.world_size > 1 else None)
         prefill_route_collective = (
             collective
             if (config.row_shard_prefill and shard.world_size == 16 and max_tokens >= 1024
-                and getattr(collective, "_island_rs", None) is not None)
+                and collective.island_rs is not None)
             else (create_head_exchange(group, device, max_rows=channel_rows,
                 heads=shard.world_size,
                 head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
-                ipc=core_storage.peer_storage) if shard.world_size > 1 else None)
+                ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
         )
         dcp_group, dcp_rank, dcp_reduction, dcp_groups = group, rank, collective, ()
         dcp_ipc = core_storage.peer_storage
@@ -440,7 +449,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             # Full hidden activations use the TP16 runtime above. Hybrid DCP reductions carry only
             # staged 1x8 signals and selected-ID bytes expanded to BF16, so avoid another hidden-sized channel.
             dcp_reduction = create_all_reduce_runtime(dcp_group, device,
-                max_tokens=1, hidden_size=config.dcp_reduction_elements, ipc=dcp_ipc)
+                max_tokens=1, hidden_size=config.dcp_reduction_elements, ipc=dcp_ipc, **all_reduce_kwargs)
         context = None
         if config.context_parallel and shard.world_size > 1:
             from .dcp import RECORD_BYTES, ContextParallel, ContextShards
@@ -455,7 +464,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     device, query_capacity=config.decode_tokens, prefill_rows=dsa_prefill_rows)
                 extra["candidates"] = create_head_exchange(dcp_group, device,
                     max_rows=max(min(config.prefill_chunk_size, dsa_prefill_rows), config.decode_tokens),
-                    heads=config.context_parallel_size, head_dim=8192, ipc=dcp_ipc)
+                    heads=config.context_parallel_size, head_dim=8192, ipc=dcp_ipc, **dcp_kwargs)
                 if drafting and config.compile_decoder and config.autotune_effort != "off":
                     from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
 
@@ -472,7 +481,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             context = ContextParallel(ContextShards.on(dcp_rank, config.context_parallel_size, device),
                 heads=create_head_exchange(dcp_group, device, max_rows=max(config.decode_tokens, slots * config.draft_tokens),
                                            heads=heads * config.context_parallel_size // shard.world_size,
-                                           head_dim=512, query_head_dim=RECORD_BYTES, ipc=dcp_ipc),
+                                           head_dim=512, query_head_dim=RECORD_BYTES, ipc=dcp_ipc, **dcp_kwargs),
                 coordinator=coordinator, peers=pool.share_pages(core_storage, dcp_group), slab=None, **extra)
             if weights.config.dsa is not None and config.prefill_chunk_size >= 2560:
                 from hyperflare_recipes.components.shared_pages import SharedPages

@@ -3,10 +3,14 @@
 from dataclasses import dataclass
 
 import torch
-from b12x._lib.compile_plan import attach_programs, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
-from b12x.preparation import PreparedCall
+from b12x.attention import paged, paged_kv_write
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    attach_programs,
+    load_programs,
+    program_cache,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.tuning import declare
@@ -38,22 +42,16 @@ def _operands(history_dtype):
 
 @program_cache(scope="preparation")
 def compile_staging(payload, ordinal):
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_fake_tensor
-    from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
-    from b12x._lib.utils.device import current_cuda_stream
-    from b12x.attention._window_stage import WindowStageKernel
-
     q = Query(**dict(payload))
-    operands = tuple(make_fake_tensor(dtype, tuple(cute.sym_int(32) for _ in range(rank)),
-        tuple(cute.sym_int(64) for _ in range(rank - 1)) + (1,), assumed_align=4)
-        for rank, dtype in _operands(q.history_dtype))
-    with torch.cuda.device(ordinal):
-        return compile_kernel(WindowStageKernel(heads=q.heads, dim=q.dim, capacity=q.capacity,
-            window=q.window, first_position=q.first_position), *operands, cutlass.Int32(1), current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("attention.window_stage", 2,
-                (q.heads, q.dim, q.capacity, q.window, q.history_dtype, q.first_position)))
+    return paged.compile_window_stage(
+        heads=q.heads,
+        dim=q.dim,
+        capacity=q.capacity,
+        window=q.window,
+        history_dtype=q.history_dtype,
+        first_position=q.first_position,
+        device_ordinal=ordinal,
+    )
 
 
 @dataclass(frozen=True)
@@ -63,18 +61,9 @@ class State:
 
 
 def _run(arguments, state):
-    import cutlass
-    from cutlass.cute.runtime import from_dlpack
-    from b12x._lib.compiler import run_compiled
-    from b12x._lib.utils.device import current_cuda_stream
-
-    converted = []
-    for tensor, (_, dtype) in zip(arguments, _operands(state.query.history_dtype), strict=True):
-        storage = tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
-        value = from_dlpack(storage, assumed_align=4)
-        value.element_type = dtype
-        converted.append(value.mark_layout_dynamic(leading_dim=tensor.ndim - 1))
-    run_compiled(state.program, (*converted, cutlass.Int32(arguments[6].numel()), current_cuda_stream()))
+    paged.run_window_stage(
+        state.program, arguments, history_dtype=state.query.history_dtype
+    )
 
 
 @torch.library.custom_op("flare::window_stage", mutates_args=("output_key", "output_value"))
@@ -117,7 +106,7 @@ class PreparedWindowStaging:
 
     def __init__(self, history_key, history_value, key, value, output_key, output_value, metadata, *,
                  counts=None, first_position=0, session, name):
-        from b12x.attention.paged_kv_write._preparation import _check_layout
+        _check_layout = paged_kv_write.check_layout
 
         m = metadata
         rows = m.starts.numel()

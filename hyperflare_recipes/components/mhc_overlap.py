@@ -100,7 +100,7 @@ def supports_fused_mhc_allreduce(
 ) -> bool:
     """Return True when b12x fused Lamport-sentinel AllReduce + ClusterMhcPostYNorm fits."""
     try:
-        from b12x.norm.mhc import _split_lagged
+        from b12x.norm import mhc as _split_lagged
     except ImportError:
         return False
 
@@ -174,14 +174,14 @@ def pack_mxfp8_scale_mma(scale_rows: torch.Tensor, hidden: int) -> torch.Tensor:
 
 
 def _cluster_size_for_tokens(tokens: int) -> int:
-    from b12x.norm.mhc import _split_lagged
+    from b12x.norm import mhc as _split_lagged
 
     selector = getattr(_split_lagged, "split_lagged_cluster_size", None)
     return 8 if selector is None else int(selector(tokens))
 
 
 def _allreduce_cluster_size_for_tokens(tokens: int) -> int:
-    from b12x.norm.mhc import _split_lagged
+    from b12x.norm import mhc as _split_lagged
 
     selector = getattr(_split_lagged, "cluster_allreduce_cluster_size", None)
     if selector is not None:
@@ -190,7 +190,7 @@ def _allreduce_cluster_size_for_tokens(tokens: int) -> int:
 
 
 def _fn_sinkhorn_bucket(tokens: int) -> int | None:
-    from b12x.norm.mhc import _split_lagged
+    from b12x.norm import mhc as _split_lagged
 
     limit = int(getattr(_split_lagged, "SPLIT_LAGGED_MAX_TOKENS", 8))
     if limit <= 8:
@@ -206,7 +206,7 @@ def _compile_fn_sinkhorn(
     sinkhorn_iters: int,
     tokens: int,
 ):
-    from b12x.norm.mhc._split_lagged import compile_readonly_fn_sinkhorn
+    from b12x.norm.mhc import compile_readonly_fn_sinkhorn
 
     bucket = _fn_sinkhorn_bucket(tokens)
     if bucket is None:
@@ -234,7 +234,7 @@ def _mhc_cluster_post_y_norm(
     pre_only: bool,
     norm_eps: float,
 ) -> None:
-    from b12x.norm.mhc._split_lagged import compile_cluster_post_y_norm
+    from b12x.norm.mhc import compile_cluster_post_y_norm
 
     runner = compile_cluster_post_y_norm(
         int(residual.device.index or 0),
@@ -283,7 +283,7 @@ def _mhc_cluster_post_y_norm_mxfp8(
     pre_only: bool,
     norm_eps: float,
 ) -> None:
-    from b12x.norm.mhc._split_lagged import compile_cluster_post_y_norm
+    from b12x.norm.mhc import compile_cluster_post_y_norm
 
     runner = compile_cluster_post_y_norm(
         int(residual.device.index or 0),
@@ -510,7 +510,7 @@ class SplitLaggedMHC:
         experts=None,
         compile_post_y: bool = True,
     ):
-        from b12x.norm.mhc._split_lagged import (
+        from b12x.norm.mhc import (
             split_lagged_partials_shape,
             supports_split_lagged,
         )
@@ -568,9 +568,9 @@ class SplitLaggedMHC:
         return self
 
     def _finalize(self):
-        from b12x._lib.compile_plan import load_programs
-        from b12x.moe.fused_moe._binding_ops import supports_prequant_mxfp8
-        from b12x.norm.mhc._split_lagged import compile_cluster_post_y_norm
+        from b12x.moe.fused_moe import supports_prequant_mxfp8
+        from b12x.preparation import load_programs
+        from b12x.norm.mhc import compile_cluster_post_y_norm
 
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
@@ -856,13 +856,13 @@ class PreparedFusedMhcAllReducePostYNorm:
         return self
 
     def _transport(self) -> str:
-        from b12x.norm.mhc import _split_lagged
+        from b12x.norm import mhc as _split_lagged
 
         selector = getattr(_split_lagged, "cluster_allreduce_transport", None)
         return "auto" if selector is None else str(selector(self.tokens, self.world_size))
 
     def _compile_variant(self, device_slot_selection: bool, slot_bias: int):
-        from b12x.norm.mhc._split_lagged import compile_cluster_allreduce_post_y_norm
+        from b12x.norm.mhc import compile_cluster_allreduce_post_y_norm
 
         ordinal = int(self.device.index or 0)
         cluster_size = _allreduce_cluster_size_for_tokens(self.tokens)
@@ -891,8 +891,8 @@ class PreparedFusedMhcAllReducePostYNorm:
         )
 
     def _finalize(self):
-        from b12x._lib.compile_plan import load_programs
-        from b12x.moe.fused_moe._binding_ops import supports_prequant_mxfp8
+        from b12x.moe.fused_moe import supports_prequant_mxfp8
+        from b12x.preparation import load_programs
 
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
@@ -943,7 +943,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         a_values: torch.Tensor | None,
         a_scales: torch.Tensor | None,
     ) -> None:
-        from b12x.norm.mhc import _split_lagged
+        from b12x.norm import mhc as _split_lagged
 
         if residual.ndim != 3 or residual.shape[1] != 4 or residual.shape[2] != self.hidden:
             raise ValueError(
@@ -1093,7 +1093,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         a_values: torch.Tensor | None,
         a_scales: torch.Tensor | None,
     ) -> None:
-        from b12x.norm.mhc._split_lagged import oneshot_channel_sentinel_params
+        from b12x.norm.mhc import oneshot_channel_sentinel_params
 
         channel = self._channel()
         self._validate_runtime_launch(

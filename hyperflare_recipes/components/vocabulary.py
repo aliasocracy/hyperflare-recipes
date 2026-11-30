@@ -125,7 +125,7 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     proposal distribution only has to be the q that generated it, so verification
     keeps the BF16 head and stays exact.
     """
-    from b12x._lib.intrinsics.reference import swizzle_block_scale
+    from b12x.quantization import swizzle_block_scale
     from b12x.gemm.blockscaled import pack_weight
 
     rows, columns = weight.shape
@@ -158,7 +158,7 @@ def mxfp8_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     Each 32-value input block uses E4M3 values and a power-of-two scale rounded
     upward from its maximum magnitude. Chunking bounds conversion storage.
     """
-    from b12x.gemm._shared.wo_mxfp8 import quantize_mxfp8_rows_torch
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
     from b12x.gemm.blockscaled import pack_weight
 
     if (weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_contiguous()

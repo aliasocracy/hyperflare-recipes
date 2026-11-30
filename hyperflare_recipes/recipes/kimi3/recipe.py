@@ -313,14 +313,9 @@ RECIPE = Recipe(
     image_bytes=32 << 20,
     verification_rows=0,
     inspect_replacement=_inspect_exl3_replacement,
-    # vLLM's Kimi K3 launch settings for b12x's PCIe all-reduce (island reduce-scatter, deferred slab
-    # consumption, 256 threads), its decode context exchange and its small-M W4A16 experts.
+    # Kimi K3 small-M W4A16 expert host-barrier setting. PCIe all-reduce and DCP settings
+    # are passed as explicit runtime kwargs in bootstrap.py rather than process-global env vars.
     b12x_environment=MappingProxyType({
-        "B12X_PCIE_ALLREDUCE_ALGORITHM": "island_rs",
-        "B12X_PCIE_HIERARCHICAL_DEFERRED_CONSUMPTION": "1",
-        "B12X_PCIE_HIERARCHICAL_THREADS": "256",
-        "B12X_PCIE_DCP_THREADS": "512",
-        "B12X_PCIE_DCP_BLOCK_LIMIT": "8",
         "B12X_W4A16_SMALL_M_HOST_BARRIER_RESET": "0",
     }),
     # Target MLA pages are context-parallel; DSpark keeps its sliding KV windows in continuation rows.

@@ -98,7 +98,7 @@ class ModelWeights:
                     stored = manifest.tensors[part + ".weight"].shape
                     fmt = loader.linear_format(part)
                     if fmt in ("iq2_xxs", "q8_0"):
-                        from b12x._lib.quant.block_codec import block_codec
+                        from b12x.quantization import block_codec
 
                         codec = block_codec(fmt)
                         logical = ((stored[0], stored[1] * codec.block_weights)

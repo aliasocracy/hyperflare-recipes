@@ -33,7 +33,7 @@ from ignition.preparation.tuning import register_finalizer
 
 
 def _is_mxfp8_weight(weight) -> bool:
-    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
 
     return isinstance(weight, MXFP8LinearWeight)
 
@@ -47,8 +47,8 @@ def _mxfp8_from_parts(values: torch.Tensor, scale_phys_u8: torch.Tensor, *,
                       in_features: int, padded_in_features: int, out_features: int,
                       scale_rows: torch.Tensor | None = None):
     """Build an MXFP8LinearWeight from runtime tensors without data_ptr() checks."""
-    from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
-    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+    from b12x.quantization.mxfp8 import MXFP8Rows
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
 
     scale_mma = scale_phys_u8.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
     return MXFP8LinearWeight(

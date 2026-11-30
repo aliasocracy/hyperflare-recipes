@@ -180,6 +180,7 @@ def test_layer_passes_live_counts_at_runtime_when_enabled():
 @pytest.mark.parametrize("rows", [1, 8, 16, 32, 64, 128, 129])
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
 def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode):
+    from b12x.norm import mhc
     from b12x.norm.mhc import _split_lagged
 
     scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
@@ -210,7 +211,7 @@ def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode)
     monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
     monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        _split_lagged,
+        mhc,
         "supports_split_lagged",
         lambda device, max_tokens, hidden, dtype: 1 <= int(max_tokens) <= _split_lagged.SPLIT_LAGGED_MAX_TOKENS,
     )

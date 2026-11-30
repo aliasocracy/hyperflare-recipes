@@ -9,8 +9,7 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer
-from b12x.attention.dsa_indexer import glm_pool
-from b12x.attention.dsa_indexer._glm_pool_kernels import _write_pool
+from b12x.attention.dsa_indexer import glm_pool, write_glm_pool as _write_pool
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer

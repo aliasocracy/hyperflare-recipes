@@ -149,9 +149,9 @@ def run_short_conv(plan, *, scratch, x, conv_weight, query_start_loc, state_slot
                    state_is_fresh, num_accepted_tokens, num_seqs, num_tokens,
                    conv_state, out, request_is_prefill=None, conv_bias=None):
     """Run a prepared short convolution with compiler-owned operand views."""
-    from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+    from b12x.preparation import SCRATCH_ALIGN_BYTES, align_up
     from b12x.preparation.types import require_prepared
-    from b12x.sequence.short_conv.api import _pipeline
+    from b12x.sequence.short_conv import short_conv_out as _pipeline
 
     state = require_prepared(plan, "sequence.short_conv", x.device)
     query = state.query

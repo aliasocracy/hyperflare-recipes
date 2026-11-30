@@ -9,8 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 
 import torch
-from b12x._lib.scratch import scratch_buffer_spec
-from b12x.preparation import Knob, MemoryRequirements, Plan, TuningContract
+from b12x.preparation import (
+    Knob,
+    MemoryRequirements,
+    Plan,
+    TuningContract,
+    custom_plan,
+    scratch_buffer_spec,
+)
 
 
 def _tactic(value):
@@ -102,8 +108,11 @@ def native_plan(*, contract: TuningContract, query, device, scratch_bytes: Calla
             contract.component_id, nbytes=scratch_bytes(config.tactic),
             device=torch.device("cuda", detected.ordinal)),))
 
-    return Plan(contract=contract, query=query,
-                _compile_jobs=lambda config, detected: tuple(compile_jobs(config.tactic, detected)),
-                _memory_requirements=memory,
-                _materialize=lambda selection, detected: materialize(selection.config.tactic),
-                _device=device)
+    return custom_plan(
+        contract=contract,
+        query=query,
+        compile_jobs=lambda config, detected: tuple(compile_jobs(config.tactic, detected)),
+        memory_requirements=memory,
+        materialize=lambda selection, detected: materialize(selection.config.tactic),
+        device=device,
+    )

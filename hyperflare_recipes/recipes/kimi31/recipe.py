@@ -150,9 +150,7 @@ RECIPE = Recipe(
         }), draft_bytes=7_625_920_512),
     }),
     benchmark_world_sizes=(8, 16),
-    b12x_environment=MappingProxyType({
-        **KIMI3.b12x_environment, "B12X_PCIE_DCP_THREADS": "0", "B12X_PCIE_DCP_BLOCK_LIMIT": "0",
-    }),
+    b12x_environment=KIMI3.b12x_environment,
     # Graph storage is a planning allowance; actual graph memory is reported after preparation.
     ranks=MappingProxyType({
         8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_912_256, graph_bytes=3 << 29, page_tokens=128 * 8),

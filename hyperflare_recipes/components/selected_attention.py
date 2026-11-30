@@ -6,16 +6,21 @@
 from dataclasses import dataclass, replace
 
 import torch
-from b12x._lib.compile_plan import attach_programs, compile_only_launches, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import scratch_buffer_spec
-from b12x.attention.qsa._sparse_gqa import (
+from b12x.attention import paged
+from b12x.attention.qsa import (
     compile_sparse_paged_gqa,
     launch_sparse_paged_gqa,
+    split_row_limit,
 )
-from b12x.attention.qsa._sparse_gqa_cute_config import split_row_limit
-from b12x.preparation import PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    attach_programs,
+    compile_only_launches,
+    load_programs,
+    program_cache,
+    scratch_buffer_spec,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.persistent import persistent_empty
@@ -104,9 +109,7 @@ def _fake(query, key, value, pages, requests, positions, selected, output, outpu
 class PreparedSelectedAttention:
     def __init__(self, query, key, value, pages, requests, positions, selected, output, *, output_gate=None, session, workspace, name):
         self.arguments = query, key, value, pages, requests, positions, selected, output
-        from b12x.attention.paged._selected_forward import _output_gate_stride
-
-        _output_gate_stride(output_gate, query)
+        paged.validate_output_gate(output_gate, query)
         self.output_gate = output_gate
         self.descale = persistent_empty((1,), torch.float32, query.device).fill_(1)
         q = Query(tuple(tensor_facts(x) for x in (query, key, value, requests, selected)),

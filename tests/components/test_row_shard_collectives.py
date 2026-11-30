@@ -12,10 +12,10 @@ import torch
 
 def _surfaces(monkeypatch, *, abi=11, roce=True):
     """Enable the ABI 11 row-shard surfaces on the module the wrappers test at run time."""
-    import b12x.comm.roce._proxy as proxy
+    from b12x.comm import roce as roce_mod
     from hyperflare_recipes.components import collectives
 
-    monkeypatch.setattr(proxy, "ABI_VERSION", abi)
+    monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", abi)
     monkeypatch.setattr(collectives, "_roce", lambda runtime: roce)
 
 
@@ -28,7 +28,8 @@ def _runtime(*, world=4, pipe_bytes=1 << 26, gather=None):
     def gather_shards(inp, *, out, plan):
         calls.append(("gather_shards", tuple(inp.shape), tuple(out.shape)))
 
-    return SimpleNamespace(world_size=world, pipe_bytes=pipe_bytes, _group=object(),
+    group = object()
+    return SimpleNamespace(world_size=world, pipe_bytes=pipe_bytes, group=group, _group=group,
         should_reduce_scatter=lambda inp: True, should_gather_shards=lambda inp: True,
         reduce_scatter=reduce_scatter, gather_shards=gather or gather_shards, calls=calls)
 
@@ -249,7 +250,6 @@ class _FakeDmaAllReduce:
 def prepared_dma(monkeypatch):
     """Patch PCIe DMA planning and runtime isinstance checks for CPU execution."""
     import b12x.comm.pcie as pcie
-    import b12x.comm.pcie._dma_preparation as dma_prep
     from hyperflare_recipes.components import collectives
 
     monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDmaAllReduce)
@@ -272,7 +272,7 @@ def prepared_dma(monkeypatch):
         plans.append(plan)
         return plan
 
-    monkeypatch.setattr(dma_prep, "query_from_metadata", query_from_metadata)
+    monkeypatch.setattr(pcie, "dma_query_from_metadata", query_from_metadata)
     monkeypatch.setattr(pcie, "plan", make_plan)
     monkeypatch.setattr(collectives, "declare", lambda session, requests, coordinator=None: declarations.extend(requests))
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1, 2, 3])
@@ -285,11 +285,11 @@ def prepared_dma(monkeypatch):
     ("should_all_gather", False),
 ])
 def test_dma_row_shard_surfaces_require_reduce_scatter_and_all_gather(monkeypatch, prepared_dma, drop, expected):
-    import b12x.comm.roce._proxy as proxy
+    from b12x.comm import roce as roce_mod
     from hyperflare_recipes.components import collectives
 
     # PCIe DMA eligibility is independent of the multi-host RoCE proxy ABI version.
-    monkeypatch.setattr(proxy, "ABI_VERSION", 10)
+    monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", 10)
     runtime = _FakeDmaAllReduce()
     if drop is not None:
         monkeypatch.delattr(_FakeDmaAllReduce, drop)
@@ -768,25 +768,33 @@ class _FakeIslandAllReduce:
 
     def __init__(self, *, world=16, max_elements=1024 * 7168, override="island_rs", has_island=True):
         self.world_size = world
-        self._algorithm_override = override
-        self._island_rs = (
+        self.algorithm_override = override
+        self.island_rs = (
             SimpleNamespace(max_elements=max_elements, group=object()) if has_island else None
         )
         self.calls = []
         self.plans = []
 
+    @property
+    def supports_island_rs_row_shard(self) -> bool:
+        return self.island_rs is not None and self.algorithm_override != "hierarchical"
+
+    @property
+    def island_rs_max_bytes(self) -> int:
+        return 0 if self.island_rs is None else self.island_rs.max_elements * 2
+
     def should_reduce_scatter(self, inp):
-        return self._island_rs is not None and inp.numel() <= self._island_rs.max_elements
+        return self.island_rs is not None and inp.numel() <= self.island_rs.max_elements
 
     def should_all_gather(self, inp):
-        return self._island_rs is not None and inp.numel() * self.world_size <= self._island_rs.max_elements
+        return self.island_rs is not None and inp.numel() * self.world_size <= self.island_rs.max_elements
 
     def should_row_to_col_all_to_all(self, inp):
         return (
-            self._island_rs is not None
+            self.island_rs is not None
             and inp.ndim == 2
             and inp.shape[1] % (self.world_size * 2) == 0
-            and inp.numel() <= self._island_rs.max_elements
+            and inp.numel() <= self.island_rs.max_elements
         )
 
     def plan(self, inp, *, operation, out=None, transport=None):
@@ -820,7 +828,6 @@ class _FakeIslandAllReduce:
 
 def test_tp16_island_row_shard_and_all_to_all_dispatch(monkeypatch):
     import b12x.comm.pcie as pcie
-    import b12x.comm.pcie._owner_preparation as owner_prep
     from hyperflare_recipes.components import collectives
     from hyperflare_recipes.components.collectives import (
         ConcurrentGatherShards,
@@ -838,8 +845,8 @@ def test_tp16_island_row_shard_and_all_to_all_dispatch(monkeypatch):
     monkeypatch.setattr(collectives, "register_finalizer", lambda session, fn: None)
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(range(16)))
     monkeypatch.setattr(
-        owner_prep,
-        "prepared_call",
+        pcie,
+        "owner_prepared_call",
         lambda state, *, inp, out: SimpleNamespace(run=lambda: (inp.shape, out.shape), output=out, capture_safe=True, owners=()),
     )
 

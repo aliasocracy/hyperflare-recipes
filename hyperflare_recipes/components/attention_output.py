@@ -63,7 +63,7 @@ class PreparedGroupedOutputProjection:
 
         if self._fused_inv_rope:
             def call(state, values, pos, cs, out, *, produce=None, owners=()):
-                scratch = planned_scratch(state._scratch_state.scratch_specs(), workspace)
+                scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind_inv_rope(o=values, positions=pos, cos_sin_cache=cs,
                     weights=weights, heads_per_group=self.heads_per_group,
                     nope_dim=self.nope_dim, rope_dim=self.rope_dim, scratch=scratch, out=out)
@@ -88,7 +88,7 @@ class PreparedGroupedOutputProjection:
                             if self.inv_rope else source)
 
             def call(state, values, out, *, produce=None, owners=()):
-                scratch = planned_scratch(state._scratch_state.scratch_specs(), workspace)
+                scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind(source_tgd=values, weights=weights, scratch=scratch, out=out)
                 return PreparedCall(run=lambda: state.run(binding), output=out, produce=produce,
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)))

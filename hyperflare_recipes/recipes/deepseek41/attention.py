@@ -436,7 +436,7 @@ class PreparedCompressor:
         return pending
 
     def compress_half(self, values_half, gates_half, metadata, slots_half, *, half_idx, pending=None):
-        from b12x.attention.mla_compress._impl import _run_ratio1, _run_ratio2
+        from b12x.attention.mla_compress import run_ratio1 as _run_ratio1, run_ratio2 as _run_ratio2
 
         m = metadata
         h = values_half.shape[0]
@@ -467,7 +467,7 @@ class PreparedCompressor:
         return output, emitted_slots
 
     def __call__(self, source, metadata, slots):
-        from b12x.attention.mla_compress._impl import _run_ratio1, _run_ratio2
+        from b12x.attention.mla_compress import run_ratio1 as _run_ratio1, run_ratio2 as _run_ratio2
 
         m = metadata
         total = self.total if self.values_gather is not None else source.shape[0]

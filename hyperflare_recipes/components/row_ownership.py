@@ -7,7 +7,7 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-from b12x.comm.pcie import _owner_preparation
+from b12x.comm import pcie
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.tuning import declare, register_finalizer
@@ -65,11 +65,11 @@ class PreparedCandidateOwnerStage:
         self.indices, self.scores = runtime.graph_candidate_views(local_indices.shape[0])
         self.counts = None if local_counts is None else runtime.graph_count_views(local_indices.shape[0])
         call = dict(local_indices=local_indices, local_scores=local_scores, local_counts=local_counts)
-        self.plan = _owner_preparation.plan(
-            _owner_preparation.query_from_runtime(runtime, call=call), runtime=runtime)
+        self.plan = pcie.owner_plan(
+            pcie.owner_query_from_runtime(runtime, call=call), runtime=runtime)
         declare(session, (self.plan.request(name=name,
-            prepare_call=lambda state: _owner_preparation.prepared_call(state, **call),
-            collective=_owner_preparation.collective(runtime, key=name)),), coordinator=coordinator)
+            prepare_call=lambda state: pcie.owner_prepared_call(state, **call),
+            collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 

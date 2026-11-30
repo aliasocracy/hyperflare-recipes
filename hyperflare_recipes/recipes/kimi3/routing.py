@@ -22,7 +22,7 @@ _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
 
 
-def create_route_runtime(group, device, *, ipc=None):
+def create_route_runtime(group, device, *, ipc=None, threads=None, block_limit=None):
     """Allocate the b12x exchange that carries 1-32 rows of K3 latent and router shards."""
     import torch.distributed as dist
     from b12x.comm.pcie import DcpAllToAll
@@ -30,9 +30,18 @@ def create_route_runtime(group, device, *, ipc=None):
     world_size = dist.get_world_size(group)
     if world_size < 2 or 3584 % world_size or 896 % world_size:
         raise ValueError("K3 route exchange requires an even latent and expert partition")
-    return DcpAllToAll.from_exchange_group(exchange_group=group, device=device, max_batch_size=MAX_ROWS,
-        total_heads=world_size, head_dim=8, query_head_dim=(3584 * 2 + 896 * 4) // world_size,
-        stream_affine=False, ipc=ipc)
+    return DcpAllToAll.from_exchange_group(
+        exchange_group=group,
+        device=device,
+        max_batch_size=MAX_ROWS,
+        total_heads=world_size,
+        head_dim=8,
+        query_head_dim=(3584 * 2 + 896 * 4) // world_size,
+        stream_affine=False,
+        ipc=ipc,
+        threads=threads,
+        block_limit=block_limit,
+    )
 
 
 class PreparedRouteGather:

@@ -8,6 +8,7 @@ import itertools
 import weakref
 
 import torch
+from b12x.gemm import blockscaled
 
 from hyperflare_recipes.components.dense_epilogues import (
     register_dense_gemm_rope,
@@ -20,43 +21,17 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
 
-_TC_GEMV_ROPE_RUNNERS: dict[tuple[int, int, int], tuple[object, object]] = {}
+_TC_GEMV_ROPE_RUNNERS: dict[tuple[int, int, int], blockscaled.TcGemvRopeRunner] = {}
 
 
 def register_tc_gemv_rope(plan, *, head_dim: int, rope_dim: int = 64) -> bool:
     """Precompile a fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
-    prepared = getattr(plan, "_prepared", None)
-    state = getattr(prepared, "state", prepared)
-    if state is None:
-        return False
-    config = getattr(state, "config", None)
-    query = getattr(state, "query", None)
-    if (config is None or query is None or config.mode != "a16"
-            or getattr(config, "a16_backend", None) != "tc_gemv"
-            or getattr(query, "recipe", None) != "mxfp8"):
-        return False
-    if head_dim < 128 or (head_dim & (head_dim - 1)) != 0 or rope_dim != 64:
-        return False
-    try:
-        from b12x._lib.compile_plan import load_programs
-        from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
-    except ImportError:
-        return False
-    device = state.device
-    runner = compile_mxfp8_tc_gemv_rope(
-        int(device.index or 0),
-        query.out_features,
-        query.in_features,
-        query.padded_in_features,
-        query.num_tokens,
-        config.split_k,
-        config.mma_warps or 8,
-        config.tile_n or 16,
-        head_dim=head_dim,
-        rope_dim=rope_dim,
+    runner = blockscaled.prepare_tc_gemv_rope(
+        plan, head_dim=int(head_dim), rope_dim=int(rope_dim)
     )
-    load_programs(runner)
-    _TC_GEMV_ROPE_RUNNERS[(plan.handle, int(head_dim), int(rope_dim))] = (runner, state.tc_flags)
+    if runner is None:
+        return False
+    _TC_GEMV_ROPE_RUNNERS[(plan.handle, int(head_dim), int(rope_dim))] = runner
     return True
 
 
@@ -74,10 +49,9 @@ def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_k
             entry = _TC_GEMV_ROPE_RUNNERS.get((plan_handle, head_dim, rope_dim))
     if (entry is not None and source.stride(-1) == 1 and output.is_contiguous()
             and angles.dtype == torch.float32 and angles.is_contiguous() and angles.shape[-1] == 64):
-        runner, tc_flags = entry
-        stream_handle = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
-        runner(source, values, scales, output, angles,
-               workspace if workspace.numel() > 0 else None, tc_flags, stream_handle)
+        blockscaled.run_tc_gemv_rope(
+            entry, source, values, scales, output, angles, workspace, stream=stream
+        )
         return
     if run_quantized_dense_rope(
         source, values, scales, output, workspace, plan_handle,
@@ -115,7 +89,7 @@ def _fake_mxfp8_projection_rope(source, values, scales, gain, activation_scale, 
 def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Tensor,
                               angles: torch.Tensor, *, head_dim: int, rope_dim: int = 64) -> torch.Tensor:
     """Run a functional QuantizedProjection with fused RoPE when tc_gemv was selected."""
-    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
     values, scales, gain, fp4 = _weight_parts(projection.weight)
     if scales.dtype == torch.float8_e8m0fnu:
@@ -231,7 +205,7 @@ class ConcurrentProjectionChain:
     """
 
     def __init__(self, projections, *, parallel_plans, session, workspace: ScratchArena):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         self.projections, self.parallel_plans = tuple(projections), tuple(parallel_plans)
         if not isinstance(workspace, ScratchArena) or not self.projections or not self.parallel_plans:
@@ -597,7 +571,7 @@ class ConcurrentAttentionAux:
                  index_weight: UnquantizedProjection | None = None,
                  selectors=(), selector_rows: int = 128,
                  q_head_dim: int = 512, iq_head_dim: int = 128, rope_dim: int = 64):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         if not isinstance(workspace, ScratchArena) or not parallel_plans:
             raise ValueError("ConcurrentAttentionAux requires a ScratchArena and parallel plans")

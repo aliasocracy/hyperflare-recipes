@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+from b12x.gemm.blockscaled import DenseRopeRunner, MXFP8LinearWeight
 from b12x.preparation.device import DeviceIdentity
 from b12x.quantization import mxfp8
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -208,11 +208,8 @@ def _clean_rope_runner_cache():
 
 
 def test_feature_probes_detect_dense_epilogue_capabilities(monkeypatch):
-    # Probes always return booleans cleanly on both base and upgraded b12x.
-    from b12x._lib.dense_gemm import compile as dense_compile
-    from b12x._lib.dense_gemm import execution as dense_exec
-    from b12x._lib.quant import mxfp8_rows
-    from b12x.gemm.blockscaled import _linear as bs_linear
+    # Probes read the public capability flags exposed on b12x.gemm.blockscaled and wo_projection.
+    from b12x.gemm import blockscaled, wo_projection
 
     for probe in (
         dense_epilogues.supports_swiglu_quantize_rows,
@@ -223,95 +220,27 @@ def test_feature_probes_detect_dense_epilogue_capabilities(monkeypatch):
     ):
         assert isinstance(probe(), bool)
 
-    # Verify positive detection when b12x exposes the epilogue entry points and kwargs.
-    monkeypatch.setattr(
-        mxfp8, "swiglu_quantize_rows", lambda *a, **kw: None, raising=False
-    )
-    monkeypatch.setattr(
-        mxfp8_rows,
-        "_get_compiled_swiglu_mxfp8_rows_quant",
-        lambda *a, **kw: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        bs_linear,
-        "pack_mxfp8_linear_weight",
-        lambda values, scales, *, k_alignment=128: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        bs_linear,
-        "pack_weight",
-        lambda values, scales, recipe="mxfp8", *, k_alignment=128: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        mxfp8,
-        "dense_rows_storage_shapes",
-        lambda rows, cols, *, k_alignment=128: (),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        mxfp8, "dense_rows_from_bases", lambda *a, k_alignment=128: None, raising=False
-    )
-    monkeypatch.setattr(
-        dense_exec,
-        "dense_gemm",
-        lambda a, b, sfa, sfb, c, alpha, *, residual=None, rope_cos_sin=None, rope_head_dim=0, rope_dim=0, rope_split=False, rope_inverse=False: (
-            None
-        ),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        dense_compile,
-        "_get_compiled_dense_gemm",
-        lambda n, k, *, has_residual=False, rope_head_dim=0, rope_dim=0, rope_split=False, rope_inverse=False: (
-            None
-        ),
-        raising=False,
-    )
+    monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANTIZE_ROWS", True, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_K_ALIGNMENT_64", True, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_RESIDUAL_EPILOGUE", True, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_ROPE_EPILOGUE", True, raising=False)
+    monkeypatch.setattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", True, raising=False)
 
     assert dense_epilogues.supports_swiglu_quantize_rows() is True
     assert dense_epilogues.supports_k_alignment_64() is True
     assert dense_epilogues.supports_dense_residual_epilogue() is True
     assert dense_epilogues.supports_dense_rope_epilogue() is True
+    assert dense_epilogues.supports_wo_quantize_c_multirow() is True
 
 
 def test_feature_probes_fall_back_cleanly_on_unmodified_base_b12x(monkeypatch):
-    from b12x._lib.dense_gemm import compile as dense_compile
-    from b12x._lib.dense_gemm import execution as dense_exec
-    from b12x._lib.quant import mxfp8_rows
-    from b12x.gemm.blockscaled import _linear as bs_linear
-    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm import blockscaled, wo_projection
 
-    monkeypatch.setattr(mxfp8, "swiglu_quantize_rows", None, raising=False)
-    monkeypatch.setattr(
-        mxfp8_rows, "_get_compiled_swiglu_mxfp8_rows_quant", None, raising=False
-    )
-    monkeypatch.setattr(
-        bs_linear,
-        "pack_mxfp8_linear_weight",
-        lambda values, scales, allocate=None: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        bs_linear,
-        "pack_weight",
-        lambda values, scales, recipe="mxfp8", allocate=None: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        dense_exec, "dense_gemm", lambda a, b, sfa, sfb, c, alpha: None, raising=False
-    )
-    monkeypatch.setattr(
-        dense_compile,
-        "_get_compiled_dense_gemm",
-        lambda n, k, batch: None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        wo_prep, "plan", lambda caps, invocation=None: None, raising=False
-    )
+    monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANTIZE_ROWS", False, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_K_ALIGNMENT_64", False, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_RESIDUAL_EPILOGUE", False, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_ROPE_EPILOGUE", False, raising=False)
+    monkeypatch.setattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", False, raising=False)
 
     assert dense_epilogues.supports_swiglu_quantize_rows() is False
     assert dense_epilogues.supports_k_alignment_64() is False
@@ -403,9 +332,11 @@ def test_register_dense_gemm_rope_respects_regimes_and_rejects_incompatible_lowe
         )
         return lambda **call_kw: None
 
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
+
     monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
     monkeypatch.setattr(
-        dense_epilogues, "_compile_dense_gemm_from_lowering", fake_compile
+        b12x_epilogues, "_compile_dense_gemm_from_lowering", fake_compile
     )
 
     def make_plan(handle, m, n, *, swap_ab=False, split_k=1):
@@ -565,10 +496,15 @@ def test_encoded_dense_rope_skips_standalone_rotary_and_matches_zero_ulp(monkeyp
     plan_handle = 777
     dense_epilogues._DENSE_ROPE_RUNNERS[
         (plan_handle, head_dim, rope_dim, True, False)
-    ] = (
-        fake_runner,
-        torch.ones((1,), dtype=torch.float32),
-        _mock_lowering(rows, n, k),
+    ] = DenseRopeRunner(
+        runner=fake_runner,
+        alpha_one=torch.ones((1,), dtype=torch.float32),
+        lowering=_mock_lowering(rows, n, k),
+        rows=rows,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        rope_split=True,
+        rope_inverse=False,
     )
 
     standalone_rotary_calls = []
@@ -677,9 +613,11 @@ def test_encoded_dense_rope_skips_standalone_rotary_and_matches_zero_ulp(monkeyp
 
 def test_prepared_attention_finalize_standalone_rope_gates_qb_and_index_q(monkeypatch):
     """PreparedAttention._finalize_standalone_rope gates q_b (<=1024) and index_q (<=128) independently."""
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
+
     monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
     monkeypatch.setattr(
-        dense_epilogues,
+        b12x_epilogues,
         "_compile_dense_gemm_from_lowering",
         lambda *a, **kw: lambda **c: None,
     )
@@ -999,9 +937,6 @@ def test_prepared_mlp_fused_swiglu_down_zero_ulp_residual_and_make_fx(monkeypatc
     monkeypatch.setattr(dense_epilogues, "supports_k_alignment_64", lambda: True)
     monkeypatch.setattr(
         dense_epilogues, "supports_dense_residual_epilogue", lambda: True
-    )
-    monkeypatch.setattr(
-        dense_epilogues, "_materialize_fused_swiglu_down", fake_materialize
     )
     monkeypatch.setattr(
         bf16_gemv,
@@ -1338,14 +1273,14 @@ def test_register_dense_gemm_rope_accepts_quantized_mxfp8_alpha_is_one_false(
         compiled_calls.append((low, ordinal, kwargs))
         return object()
 
-    from b12x._lib.dense_gemm import buffers as dense_buffers
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
 
     monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
     monkeypatch.setattr(
-        dense_epilogues, "_compile_dense_gemm_from_lowering", fake_compile
+        b12x_epilogues, "_compile_dense_gemm_from_lowering", fake_compile
     )
     monkeypatch.setattr(
-        dense_buffers,
+        b12x_epilogues,
         "_cached_alpha_one",
         lambda dev: torch.ones(1, dtype=torch.float32),
     )
@@ -1401,9 +1336,11 @@ def test_supports_and_compile_fused_swiglu_down_reject_split_k(monkeypatch):
         swiglu_beta=0.0,
         residual_capable=False,
     )
-    payload = dense_epilogues.FUSED_SWIGLU_DOWN_CONTRACT.encode_query(query)
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
+
+    payload = b12x_epilogues.SWIGLU_DOWN_CONTRACT.encode_query(query)
     with pytest.raises(ValueError, match="split_k_slices == 1"):
-        dense_epilogues.compile_fused_swiglu_down(
+        b12x_epilogues.compile_swiglu_down(
             payload, device_ordinal=0, sm_count=170
         )
 
@@ -1426,10 +1363,12 @@ def test_dense_rope_cache_refreshes_on_lowering_change_and_evicts_on_plan_gc(
                 )
             )
 
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
+
     compiles = []
     monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
     monkeypatch.setattr(
-        dense_epilogues,
+        b12x_epilogues,
         "_compile_dense_gemm_from_lowering",
         lambda lowering, ordinal, **kw: (
             compiles.append(lowering.mma_tiler_mn) or object()
@@ -1578,24 +1517,23 @@ def test_fused_swiglu_down_noncontiguous_residual_and_has_residual_kwarg(monkeyp
     assert torch.equal(out, torch.full((4, 16), 3.0, dtype=torch.bfloat16))
 
     # _compile_dense_gemm_from_lowering omits has_residual when False.
-    from b12x._lib import compile_plan
-    from b12x._lib.dense_gemm import compile as dense_compile
+    from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
 
     seen_kwargs = []
     monkeypatch.setattr(
-        torch.cuda, "device", lambda ordinal: dense_epilogues.contextlib.nullcontext()
+        torch.cuda, "device", lambda ordinal: contextlib.nullcontext()
     )
-    monkeypatch.setattr(compile_plan, "load_programs", lambda r: None)
+    monkeypatch.setattr(b12x_epilogues, "load_programs", lambda r: None)
     monkeypatch.setattr(
-        dense_compile,
+        b12x_epilogues,
         "_get_compiled_dense_gemm",
         lambda **kw: (seen_kwargs.append(kw), object())[1],
     )
-    dense_epilogues._compile_dense_gemm_from_lowering(
+    b12x_epilogues._compile_dense_gemm_from_lowering(
         _mock_lowering(32, 64, 128), 0, has_residual=False
     )
     assert "has_residual" not in seen_kwargs[-1]
-    dense_epilogues._compile_dense_gemm_from_lowering(
+    b12x_epilogues._compile_dense_gemm_from_lowering(
         _mock_lowering(32, 64, 128), 0, has_residual=True
     )
     assert seen_kwargs[-1]["has_residual"] is True

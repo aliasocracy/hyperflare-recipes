@@ -547,12 +547,12 @@ def test_environment_sets_the_recipe_b12x_settings_over_inherited_values(monkeyp
     for name in ("CUDA_VISIBLE_DEVICES", "CUDA_HOME", "B12X_COMPILE_CACHE_DIR", "TRITON_CACHE_DIR",
                  "TORCHINDUCTOR_CACHE_DIR", "HF_HUB_CACHE", "FLASHINFER_WORKSPACE_BASE", *RECIPE.b12x_environment):
         monkeypatch.setenv(name, "inherited")
-    monkeypatch.setenv("B12X_PCIE_ALLREDUCE_ALGORITHM", "hierarchical")
+    monkeypatch.setenv("B12X_W4A16_SMALL_M_HOST_BARRIER_RESET", "1")
     path = tmp_path / "config.toml"
     path.write_text(f'[paths]\nkernel_cache = "{tmp_path}/kernels"\n')
     environment.apply(Configuration.load(path), (types.SimpleNamespace(uuid="GPU-a"),), RECIPE.b12x_environment)
     assert {name: os.environ[name] for name in RECIPE.b12x_environment} == dict(RECIPE.b12x_environment)
-    assert os.environ["B12X_PCIE_ALLREDUCE_ALGORITHM"] == "island_rs"
+    assert os.environ["B12X_W4A16_SMALL_M_HOST_BARRIER_RESET"] == "0"
 
 
 def test_flashinfer_workspaces_separate_checkouts_without_importing_them(monkeypatch, tmp_path):

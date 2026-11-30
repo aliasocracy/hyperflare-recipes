@@ -182,7 +182,7 @@ class PreparedContext:
         self.window, self.epsilon = c.text["sliding_window"], c.text["rms_norm_eps"]
         projected = declaration_tensor(examples, "nemotron.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device)
         normalized = declaration_tensor(examples, "nemotron.context.normalized", (tokens, hidden), torch.bfloat16, auxiliary.device)
-        from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight
+        from b12x.gemm.blockscaled import NVFP4LinearWeight
 
         proj_w = draft.projection
         self.dequant_fc = (

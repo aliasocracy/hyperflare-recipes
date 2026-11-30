@@ -261,8 +261,13 @@ class QuantizedProjection:
         examples=None,
         example_role=None,
     ) -> None:
-        from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight, _overlap, _weight_parts
-        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight, _validate_bias
+        from b12x.gemm.blockscaled import (
+            MXFP8LinearWeight,
+            NVFP4LinearWeight,
+            overlap as _overlap,
+            validate_bias as _validate_bias,
+            weight_parts as _weight_parts,
+        )
 
         if examples is not None and (not isinstance(example_role, str) or not example_role):
             raise ValueError("shared projection declarations require an explicit operand role")
@@ -404,7 +409,7 @@ class QuantizedProjection:
             return
         if self.sm103:
             # b12x targets SM120/SM121; SM103 runs FlashInfer's native GEMMs under the same preparation.
-            from b12x.gemm.blockscaled._a16 import _weight_parts as parts
+            from b12x.gemm.blockscaled import weight_parts as parts
 
             query = sm103_projection.query_for(
                 source, weight, output, workspace_form="provided")
@@ -518,7 +523,7 @@ class QuantizedProjection:
             if weight is None:
                 values, scales, gain = self.parts
             else:
-                from b12x.gemm.blockscaled._a16 import _weight_parts
+                from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
                 values, scales, gain, _ = _weight_parts(weight)
                 if scales.dtype == torch.float8_e8m0fnu:
@@ -569,7 +574,7 @@ class BatchedQuantizedProjection:
 
     def __init__(self, source, weight, output, *, major, session, name):
         from b12x import gemm
-        from b12x.gemm._bmm._tuning import BmmQuery
+        from b12x.gemm import BmmQuery
 
         if source.ndim != 3 or output.ndim != 3 or source.shape[:2] != output.shape[:2]:
             raise ValueError("batched projections require matching batch and row dimensions")
@@ -681,7 +686,7 @@ class ParallelProjections:
 
     @staticmethod
     def supports(*projections) -> bool:
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         for projection in projections:
             if not isinstance(projection, QuantizedProjection) or projection.bias is not None:
@@ -693,7 +698,7 @@ class ParallelProjections:
 
     def __init__(self, main: QuantizedProjection, auxiliary: QuantizedProjection, *, session,
                  workspace: ScratchArena):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         self.projections = (main, auxiliary)
         self.arena = workspace

@@ -676,7 +676,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 forward.rebind_pages(pages)
 
     if config.compile_decoder and binds_pages:
-        from b12x._lib.compile_plan import compile_only_launches
+        from b12x.preparation import compile_only_launches
 
         with compile_only_launches():
             pool.replace_pages(pages, metadata_mode=deferred_mode(), ranks=context_ranks)

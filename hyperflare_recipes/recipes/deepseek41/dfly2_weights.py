@@ -22,7 +22,8 @@ from .weights import ExpertWeights, LayerWeights
 
 def _pack_wo_mxfp8(wo_a: torch.Tensor, wo_b: torch.Tensor, *, groups: int, rank: int, group_width: int, hidden: int):
     """Quantize BF16 grouped WO-A/WO-B weights into native b12x MXFP8 WOProjection layout."""
-    from b12x.gemm._shared.wo_mxfp8 import WOProjectionMXFP8Weights, quantize_mxfp8_rows_torch
+    from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 
     wo_a_grd = wo_a.view(groups, rank, group_width)
     wo_a_src = wo_a_grd.permute(1, 2, 0).contiguous()

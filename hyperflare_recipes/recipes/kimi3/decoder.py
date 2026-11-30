@@ -72,7 +72,7 @@ def _route_max_rows(runtime, config, world):
     if _island_row_shard(runtime):
         c = config.text
         cols = (c["routed_expert_hidden_size"] + 2 * c["num_experts"]) // world
-        return (runtime._island_rs.max_elements // world) // cols if cols > 0 else 0
+        return (runtime.island_rs.max_elements // world) // cols if cols > 0 else 0
     return getattr(runtime, "max_batch_size", 0)
 
 
@@ -395,10 +395,13 @@ class PreparedLatentMoE:
                 and w_router.is_contiguous()
                 and w_down.data_ptr() % 16 == 0
                 and w_router.data_ptr() % 16 == 0
-                and importlib.util.find_spec("b12x.gemm.bf16_gemv._dual_tc") is not None
+                and hasattr(
+                    importlib.import_module("b12x.gemm.bf16_gemv"),
+                    "bf16_dual_gemv_out",
+                )
             )
         if use_dual:
-            from b12x.gemm.bf16_gemv._dual_tc import (
+            from b12x.gemm.bf16_gemv import (
                 compile_dual_tc_projection,
                 dual_tc_flags_numel,
                 dual_tc_scratch_numel,
@@ -566,7 +569,7 @@ class PreparedLatentMoE:
     def __call__(self, source, *, fuse_add=False):
         dual = getattr(self, "dual_down_router", None)
         if dual is not None:
-            from b12x.gemm.bf16_gemv._dual_tc import bf16_dual_gemv_out
+            from b12x.gemm.bf16_gemv import bf16_dual_gemv_out
             w_down, w_router, flags, n_a, n_b, max_rows, split_k, scratch_numel = dual
             down = torch.empty((source.shape[0], n_a), dtype=torch.bfloat16, device=source.device)
             logits = torch.empty((source.shape[0], n_b), dtype=torch.float32, device=source.device)

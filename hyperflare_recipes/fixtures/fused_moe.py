@@ -104,7 +104,7 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
         produce=producers[0], benchmark_producers=producers,
         owners=(operands, scratch, binding, experts))
     if experts.has_csf_blocks:
-        from b12x.preparation._measurement import capture_benchmark_call
+        from b12x.preparation import capture_benchmark_call
 
         call = capture_benchmark_call(call)
     return call
@@ -112,8 +112,8 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
 
 def scale_expansion_call(state, *, ids, experts):
     active = torch.empty(experts.num_experts, dtype=torch.int32, device=ids.device)
-    binding = state.bind(ids=ids, out13=experts._impl.w1_blockscale,
-        out2=experts._impl.w2_blockscale, scratch=active)
+    binding = state.bind(ids=ids, out13=experts.w1_blockscale,
+        out2=experts.w2_blockscale, scratch=active)
     return PreparedCall(run=binding.run, owners=(binding, active, experts))
 
 
@@ -121,7 +121,7 @@ def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, na
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
                                  a_scales=None):
     from dataclasses import replace
-    from b12x.preparation._measurement import capture_benchmark_call
+    from b12x.preparation import capture_benchmark_call
 
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,

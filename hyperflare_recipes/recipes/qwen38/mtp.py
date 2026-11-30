@@ -135,7 +135,7 @@ class PreparedMTPFeedback:
         self.binding = self.kwargs = self.scratch = None
 
     def __call__(self, token_embedding, target_hidden):
-        from b12x.sequence.mtp_feedback._kernels import run_mtp_feedback
+        from b12x.sequence.mtp_feedback import run_mtp_feedback
 
         output = torch.empty(self.output_layout[0], dtype=self.output_layout[1], device=token_embedding.device)
         shape, stride, dtype = self.scratch_layout

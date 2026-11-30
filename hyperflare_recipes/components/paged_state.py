@@ -37,7 +37,7 @@ class PagedStateStorage(StateStorage):
         backing.memory_capacity[1] = pages
         reserved = backing.backing
         if storage is not None:
-            from b12x.sequence._shared.disk_table import _tensor_from_pointer
+            from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
             region = next(r for r in storage.dynamic_regions if r.address == backing.backing.data_ptr())
             reserved = _tensor_from_pointer(

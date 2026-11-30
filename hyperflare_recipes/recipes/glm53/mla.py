@@ -348,7 +348,7 @@ class QueryChain:
 
     def __init__(self, projection, absorb, source, query,
                  absorbed, gather=None, gathered=None, *, session, workspace, parallel_plans):
-        from b12x.gemm.blockscaled._a16 import _weight_parts
+        from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         if projection.bias is not None:
             raise ValueError("the query chain requires an unbiased query projection")

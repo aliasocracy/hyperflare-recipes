@@ -28,10 +28,13 @@ from functools import cache, partial
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.compile_plan import _NATIVE_JITS, load_programs
-from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
-from b12x.preparation import PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    PreparedCall,
+    load_programs,
+    program_cache,
+    register_native_triton_jit,
+)
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
@@ -358,7 +361,7 @@ def _quantize_routes(Source, Ids, Globals, Values, Scales, ROWS: tl.constexpr,
         scale.to(tl.uint8, bitcast=True), valid[:, None] & (groups[None, :] < HIDDEN // 16))
 
 
-_NATIVE_JITS.add(_quantize_routes)
+register_native_triton_jit(_quantize_routes)
 
 
 @program_cache(scope="preparation")
@@ -388,7 +391,7 @@ def _reduce_routes(Rows, Permuted, Weights, Shared, Out, HIDDEN: tl.constexpr, T
 
 # b12x evicts compile-planning placeholders only from the Triton functions it tracks, which by
 # default are its own; tracking this one lets in-process compilation (compile_workers=0) lower it.
-_NATIVE_JITS.add(_reduce_routes)
+register_native_triton_jit(_reduce_routes)
 
 
 @program_cache(scope="preparation")

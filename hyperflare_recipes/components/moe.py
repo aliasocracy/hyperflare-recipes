@@ -213,15 +213,15 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, routing=None, router=None, route_output=None, activation_mode=None,
                  a_scales=None, reserve_sms: int = 0):
-        from b12x.moe.fused_moe._binding_ops import materialize_scale_templates
+        from b12x.moe.fused_moe import materialize_scale_templates
 
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
         # exact tensors, not opaque execution scratch or the discarded source.
         for field in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
                       "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale"):
-            record_numeric_tensor(getattr(experts._impl, field))
-        representation = experts._impl.representation
+            record_numeric_tensor(getattr(experts, field))
+        representation = experts.representation
         if representation is not None:
             # A plan can keep alternate scale layouts beside its canonical planes.
             for field in ("w13_scale", "w2_scale", "w13_sfb", "w2_sfb",
@@ -234,7 +234,7 @@ class PreparedRoutedExperts:
                 if tensor is not None:
                     record_numeric_tensor(tensor)
             if getattr(representation.value, "trellis", None) is not None:
-                from b12x._lib.quant.lut_e4m3 import (
+                from b12x.quantization import (
                     lut_e4m3_direct_table_resident,
                     lut_e4m3_value_table_resident,
                 )
@@ -245,7 +245,7 @@ class PreparedRoutedExperts:
                 ):
                     if lut is not None:
                         record_numeric_tensor(lut)
-        decoder = experts._impl.nvfp4_csf
+        decoder = experts.nvfp4_csf
         if decoder is not None:
             # Compressed records contain numeric offsets, not device pointers.
             for plane in (decoder.first, decoder.second):
@@ -357,8 +357,8 @@ class PreparedRoutedExperts:
         return self
 
     def _finalize_functional(self):
-        from b12x.moe.fused_moe._binding_ops import (
-            release_scale_templates, release_weight_views, scale_buffers, supports_prequant_mxfp8,
+        from b12x.moe.fused_moe import (
+            release_scale_templates, scale_buffers, supports_prequant_mxfp8,
         )
 
         specs = self.plan.scratch_specs()
@@ -370,7 +370,7 @@ class PreparedRoutedExperts:
         self.accepts_prequant_mxfp8 = (
             not self.integrated_routing and supports_prequant_mxfp8(self.plan, self.output_layout[0][0])
         )
-        release_weight_views(self.experts._impl)
+        self.experts.release_weight_views()
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
             self.preparation_arena.register_preparation_release(
                 partial(release_scale_templates, self.experts, self.plan))
@@ -393,7 +393,7 @@ class PreparedRoutedExperts:
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
                  a_scales=None):
         if self.output is None:
-            from b12x.moe.fused_moe._binding_ops import (
+            from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
             )
 

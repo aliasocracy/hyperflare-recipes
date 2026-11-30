@@ -199,7 +199,7 @@ class PreparedPagedAttention:
                 schedules.register(self, caps)
 
         def prepared_call(state, arguments):
-            from b12x.attention.paged_decode._preparation import scratch_specs
+            from b12x.attention.paged_decode import scratch_specs
 
             specs = scratch_specs(state.query, state.config, q.device) if self.decode else state.scratch_plan.scratch_specs()
             scratch = _scratch(specs, workspace)

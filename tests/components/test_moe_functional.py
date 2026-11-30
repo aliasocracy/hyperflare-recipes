@@ -37,8 +37,14 @@ def test_scale_priming_drops_binding_templates_from_arena_owned_payload(arena_ow
             return binding
 
     workspace = moe.ScratchArena("cpu") if arena_owned else None
-    experts = SimpleNamespace(num_experts=2, _impl=SimpleNamespace(
-        w1_blockscale=torch.empty(8), w2_blockscale=torch.empty(4)))
+    w1_bs, w2_bs = torch.empty(8), torch.empty(4)
+    experts = SimpleNamespace(
+        num_experts=2,
+        w1_blockscale=w1_bs,
+        w2_blockscale=w2_bs,
+        _impl=SimpleNamespace(w1_blockscale=w1_bs, w2_blockscale=w2_bs),
+    )
+    del w1_bs, w2_bs
     call = moe._prepare_scale_expansion(State(), ids=torch.ones((3, 2), dtype=torch.int32),
         experts=experts, workspace=workspace)
     call.invoke()
@@ -287,8 +293,14 @@ def test_standalone_experts_release_refreshed_arena_binding(sm103):
     if sm103:
         binding = SimpleNamespace(state=SimpleNamespace(buffer_layouts=(), scratch_bytes=lambda: 64))
     else:
+        from b12x.moe.fused_moe import release_weight_views
+
         impl = SimpleNamespace(w1_fp4=torch.empty(0), w2_fp4=torch.empty(0), nvfp4_csf=None)
-        owner.experts = SimpleNamespace(_impl=impl, has_csf_blocks=False)
+        owner.experts = SimpleNamespace(
+            _impl=impl,
+            has_csf_blocks=False,
+            release_weight_views=lambda: release_weight_views(impl),
+        )
         owner.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),))
         binding = SimpleNamespace(experts=impl)
     def bind():

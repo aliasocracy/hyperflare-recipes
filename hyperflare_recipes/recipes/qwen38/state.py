@@ -129,7 +129,7 @@ class HybridStatePool(StateStorage):
 
         reserved = backing
         if storage is not None:
-            from b12x.sequence._shared.disk_table import _tensor_from_pointer
+            from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
             region = next(region for region in storage.dynamic_regions if region.address == backing.data_ptr())
             reserved = _tensor_from_pointer(region.address, shape=(region.maximum, layout.row_bytes),

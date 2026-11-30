@@ -11,7 +11,7 @@ import torch
 
 @pytest.mark.parametrize("surface", ["PCIeTwoShotBF16.all_reduce", "OneshotAllReduce.all_reduce"])
 def test_preparation_uses_selected_surface_and_retains_storage(monkeypatch, surface):
-    from b12x.comm.pcie import _twoshot_preparation
+    from b12x.comm import pcie
     from b12x.preparation import PreparedCall
     from hyperflare_recipes.components import collectives
 
@@ -35,7 +35,7 @@ def test_preparation_uses_selected_surface_and_retains_storage(monkeypatch, surf
         selected.append(call)
         return call
 
-    monkeypatch.setattr(_twoshot_preparation, "prepared_call", two_call)
+    monkeypatch.setattr(pcie, "twoshot_prepared_call", two_call)
     operation = collectives.PreparedAllReduce(source, output, runtime=runtime,
         session=object(), coordinator=object(), name="hidden.reduce")
     state = SimpleNamespace(query=plan.query,
@@ -82,7 +82,7 @@ def test_single_host_varlen_gather_plans_the_pcie_counted_byte_surface(monkeypat
 
 @pytest.mark.parametrize("surface", ["OneshotAllReduce.all_reduce", "PCIeTwoShotBF16.all_reduce"])
 def test_static_prepared_all_reduce_enables_fused_addend(monkeypatch, surface):
-    from b12x.comm.pcie import _twoshot_preparation
+    from b12x.comm import pcie
     from b12x.preparation import PreparedCall
     from hyperflare_recipes.components import collectives
 
@@ -102,7 +102,7 @@ def test_static_prepared_all_reduce_enables_fused_addend(monkeypatch, surface):
         return PreparedCall(run=lambda: out.copy_(payload + addend), output=out, capture_safe=False,
                             owners=(state, payload, out))
 
-    monkeypatch.setattr(_twoshot_preparation, "prepared_call", two_call)
+    monkeypatch.setattr(pcie, "twoshot_prepared_call", two_call)
     source = torch.full((4, 64), 2.0, dtype=torch.bfloat16)
     output = torch.empty_like(source)
     operation = collectives.PreparedAllReduce(source, output, runtime=runtime,
@@ -172,7 +172,8 @@ def test_roce_prepared_all_reduce_fused_addend_capability(monkeypatch, case, exp
     class _BaseRoceRuntime:
         max_size = 1 << 20
         pipe_bytes = 4 << 20
-        _group = object()
+        group = object()
+        _group = group
 
     if case == "legacy_no_addend":
         class _Runtime(_BaseRoceRuntime):
@@ -386,11 +387,14 @@ def test_roce_prepared_all_gather_gate_wiring_and_fx(
         class _RoceGatherRuntime:
             world_size = 4
             max_gather_bytes = 1 << 20
-            _group = object()
+            group = object()
+            _group = group
 
-            def _run_prepared_all_gather(self, inp, *, prepared, dim=-1, out=None, gate=None):
+            def run_prepared_all_gather(self, inp, *, prepared, dim=-1, out=None, gate=None):
                 prime_calls.append((dim, gate))
                 return out
+
+            _run_prepared_all_gather = run_prepared_all_gather
 
             def all_gather(self, inp, *, dim=-1, out=None, gate=None, plan=None):
                 run_calls.append((dim, gate, plan))
@@ -399,11 +403,14 @@ def test_roce_prepared_all_gather_gate_wiring_and_fx(
         class _RoceGatherRuntime:
             world_size = 4
             max_gather_bytes = 1 << 20
-            _group = object()
+            group = object()
+            _group = group
 
-            def _run_prepared_all_gather(self, inp, *, prepared, dim=-1, out=None):
+            def run_prepared_all_gather(self, inp, *, prepared, dim=-1, out=None):
                 prime_calls.append((dim, None))
                 return out
+
+            _run_prepared_all_gather = run_prepared_all_gather
 
             def all_gather(self, inp, *, dim=-1, out=None, plan=None):
                 run_calls.append((dim, None, plan))
