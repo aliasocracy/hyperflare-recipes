@@ -10,11 +10,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+import triton
 from flashinfer.gemm import mm_bf16
 from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
 from flashinfer.norm import rmsnorm as fi_rmsnorm
 
-from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+from hyperflare_recipes.components.causal_convolution import (
+    PreparedBatchedCausalConvCommit,
+    PreparedCausalConvolution,
+)
 from hyperflare_recipes.components.inkling2_sm103_attention import rotated_ring_table
 from ignition.preparation.persistent import persistent_zeros
 from hyperflare_recipes.components.sm103_nvfp4_csf_moe import (
@@ -33,11 +37,27 @@ from .sm103_blocks import (
     PreparedSm103DraftContext,
     Sm103LayerCache,
     Sm103SpeculativePreparation,
+    _softcap_mask_logits_inplace_kernel,
+    _softcap_slice_logits_kernel,
     allocate_sm103_decoder_scratch,
 )
 from .weights import ParallaxLayerWeights, ParallaxModelWeights
 
 VALID_PREFILL_STAGE_MODES = ("selective", "pingpong", "off")
+
+
+def _probe_deep_gemm():
+    """Return the ``deep_gemm`` module when installed and exposing SM100 BF16 GEMM, else ``None``."""
+    try:
+        import deep_gemm
+    except ImportError:
+        return None
+    if hasattr(deep_gemm, "bf16_gemm_nt") and hasattr(deep_gemm, "use_deterministic_algorithms"):
+        return deep_gemm
+    return None
+
+
+_DEEP_GEMM = _probe_deep_gemm()
 
 
 class PreparedParallaxLayer(torch.nn.Module):
@@ -199,19 +219,24 @@ class PreparedParallaxLayer(torch.nn.Module):
                 )
             prefill_stager.wait(self.moe_runner.queue_header, buf_idx=cur_stage_buf)
 
-        # Router GEMM (exact FP32 logits into preallocated buffer)
-        if self.weights.router.dtype == torch.bfloat16:
-            mm_bf16(
-                mlp_input,
-                self.weights.router.T,
-                out=self.router_logits_buf,
-                out_dtype=torch.float32,
-                backend="cublaslt",
-                workspace_buffer=self.mm_ws,
-            )
-        else:
-            self.router_in_f32.copy_(mlp_input)
-            torch.mm(self.router_in_f32, self.weights.router.T, out=self.router_logits_buf)
+        use_fused_router = (
+            hasattr(self.moe_runner, "supports_fused_bf16_router")
+            and self.moe_runner.supports_fused_bf16_router(self.weights.router)
+        )
+        if not use_fused_router:
+            # Router GEMM (exact FP32 logits into preallocated buffer)
+            if self.weights.router.dtype == torch.bfloat16:
+                mm_bf16(
+                    mlp_input,
+                    self.weights.router.T,
+                    out=self.router_logits_buf,
+                    out_dtype=torch.float32,
+                    backend="cublaslt",
+                    workspace_buffer=self.mm_ws,
+                )
+            else:
+                self.router_in_f32.copy_(mlp_input)
+                torch.mm(self.router_in_f32, self.weights.router.T, out=self.router_logits_buf)
 
         # Verify commit() reads each layer's mlp_raw after all 48 layers finish -> disjoint buffer.
         mlp_out_dst = torch.empty_like(self.mlp_out_buf) if self.mode == "verify" else self.mlp_out_buf
@@ -220,9 +245,10 @@ class PreparedParallaxLayer(torch.nn.Module):
             if is_selective
             else ({"selective_stage": False} if self._moe_supports_selective else {})
         )
+        router_kw = {"router_weight": self.weights.router} if use_fused_router else {}
         mlp_raw = self.moe_runner.forward_layer(
             mlp_input,
-            self.router_logits_buf,
+            None if use_fused_router else self.router_logits_buf,
             self.weights.correction,
             self.weights.experts,
             None,
@@ -233,6 +259,7 @@ class PreparedParallaxLayer(torch.nn.Module):
             wait_stage=False,
             positions=m.positions,
             **selective_kw,
+            **router_kw,
         )
 
         # Allocate a disjoint output buffer per layer so tensors retained in state.blocks
@@ -286,12 +313,14 @@ class PreparedParallaxDecoder(torch.nn.Module):
         prefill_stage_mode: str = "selective",
         prefill_stage_min_cold: int = 8,
         prefill_stage_min_tokens: int = 128,
+        selective_stage_min_tokens: int = 128,
         hbm_tactics: dict[int, tuple[int, int]] | None = None,
         cold_host_tactics: dict[int, tuple[int, int]] | None = None,
         cold_staged_tactics: dict[int, tuple[int, int]] | None = None,
         shared_scratch: dict[str, torch.Tensor] | None = None,
         moe_cold_stream: torch.cuda.Stream | None = None,
         examples: dict | None = None,
+        vision_state=None,
         vocabulary_parallel: bool = False,
         compute_sms: int | None = None,
         skip_head: bool = False,
@@ -307,10 +336,13 @@ class PreparedParallaxDecoder(torch.nn.Module):
         self.pool = pool
         self.mode = mode
         self.scratch = scratch
+        self.vision_state = vision_state
         self.vocabulary_parallel = vocabulary_parallel
         self.skip_head = bool(skip_head)
+        self.compute_sms = compute_sms
         tokens = int(metadata.positions.numel())
         self.tokens = tokens
+        self.compact_head = bool(metadata.sample_indices.numel() > tokens)
         self.queue_header = queue_header
         self.prefill_stage_mode = prefill_stage_mode
         self.prefill_stage_min_cold = int(prefill_stage_min_cold)
@@ -318,9 +350,10 @@ class PreparedParallaxDecoder(torch.nn.Module):
             self.prefill_stager = None
             self.selective_stage = False
         elif prefill_stage_mode == "selective":
+            min_stage_tok = int(prefill_stage_min_tokens) if mode == "prefill" else int(selective_stage_min_tokens)
             self.prefill_stager = (
                 prefill_stager
-                if (mode == "prefill" and tokens >= int(prefill_stage_min_tokens) and prefill_stager is not None)
+                if (tokens >= min_stage_tok and prefill_stager is not None)
                 else None
             )
             self.selective_stage = self.prefill_stager is not None and queue_header is not None
@@ -397,9 +430,26 @@ class PreparedParallaxDecoder(torch.nn.Module):
             for idx, layer_w in enumerate(weights.layers)
         ])
         self.has_local = any(layer.attention.local for layer in self.layers)
+        self.batched_conv_commit = None
+        if mode == "verify" and self.layers:
+            convs = [
+                conv
+                for layer in self.layers
+                for conv in (
+                    getattr(getattr(layer, "attention", None), "key_convolution", None),
+                    getattr(getattr(layer, "attention", None), "value_convolution", None),
+                    getattr(layer, "attention_convolution", None),
+                    getattr(layer, "mlp_convolution", None),
+                )
+            ]
+            if (
+                all(isinstance(c, PreparedCausalConvolution) for c in convs)
+                and len({(c.history.device, c.width) for c in convs}) == 1
+            ):
+                self.batched_conv_commit = PreparedBatchedCausalConvCommit(convs, kernel_cache=kernel_cache)
         requests = metadata.lengths.numel()
-        if mode == "decode" and self.has_local:
-            ring_cols = (text.window + PAGE_TOKENS) // PAGE_TOKENS
+        if mode in ("decode", "verify") and self.has_local:
+            ring_cols = (text.window + 2 * PAGE_TOKENS) // PAGE_TOKENS
             self.ring_decode_pages = (
                 shared_scratch["ring_decode_pages"][:requests]
                 if "ring_decode_pages" in shared_scratch
@@ -451,15 +501,17 @@ class PreparedParallaxDecoder(torch.nn.Module):
             )
         embedded = embedding_rows(w.embedding, m.token_ids, self.first_token)
         hidden = fi_rmsnorm(embedded, w.embedding_norm, eps=t.eps)
+        if self.vision_state is not None and self.mode == "prefill":
+            self.vision_state.inject(m, hidden)
         hidden = torch.where((m.positions >= 0)[:, None], hidden, 0)
         state, records, taps = ResidualState((), hidden), [], []
         global_lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
         local_decode_ring = None
-        if self.mode == "decode" and self.has_local:
+        if self.mode in ("decode", "verify") and self.has_local:
             local_decode_ring = rotated_ring_table(
                 m.starts, m.lengths, m.state_rows,
                 self.ring_decode_pages, self.ring_decode_lengths,
-                ring_len=t.window + PAGE_TOKENS,
+                ring_len=t.window + 2 * PAGE_TOKENS,
                 window=t.window,
                 row_pages=self.pool.ring_row_pages,
                 page_tokens=PAGE_TOKENS,
@@ -493,28 +545,99 @@ class PreparedParallaxDecoder(torch.nn.Module):
         normalized = self.output_mix((*state.blocks, state.partial))[0]
         if w.draft is not None:
             taps.append(normalized)
-        sampled_hidden = normalized[m.sample_indices]
-        raw_logits = torch.empty(
-            (sampled_hidden.shape[0], t.valid_vocabulary), dtype=torch.float32, device=sampled_hidden.device
-        )
-        mm_bf16(
-            sampled_hidden,
-            w.head[: t.valid_vocabulary].T,
-            out=raw_logits,
-            out_dtype=torch.float32,
-            backend="cublaslt",
-            workspace_buffer=self.mm_ws,
-        )
-        logits = t.softcap * torch.tanh(raw_logits / t.softcap)
-        if self.vocabulary_parallel:
-            full = torch.empty((sampled_hidden.shape[0], w.head.shape[0]), dtype=torch.float32, device=logits.device)
-            full[:, : t.valid_vocabulary].copy_(logits)
-            full[:, t.valid_vocabulary :].fill_(float("-inf"))
-            logits = full
+        head_hidden = normalized if self.compact_head else normalized[m.sample_indices]
+        rows = head_hidden.shape[0]
+        total_vocab = w.head.shape[0]
+        if head_hidden.is_cuda:
+            raw_logits = torch.empty((rows, total_vocab), dtype=torch.float32, device=head_hidden.device)
+            # Keep w.head at its 64-aligned padded shape (201024 x 4608) so SM100 tcgen05 BF16 GEMM
+            # runs instead of Ampere SM80 align2 fallback triggered by slicing [:200058].
+            if _DEEP_GEMM is not None and total_vocab % 64 == 0 and head_hidden.shape[1] % 64 == 0:
+                prev_sms = _DEEP_GEMM.get_num_sms()
+                prev_pdl = _DEEP_GEMM.get_pdl()
+                try:
+                    if self.compute_sms is not None:
+                        _DEEP_GEMM.set_num_sms(int(self.compute_sms))
+                    _DEEP_GEMM.set_pdl(True)
+                    _DEEP_GEMM.use_deterministic_algorithms(True)
+                    _DEEP_GEMM.bf16_gemm_nt(head_hidden, w.head, raw_logits)
+                finally:
+                    _DEEP_GEMM.set_pdl(prev_pdl)
+                    _DEEP_GEMM.set_num_sms(prev_sms)
+            else:
+                lm_backend = "cutlass" if (total_vocab % 4 == 0 and head_hidden.shape[1] % 8 == 0) else "cublaslt"
+                mm_bf16(
+                    head_hidden,
+                    w.head.T,
+                    out=raw_logits,
+                    out_dtype=torch.float32,
+                    backend=lm_backend,
+                    workspace_buffer=self.mm_ws,
+                )
+            block_v = 1024
+            if self.vocabulary_parallel:
+                _softcap_mask_logits_inplace_kernel[(rows, triton.cdiv(total_vocab, block_v))](
+                    raw_logits,
+                    raw_logits.stride(0),
+                    float(t.softcap),
+                    int(t.valid_vocabulary),
+                    TOTAL_V=total_vocab,
+                    BLOCK=block_v,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                logits = raw_logits[m.sample_indices] if self.compact_head else raw_logits
+            else:
+                logits = torch.empty((rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device)
+                _softcap_slice_logits_kernel[(rows, triton.cdiv(t.valid_vocabulary, block_v))](
+                    raw_logits,
+                    raw_logits.stride(0),
+                    logits,
+                    logits.stride(0),
+                    float(t.softcap),
+                    VALID_V=int(t.valid_vocabulary),
+                    BLOCK=block_v,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                if self.compact_head:
+                    logits = logits[m.sample_indices]
+        else:
+            raw_logits = torch.empty(
+                (rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device
+            )
+            mm_bf16(
+                head_hidden,
+                w.head[: t.valid_vocabulary].T,
+                out=raw_logits,
+                out_dtype=torch.float32,
+                backend="cublaslt",
+                workspace_buffer=self.mm_ws,
+            )
+            logits = t.softcap * torch.tanh(raw_logits / t.softcap)
+            if self.vocabulary_parallel:
+                full = torch.empty((rows, total_vocab), dtype=torch.float32, device=logits.device)
+                full[:, : t.valid_vocabulary].copy_(logits)
+                full[:, t.valid_vocabulary :].fill_(float("-inf"))
+                logits = full
+            if self.compact_head:
+                logits = logits[m.sample_indices]
+        sampled_hidden = normalized[m.sample_indices] if self.compact_head else head_hidden
         auxiliary = torch.stack(taps, dim=1) if taps else None
         return sampled_hidden, logits, auxiliary, tuple(records)
 
     def commit(self, counts, records, metadata):
+        if self.batched_conv_commit is not None and records:
+            items = []
+            for values, attention_previous, attention_raw, mlp_previous, mlp_raw in records:
+                items.extend((
+                    (values["key_previous"], values["key_raw"]),
+                    (values["value_previous"], values["value_raw"]),
+                    (attention_previous, attention_raw),
+                    (mlp_previous, mlp_raw),
+                ))
+            self.batched_conv_commit(items, metadata, counts=counts)
+            return
         for layer, record in zip(self.layers, records, strict=True):
             layer.commit(record, counts, metadata)
 
@@ -574,6 +697,7 @@ def allocate_parallax_scratch(
         "moe_cold_o2": torch.empty((E,), dtype=torch.float32, device=device),
         "moe_hbm_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
         "moe_cold_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
+        "moe_router_part_buf": torch.empty((9 * min(M, 32) * E,), dtype=torch.float32, device=device),
     })
     if router_dtype == torch.float32:
         bufs["router_in_f32"] = torch.empty((M, H), dtype=torch.float32, device=device)

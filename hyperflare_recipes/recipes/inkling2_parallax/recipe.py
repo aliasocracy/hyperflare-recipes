@@ -15,7 +15,7 @@ from hyperflare_recipes.recipes.inkling2.frontend import SAMPLING_DEFAULTS
 from .pool import PAGE_TOKENS
 
 try:
-    from ignition.parameters import SpeculationParameters
+    from ignition.parameters import SpeculationParameters, VisionParameters
     from hyperflare_recipes.parameters import DraftQuantizationParameters
     from hyperflare_recipes.recipes.inkling2.recipe import Inkling2Parameters
 
@@ -50,7 +50,21 @@ def prepare(
         raise ValueError("Inkling-2 SM103 Parallax requires single-GPU (world_size=1) preparation")
     plan_gpus = getattr(plan, "gpus", None)
     devices = (int(plan_gpus[0].index),) if plan_gpus else (0,)
-    drafting = getattr(plan, "speculation", None) is not None
+    spec = getattr(plan, "speculation", None)
+    drafting = spec is not None
+    vision_enabled = not bool(getattr(plan, "language_model_only", False))
+    parameters = getattr(plan, "parameters", None)
+    draft_quant = getattr(parameters, "draft_quantization", None)
+    draft_head_quant = getattr(
+        plan,
+        "draft_head_quantization",
+        getattr(draft_quant, "draft_head_quantization", "mxfp8"),
+    )
+    markov_head_quant = getattr(
+        plan,
+        "markov_head_quantization",
+        getattr(draft_quant, "markov_head_quantization", "mxfp8"),
+    )
     config = ParallaxPreparationConfig(
         **common_preparation_kwargs(
             plan,
@@ -60,9 +74,18 @@ def prepare(
         ),
         devices=devices,
         drafting=drafting,
-        hbm_active_slots=getattr(plan, "hbm_active_slots", 265),
-        spare_slots=getattr(plan, "spare_slots", 1),
+        vision_enabled=vision_enabled,
+        hbm_active_slots=getattr(plan, "hbm_active_slots", 232),
+        spare_slots=getattr(plan, "spare_slots", 2),
+        pre_expanded_hbm_scales=getattr(plan, "pre_expanded_hbm_scales", True),
+        max_enqueues=getattr(plan, "max_enqueues", 2),
         prefill_stage_mode=getattr(plan, "prefill_stage_mode", "selective"),
+        selective_stage_min_tokens=getattr(plan, "selective_stage_min_tokens", 128),
+        autotune_moe=getattr(plan, "autotune_moe", True),
+        draft_head_quantization=(draft_head_quant if drafting else None),
+        markov_head_quantization=(markov_head_quant if drafting else None),
+        speculative_token_capacity=(getattr(spec, "token_capacity", 256) if drafting else None),
+        speculative_graph_budget=getattr(spec, "graph_budget", 32),
         decoder_layers=getattr(plan, "decoder_layers", None),
         benchmark_selection=getattr(plan, "benchmark_selection", None),
     )
@@ -99,6 +122,8 @@ _SHARED = dict(
     ),
     context=1048576,
     page_tokens=PAGE_TOKENS,
+    max_images=4,
+    image_bytes=32 << 20,
     verification_rows=0,
     ranks=MappingProxyType({1: RankCosts(_STATE_ROW_DRAFT, _PAGE_BYTES_DRAFT, _GRAPH_BYTES)}),
     plain_ranks=MappingProxyType({1: RankCosts(_STATE_ROW_PLAIN, _PAGE_BYTES_PLAIN, _GRAPH_BYTES)}),
@@ -108,7 +133,7 @@ if _HAS_RECIPE_PARAMETERS:
     RECIPE = Recipe(
         **_SHARED,
         parameters=Inkling2Parameters(
-            max_concurrency=16,
+            max_concurrency=32,
             max_concurrency_limit=32,
             prefill_chunk=8192,
             autotune_effort="off",
@@ -116,25 +141,26 @@ if _HAS_RECIPE_PARAMETERS:
             speculation=SpeculationParameters(
                 draft_tokens=7,
                 max_draft_tokens=7,
-                token_capacity=64,
+                token_capacity=256,
                 packed_verification=True,
-                graph_budget=16,
+                graph_budget=32,
             ),
-            vision=None,
+            vision=VisionParameters(separable_encoder=True),
             draft_quantization=DraftQuantizationParameters(
-                draft_head_quantization="nvfp4",
-                markov_head_quantization="nvfp4",
+                draft_head_quantization="mxfp8",
+                markov_head_quantization="mxfp8",
                 draft_head_choices=("nvfp4", "mxfp8"),
-                markov_head_choices=("nvfp4",),
+                markov_head_choices=("nvfp4", "mxfp8"),
             ),
         ),
     )
 else:
     RECIPE = Recipe(
         **_SHARED,
-        concurrency=16,
+        language_model_only=True,
+        concurrency=32,
         max_concurrency=32,
         max_draft_tokens=7,
         prefill_chunk=8192,
-        speculation=Speculation(draft_tokens=7, token_capacity=64),
+        speculation=Speculation(draft_tokens=7, token_capacity=256),
     )

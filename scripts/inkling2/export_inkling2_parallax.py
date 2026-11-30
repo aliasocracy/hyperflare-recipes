@@ -20,23 +20,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-cache", type=Path, default=DEFAULT_KCACHE)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--tag", type=str, default=None)
-    p.add_argument("--hbm-active-slots", type=int, default=265)
-    p.add_argument("--spare-slots", type=int, default=1)
+    p.add_argument("--hbm-active-slots", type=int, default=232)
+    p.add_argument("--spare-slots", type=int, default=2)
+    p.add_argument("--pre-expanded-hbm-scales", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--prefill-stage-mode",
         type=str,
         choices=("selective", "pingpong", "off"),
         default="selective",
     )
+    p.add_argument("--selective-stage-min-tokens", type=int, default=128)
     p.add_argument("--context", type=int, default=1048576)
     p.add_argument("--prefill-chunk", type=int, default=8192)
-    p.add_argument("--max-active", type=int, default=16)
+    p.add_argument("--max-active", type=int, default=32)
     p.add_argument("--decoder-layers", type=int, default=None)
+    p.add_argument("--no-vision", action="store_true")
+    p.add_argument("--image-concurrency", type=int, default=4)
     p.add_argument("--no-drafting", action="store_true")
-    p.add_argument("--draft-head-quant", type=str, default="nvfp4")
-    p.add_argument("--markov-head-quant", type=str, default="nvfp4")
+    p.add_argument("--draft-head-quant", type=str, default="mxfp8")
+    p.add_argument("--markov-head-quant", type=str, default="mxfp8")
     p.add_argument("--snapshot-budget-gib", type=float, default=2.0)
-    p.add_argument("--graph-budget", type=int, default=16)
+    p.add_argument("--token-capacity", type=int, default=256)
+    p.add_argument("--graph-budget", type=int, default=32)
     p.add_argument("--skip-moe-autotune", action="store_true")
     return p
 
@@ -72,12 +77,16 @@ def main():
         decoder_layers=args.decoder_layers,
         hbm_active_slots=args.hbm_active_slots,
         spare_slots=args.spare_slots,
+        pre_expanded_hbm_scales=args.pre_expanded_hbm_scales,
         prefill_stage_mode=args.prefill_stage_mode,
+        selective_stage_min_tokens=args.selective_stage_min_tokens,
+        vision_enabled=not args.no_vision,
+        image_concurrency=args.image_concurrency,
         drafting=not args.no_drafting,
         draft_head_quantization=(None if args.no_drafting or args.draft_head_quant == "none" else args.draft_head_quant),
         markov_head_quantization=(None if args.no_drafting or args.markov_head_quant == "none" else args.markov_head_quant),
         speculative_widths=(1, 2, 4, 8) if not args.no_drafting else (1,),
-        speculative_token_capacity=64 if not args.no_drafting else None,
+        speculative_token_capacity=args.token_capacity if not args.no_drafting else None,
         speculative_graph_budget=args.graph_budget,
         snapshot_budget_bytes=int(args.snapshot_budget_gib * (1 << 30)),
         kernel_cache=args.kernel_cache,
@@ -102,7 +111,7 @@ def main():
         f"Exporting Inkling-2-Small Pure 1-GPU Parallax -> {core_dir}\n"
         f"  hbm_slots={args.hbm_active_slots}+{args.spare_slots}/384, stage_mode={args.prefill_stage_mode}, "
         f"layers={args.decoder_layers or 48}, context={args.context}, prefill_chunk={args.prefill_chunk}, "
-        f"max_active={args.max_active}, drafting={not args.no_drafting}",
+        f"max_active={args.max_active}, vision={not args.no_vision}, drafting={not args.no_drafting}",
         flush=True,
     )
 
@@ -130,7 +139,7 @@ def main():
                         "reserve_bytes": 1 << 30,
                         "queue_capacity": 4 * config.max_active,
                         "frontend_workers": config.max_active,
-                        "max_body_bytes": config.context * 16,
+                        "max_body_bytes": max(config.context * 16, 128 << 20),
                         "context_hint": "context is limited by the checkpoint and available cache capacity",
                         "capacity_hint": "--max-concurrency sets the request limit",
                     }

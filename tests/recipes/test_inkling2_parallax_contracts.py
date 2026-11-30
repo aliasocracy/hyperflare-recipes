@@ -22,6 +22,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from hyperflare_recipes.components.causal_convolution import (
+    PreparedBatchedCausalConvCommit,
     PreparedCausalConvolution,
     _commit as _conv_commit,
     _forward as _conv_forward,
@@ -30,6 +31,7 @@ from hyperflare_recipes.components.causal_convolution import (
 from hyperflare_recipes.components.inkling2_sm103_attention import (
     PAGE_TOKENS_SM103,
     _clip_norm_write_kv_kernel,
+    _fused_kv_conv_clip_write_kernel,
     _gate_sink_kernel,
     _log_scaling_tau_kernel,
     _qr_clip_shear_kernel,
@@ -39,6 +41,7 @@ from hyperflare_recipes.components.inkling2_sm103_attention import (
     _rotated_ring_kernel,
     _stage_local_kv_bf16_kernel,
     _write_kv_interleaved_kernel,
+    fused_kv_conv_clip_write,
     plan_decode_splits,
     qr_clip_and_shear,
     sm103_tml_fa4_prefill_attention,
@@ -74,6 +77,7 @@ from hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks import (
     _dspark_block8_merge_kernel,
     _pack_state_and_embed_kernel,
     _recurrent_gate_sum3_kernel,
+    _softcap_mask_logits_inplace_kernel,
     _stage_draft_window_interleaved_kernel,
     allocate_sm103_decoder_scratch,
 )
@@ -109,18 +113,26 @@ def _cpu_pool_stub(model: ModelConfig, *, drafting: bool = True):
 
 def test_parallax_config_defaults_and_export_cli():
     parallax_cfg = Inkling2ParallaxConfig()
-    assert parallax_cfg.hbm_active_slots == 265
-    assert parallax_cfg.spare_slots == 1
-    assert parallax_cfg.hbm_slots == 266
+    assert parallax_cfg.hbm_active_slots == 232
+    assert parallax_cfg.spare_slots == 2
+    assert parallax_cfg.hbm_slots == 234
+    assert parallax_cfg.pre_expanded_hbm_scales is True
 
     cfg = ParallaxPreparationConfig()
     assert cfg.prefill_chunk_size == 8192
     assert cfg.prefill_stage_mode == "selective"
     assert cfg.prefill_stage_min_tokens == 128
     assert cfg.prefill_stage_min_cold == 8
-    assert cfg.hbm_active_slots == 265
-    assert cfg.spare_slots == 1
-    assert cfg.parallax.hbm_slots == 266
+    assert cfg.selective_stage_min_tokens == 128
+    assert cfg.hbm_active_slots == 232
+    assert cfg.spare_slots == 2
+    assert cfg.pre_expanded_hbm_scales is True
+    assert cfg.parallax.hbm_slots == 234
+    assert cfg.max_active == 32
+    assert cfg.speculative_token_capacity == 256
+    assert cfg.speculative_graph_budget == 32
+    assert cfg.draft_head_quantization == "mxfp8"
+    assert cfg.markov_head_quantization == "mxfp8"
     assert cfg.worker_sm_count == 8
     assert cfg.drafting is True
 
@@ -129,15 +141,35 @@ def test_parallax_config_defaults_and_export_cli():
 
     parser = build_export_parser()
     defaults = parser.parse_args([])
-    assert defaults.hbm_active_slots == 265
-    assert defaults.spare_slots == 1
+    assert defaults.hbm_active_slots == 232
+    assert defaults.spare_slots == 2
+    assert defaults.pre_expanded_hbm_scales is True
+    assert defaults.graph_budget == 32
+    assert defaults.token_capacity == 256
+    assert defaults.draft_head_quant == "mxfp8"
+    assert defaults.markov_head_quant == "mxfp8"
+    assert defaults.selective_stage_min_tokens == 128
     assert defaults.prefill_stage_mode == "selective"
     assert defaults.prefill_chunk == 8192
-    assert defaults.max_active == 16
+    assert defaults.max_active == 32
 
     for mode in ("selective", "pingpong", "off"):
         parsed = parser.parse_args(["--prefill-stage-mode", mode])
         assert parsed.prefill_stage_mode == mode
+
+    sigs = build_parallax_graph_signatures(cfg, draft_window=1024, has_terminal_op=True)
+    for p in range(2, 9):
+        assert f"speculative1x8-tokens{p}" in sigs
+    assert "speculative1x4-tokens4" not in sigs
+    assert "speculative2x4-tokens8" not in sigs
+    assert "speculative4x4-tokens16" not in sigs
+    assert "speculative8x4-tokens24" in sigs
+    assert "speculative8x4-tokens32" in sigs
+    assert "speculative16x4-tokens32" in sigs
+    assert "speculative16x4-tokens64" in sigs
+    assert "speculative16x8-tokens128" in sigs
+    assert sigs["speculative16x8-tokens128"].packed_token_capacity == 128
+    assert sigs["speculative16x4-tokens64"].packed_token_capacity == 64
 
 
 def test_select_initial_hbm_experts_and_checkpoint_correction_bias(monkeypatch):
@@ -263,14 +295,14 @@ def test_prefill_stage_modes_selective_pingpong_and_off(monkeypatch):
     )
     assert stager_sel is not None
     assert stager_sel.num_buffers == 1
-    assert stager_sel.max_staged_rows == 384 - 265 + 2  # 121
+    assert stager_sel.max_staged_rows == 384 - 232 + 2  # 154
 
     cfg_pp = ParallaxPreparationConfig(prefill_stage_mode="pingpong")
     stager_pp = create_parallax_prefill_stager(
         cfg_pp, num_experts=384, hidden_size=4608, intermediate_size=1536,
         max_csf_row_bytes=2048, device=torch.device("cpu"), stager_cls=_FakeStager,
     )
-    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 121
+    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 154
 
     cfg_off = ParallaxPreparationConfig(prefill_stage_mode="off")
     assert (
@@ -568,6 +600,9 @@ def test_plan_decode_splits_green_context_144_vs_160_sms():
     assert plan_decode_splits(False, 32, 1, 48, 8, 1024, 144) >= 1
     assert plan_decode_splits(True, 32, 1, 48, 8, 1024, 144) == 1
     assert plan_decode_splits(True, 1, 1, 48, 8, 1024, 144) == 9
+    assert plan_decode_splits(False, 1, 8, 48, 8, 1024, 144, max_context=1048576) == 36
+    assert plan_decode_splits(False, 1, 8, 48, 8, 1024, 160, max_context=1048576) == 40
+    assert plan_decode_splits(True, 1, 8, 48, 8, 1024, 144, max_context=1048576) == 9
 
 
 def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
@@ -620,7 +655,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
                 "k_threshold": "fp32", "eps": "fp32",
             },
             dict(
-                PAGE_TOKENS=PAGE_TOKENS_SM103, RING_LEN=1088, ROW_PAGES=900,
+                PAGE_TOKENS=PAGE_TOKENS_SM103, RING_LEN=1152, ROW_PAGES=900,
                 HKV=8, D=128, BLOCK_D=128, IS_RING=is_ring, IS_FP8=True,
             ),
             dict(num_warps=2, enable_fp_fusion=False),
@@ -633,7 +668,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
             "Starts": "*i64", "Lengths": "*i32", "StateRows": "*i64",
             "OutPages": "*i32", "OutLengths": "*i32", "R": "i32",
         },
-        dict(PAGE_TOKENS=PAGE_TOKENS, COUNT=17, WINDOW=1024, ROW_PAGES=900, BLOCK_R=16, BLOCK_C=32),
+        dict(PAGE_TOKENS=PAGE_TOKENS, COUNT=18, WINDOW=1024, ROW_PAGES=900, BLOCK_R=16, BLOCK_C=32),
         dict(num_warps=2),
     ))
 
@@ -658,7 +693,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
             "k_threshold": "fp32", "eps": "fp32",
         },
         dict(
-            RING_LEN=1088, RING_ROW_STRIDE=2000000, WINDOW=1024, CAPACITY=9216,
+            RING_LEN=1152, RING_ROW_STRIDE=2000000, WINDOW=1024, CAPACITY=9216,
             HKV=8, D=128, MAX_TOKENS=8192, BLOCK_D=128, BLOCK_J=16, IS_FP8=True, CLIP_NORM=True,
         ),
         dict(num_warps=2, enable_fp_fusion=False),
@@ -673,7 +708,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
             "v_stride_t": "i32", "k_threshold": "fp32", "eps": "fp32",
         },
         dict(
-            RING_LEN=1088, RING_ROW_STRIDE=2000000, RETAIN_W=1088,
+            RING_LEN=1152, RING_ROW_STRIDE=2000000, RETAIN_W=1152,
             HKV=8, D=128, MAX_TOKENS=8192, BLOCK_D=128, BLOCK_J=8, IS_FP8=True, CLIP_NORM=True,
         ),
         dict(num_warps=2, enable_fp_fusion=False),
@@ -695,11 +730,47 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
         _rel_decode_combine_kernel,
         {
             "OPart": "*fp32", "LsePart": "*fp32", "Gate": "*bf16", "Sink": "*bf16", "Y": "*bf16", "LseOut": "*fp32",
+            "SeqLens": "*i32", "CuSeqlensQ": "*i32",
             "num_tokens": "i32", "stride_gate": "i32", "stride_sink": "i32",
         },
-        dict(H=48, D=128, NUM_SPLITS=18, BLOCK_S=32, BLOCK_D=32, GATED=True, WRITE_LSE=False),
+        dict(
+            H=48, D=128, NUM_SPLITS=36, BLOCK_S=64, BLOCK_D=128, GATED=True, WRITE_LSE=False,
+            B=1, BLOCK_B=1, BLOCK_N=64, IS_LOCAL=False, DRAFT=False, WINDOW=1024,
+        ),
         dict(num_warps=4, launch_pdl=True),
     ))
+
+    sig_fused_kv = {
+        "KIn": "*bf16", "VIn": "*bf16", "KWeight": "*fp32", "VWeight": "*fp32",
+        "KDyn": "*bf16", "VDyn": "*bf16", "KHistory": "*bf16", "VHistory": "*bf16",
+        "Requests": "*i64", "Positions": "*i64", "Starts": "*i64", "Lengths": "*i32",
+        "QueryStarts": "*i32", "Slots": "*i64", "KVPool": "*fp8e4nv",
+        "TokenPageTable": "*i32", "Tau": "*fp32", "KOut": "*bf16", "VOut": "*bf16",
+        "KPrevious": "*bf16", "VPrevious": "*bf16",
+        "k_stride_t": "i32", "v_stride_t": "i32", "k_ws0": "i32", "k_ws1": "i32",
+        "v_ws0": "i32", "v_ws1": "i32", "k_ds0": "i32", "k_ds1": "i32", "k_ds2": "i32",
+        "v_ds0": "i32", "v_ds1": "i32", "v_ds2": "i32",
+        "k_hs0": "i32", "k_hs1": "i32", "v_hs0": "i32", "v_hs1": "i32",
+        "pool_stride_row": "i32", "pool_stride_tok": "i32", "tpt_stride_row": "i32",
+        "k_out_stride_t": "i32", "v_out_stride_t": "i32", "num_blocks": "i32",
+        "k_threshold": "fp32", "eps": "fp32",
+    }
+    for is_decode in (True, False):
+        for is_ring in (True, False):
+            cases.append((
+                f"fused_kv_conv_dec{int(is_decode)}_ring{int(is_ring)}",
+                _fused_kv_conv_clip_write_kernel,
+                sig_fused_kv,
+                dict(
+                    TOKENS=8, SEQS=1 if is_decode else 8, HKV=8, D=128, BLOCK_D=128, WIDTH=4,
+                    DYNAMIC=not is_ring, SCALE=(9 if not is_ring else 5) ** -0.5,
+                    HAS_TAU=not is_ring, LOG_FLOOR=4096, LOG_ALPHA=0.1,
+                    IS_DECODE=is_decode, WRITE_PREVIOUS=not is_decode,
+                    WRITE_BF16=False, WRITE_KV=True, IS_RING=is_ring, IS_FP8=True,
+                    PAGE_TOKENS=PAGE_TOKENS_SM103, RING_LEN=1152, ROW_PAGES=18,
+                ),
+                dict(num_warps=2, enable_fp_fusion=False, launch_pdl=True),
+            ))
 
     sig_norm = {f"Source{i}": "*bf16" for i in range(9)} | {
         "Queries": "*fp32", "Norm0": "*bf16", "Norm1": "*bf16", "Norm2": "*bf16",
@@ -820,7 +891,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
             "state_stride": "i32", "prev_stride": "i32", "embed_stride": "i32",
         },
         dict(VOCAB=201024, RANK=256, BLOCK=256),
-        dict(num_warps=4, launch_pdl=True),
+        dict(num_warps=4),
     ))
 
     cases.append((
@@ -831,7 +902,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
             "State": "*bf16", "StateNext": "*bf16", "Latent": "*bf16", "state_stride": "i32",
         },
         dict(RANK=256, BLOCK=128),
-        dict(num_warps=4, enable_fp_fusion=False, launch_pdl=True),
+        dict(num_warps=4, enable_fp_fusion=False),
     ))
 
     for vocab_size in (200064, 201024):
@@ -843,8 +914,15 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
                 "corr_stride": "i32", "base_stride": "i32", "out_stride": "i32", "softcap": "fp32",
             },
             dict(V=vocab_size, BLOCK=1024),
-            dict(num_warps=4, enable_fp_fusion=False, launch_pdl=True),
+            dict(num_warps=4, enable_fp_fusion=False),
         ))
+    cases.append((
+        "softcap_mask_logits_inplace",
+        _softcap_mask_logits_inplace_kernel,
+        {"Logits": "*fp32", "stride_r": "i32", "softcap": "fp32", "valid_vocab": "i32"},
+        dict(TOTAL_V=201088, BLOCK=1024),
+        dict(num_warps=4, enable_fp_fusion=False),
+    ))
 
     for label, fn, sig, ce, opts in cases:
         cc = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=ce), target=target, options=opts)
@@ -934,7 +1012,7 @@ def test_sm103_single_station_dispatch_and_scratch_contracts(monkeypatch):
             kv=torch.empty((1,), dtype=torch.float8_e4m3fn),
             key_history=torch.empty((1,), dtype=torch.bfloat16),
             value_history=torch.empty((1,), dtype=torch.bfloat16),
-            ring_row_pages=17 if is_loc else 0,
+            ring_row_pages=18 if is_loc else 0,
             kv_rings=torch.empty((1,), dtype=torch.float8_e4m3fn) if is_loc else None,
         )
         attn_op = dec_mod.PreparedSm103Attention(
@@ -1139,11 +1217,13 @@ def _exact_convert_float(input, input_dtype, output_dtype, rounding_mode):
 
 interp._convert_float = _exact_convert_float
 tl.extra.cuda.gdc_wait = lambda *a, **kw: None
+tl.extra.cuda.gdc_launch_dependents = lambda *a, **kw: None
 tl.extra.cuda.libdevice.tanh = lambda x: tl.where(
     x >= 0.0,
     (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
     (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
 )
+tl.extra.cuda.libdevice.log = lambda x: tl.log(x)
 
 import hyperflare_recipes.components.inkling2_sm103_attention as attn_mod
 attn_mod._rsqrt_approx = lambda x: tl.where(x > 0, tl.rsqrt(x), 0.0)
@@ -1160,6 +1240,9 @@ from hyperflare_recipes.components.inkling2_sm103_attention import (
     _rel_decode_combine_kernel,
     _retain_local_kv_bf16_kernel,
     _stage_local_kv_bf16_kernel,
+    clip_norm_write_kv,
+    compute_log_scaling_tau,
+    fused_kv_conv_clip_write,
     rotated_ring_table,
     shift_rel_proj,
 )
@@ -1236,14 +1319,14 @@ for is_fp8 in (False, True):
     assert torch.equal(out_stage[2:].view(torch.uint8), torch.zeros_like(out_stage[2:]).view(torch.uint8))
 
 m_rr = SimpleNamespace(
-    starts=torch.tensor([0, 1500, 70, 0], dtype=torch.int64),
-    lengths=torch.tensor([1, 1, 1, 0], dtype=torch.int32),
+    starts=torch.tensor([0, 1500, 1086, 0], dtype=torch.int64),
+    lengths=torch.tensor([1, 1, 8, 0], dtype=torch.int32),
     state_rows=torch.tensor([0, 2, 5, 0], dtype=torch.int64),
 )
-rr_pages = torch.empty((4, 17), dtype=torch.int32)
+rr_pages = torch.empty((4, 18), dtype=torch.int32)
 rr_lens = torch.empty((4,), dtype=torch.int32)
-rotated_ring_table(m_rr.starts, m_rr.lengths, m_rr.state_rows, rr_pages, rr_lens, ring_len=1088, window=1024, row_pages=900)
-ref_rr_pages, ref_rr_lens = _rotated_ring(m_rr, 1088, 1024, 900)
+rotated_ring_table(m_rr.starts, m_rr.lengths, m_rr.state_rows, rr_pages, rr_lens, ring_len=1152, window=1024, row_pages=900)
+ref_rr_pages, ref_rr_lens = _rotated_ring(m_rr, 1152, 1024, 900)
 assert torch.equal(rr_pages, ref_rr_pages) and torch.equal(rr_lens, ref_rr_lens)
 
 # 2. Non-contiguous gate / sink slices from Columns.split in _gate_sink_kernel & _rel_decode_combine_kernel.
@@ -1273,10 +1356,13 @@ o_part = torch.randn(4, T_g, H_g, D_g, dtype=torch.float32)
 lse_part = torch.randn(4, T_g, H_g, dtype=torch.float32)
 y_dc = torch.empty(T_g, H_g * D_g, dtype=torch.bfloat16)
 lse_out = torch.empty(T_g, H_g, dtype=torch.float32)
-_rel_decode_combine_kernel[(T_g, H_g, D_g // 32)](
-    o_part, lse_part, gate_nc, sink_nc, y_dc, lse_out,
+seq_lens_dc = torch.tensor([256, 256], dtype=torch.int32)
+cu_q_dc = torch.tensor([0, 2, 4], dtype=torch.int32)
+_rel_decode_combine_kernel[(T_g, H_g, 1)](
+    o_part, lse_part, gate_nc, sink_nc, y_dc, lse_out, seq_lens_dc, cu_q_dc,
     T_g, gate_nc.stride(0), sink_nc.stride(0),
-    H=H_g, D=D_g, NUM_SPLITS=4, BLOCK_S=4, BLOCK_D=32, GATED=True, WRITE_LSE=True,
+    H=H_g, D=D_g, NUM_SPLITS=4, BLOCK_S=4, BLOCK_D=128, GATED=True, WRITE_LSE=True,
+    B=2, BLOCK_B=2, BLOCK_N=64, IS_LOCAL=False, DRAFT=False, WINDOW=1024,
 )
 w_dc = torch.exp2(lse_part - lse_part.max(0, keepdim=True).values)
 w_sum = w_dc.sum(0, keepdim=True)
@@ -1589,6 +1675,218 @@ ref_c3 = torch.matmul(ref_l3.float(), w_head.T.float()).to(torch.bfloat16) + bia
 assert torch.equal(state3, ref_s3)
 assert torch.equal(logits3, corrected_logits(base_seq[:, 1], ref_c3, 30.0))
 assert len(mm_log) == 1 + 2 * 7 + 3
+
+# 10. _softcap_mask_logits_inplace_kernel exact softcap + padded tail -inf mask at V_total=201024, valid=200058.
+from hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks import (
+    _softcap_mask_logits_inplace_kernel,
+    _dspark_context_slots_kernel,
+    _dspark_mix_features_rmsnorm_kernel,
+    _dspark_ctx_kv_norm_rope_write_kernel,
+    _dspark_qkv_rmsnorm_rope_kernel,
+    _dspark_add_rmsnorm_kernel,
+    _dspark_embed_norm_mask_kernel,
+)
+from hyperflare_recipes.recipes.inkling2.dspark_state import context_slots, mix_features, rotary
+from hyperflare_recipes.components.inkling2_sm103_attention import write_kv_interleaved
+
+logits_sc = torch.randn(4, 201024, dtype=torch.float32) * 45.0
+ref_sc = 30.0 * torch.tanh(logits_sc[:, :200058] / 30.0)
+_softcap_mask_logits_inplace_kernel[(4, triton.cdiv(201024, 1024))](
+    logits_sc, logits_sc.stride(0), 30.0, 200058, TOTAL_V=201024, BLOCK=1024, enable_fp_fusion=False,
+)
+assert torch.allclose(logits_sc[:, :200058], ref_sc, atol=1e-5, rtol=1e-5)
+assert (logits_sc[:, 200058:] == float("-inf")).all()
+assert not torch.isnan(logits_sc).any()
+
+# 11. DSpark fused Triton kernels: context_slots, mix_features, ctx KV norm+RoPE+write, QKV norm+RoPE, add+RMSNorm, embed+mask.
+M_ds, B_ds, H_ds, TAPS_ds = 16, 2, 256, 5
+meta_ds = SimpleNamespace(
+    positions=torch.tensor([0, 1, 2, 3, 4, 5, -1, -1, 100, 101, 102, -1, -1, -1, -1, -1], dtype=torch.int64),
+    requests=torch.tensor([0] * 8 + [1] * 8, dtype=torch.int64),
+    starts=torch.tensor([0, 100], dtype=torch.int64),
+    state_rows=torch.tensor([1, 2], dtype=torch.int64),
+    query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32),
+    token_page_table=torch.tensor([[3, 4]] * 8 + [[5, 6]] * 8, dtype=torch.int32),
+)
+counts_ds = torch.tensor([5, 2], dtype=torch.int64)
+ref_full = context_slots(meta_ds, counts_ds, page_tokens=64)
+ref_loc = context_slots(meta_ds, counts_ds, window=4, page_tokens=64)
+out_full = torch.empty((M_ds,), dtype=torch.int64)
+out_loc = torch.empty((M_ds,), dtype=torch.int64)
+_dspark_context_slots_kernel[(1,)](
+    meta_ds.positions, meta_ds.requests, meta_ds.starts, counts_ds, meta_ds.state_rows,
+    meta_ds.token_page_table, out_full, out_loc, meta_ds.token_page_table.stride(0), M_ds,
+    NUM_BLOCKS=2, PAGE_TOKENS=64, WINDOW=4, COMPUTE_LOCAL=True, BLOCK=256,
+)
+assert torch.equal(out_full, ref_full)
+assert torch.equal(out_loc, ref_loc)
+
+aux_ds = torch.randn(M_ds, TAPS_ds, H_ds, dtype=torch.bfloat16)
+alpha_ds = torch.randn(TAPS_ds, dtype=torch.bfloat16)
+w_mix = torch.randn(H_ds, dtype=torch.bfloat16)
+ref_mix = mix_features(aux_ds, alpha_ds, w_mix, 1e-6)
+out_mix = torch.empty((M_ds, H_ds), dtype=torch.bfloat16)
+_dspark_mix_features_rmsnorm_kernel[(M_ds,)](
+    aux_ds, alpha_ds, w_mix, out_mix, meta_ds.query_start_loc, counts_ds, meta_ds.state_rows,
+    aux_ds.stride(0), aux_ds.stride(1), out_mix.stride(0), 1e-6,
+    MAX_ROWS=M_ds, TAPS=TAPS_ds, H=H_ds, BLOCK_H=256, GATHER_LAST=False, enable_fp_fusion=False,
+)
+assert torch.allclose(out_mix.float(), ref_mix.float(), atol=2e-2, rtol=1e-2)
+
+rnn_dst = torch.zeros((4, H_ds), dtype=torch.bfloat16)
+_dspark_mix_features_rmsnorm_kernel[(B_ds,)](
+    aux_ds, alpha_ds, w_mix, rnn_dst, meta_ds.query_start_loc, counts_ds, meta_ds.state_rows,
+    aux_ds.stride(0), aux_ds.stride(1), rnn_dst.stride(0), 1e-6,
+    MAX_ROWS=M_ds, TAPS=TAPS_ds, H=H_ds, BLOCK_H=256, GATHER_LAST=True, enable_fp_fusion=False,
+)
+idx_last = (meta_ds.query_start_loc[:-1].long() + counts_ds - 1).clamp(0, M_ds - 1)
+ref_last = mix_features(aux_ds[idx_last], alpha_ds, w_mix, 1e-6)
+assert torch.allclose(rnn_dst[1].float(), ref_last[0].float(), atol=2e-2, rtol=1e-2)
+assert torch.allclose(rnn_dst[2].float(), ref_last[1].float(), atol=2e-2, rtol=1e-2)
+assert (rnn_dst[0] == 0).all()
+
+HQ_ds, HKV_ds, D_ds = 4, 2, 128
+qkv_ds = torch.randn(M_ds, (HQ_ds + 2 * HKV_ds) * D_ds, dtype=torch.bfloat16)
+qn_w = torch.randn(D_ds, dtype=torch.bfloat16)
+kn_w = torch.randn(D_ds, dtype=torch.bfloat16)
+inv_ds = 1.0 / (10000.0 ** (torch.arange(0, 64, dtype=torch.float32) / 64.0))
+q_out_ds = torch.empty((M_ds, HQ_ds, D_ds), dtype=torch.bfloat16)
+k_out_ds = torch.empty((M_ds, HKV_ds, D_ds), dtype=torch.bfloat16)
+_dspark_qkv_rmsnorm_rope_kernel[(M_ds, HQ_ds + HKV_ds)](
+    qkv_ds, qn_w, kn_w, meta_ds.positions, inv_ds, q_out_ds, k_out_ds,
+    qkv_ds.stride(0), 1e-6, HQ=HQ_ds, HKV=HKV_ds, D=128, HALF=64, enable_fp_fusion=False,
+)
+def _ref_rmsnorm(x, w):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6) * w.float()).bfloat16()
+q_s, k_s, _ = qkv_ds.split((HQ_ds * D_ds, HKV_ds * D_ds, HKV_ds * D_ds), -1)
+q_ref = rotary(_ref_rmsnorm(q_s.reshape(-1, D_ds), qn_w).view(M_ds, HQ_ds, D_ds), meta_ds.positions, inv_ds)
+k_ref = rotary(_ref_rmsnorm(k_s.reshape(-1, D_ds), kn_w).view(M_ds, HKV_ds, D_ds), meta_ds.positions, inv_ds)
+assert torch.allclose(q_out_ds.float(), q_ref.float(), atol=2e-2, rtol=1e-2)
+assert torch.allclose(k_out_ds.float(), k_ref.float(), atol=2e-2, rtol=1e-2)
+
+kv_ctx = torch.randn(M_ds, 2 * HKV_ds * D_ds, dtype=torch.bfloat16)
+pool_fp8 = torch.zeros((8, 64, HKV_ds, 2, D_ds), dtype=torch.float8_e4m3fn)
+pool_ref = torch.zeros_like(pool_fp8)
+_dspark_ctx_kv_norm_rope_write_kernel[(M_ds, HKV_ds)](
+    kv_ctx, kn_w, meta_ds.positions, inv_ds, pool_fp8, out_full,
+    kv_ctx.stride(0), pool_fp8.stride(0), pool_fp8.stride(1), 1e-6,
+    ROW_LEN=64, HKV=HKV_ds, D=128, HALF=64, IS_FP8=True, enable_fp_fusion=False,
+)
+kc, vc = kv_ctx.chunk(2, -1)
+kc_ref = rotary(_ref_rmsnorm(kc.contiguous().view(-1, D_ds), kn_w).view(M_ds, HKV_ds, D_ds), meta_ds.positions, inv_ds)
+write_kv_interleaved(kc_ref, vc.contiguous().view(M_ds, HKV_ds, D_ds), pool_ref, out_full)
+assert torch.allclose(pool_fp8.float(), pool_ref.float(), atol=0.25, rtol=2e-2)
+
+# Add+RMSNorm & Embed+Norm+Mask
+a_ds = torch.randn(M_ds, H_ds, dtype=torch.bfloat16)
+b_ds = torch.randn(M_ds, H_ds, dtype=torch.bfloat16)
+sum_ds = torch.empty_like(a_ds)
+nrm_ds = torch.empty_like(a_ds)
+_dspark_add_rmsnorm_kernel[(M_ds,)](
+    a_ds, b_ds, w_mix, sum_ds, nrm_ds, meta_ds.positions,
+    a_ds.stride(0), b_ds.stride(0), sum_ds.stride(0), nrm_ds.stride(0), 1e-6,
+    H=H_ds, BLOCK_H=256, HAS_B=True, WRITE_SUM=True, GATHER_SAMPLES=False, enable_fp_fusion=False,
+)
+ref_sum = (a_ds.float() + b_ds.float()).bfloat16()
+assert torch.equal(sum_ds, ref_sum)
+assert torch.allclose(nrm_ds.float(), _ref_rmsnorm(ref_sum, w_mix).float(), atol=2e-2, rtol=1e-2)
+
+emb_w = torch.randn(64, H_ds, dtype=torch.bfloat16)
+mask_emb = torch.randn(H_ds, dtype=torch.bfloat16)
+ids_ds = torch.tensor([5, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15], dtype=torch.int64)
+emb_out = torch.empty((M_ds, H_ds), dtype=torch.bfloat16)
+_dspark_embed_norm_mask_kernel[(M_ds,)](
+    ids_ds, emb_w, w_mix, mask_emb, emb_out, emb_w.stride(0), emb_out.stride(0), 1e-6,
+    VOCAB=64, BLOCK_SIZE=8, H=H_ds, BLOCK_H=256, enable_fp_fusion=False,
+)
+assert torch.allclose(emb_out[0].float(), _ref_rmsnorm(emb_w[5:6], w_mix)[0].float(), atol=2e-2, rtol=1e-2)
+assert torch.equal(emb_out[8], torch.zeros(H_ds, dtype=torch.bfloat16))
+assert torch.equal(emb_out[1], mask_emb)
+
+# 12. fused_kv_conv_clip_write bit-exact parity vs unfused causal_convolution + compute_log_scaling_tau + clip_norm_write_kv.
+from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+for is_local in (True, False):
+    for is_decode in (True, False):
+        R_f, T_f, HKV_f, D_f, W_f = (2, 2, 2, 128, 4) if is_decode else (2, 5, 2, 128, 4)
+        CH_f = HKV_f * D_f
+        k_raw_f = torch.randn((T_f, CH_f), dtype=torch.bfloat16)
+        v_raw_f = torch.randn((T_f, CH_f), dtype=torch.bfloat16)
+        kw_f = torch.randn((W_f, CH_f) if not is_local else (CH_f, W_f), dtype=torch.float32) * 0.2
+        vw_f = torch.randn((W_f, CH_f) if not is_local else (CH_f, W_f), dtype=torch.float32) * 0.2
+        k_dyn_f = None if is_local else torch.randn((T_f, HKV_f, W_f), dtype=torch.bfloat16) * 0.1
+        v_dyn_f = None if is_local else torch.randn((T_f, HKV_f, W_f), dtype=torch.bfloat16) * 0.1
+        kh_ref = torch.randn((3, W_f - 1, CH_f), dtype=torch.bfloat16)
+        vh_ref = torch.randn((3, W_f - 1, CH_f), dtype=torch.bfloat16)
+        kh_fused, vh_fused = kh_ref.clone(), vh_ref.clone()
+        pool_ref = torch.zeros((60, 64, HKV_f, 2, D_f), dtype=torch.float8_e4m3fn)
+        pool_fused = pool_ref.clone()
+        if is_decode:
+            m_f = SimpleNamespace(
+                requests=torch.tensor([0, 1], dtype=torch.int64),
+                positions=torch.tensor([10, 0], dtype=torch.int64),
+                starts=torch.tensor([10, 0], dtype=torch.int64),
+                lengths=torch.tensor([1, 1], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+                state_rows=torch.tensor([0, 2], dtype=torch.int64),
+                token_page_table=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+            )
+        else:
+            m_f = SimpleNamespace(
+                requests=torch.tensor([0, 0, 0, 1, 1], dtype=torch.int64),
+                positions=torch.tensor([10, 11, 12, 0, -1], dtype=torch.int64),
+                starts=torch.tensor([10, 0], dtype=torch.int64),
+                lengths=torch.tensor([3, 1], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 3, 4], dtype=torch.int32),
+                state_rows=torch.tensor([0, 2], dtype=torch.int64),
+                token_page_table=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+            )
+        dyn_h = 0 if is_local else HKV_f
+        def _cpu_conv(w, h):
+            c = object.__new__(PreparedCausalConvolution)
+            c.channels = CH_f
+            c.width = W_f
+            c.dynamic_heads = dyn_h
+            c.scale = (W_f * (2 if dyn_h else 1) + 1) ** -0.5
+            c.weight = w
+            c.history = h
+            c._sm103_ext = None
+            return c
+        kc = _cpu_conv(kw_f, kh_ref)
+        vc = _cpu_conv(vw_f, vh_ref)
+        if is_decode:
+            k_unfused = kc.forward_and_commit(k_raw_f, m_f, dynamic=k_dyn_f)
+            v_unfused = vc.forward_and_commit(v_raw_f, m_f, dynamic=v_dyn_f)
+            kp_ref = vp_ref = None
+        else:
+            k_unfused, kp_ref = kc(k_raw_f, m_f, dynamic=k_dyn_f)
+            v_unfused, vp_ref = vc(v_raw_f, m_f, dynamic=v_dyn_f)
+        tau_ref = None if is_local else compute_log_scaling_tau(m_f.positions, 4096, 0.1)
+        tau_fused = None if is_local else torch.empty_like(tau_ref)
+        clip_norm_write_kv(
+            k_unfused, v_unfused, pool_ref, m_f.positions,
+            k_threshold=22.0, eps=1e-6,
+            token_page_table=None if is_local else m_f.token_page_table,
+            requests=m_f.requests if is_local else None,
+            state_rows=m_f.state_rows if is_local else None,
+            ring_len=1152 if is_local else 0,
+            row_pages=18 if is_local else 0,
+        )
+        kp_fused, vp_fused = fused_kv_conv_clip_write(
+            k_raw_f, v_raw_f, kw_f, vw_f, kh_fused, vh_fused, m_f,
+            kv_pool=pool_fused, k_dyn=k_dyn_f, v_dyn=v_dyn_f,
+            tau_out=tau_fused, log_floor=4096, log_alpha=0.1,
+            k_threshold=22.0, eps=1e-6, decode=is_decode,
+            token_page_table=None if is_local else m_f.token_page_table,
+            ring_len=1152 if is_local else 0,
+            row_pages=18 if is_local else 0,
+        )
+        assert torch.equal(pool_ref.view(torch.uint8), pool_fused.view(torch.uint8))
+        assert torch.equal(kh_ref, kh_fused) and torch.equal(vh_ref, vh_fused)
+        if not is_decode:
+            assert torch.equal(kp_ref, kp_fused) and torch.equal(vp_ref, vp_fused)
+        if not is_local:
+            assert torch.equal(tau_ref, tau_fused)
 """
 
 
@@ -1601,3 +1899,640 @@ def test_sm103_optimized_kernels_cpu_interpreter_parity():
         text=True,
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_cublaslt_consumer_kernels_omit_pdl_hazard():
+    import inspect
+    from hyperflare_recipes.recipes.inkling2_parallax import decoder as dec_mod
+    from hyperflare_recipes.recipes.inkling2_parallax import sm103_blocks as blk_mod
+    from hyperflare_recipes.recipes.inkling2_parallax import vision as vis_mod
+
+    for kern in (
+        blk_mod._softcap_mask_logits_inplace_kernel,
+        blk_mod._pack_state_and_embed_kernel,
+        blk_mod._recurrent_gate_sum3_kernel,
+        blk_mod._bias_corrected_logits_kernel,
+        blk_mod._dspark_ctx_kv_norm_rope_write_kernel,
+        blk_mod._dspark_qkv_rmsnorm_rope_kernel,
+        blk_mod._dspark_add_rmsnorm_kernel,
+        vis_mod._vision_rope_qk_inplace_kernel,
+    ):
+        assert "gdc_wait" not in inspect.getsource(kern.fn)
+    dec_src = inspect.getsource(dec_mod.PreparedParallaxDecoder.__call__)
+    assert "launch_pdl" not in dec_src
+    step_src = inspect.getsource(blk_mod.PreparedSm103RecurrentProposalHead.step)
+    assert "launch_pdl" not in step_src
+
+
+def test_sm103_vision_contract_and_selective_stage_defaults():
+    from hyperflare_recipes.recipes.inkling2_parallax import contract as contract_mod
+    from hyperflare_recipes.recipes.inkling2_parallax.vision import PATCH_CAPACITIES, VisionInputs
+    from hyperflare_recipes.recipes.inkling2.frontend import IMAGE_TOKEN_ID
+    from ignition.components.vision_state import PrefillVisionInputs
+    from ignition.preparation.execution import GraphSignature
+
+    cfg = ParallaxPreparationConfig()
+    assert cfg.vision is True
+    assert cfg.selective_stage_min_tokens == 128
+    assert cfg.hbm_active_slots == 232
+    assert cfg.spare_slots == 2
+
+    vis_in = VisionInputs.allocate(torch.device("cpu"))
+    pref_vis = PrefillVisionInputs.allocate(256, torch.device("cpu"))
+    base_prefill = (
+        "request_state_rows", "row_slot_ids", "row_generations", "live_rows",
+        "page_tables", "sampling_grammar_mask", "sample_enabled", "query_lengths",
+        "token_ids", *pref_vis.buffers(),
+    )
+    sigs = {
+        "prefill2048": GraphSignature("prefill", 1, 2048, base_prefill, speculation_enabled=True),
+        "terminal_prefill2048": GraphSignature("terminal_prefill", 1, 2048, base_prefill, speculation_enabled=True),
+        **{
+            f"vision{cap}": GraphSignature("vision", 1, cap, (*vis_in.buffers(), "vision_feature_slot"))
+            for cap in PATCH_CAPACITIES
+        },
+    }
+    fake_pool = SimpleNamespace(
+        layout=SimpleNamespace(
+            row_bytes=1024,
+            region=lambda name: SimpleNamespace(offset=0, nbytes=8),
+        ),
+        pages={"global": torch.zeros((4, 64, 8, 2, 128), dtype=torch.float8_e4m3fn)},
+    )
+    buffers = {"cache.global": fake_pool.pages["global"]}
+    mc = contract_mod.prepare(sigs, buffers, fake_pool, vocabulary=200058, image_slots=4, vision=True, drafting=True)
+    assert mc["vision"]["feature_slots"] == 4
+    assert mc["vision"]["patch_capacities"] == [64, 256, 1024, 4096, 16384, 65536]
+    assert IMAGE_TOKEN_ID not in mc["frontend"].get("rejected_tokens", ())
+    assert mc["frontend"]["image_tokens"]["feature_token"] == IMAGE_TOKEN_ID
+
+
+def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
+    from hyperflare_recipes.recipes.inkling2 import dspark_weights as dw_mod
+    from hyperflare_recipes.recipes.inkling2_parallax import bootstrap as boot_mod
+    from hyperflare_recipes.recipes.inkling2_parallax import recipe as recipe_mod
+
+    if recipe_mod._HAS_RECIPE_PARAMETERS:
+        assert recipe_mod.RECIPE.parameters.max_concurrency == 32
+        assert recipe_mod.RECIPE.parameters.speculation.token_capacity == 256
+        assert recipe_mod.RECIPE.parameters.draft_quantization.draft_head_quantization == "mxfp8"
+        assert recipe_mod.RECIPE.parameters.draft_quantization.markov_head_quantization == "mxfp8"
+        assert "mxfp8" in recipe_mod.RECIPE.parameters.draft_quantization.markov_head_choices
+    else:
+        assert recipe_mod.RECIPE.concurrency == 32
+        assert recipe_mod.RECIPE.speculation.token_capacity == 256
+
+    captured: dict = {}
+
+    def fake_prepare_single_gpu(snapshot, cfg, *, progress=None, core_storage=None):
+        captured["snapshot"] = snapshot
+        captured["config"] = cfg
+        return cfg
+
+    monkeypatch.setattr(boot_mod, "prepare_single_gpu", fake_prepare_single_gpu)
+    fake_plan = SimpleNamespace(
+        world_size=1,
+        gpus=(SimpleNamespace(index=0),),
+        concurrency=32,
+        compile_workers=16,
+        autotune_effort="off",
+        tuning_replica=False,
+        native_dense_activations=False,
+        lock_gpu_clocks=False,
+        prefill_chunk=8192,
+        snapshots=1,
+        headroom_bytes=0,
+        reserve_bytes=0,
+        costs=SimpleNamespace(state_row_bytes=1024),
+        recipe=SimpleNamespace(context=1048576),
+        speculation=SimpleNamespace(mtp_only=False, token_capacity=256, graph_budget=32),
+        parameters=SimpleNamespace(
+            draft_quantization=SimpleNamespace(
+                draft_head_quantization="mxfp8",
+                markov_head_quantization="mxfp8",
+            )
+        ),
+        hbm_active_slots=232,
+        spare_slots=2,
+        pre_expanded_hbm_scales=True,
+        max_enqueues=4,
+        selective_stage_min_tokens=128,
+        autotune_moe=False,
+        benchmark_selection=None,
+    )
+    cfg = recipe_mod.prepare(
+        Path("/tmp/nonexistent-snapshot"),
+        fake_plan,
+        kernel_cache=Path("/tmp/kcache"),
+        progress=None,
+    )
+    assert captured["config"] is cfg
+    assert cfg.hbm_active_slots == 232
+    assert cfg.pre_expanded_hbm_scales is True
+    assert cfg.max_enqueues == 4
+    assert cfg.selective_stage_min_tokens == 128
+    assert cfg.autotune_moe is False
+    assert cfg.draft_head_quantization == "mxfp8"
+    assert cfg.markov_head_quantization == "mxfp8"
+    assert cfg.speculative_token_capacity == 256
+    assert cfg.speculative_graph_budget == 32
+
+    with pytest.raises(ValueError, match="unsupported DSpark Markov head quantization"):
+        dw_mod.DraftWeights.load(
+            Path("."), SimpleNamespace(), torch.device("cpu"), None,
+            target_head=torch.zeros(1, 1), markov_head_quantization="invalid",
+        )
+
+
+def test_parallax_decoder_compact_head_and_urgent_prefetch(monkeypatch):
+    import hyperflare_recipes.recipes.inkling2_parallax.decoder as pdec
+
+    hidden, experts, valid_vocab, padded_vocab = 16, 4, 24, 32
+    tokens, b_w = 4, 8
+
+    class _FakeMix:
+        def __call__(self, inputs):
+            return (inputs[0],)
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = SimpleNamespace(local=False)
+
+        def forward(self, s, m, **kw2):
+            return s, None
+
+        def commit(self, *a2, **kw2):
+            pass
+
+    monkeypatch.setattr(pdec, "PreparedResidualMix", lambda *a, **kw: _FakeMix())
+    monkeypatch.setattr(pdec, "PreparedParallaxLayer", lambda *a, **kw: _FakeLayer())
+    monkeypatch.setattr(pdec, "PreparedSm103Nvfp4CsfMoE", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(pdec, "fi_rmsnorm", lambda x, w, eps=1e-6: x)
+
+    mm_calls: list[tuple[int, int, int]] = []
+
+    def fake_mm_bf16(a, b, *, out, out_dtype=torch.bfloat16, backend="cublaslt", workspace_buffer=None, **kw):
+        del backend, workspace_buffer, kw
+        mm_calls.append((int(a.shape[0]), int(a.shape[1]), int(b.shape[1])))
+        out.copy_((a.float() @ b.float()).to(out_dtype))
+        return out
+
+    monkeypatch.setattr(pdec, "mm_bf16", fake_mm_bf16)
+
+    w_head = torch.randn((padded_vocab, hidden), dtype=torch.bfloat16)
+    cfg = SimpleNamespace(
+        text=SimpleNamespace(
+            layers=1, hidden=hidden, intermediate=32, experts=experts, experts_per_token=2,
+            local_layers=set(), heads=2, kv_heads=1, head_dim=8, eps=1e-6,
+            route_scale=1.0, residual_block=6, window=128,
+            valid_vocabulary=valid_vocab, softcap=30.0,
+        ),
+        draft=None,
+    )
+    weights = SimpleNamespace(
+        config=cfg,
+        parallax=SimpleNamespace(hbm_slots=4),
+        embedding=torch.randn((valid_vocab, hidden), dtype=torch.bfloat16),
+        embedding_norm=torch.ones((hidden,), dtype=torch.bfloat16),
+        final_norm=torch.ones((hidden,), dtype=torch.bfloat16),
+        output_query=None,
+        head=w_head,
+        residual=torch.ones((1, 2), dtype=torch.float32),
+        layers=(SimpleNamespace(
+            attention=None, experts=None, router=torch.zeros((experts, hidden), dtype=torch.bfloat16),
+            correction=torch.zeros((experts,)), attention_convolution=None, mlp_convolution=None,
+            input_norms=None, mlp_norm=None, attention_query=None, mlp_query=None,
+        ),),
+        draft=None,
+    )
+    pool = SimpleNamespace(history=lambda layer, kind: torch.zeros((2, 3, hidden), dtype=torch.bfloat16), ring_row_pages=4)
+    scratch = SimpleNamespace(
+        hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        residual=torch.zeros((tokens, hidden), dtype=torch.float32),
+        mlp_residual_sources=(torch.zeros((tokens, hidden), dtype=torch.bfloat16),),
+        mlp_residual_out=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        local_logits=torch.zeros((tokens, valid_vocab), dtype=torch.float32),
+    )
+    shared = {
+        "mm_workspace": torch.zeros((64,), dtype=torch.uint8),
+        "cold_mm_workspace": torch.zeros((64,), dtype=torch.uint8),
+        "res_source_ex": torch.zeros((16, hidden), dtype=torch.bfloat16),
+    }
+    sample_idx = torch.tensor([0, 1, 1, 2, 3, 3, 3, 0], dtype=torch.int64)
+    meta_verify = SimpleNamespace(
+        positions=torch.arange(tokens, dtype=torch.int32),
+        token_ids=torch.zeros((tokens,), dtype=torch.int64),
+        lengths=torch.ones((1,), dtype=torch.int32),
+        starts=torch.zeros((1,), dtype=torch.int64),
+        sample_indices=sample_idx,
+    )
+    dec_verify = pdec.PreparedParallaxDecoder(
+        weights, None, scratch, meta_verify, pool,
+        mode="verify", session=None, workspace=None, name="verify_pack",
+        scale_scratch=None, kernel_cache=Path("."),
+        queue_header=torch.zeros((16,), dtype=torch.int32),
+        shared_scratch=shared,
+        compute_sms=144,
+    )
+    assert dec_verify.compact_head is True
+    assert dec_verify.use_urgent_prefetch is True
+    assert dec_verify.compute_sms == 144
+
+    meta_decode8 = SimpleNamespace(
+        positions=torch.arange(8, dtype=torch.int32),
+        lengths=torch.ones((1,), dtype=torch.int32),
+        sample_indices=torch.arange(8, dtype=torch.int64),
+    )
+    dec_d8 = pdec.PreparedParallaxDecoder(
+        weights, None, scratch, meta_decode8, pool,
+        mode="decode", session=None, workspace=None, name="decode8",
+        scale_scratch=None, kernel_cache=Path("."),
+        queue_header=torch.zeros((16,), dtype=torch.int32),
+        shared_scratch=shared,
+    )
+    assert dec_d8.use_urgent_prefetch is True
+
+    meta_decode16 = SimpleNamespace(
+        positions=torch.arange(16, dtype=torch.int32),
+        lengths=torch.ones((1,), dtype=torch.int32),
+        sample_indices=torch.arange(16, dtype=torch.int64),
+    )
+    dec_d16 = pdec.PreparedParallaxDecoder(
+        weights, None, scratch, meta_decode16, pool,
+        mode="decode", session=None, workspace=None, name="decode16",
+        scale_scratch=None, kernel_cache=Path("."),
+        queue_header=torch.zeros((16,), dtype=torch.int32),
+        shared_scratch=shared,
+    )
+    assert dec_d16.use_urgent_prefetch is False
+
+    sampled_hidden, logits, _, _ = dec_verify(meta_verify)
+    assert len(mm_calls) == 1
+    assert mm_calls[0][0] == tokens
+    assert sampled_hidden.shape == (b_w, hidden)
+    assert logits.shape == (b_w, valid_vocab)
+
+
+def test_sm103_projection_swiglu_compute_sms_and_splitk(monkeypatch):
+    from hyperflare_recipes.components import sm103_projection as proj_mod
+    import flashinfer.utils as fi_utils
+
+    q_swiglu = proj_mod.PackedProjectionQuery(
+        recipe="mxfp8",
+        rows=8,
+        in_features=18432,
+        padded_in_features=18432,
+        out_features=4608,
+        global_scale_kind="none",
+        workspace_form="provided",
+        source_activation="swiglu_bf16",
+        compute_sms=144,
+    )
+    proj_mod._validate_query(q_swiglu, None)
+    assert q_swiglu.mode == "quantized"
+    assert proj_mod._cuda_quantizer(q_swiglu) is False
+    assert proj_mod._quantize_constants(q_swiglu) == (18432, 18432, False, False, 32, 16, True)
+    assert proj_mod._DENSE_BACKENDS[0] == "cutlass"
+
+    monkeypatch.setattr(fi_utils, "get_device_sm_count", lambda device=None: 152)
+    tactic = proj_mod._resolve_mxfp8_splitk_tactic(
+        q_swiglu, 8, True, torch.device("cpu"), "cute-dsl:-1", -1
+    )
+    assert tactic == ((128, 8), (1, 1), True, False, 4)
+
+
+def test_speculative_commit_skips_logprobs_when_unrequested(monkeypatch):
+    from hyperflare_recipes.components.speculation import PreparedSpeculativeStateCommit, SpeculativeAcceptance
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import DeviceRequestState
+
+    cap, width, vocab = 4, 2, 16
+    requests = DeviceRequestState.allocate(torch.device("cpu"), vocab_size=vocab, capacity=cap)
+    completion = CompletionOutputs.allocate((2, cap, VECTOR_TOKENS_FIELD + width), device="cpu")
+    acceptance = SpeculativeAcceptance.allocate(1, width, "cpu")
+    input_ids = torch.zeros((1, width), dtype=torch.int64)
+    slots = torch.tensor([0], dtype=torch.int32)
+    gens = torch.tensor([0], dtype=torch.int64)
+    live = torch.tensor([1], dtype=torch.int32)
+    frame = torch.tensor([0], dtype=torch.int32)
+    seq = torch.tensor([1], dtype=torch.int64)
+    logits = torch.zeros((1, width, vocab), dtype=torch.float32)
+
+    run_calls: list[int] = []
+
+    class _FakeLogprobs:
+        def prepare(self):
+            pass
+
+        def functional(self, *, session=None, dynamic_inputs=False):
+            return self
+
+        def __call__(self):
+            run_calls.append(1)
+
+        def run(self, *a, **kw):
+            run_calls.append(1)
+
+    commit = PreparedSpeculativeStateCommit(
+        requests, acceptance, input_ids, slots, gens, live,
+        completion, frame, seq, logprobs=_FakeLogprobs(),
+    )
+    commit.prepare()
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    completion.requested.zero_()
+    commit()
+    assert run_calls == []
+
+    completion.requested[0] = 1
+    commit()
+    assert run_calls == [1]
+
+    completion.requested.zero_()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    commit()
+    assert run_calls == [1, 1]
+
+
+def test_recurrent_precompute_hidden_and_correction_pmass_exit():
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1")
+    code = """
+from types import SimpleNamespace
+import numpy as np
+import torch
+import triton
+import triton.language as tl
+import triton.runtime.interpreter as interp
+
+_orig_convert = interp._convert_float
+
+
+def _exact_convert_float(input, input_dtype, output_dtype, rounding_mode):
+    if input_dtype == tl.float32 and output_dtype in (tl.bfloat16, tl.float8e4nv):
+        t = torch.from_numpy(np.array(input, dtype=np.float32, copy=True))
+        if output_dtype == tl.bfloat16:
+            return t.to(torch.bfloat16).view(torch.uint16).numpy().astype(np.uint16)
+        return t.to(torch.float8_e4m3fn).view(torch.uint8).numpy().astype(np.uint8)
+    if input_dtype in (tl.bfloat16, tl.float8e4nv) and output_dtype == tl.float32:
+        if input_dtype == tl.bfloat16:
+            u = torch.from_numpy(np.array(input, dtype=np.uint16, copy=True)).view(torch.bfloat16)
+        else:
+            u = torch.from_numpy(np.array(input, dtype=np.uint8, copy=True)).view(torch.float8_e4m3fn)
+        return u.to(torch.float32).numpy().astype(np.float32)
+    return _orig_convert(input, input_dtype, output_dtype, rounding_mode)
+
+
+interp._convert_float = _exact_convert_float
+tl.extra.cuda.libdevice.tanh = lambda x: tl.where(
+    x >= 0.0,
+    (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
+    (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
+)
+tl.extra.cuda.libdevice.log = lambda x: tl.log(x)
+
+import hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks as blk_mod
+from hyperflare_recipes.components.vocabulary_sampling import _correction_tiles
+
+torch.manual_seed(7)
+B, W_minus_1, H, R, V = 2, 3, 16, 8, 256
+blk_mod.mm_bf16 = lambda a, b, *, out, out_dtype=torch.bfloat16, **kw: out.copy_((a.float() @ b.float()).to(out_dtype))
+
+def cpu_prepare(latent_ex, weight, correction, *, bias=None, session=None, name=None, workspace=None):
+    class _P:
+        def functional(self, *, session=None):
+            return self
+        def __call__(self, x):
+            return torch.matmul(x.float(), weight.T.float()).to(torch.bfloat16)
+    return _P()
+
+blk_mod.prepare_projection = cpu_prepare
+weights = SimpleNamespace(
+    embedding=torch.randn((V, R), dtype=torch.bfloat16),
+    state_weight=torch.randn((3 * R, 2 * R), dtype=torch.bfloat16),
+    context_weight=torch.randn((3 * R, 2 * H), dtype=torch.bfloat16),
+    bias=torch.randn((3 * R,), dtype=torch.float32),
+    head=torch.randn((V, R), dtype=torch.bfloat16),
+    head_bias=torch.randn((V,), dtype=torch.bfloat16),
+    softcap=30.0,
+)
+
+rec = blk_mod.PreparedSm103RecurrentProposalHead(
+    weights, torch.zeros(B, dtype=torch.int64), session=None, name="rec",
+    shared_scratch={"mm_workspace": torch.zeros((64,), dtype=torch.uint8)},
+)
+ctx = torch.randn((B, H), dtype=torch.bfloat16)
+hidden_seq = torch.randn((W_minus_1, B, H), dtype=torch.bfloat16)
+base_seq = torch.randn((B, W_minus_1, V), dtype=torch.bfloat16)
+prev_seq = torch.randint(0, V, (W_minus_1, B), dtype=torch.int64)
+
+s_ref = rec.begin(ctx)
+s_fast = s_ref.clone()
+hid_proj_all = rec.precompute_hidden(hidden_seq)
+scores = torch.empty((B, W_minus_1, V), dtype=torch.bfloat16)
+for i in range(W_minus_1):
+    s_ref, out_ref = rec.step(s_ref, prev_seq[i], hidden_seq[i], ctx, base_seq[:, i])
+    out_view = scores[:, i]
+    s_fast, out_fast = rec.step(
+        s_fast, prev_seq[i], hidden_seq[i], ctx, base_seq[:, i],
+        hid_proj=hid_proj_all[i], out=out_view,
+    )
+    assert out_fast is out_view
+    assert torch.equal(out_ref, out_fast)
+    assert torch.equal(s_ref, s_fast)
+
+# Check _correction_tiles early exit when PMass == 0.0
+p = torch.zeros((1, 2, 256), dtype=torch.float32)
+q = torch.full((1, 1, 256), 0.25, dtype=torch.float32)
+pmass = torch.zeros((1, 2, 1), dtype=torch.float32)
+partials = torch.full((1, 2, 3, 1), 999.0, dtype=torch.float32)
+selected = torch.ones((1, 1, 16), dtype=torch.float32)
+_correction_tiles[(1, 1, 1)](
+    torch.tensor([0], dtype=torch.int32), p, q, selected, pmass, partials,
+    torch.tensor([2], dtype=torch.int32),
+    torch.tensor([123], dtype=torch.int64),
+    torch.tensor([0], dtype=torch.int64),
+    torch.tensor([0], dtype=torch.int64),
+    torch.tensor([0], dtype=torch.int32),
+    torch.tensor([0], dtype=torch.int64),
+    CAPACITY=1, LOCAL=256, VOCAB=256, WIDTH=2, POS_PAD=2, WORLD=1, RANK_PAD=1,
+    BLOCKS=1, BLOCK=256, HAS_LIMITS=True, WORDS=16, PRECOMPUTED_MASSES=True,
+)
+assert torch.all(partials[0, :, 0, 0] == 0.0)
+assert torch.all(partials[0, :, 1, 0] == -float("inf"))
+assert torch.all(partials[0, :, 2, 0] == 0.0)
+"""
+    overlay = str(Path(__file__).resolve().parents[2])
+    env["PYTHONPATH"] = f"{overlay}:{env.get('PYTHONPATH', '')}"
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_decoder_fused_bf16_router_and_batched_verify_conv_commit(monkeypatch):
+    import hyperflare_recipes.components.causal_convolution as conv_mod
+    import hyperflare_recipes.recipes.inkling2_parallax.decoder as pdec
+    import hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks as blk_mod
+
+    tokens, hidden, experts = 8, 16, 32
+    mm_calls: list[tuple] = []
+    moe_calls: list[dict] = []
+    batched_commit_calls: list[tuple] = []
+
+    class _FakeConv(PreparedCausalConvolution):
+        def __init__(self, weight, history, *, dynamic_heads=0):
+            self.weight = weight
+            self.history = history
+            self.channels = history.shape[2]
+            self.width = history.shape[1] + 1
+            self.dynamic_heads = dynamic_heads
+            self.scale = 1.0
+
+        def __call__(self, source, metadata, *, dynamic=None, addend0=None, addend1=None, out=None):
+            del metadata, dynamic
+            res = source.clone()
+            if addend0 is not None:
+                res = (addend0.float() + res.float()).to(torch.bfloat16)
+            if out is not None:
+                out.copy_(res)
+                res = out
+            return res, torch.zeros((1, self.width - 1, self.channels), dtype=torch.bfloat16)
+
+        def commit(self, previous, source, metadata, *, counts=None):
+            del previous, source, metadata, counts
+
+    class _FakeBatchedCommit:
+        def __init__(self, convolutions, *, kernel_cache=None):
+            del kernel_cache
+            self.convolutions = tuple(convolutions)
+
+        def __call__(self, items, metadata, *, counts=None):
+            batched_commit_calls.append((len(items), len(self.convolutions), counts, metadata))
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self, layer, *a, **kw):
+            super().__init__()
+            self.local = layer == 0
+            self.key_convolution = _FakeConv(torch.zeros((hidden, 4), dtype=torch.float32), torch.zeros((2, 3, hidden), dtype=torch.bfloat16))
+            self.value_convolution = _FakeConv(torch.zeros((hidden, 4), dtype=torch.float32), torch.zeros((2, 3, hidden), dtype=torch.bfloat16))
+
+        def attend(self, streams, m, global_lengths=None, local_decode_ring=None):
+            del m, global_lengths, local_decode_ring
+            prev = torch.zeros((1, 3, hidden), dtype=torch.bfloat16)
+            raw = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+            return streams[0].clone(), {
+                "key_previous": prev,
+                "key_raw": raw,
+                "value_previous": prev,
+                "value_raw": raw,
+            }
+
+        def commit(self, values, counts, m):
+            raise AssertionError("Per-layer attention.commit should be bypassed by batched_conv_commit")
+
+    class _FakeResMix:
+        def __init__(self, source, queries, norms, **kw):
+            del source, queries, kw
+            self.streams = len(norms)
+
+        def __call__(self, sources, *, addend=None):
+            acc = sources[-1].float() + (0.0 if addend is None else addend.float())
+            return tuple(acc.to(torch.bfloat16) for _ in range(self.streams))
+
+    class _FakeMoERunner:
+        def __init__(self, **kwargs):
+            self.queue_header = kwargs["queue_header"]
+            self.cold_stream = None
+
+        def supports_fused_bf16_router(self, router_weight=None):
+            return router_weight is not None and router_weight.dtype == torch.bfloat16
+
+        def forward_layer(
+            self, x_bf16, router_logits, correction_bias, layer, shared_fn, out, *,
+            use_dekker=True, prefill_stager=None, stage_buf_idx=0, wait_stage=True,
+            selective_stage=False, positions=None, router_weight=None,
+        ):
+            del correction_bias, layer, shared_fn, use_dekker, prefill_stager, stage_buf_idx, wait_stage, selective_stage, positions
+            moe_calls.append(dict(router_logits=router_logits, router_weight=router_weight))
+            out.copy_(x_bf16)
+            return out
+
+    monkeypatch.setattr(pdec, "PreparedSm103Attention", _FakeAttn)
+    monkeypatch.setattr(pdec, "PreparedCausalConvolution", _FakeConv)
+    monkeypatch.setattr(pdec, "PreparedBatchedCausalConvCommit", _FakeBatchedCommit)
+    monkeypatch.setattr(pdec, "PreparedResidualMix", _FakeResMix)
+    monkeypatch.setattr(pdec, "PreparedSm103Nvfp4CsfMoE", _FakeMoERunner)
+    monkeypatch.setattr(pdec, "fi_rmsnorm", lambda x, w, eps=1e-6, out=None: (out.copy_(x) if out is not None else x.clone()))
+    monkeypatch.setattr(
+        pdec,
+        "rotated_ring_table",
+        lambda starts, lengths, state_rows, out_pages, out_lengths, *, ring_len, window, row_pages, page_tokens=64: (
+            blk_mod._rotated_ring(SimpleNamespace(starts=starts, lengths=lengths, state_rows=state_rows), ring_len, window, row_pages)
+        ),
+    )
+    monkeypatch.setattr(
+        pdec,
+        "mm_bf16",
+        lambda a, b, *, out, out_dtype=torch.bfloat16, **kw: mm_calls.append(a.shape) or out.copy_((a.float() @ b.float()).to(out_dtype)),
+    )
+    monkeypatch.setattr(blk_mod.Sm103LayerCache, "of", classmethod(lambda cls, pool, layer: SimpleNamespace()))
+
+    text_stub = SimpleNamespace(
+        hidden=hidden, intermediate=32, experts=experts, experts_per_token=4,
+        route_scale=1.0, residual_block=6, eps=1e-6, window=128, valid_vocabulary=64, softcap=30.0,
+    )
+    layer_w = SimpleNamespace(
+        attention=SimpleNamespace(),
+        experts=SimpleNamespace(),
+        router=torch.randn((experts, hidden), dtype=torch.bfloat16),
+        correction=torch.zeros((experts,), dtype=torch.float32),
+        attention_convolution=torch.zeros((hidden, 4), dtype=torch.bfloat16),
+        mlp_convolution=torch.zeros((hidden, 4), dtype=torch.bfloat16),
+        input_norms=(torch.ones((hidden,), dtype=torch.bfloat16),),
+        mlp_norm=torch.ones((hidden,), dtype=torch.bfloat16),
+        attention_query=torch.zeros((1, hidden), dtype=torch.float32),
+        mlp_query=torch.zeros((1, hidden), dtype=torch.float32),
+    )
+    weights_stub = SimpleNamespace(
+        config=SimpleNamespace(text=text_stub, draft=None),
+        parallax=SimpleNamespace(hbm_slots=24),
+        layers=(layer_w, layer_w),
+        embedding=torch.randn((64, hidden), dtype=torch.bfloat16),
+        embedding_norm=torch.ones((hidden,), dtype=torch.bfloat16),
+        final_norm=torch.ones((hidden,), dtype=torch.bfloat16),
+        output_query=torch.zeros((1, hidden), dtype=torch.float32),
+        head=torch.randn((64, hidden), dtype=torch.bfloat16),
+        draft=None,
+    )
+    meta = SimpleNamespace(
+        positions=torch.arange(tokens, dtype=torch.int64),
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        starts=torch.tensor([0], dtype=torch.int64),
+        state_rows=torch.tensor([0], dtype=torch.int64),
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+    )
+    pool_stub = SimpleNamespace(history=lambda layer, kind: torch.zeros((2, 3, hidden), dtype=torch.bfloat16), ring_row_pages=18)
+    shared = {
+        "mm_workspace": torch.zeros((64,), dtype=torch.uint8),
+        "cold_mm_workspace": torch.zeros((64,), dtype=torch.uint8),
+        "res_source_ex": torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        "mlp_out": torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        "router_logits": torch.zeros((tokens, experts), dtype=torch.float32),
+    }
+    dec = pdec.PreparedParallaxDecoder(
+        weights_stub, None, SimpleNamespace(local_logits=None), meta, pool_stub,
+        mode="verify", session=None, workspace=None, name="verify_fused",
+        scale_scratch=SimpleNamespace(), kernel_cache=Path("."),
+        queue_header=None, shared_scratch=shared,
+    )
+    assert dec.batched_conv_commit is not None
+    assert len(dec.batched_conv_commit.convolutions) == 8
+    _, _, _, records = dec(meta)
+    assert len(records) == 2
+    assert len(mm_calls) == 1  # only lm_head; router GEMMs skipped by fused BF16 router
+    assert len(moe_calls) == 2
+    assert all(c["router_logits"] is None and c["router_weight"] is layer_w.router for c in moe_calls)
+    dec.commit(torch.tensor([4], dtype=torch.int32), records, meta)
+    assert len(batched_commit_calls) == 1
+    assert batched_commit_calls[0][:2] == (8, 8)
+

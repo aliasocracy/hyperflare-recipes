@@ -17,18 +17,17 @@ import json
 import os
 from pathlib import Path
 from statistics import median
+import sys
 import time
 from typing import Any, Callable
 
 SNAP_DEFAULT = Path("/data/checkpoints/Inkling-2-Small-NVFP4-CSF")
 KCACHE_DEFAULT = Path("/data/checkpoints/flare-research/kernels-sm103")
-OUT_DEFAULT = Path(
-    "/home/jasonc/.gemini/antigravity-cli/brain/abb9f92a-5d76-4667-87f8-4d176dbd339d/scratch/inkling2_gb300_profile.json"
-)
+OUT_DEFAULT = Path("inkling2_gb300_profile.json")
 
 
 def _configure_environment(kernel_cache: Path) -> None:
-    venv_bin = "/home/jasonc/venvs/flare-sm103/bin"
+    venv_bin = str(Path(sys.executable).resolve().parent)
     cuda_bin = "/usr/local/cuda/bin"
     cur_path = os.environ.get("PATH", "")
     os.environ["PATH"] = f"{venv_bin}:{cuda_bin}:{cur_path}"

@@ -38,9 +38,15 @@ from hyperflare_recipes.components.sm103_nvfp4_csf_moe import (
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.recipes.inkling2.config import ModelConfig
 from hyperflare_recipes.recipes.inkling2.decoder import Scratch
-from hyperflare_recipes.recipes.inkling2.frontend import SAMPLING_DEFAULTS, prepare as prepare_frontend, runtime_assets
+from hyperflare_recipes.recipes.inkling2.frontend import (
+    IMAGE_TOKEN_ID,
+    SAMPLING_DEFAULTS,
+    prepare as prepare_frontend,
+    runtime_assets,
+)
 from ignition.components.capacity import (
     batch_capacities,
+    image_capacity,
     parallel_speculative_shapes,
     prefill_capacities,
     request_capacity,
@@ -49,6 +55,7 @@ from ignition.components.capacity import (
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
@@ -63,6 +70,13 @@ from ignition.progress import phase
 
 from .contract import prepare as prepare_contract
 from .decoder import VALID_PREFILL_STAGE_MODES, PreparedParallaxDecoder, allocate_parallax_scratch
+from .vision import (
+    FEATURES,
+    PATCH_CAPACITIES,
+    PreparedSm103Vision,
+    PreparedSm103VisionGeneration,
+    VisionInputs,
+)
 from .pool import (
     ContinuationPool,
     PAGE_TOKENS,
@@ -151,19 +165,25 @@ class ParallaxPreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
     prefill_chunk_size: int = 8192
+    max_active: int = 32
     decoder_layers: int | None = None
-    hbm_active_slots: int = 265
-    spare_slots: int = 1
+    hbm_active_slots: int = 232
+    spare_slots: int = 2
+    pre_expanded_hbm_scales: bool = True
+    max_enqueues: int = 2
     worker_sm_count: int = 8
     prefill_stage_mode: str = "selective"
     prefill_stage_min_cold: int = 8
     prefill_stage_min_tokens: int = 128
+    selective_stage_min_tokens: int = 128
+    vision_enabled: bool = True
+    image_concurrency: int = 4
     drafting: bool = True
-    draft_head_quantization: str | None = "nvfp4"
-    markov_head_quantization: str | None = "nvfp4"
+    draft_head_quantization: str | None = "mxfp8"
+    markov_head_quantization: str | None = "mxfp8"
     speculative_widths: tuple[int, ...] = (1, 2, 4, 8)
-    speculative_token_capacity: int | None = 64
-    speculative_graph_budget: int = 16
+    speculative_token_capacity: int | None = 256
+    speculative_graph_budget: int = 32
     autotune_moe: bool = True
     benchmark_selection: object | None = None
 
@@ -176,6 +196,8 @@ class ParallaxPreparationConfig(BasePreparationConfig):
                 f"unsupported prefill_stage_mode={self.prefill_stage_mode!r}; "
                 f"expected one of {VALID_PREFILL_STAGE_MODES}"
             )
+        if self.vision_enabled:
+            image_capacity(self.max_active, min(self.image_concurrency, request_capacity(self.max_active)))
 
     @property
     def completion_token_capacity(self) -> int:
@@ -183,31 +205,60 @@ class ParallaxPreparationConfig(BasePreparationConfig):
 
     @property
     def vision(self) -> bool:
-        return False
+        return bool(self.vision_enabled)
 
     @property
     def parallax(self) -> Inkling2ParallaxConfig:
         return Inkling2ParallaxConfig(
             hbm_active_slots=self.hbm_active_slots,
             spare_slots=self.spare_slots,
+            pre_expanded_hbm_scales=self.pre_expanded_hbm_scales,
             worker_sm_count=self.worker_sm_count,
+            max_enqueues=self.max_enqueues,
         )
 
     @property
     def speculative_round_shapes(self):
         if self.benchmark_selection is not None:
             return self.benchmark_selection.speculative_round_shapes
-        return (
+        if not self.drafting:
+            return ()
+        base = list(
             parallel_speculative_shapes(
                 self.max_active,
                 self.speculative_widths,
                 self.speculative_token_capacity,
-                self.speculative_graph_budget or 16,
+                self.speculative_graph_budget or 32,
                 fixed_width=self.speculative_fixed_width,
             )
-            if self.drafting
-            else ()
         )
+        if self.speculative_fixed_width is None and max(self.speculative_widths) > 1:
+            w_max = max(self.speculative_widths)
+            cap = self.speculative_token_capacity or max(request_capacity(self.max_active), w_max)
+            existing = set(base)
+            # Ensure complete 1-token granularity (2..w_max) at B=1 so single-stream generation
+            # never spills into B=2/4 graphs for intermediate draft budgets.
+            for p in range(2, min(cap, w_max) + 1):
+                if (1, w_max, p) not in existing:
+                    base.append((1, w_max, p))
+                    existing.add((1, w_max, p))
+            if 4 in self.speculative_widths and w_max > 4:
+                # Add W=4 packed shapes only for high-concurrency batches (b >= 8) so low-concurrency
+                # requests (B=1..4) stay on W=8 up to 7 drafts while C=8..16 gain compact 3-draft rounds.
+                w4_candidates = {
+                    8: (16, 24, 32),
+                    16: (24, 32, 48, 64),
+                    32: (48, 64, 96, 128),
+                }
+                for b in batch_capacities(self.max_active):
+                    if b < 8:
+                        continue
+                    packed_opts = w4_candidates.get(b, (b * 4,))
+                    for p in packed_opts:
+                        if b <= p <= min(cap, b * 4) and (b, 4, p) not in existing:
+                            base.append((b, 4, p))
+                            existing.add((b, 4, p))
+        return tuple(base)
 
     @property
     def draft_tokens(self) -> int:
@@ -346,13 +397,20 @@ def _autotune_parallax_moe_tactics(
     dummy_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
     dummy_idx = torch.zeros((1,), dtype=torch.int32, device=device)
 
-    # Expand all HBM and Cold scales once for accurate L2-flushed tactic timing
-    ext.launch_expand_nvfp4_csf_rows(
-        layer0.csf_hbm, layer0.csf_row_bytes,
-        scale_scratch.hbm_w13_scale, rows13, cols13,
-        scale_scratch.hbm_w2_scale, rows2, cols2,
-        dummy_cnt, dummy_idx, dummy_idx, layer0.hbm_slots, True,
-    )
+    # Expand all HBM (when not already pre-expanded) and Cold scales once for accurate L2-flushed tactic timing
+    if layer0.w13_scale_hbm is not None and layer0.w2_scale_hbm is not None:
+        hbm_w13_scale_tune = layer0.w13_scale_hbm
+        hbm_w2_scale_tune = layer0.w2_scale_hbm
+    else:
+        assert layer0.csf_hbm is not None and scale_scratch.hbm_w13_scale is not None and scale_scratch.hbm_w2_scale is not None
+        ext.launch_expand_nvfp4_csf_rows(
+            layer0.csf_hbm, layer0.csf_row_bytes,
+            scale_scratch.hbm_w13_scale, rows13, cols13,
+            scale_scratch.hbm_w2_scale, rows2, cols2,
+            dummy_cnt, dummy_idx, dummy_idx, layer0.hbm_slots, True,
+        )
+        hbm_w13_scale_tune = scale_scratch.hbm_w13_scale
+        hbm_w2_scale_tune = scale_scratch.hbm_w2_scale
     ext.launch_expand_nvfp4_csf_rows(
         layer0.host_tier.csf_device, layer0.csf_row_bytes,
         scale_scratch.cold_w13_scale, rows13, cols13,
@@ -376,26 +434,34 @@ def _autotune_parallax_moe_tactics(
     cold_staged_tactics: dict[int, tuple[int, int]] = {}
 
     for m in all_tokens:
+        if m >= 1024:
+            gc.collect()
+            torch.cuda.empty_cache()
         tactic, us = PreparedTrtllmTierRunner.autotune_tactic(
             num_tokens=m, num_local_experts=layer0.hbm_slots,
             hidden_size=text.hidden, intermediate_size=text.intermediate,
             top_k=text.experts_per_token,
-            w13=layer0.w13_hbm, w13_scale=scale_scratch.hbm_w13_scale,
-            w2=layer0.w2_hbm, w2_scale=scale_scratch.hbm_w2_scale,
+            w13=layer0.w13_hbm, w13_scale=hbm_w13_scale_tune,
+            w2=layer0.w2_hbm, w2_scale=hbm_w2_scale_tune,
             output1_scale=hbm_o1, output1_gate_scale=hbm_o1g, output2_scale=hbm_o2,
             gate_alpha=layer0.gate_alpha_hbm, gate_beta=layer0.gate_beta_hbm,
             device=device, activation="situ",
             finalists=6, iters=6, warmup=2, l2_flush_buf=l2_flush, tactic_cache=hbm_cache,
         )
         hbm_tactics[m] = tactic
-        use_staged_prefill = (
-            prefill_stager is not None
-            and (config.prefill_stage_mode == "selective" or config.prefill_stage_min_cold > 0)
-            and m not in decodes
-            and m >= config.prefill_stage_min_tokens
-        )
+        if config.prefill_stage_mode == "selective":
+            min_stage_tok = config.selective_stage_min_tokens if m in decodes else config.prefill_stage_min_tokens
+            use_staged_prefill = prefill_stager is not None and m >= min_stage_tok
+        else:
+            use_staged_prefill = (
+                prefill_stager is not None
+                and config.prefill_stage_min_cold > 0
+                and m not in decodes
+                and m >= config.prefill_stage_min_tokens
+            )
         if not use_staged_prefill:
-            active_cold = max(1, min(text.experts, int(round(m * text.experts_per_token * 0.03))))
+            miss_frac = max(0.03, min(0.25, (1.0 - config.hbm_active_slots / max(1, text.experts)) * 0.15))
+            active_cold = max(1, min(text.experts, int(round(m * text.experts_per_token * miss_frac))))
             ct, cus = PreparedTrtllmTierRunner.autotune_tactic(
                 num_tokens=m, num_local_experts=text.experts,
                 hidden_size=text.hidden, intermediate_size=text.intermediate,
@@ -413,15 +479,15 @@ def _autotune_parallax_moe_tactics(
                 progress(f"  M={m:4d}: HBM={us:6.1f}us {tactic} | GraceCold({active_cold}e)={cus:6.1f}us {ct}")
         else:
             sc_n = prefill_stager.max_staged_rows
-            prefill_stager.w13[0].copy_(layer0.w13_hbm[:sc_n])
-            prefill_stager.w2[0].copy_(layer0.w2_hbm[:sc_n])
+            prefill_stager.w13[0].copy_(layer0.host_tier.w13_device[:sc_n])
+            prefill_stager.w2[0].copy_(layer0.host_tier.w2_device[:sc_n])
             st, sus = PreparedTrtllmTierRunner.autotune_tactic(
                 num_tokens=m, num_local_experts=sc_n,
                 hidden_size=text.hidden, intermediate_size=text.intermediate,
                 top_k=text.experts_per_token,
                 w13=prefill_stager.w13[0], w13_scale=scale_scratch.cold_w13_scale[:sc_n],
                 w2=prefill_stager.w2[0], w2_scale=scale_scratch.cold_w2_scale[:sc_n],
-                output1_scale=hbm_o1[:sc_n], output1_gate_scale=hbm_o1g[:sc_n], output2_scale=hbm_o2[:sc_n],
+                output1_scale=layer0.cold_o1[:sc_n], output1_gate_scale=layer0.cold_o1g[:sc_n], output2_scale=layer0.cold_o2[:sc_n],
                 gate_alpha=prefill_stager.gate_alpha_cold, gate_beta=prefill_stager.gate_beta_cold,
                 device=device, activation="situ",
                 finalists=6, iters=6, warmup=2, l2_flush_buf=l2_flush, tactic_cache=staged_cache,
@@ -536,7 +602,7 @@ def _calibrate_initial_hbm_residency(
     )
     cal_hbm_tactics = (
         {cal_tokens: (128, 60)}
-        if (parallax.hbm_slots == 266 and text.hidden == 4608 and text.intermediate == 2304)
+        if (text.hidden == 4608 and text.intermediate == 2304)
         else None
     )
     cal_cold_tactics = (
@@ -621,8 +687,30 @@ def _calibrate_initial_hbm_residency(
             exp.w13_hbm[: len(hot_experts)].copy_(exp.host_tier.w13_host[hot_idx], non_blocking=True)
             exp.w2_hbm[: len(hot_experts)].copy_(exp.host_tier.w2_host[hot_idx], non_blocking=True)
             exp.scalars_hbm[: len(hot_experts)].copy_(exp.host_tier.scalars_host[hot_idx], non_blocking=True)
-            assert exp.host_tier.csf_host is not None
-            exp.csf_hbm[: len(hot_experts)].copy_(exp.host_tier.csf_host[hot_idx], non_blocking=True)
+            if exp.w13_scale_hbm is not None and exp.w2_scale_hbm is not None:
+                csf_ext = prepare_csf_kernels(kcache)
+                assert exp.host_tier.csf_device is not None
+                hot_src = torch.tensor(list(hot_experts), dtype=torch.int32, device=device)
+                hot_dst = torch.arange(len(hot_experts), dtype=torch.int32, device=device)
+                hot_cnt = torch.tensor([len(hot_experts)], dtype=torch.int32, device=device)
+                csf_ext.launch_expand_nvfp4_csf_rows(
+                    exp.host_tier.csf_device,
+                    exp.csf_row_bytes,
+                    exp.w13_scale_hbm,
+                    2 * text.intermediate,
+                    text.hidden // 16,
+                    exp.w2_scale_hbm,
+                    text.hidden,
+                    text.intermediate // 16,
+                    hot_cnt,
+                    hot_src,
+                    hot_dst,
+                    len(hot_experts),
+                    False,
+                )
+            else:
+                assert exp.host_tier.csf_host is not None and exp.csf_hbm is not None
+                exp.csf_hbm[: len(hot_experts)].copy_(exp.host_tier.csf_host[hot_idx], non_blocking=True)
 
             new_hot_mask = exp.host_tier.live_slot_map >= 0
             hit_after_sum += float(counts[new_hot_mask].sum().item()) / float(top_ids.numel())
@@ -674,14 +762,23 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             parallax=parallax,
             storage=core_storage,
             drafting=config.drafting,
+            vision=config.vision,
             decoder_layers=config.decoder_layers,
             draft_head_quantization=config.draft_head_quantization,
             markov_head_quantization=config.markov_head_quantization,
+            kernel_cache=config.kernel_cache,
             progress=progress,
         )
 
+    pre_expanded_hbm = any(layer.experts.w13_scale_hbm is not None for layer in weights.layers)
     scale_scratch = Nvfp4CsfSharedScaleScratch.allocate(
-        text.experts, parallax.hbm_slots, text.hidden, text.intermediate, device, num_host_experts=text.experts
+        text.experts,
+        parallax.hbm_slots,
+        text.hidden,
+        text.intermediate,
+        device,
+        num_host_experts=text.experts,
+        pre_expanded_hbm=pre_expanded_hbm,
     )
     with phase(progress, "Calibrate multi-domain HBM expert residency"), core_storage.transient():
         _calibrate_initial_hbm_residency(
@@ -752,7 +849,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         max_pages = (
             pages
             if p_bytes == 0
-            else max(pages, min(64 << 30, max(32 << 30, total_memory - weights_bytes)) // p_bytes)
+            else max(pages, min(96 << 30, max(32 << 30, total_memory - weights_bytes)) // p_bytes)
         )
         pool = ContinuationPool.allocate(
             text, geometry, state_rows + 1, pages, device, storage=core_storage,
@@ -817,10 +914,28 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             compute_sms=compute_sms,
             router_dtype=router_dtype,
         )
-        shared_moe_cold_stream = torch.cuda.Stream(device=device)
+        shared_moe_cold_stream = torch.cuda.Stream(device=device, priority=-1)
+        vision_inputs = vision_prefill = vision_state = None
+        patches: tuple[int, ...] = ()
+        if config.vision and weights.vision is not None:
+            patches = PATCH_CAPACITIES
+            img_slots = image_capacity(slots, min(config.image_concurrency, slots))
+            vision_inputs = VisionInputs.allocate(device)
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_state = VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=IMAGE_TOKEN_ID,
+                features=FEATURES,
+                hidden=text.hidden,
+                image_slots=img_slots,
+            )
         buffers = dict(
             inputs.buffers(),
             **commands.buffers(),
+            **({} if vision_inputs is None else vision_inputs.buffers()),
+            **({} if vision_prefill is None else vision_prefill.buffers()),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
@@ -856,12 +971,14 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         prefill_stage_mode=config.prefill_stage_mode,
         prefill_stage_min_cold=config.prefill_stage_min_cold,
         prefill_stage_min_tokens=config.prefill_stage_min_tokens,
+        selective_stage_min_tokens=config.selective_stage_min_tokens,
         hbm_tactics=hbm_tactics,
         cold_host_tactics=cold_host_tactics,
         cold_staged_tactics=cold_staged_tactics,
         shared_scratch=shared_scratch,
         moe_cold_stream=shared_moe_cold_stream,
         compute_sms=compute_sms,
+        vision_state=vision_state,
         examples=examples,
         runtime=None,
         vocabulary_runtime=None,
@@ -904,7 +1021,20 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                             mode=mode, session=session, workspace=arena, name=name,
                             skip_head=is_non_terminal, **decoder_extra,
                         )
-                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool, page_tokens=PAGE_TOKENS)
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            m,
+                            mode=mode,
+                            shard=shard,
+                            pool=pool,
+                            page_tokens=PAGE_TOKENS,
+                            validate_prefill=(
+                                vision_state.validate_prefill
+                                if mode == "prefill" and vision_state is not None
+                                else None
+                            ),
+                        )
                         ctx_factory = (
                             (
                                 partial(speculation.forwards.context, global_only=True)
@@ -921,7 +1051,11 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                             sample=not is_non_terminal,
                             absorb_context=enabled,
                         )
-                        add(name, forward, kind, rows, cap if mode == "prefill" else 1, forward_inputs, enabled)
+                        fields = (
+                            *forward_inputs,
+                            *(vision_prefill.buffers() if mode == "prefill" and vision_prefill is not None else ()),
+                        )
+                        add(name, forward, kind, rows, cap if mode == "prefill" else 1, fields, enabled)
 
         if speculation is not None:
             for batch, w, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
@@ -950,6 +1084,14 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                     )
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, cap, 1, (*fields, "page_tables", *commands.buffers()), enabled)
+
+        for cap in reversed(patches):
+            name = f"vision{cap}"
+            encoder = PreparedSm103Vision(cap, weights.vision, device=device)
+            forward = PreparedSm103VisionGeneration(
+                encoder, vision_inputs, vision_state, completion, frame, sequence
+            )
+            add(name, forward, "vision", 1, cap, (*vision_inputs.buffers(), "vision_feature_slot"))
 
     if speculation is not None:
         speculation.release_examples()
@@ -1006,6 +1148,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
     torch.cuda.empty_cache()
     release_unused()
 
+    has_vision = vision_state is not None
     server_config = dict(
         identity=identity,
         model_id="Inkling-2-Small-NVFP4-CSF",
@@ -1015,10 +1158,18 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         state_rows=state_rows,
         snapshots=snapshots,
         page_tokens=PAGE_TOKENS,
-        frontend=prepare_frontend(snapshot, vision=False),
+        frontend=prepare_frontend(snapshot, vision=has_vision),
         assets=runtime_assets(snapshot),
         sampling_defaults=SAMPLING_DEFAULTS.as_dict(),
-        model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary, drafting=config.drafting),
+        model_contract=prepare_contract(
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            image_slots=vision_state.arena.shape[0] if has_vision else 0,
+            vision=has_vision,
+            drafting=config.drafting,
+        ),
     )
     if config.drafting:
         server_config.update(
@@ -1063,7 +1214,15 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         tuning=tuning,
         compiled_decoder=False,
     )
-    components = ("embedding", "embedding_norm", "final_norm", "output_query", "unembedding", "draft")
+    components = (
+        "embedding",
+        "embedding_norm",
+        "final_norm",
+        "output_query",
+        "unembedding",
+        "draft",
+        *(("vision",) if weights.vision is not None else ()),
+    )
     rebuild_weights = declare_weights(weights, components=components)
     prepared = PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -1083,7 +1242,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             weights, mover, scale_scratch, prefill_stager, shared_moe_cold_stream,
             pool, requests, inputs, admission, commands, completion,
             forwards, arena, session, compiled, stream, graph_pool, speculation,
-            shared_scratch,
+            vision_state, shared_scratch,
         ),
         close_resources=(),
     )

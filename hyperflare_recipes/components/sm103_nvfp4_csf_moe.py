@@ -1375,9 +1375,20 @@ class PreparedSm103Nvfp4CsfMoE:
             activation=activation,
         )
 
-        # Dedicated CUDA streams for 3-way overlap (shared across serialized capacities so CUDA graph MemPool reuses workspaces)
-        self.cold_stream = torch.cuda.Stream(device=device) if cold_stream is None else cold_stream
-        self.shared_stream = torch.cuda.Stream(device=device) if shared_stream is None else shared_stream
+        # Dedicated CUDA streams for 3-way overlap (lower numerical priority -1 preempts default stream 0 when USE_NODE_PRIORITY=8)
+        self.cold_stream = torch.cuda.Stream(device=device, priority=-1) if cold_stream is None else cold_stream
+        self.shared_stream = torch.cuda.Stream(device=device, priority=-1) if shared_stream is None else shared_stream
+        self._fused_router_supported = (
+            num_tokens <= 32 and num_experts == 384 and hidden_size == 4608 and top_k == 8
+        )
+        self.router_part_buf = None
+        if self._fused_router_supported:
+            if shared_scratch is not None and "moe_router_part_buf" in shared_scratch:
+                self.router_part_buf = shared_scratch["moe_router_part_buf"][: 9 * num_tokens * num_experts]
+            else:
+                self.router_part_buf = torch.empty((9 * num_tokens * num_experts,), dtype=torch.float32, device=device)
+            if device.type == "cuda":
+                self.ext.configure_inkling2_fused_router()
 
         # Preallocated graph-safe intermediate buffers (reused across serialized capacities when shared_scratch is given)
         self.max_active_hbm = min(num_tokens * top_k, hbm_slots)
@@ -1467,10 +1478,31 @@ class PreparedSm103Nvfp4CsfMoE:
             positions,
         )
 
+    def supports_fused_bf16_router(self, router_weight: torch.Tensor | None = None) -> bool:
+        """Return whether the fused SM103 PDL BF16 Split-K router kernel supports this layer."""
+        if not self._fused_router_supported or self.router_part_buf is None:
+            return False
+        if router_weight is None:
+            return True
+        return (
+            router_weight.dtype == torch.bfloat16
+            and router_weight.shape == (self.num_experts, self.hidden_size)
+            and router_weight.is_contiguous()
+        )
+
+    def _is_persistent_mover_active(self, override: bool | None) -> bool:
+        if override is not None:
+            return bool(override)
+        if self.queue_header is None:
+            return False
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return True
+        return int(self.queue_header.narrow(0, 80, 4).view(torch.int32).item()) != 0
+
     def forward_layer(
         self,
         x_bf16: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         correction_bias: torch.Tensor,
         layer: Nvfp4CsfLayerWeights,
         shared_fn,
@@ -1482,6 +1514,8 @@ class PreparedSm103Nvfp4CsfMoE:
         wait_stage: bool = True,
         selective_stage: bool = False,
         positions: torch.Tensor | None = None,
+        router_weight: torch.Tensor | None = None,
+        persistent_mover_active: bool | None = None,
     ) -> torch.Tensor:
         """Execute one MoE layer; negative positions suppress routed experts and predictor updates."""
         for name, tensor in (("x_bf16", x_bf16), ("out", out)):
@@ -1528,41 +1562,82 @@ class PreparedSm103Nvfp4CsfMoE:
         x_sf = self.x_sf_raw[: self.num_tokens].view(torch.float8_e4m3fn)
 
         # 2. Fused GLM sigmoid-bias router + Dekker enter + HBM/staged scalar unpack + dual-tier split + compaction.
-        self.ext.launch_glm_route_split(
-            router_logits,
-            correction_bias,
-            tier.live_slot_map,
-            layer.scalars_hbm,
-            self.hbm_o1,
-            self.hbm_o1g,
-            self.hbm_o2,
-            tier.layer_epoch if use_dekker else None,
-            self.hbm_ids,
-            self.hbm_weights,
-            self.cold_ids,
-            self.cold_weights,
-            self.hbm_active_count,
-            self.hbm_src_experts,
-            self.hbm_dst_slots,
-            self.cold_active_count,
-            self.cold_src_experts,
-            self.cold_dst_slots,
-            None if use_pingpong_staged else self.queue_header,
-            layer.layer_idx,
-            layer.hbm_slots,
-            self.top_k,
-            self.scaling_factor,
-            positions,
-            self.route_scratch,
-            self.num_host_experts,
-            prefill_stager.staged_mask[s_buf] if use_pingpong_staged else None,
-            prefill_stager.scalars[s_buf] if use_pingpong_staged else None,
-            self.cold_o1 if use_pingpong_staged else None,
-            self.cold_o1g if use_pingpong_staged else None,
-            self.cold_o2 if use_pingpong_staged else None,
-            self.cold_local_experts,
-            use_selective,
-        )
+        if router_weight is not None and self.supports_fused_bf16_router(router_weight):
+            self.ext.launch_inkling2_bf16_router_split(
+                x_bf16,
+                router_weight,
+                correction_bias,
+                tier.live_slot_map,
+                layer.scalars_hbm,
+                self.hbm_o1,
+                self.hbm_o1g,
+                self.hbm_o2,
+                tier.layer_epoch if use_dekker else None,
+                self.hbm_ids,
+                self.hbm_weights,
+                self.cold_ids,
+                self.cold_weights,
+                self.hbm_active_count,
+                self.hbm_src_experts,
+                self.hbm_dst_slots,
+                self.cold_active_count,
+                self.cold_src_experts,
+                self.cold_dst_slots,
+                None if use_pingpong_staged else self.queue_header,
+                self.router_part_buf,
+                self.route_scratch,
+                layer.layer_idx,
+                layer.hbm_slots,
+                self.top_k,
+                self.scaling_factor,
+                positions,
+                self.num_host_experts,
+                prefill_stager.staged_mask[s_buf] if use_pingpong_staged else None,
+                prefill_stager.scalars[s_buf] if use_pingpong_staged else None,
+                self.cold_o1 if use_pingpong_staged else None,
+                self.cold_o1g if use_pingpong_staged else None,
+                self.cold_o2 if use_pingpong_staged else None,
+                self.cold_local_experts,
+                use_selective,
+            )
+        else:
+            if router_logits is None:
+                raise ValueError("router_logits is required when fused BF16 router is not used")
+            self.ext.launch_glm_route_split(
+                router_logits,
+                correction_bias,
+                tier.live_slot_map,
+                layer.scalars_hbm,
+                self.hbm_o1,
+                self.hbm_o1g,
+                self.hbm_o2,
+                tier.layer_epoch if use_dekker else None,
+                self.hbm_ids,
+                self.hbm_weights,
+                self.cold_ids,
+                self.cold_weights,
+                self.hbm_active_count,
+                self.hbm_src_experts,
+                self.hbm_dst_slots,
+                self.cold_active_count,
+                self.cold_src_experts,
+                self.cold_dst_slots,
+                None if use_pingpong_staged else self.queue_header,
+                layer.layer_idx,
+                layer.hbm_slots,
+                self.top_k,
+                self.scaling_factor,
+                positions,
+                self.route_scratch,
+                self.num_host_experts,
+                prefill_stager.staged_mask[s_buf] if use_pingpong_staged else None,
+                prefill_stager.scalars[s_buf] if use_pingpong_staged else None,
+                self.cold_o1 if use_pingpong_staged else None,
+                self.cold_o1g if use_pingpong_staged else None,
+                self.cold_o2 if use_pingpong_staged else None,
+                self.cold_local_experts,
+                use_selective,
+            )
 
         # Fork Cold (and optional Shared) streams after route/quantize/Dekker-enter
         self.cold_stream.wait_stream(main_stream)
@@ -1621,7 +1696,7 @@ class PreparedSm103Nvfp4CsfMoE:
                     self.max_active_cold,
                 )
                 prefill_stager.wait(self.queue_header, buf_idx=s_buf)
-                if tier.csf_device is not None:
+                if tier.csf_device is not None and not self._is_persistent_mover_active(persistent_mover_active):
                     self.ext.launch_selective_cold_fallback_copy(
                         prefill_stager.req_seq[s_buf],
                         self.cold_active_count,
@@ -1709,10 +1784,11 @@ class PreparedSm103Nvfp4CsfMoE:
             gate_beta=layer.gate_beta_hbm,
         )
 
-        # 4. Join Cold (and optional Shared) streams, release Dekker epoch-RCU, combine hbm + cold (+ shared).
-        main_stream.wait_stream(self.cold_stream)
+        # 4. Release Dekker epoch-RCU immediately after HBM MoE retires (cold_runner reads HOST_NUMA
+        #    or StageBuffer, never hot HBM slots), then join Cold (and optional Shared) streams.
         if use_dekker:
             self.ext.launch_layer_exit(tier.layer_epoch)
+        main_stream.wait_stream(self.cold_stream)
         if shared_out is not None:
             main_stream.wait_stream(self.shared_stream)
             self.ext.launch_add3_bf16(self.hbm_out, self.cold_out, shared_out, out)

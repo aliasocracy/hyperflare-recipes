@@ -477,11 +477,28 @@ class PreparedParallelDraftRound:
                     context = features["recurrent_context"]
                     state = self.recurrent.begin(context)
                     scores = torch.empty_like(draft_logits)[:, o.logit_offset:o.logit_offset + w - 1]
+                    precompute = getattr(self.recurrent, "precompute_hidden", None)
+                    hid_proj_all = (
+                        precompute(hidden[:, o.logit_offset:o.logit_offset + w - 1].transpose(0, 1).contiguous())
+                        if precompute is not None
+                        else None
+                    )
                     for index in range(w - 1):
-                        state, logits = self.recurrent.step(state, markov_token,
-                            hidden[:, index + o.logit_offset].contiguous(), context,
-                            base[:, index])
-                        scores[:, index].copy_(logits)
+                        target_scores = scores[:, index]
+                        if hid_proj_all is not None:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                base[:, index], hid_proj=hid_proj_all[index], out=target_scores,
+                            )
+                        else:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                base[:, index],
+                            )
+                        if logits is not target_scores:
+                            target_scores.copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits)

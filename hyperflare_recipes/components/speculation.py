@@ -812,6 +812,7 @@ class PreparedSpeculativeStateCommit:
         if rng is not None:
             for name in ("generation", "target_offset"):
                 _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
+        self.requested = None if completion is None else completion.requested
         self.logprobs = None if completion is None else (PreparedLogprobs(logits, completion, slots, generations, live_rows, frame_index)
                         if logprobs is None else logprobs)
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
@@ -870,6 +871,23 @@ class PreparedSpeculativeStateCommit:
             self.logprobs.functional(session=session, dynamic_inputs=dynamic_inputs)
         self._functional = True
         return self
+
+    def _logprobs_requested(self, slots, live_rows) -> bool:
+        if self.requested is None:
+            return False
+        try:
+            if torch.cuda.is_current_stream_capturing():
+                return True
+        except RuntimeError:
+            pass
+        n_live = min(int(live_rows[0].item()), int(slots.numel()))
+        if n_live <= 0:
+            return False
+        active_slots = slots[:n_live]
+        valid = (active_slots >= 0) & (active_slots < self.requested.numel())
+        if not bool(valid.any().item()):
+            return False
+        return bool((self.requested[active_slots[valid].long()] != 0).any().item())
 
     def __call__(self, logits=None, *, acceptance=None, inputs=None, copy_offered_mask=None,
                  slots=None, generations=None, live_rows=None, token_limits=None):
@@ -1053,10 +1071,11 @@ class PreparedSpeculativeStateCommit:
             self.history.copy_(history_after)
         if self.records is not None:
             self.records.index_copy_(0, self.frame.long(), record_output.unsqueeze(0))
-            if logits is None:
-                self.logprobs()
-            else:
-                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            if self._logprobs_requested(slots, live_rows):
+                if logits is None:
+                    self.logprobs()
+                else:
+                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
         return out
 
 

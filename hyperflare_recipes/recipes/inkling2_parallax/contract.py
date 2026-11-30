@@ -10,8 +10,21 @@ from hyperflare_recipes.recipes.inkling2.frontend import frontend
 from .pool import PAGE_TOKENS
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = True):
+def prepare(
+    signatures,
+    buffers,
+    pool,
+    *,
+    vocabulary,
+    image_slots: int = 4,
+    vision: bool = True,
+    drafting: bool = True,
+):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    if vision:
+        inputs["vision"] = c.vision_inputs(
+            {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
+        )
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
     cursor = (
@@ -39,6 +52,16 @@ def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = True):
             pending=c.state_view("request_pending_token", 8),
             cursor=cursor,
         ),
-        vision=None,
-        frontend=frontend(vision=False),
+        vision=(
+            dict(
+                feature_slots=image_slots,
+                features_per_request=16384,
+                max_images=4,
+                patches_per_feature=4,
+                patch_capacities=[64, 256, 1024, 4096, 16384, 65536],
+            )
+            if vision
+            else None
+        ),
+        frontend=frontend(vision=vision),
     )

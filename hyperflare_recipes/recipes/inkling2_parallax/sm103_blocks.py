@@ -11,6 +11,8 @@ All SM103 operators execute natively on Blackwell SM103:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import weakref
 
 import torch
@@ -26,8 +28,7 @@ tldevice = triton.language.extra.cuda.libdevice
 
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
 from hyperflare_recipes.components.inkling2_sm103_attention import (
-    clip_norm_write_kv,
-    compute_log_scaling_tau,
+    fused_kv_conv_clip_write,
     plan_decode_splits,
     qr_clip_and_shear,
     retain_local_kv_bf16,
@@ -37,6 +38,7 @@ from hyperflare_recipes.components.inkling2_sm103_attention import (
     stage_local_kv_bf16,
     write_kv_interleaved,
 )
+from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.recipes.inkling2.attention import Columns
@@ -45,6 +47,7 @@ from hyperflare_recipes.recipes.inkling2.dspark_state import context_slots, mix_
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 
+from . import sm103_dspark_kernel
 from .pool import ContinuationPool, KV_DTYPE, PAGE_TOKENS
 from .weights import Sm103AttentionWeights
 
@@ -70,7 +73,7 @@ def _ring_slots(positions: torch.Tensor, rows: torch.Tensor, ring: int, row_page
 def _rotated_ring(m, ring: int, window: int, row_pages: int) -> tuple[torch.Tensor, torch.Tensor]:
     count = ring // PAGE_TOKENS
     current = (m.starts + m.lengths - 1).clamp_min(0)
-    first = (current - window + 1).clamp_min(0) // PAGE_TOKENS
+    first = (m.starts - window + 1).clamp_min(0) // PAGE_TOKENS
     columns = torch.arange(count, device=current.device)
     pages = m.state_rows[:, None] * row_pages + (first[:, None] + columns).remainder(count)
     lengths = torch.where(m.lengths > 0, current + 1 - first * PAGE_TOKENS, 0)
@@ -134,7 +137,7 @@ class PreparedSm103Attention(torch.nn.Module):
         self.kv_heads = text.kv_heads
         self.dim = text.head_dim
         self.window = text.window
-        self.ring = text.window + PAGE_TOKENS
+        self.ring = text.window + 2 * PAGE_TOKENS
         self.scale = self.dim ** -0.5
         self.tokens = tokens
         self.requests = metadata.lengths.numel()
@@ -162,7 +165,7 @@ class PreparedSm103Attention(torch.nn.Module):
         self.attn_out = shared_attn_scratch["attn_out"][:tokens]
         self.tau_buf = shared_attn_scratch["tau_buf"][:tokens]
 
-        if self.local and mode == "decode":
+        if self.local and mode in ("decode", "verify"):
             ring_cols = self.ring // PAGE_TOKENS
             self.ring_decode_pages = (
                 shared_attn_scratch["ring_decode_pages"][: self.requests]
@@ -177,7 +180,7 @@ class PreparedSm103Attention(torch.nn.Module):
         else:
             self.ring_decode_pages = self.ring_decode_lengths = None
 
-        if self.local and mode in ("prefill", "verify"):
+        if self.local and mode == "prefill":
             self.staged_pages = -(-(self.window - 1 + self.max_query_tokens) // PAGE_TOKENS)
             count = self.requests * self.staged_pages
             self.staged_kv = shared_attn_scratch["staged_kv"][:count]
@@ -201,9 +204,11 @@ class PreparedSm103Attention(torch.nn.Module):
         else:
             self.prefill_splits = 0
             self.fa4_f32 = self.fa4_lse = None
+            pt = getattr(metadata, "page_table", None)
+            max_context = None if pt is None else int(pt.shape[1]) * PAGE_TOKENS
             self.decode_splits = plan_decode_splits(
                 self.local, self.requests, self.max_query_tokens, self.heads, self.kv_heads,
-                self.window, self.num_sms,
+                self.window, self.num_sms, max_context=max_context,
             )
             self.o_part = shared_attn_scratch["o_part"][: self.decode_splits, :tokens] if self.decode_splits > 1 else None
             self.lse_part = shared_attn_scratch["lse_part"][: self.decode_splits, :tokens] if self.decode_splits > 1 else None
@@ -217,47 +222,68 @@ class PreparedSm103Attention(torch.nn.Module):
         dyn_shape = (tokens, self.kv_heads, t.convolution_width)
         key_dyn = None if self.local else parts["key_lags"].reshape(dyn_shape)
         val_dyn = None if self.local else parts["value_lags"].reshape(dyn_shape)
+        tau = None if self.local else self.tau_buf
 
-        if self.mode == "decode":
-            key = self.key_convolution.forward_and_commit(key_raw, m, dynamic=key_dyn)
-            value = self.value_convolution.forward_and_commit(value_raw, m, dynamic=val_dyn)
-            key_prev = val_prev = None
-        else:
-            key, key_prev = self.key_convolution(key_raw, m, dynamic=key_dyn)
-            value, val_prev = self.value_convolution(value_raw, m, dynamic=val_dyn)
-            if self.mode == "prefill":
-                self.key_convolution.commit(key_prev, key_raw, m)
-                self.value_convolution.commit(val_prev, value_raw, m)
-
-        tau = None if self.local else compute_log_scaling_tau(m.positions, t.log_scaling_floor, t.log_scaling_alpha, out=self.tau_buf)
-
-        # Fused K L2-clip + V RMSNorm + paged/ring KV write or coalesced local stage/retain
-        if not self.local:
-            clip_norm_write_kv(
-                key, value, self.cache.kv, m.positions,
-                k_threshold=t.qk_clip, eps=t.eps, token_page_table=m.token_page_table,
+        if self.mode in ("decode", "verify"):
+            is_decode = self.mode == "decode"
+            if not self.local:
+                key_prev, val_prev = fused_kv_conv_clip_write(
+                    key_raw, value_raw,
+                    self.key_convolution.weight, self.value_convolution.weight,
+                    self.cache.key_history, self.cache.value_history, m,
+                    kv_pool=self.cache.kv, k_dyn=key_dyn, v_dyn=val_dyn,
+                    tau_out=self.tau_buf, log_floor=t.log_scaling_floor, log_alpha=t.log_scaling_alpha,
+                    k_threshold=t.qk_clip, eps=t.eps, decode=is_decode,
+                    token_page_table=m.token_page_table,
+                )
+                kv_pool = self.cache.kv
+                pages = m.page_table
+                lengths = global_lengths if global_lengths is not None else torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+            else:
+                key_prev, val_prev = fused_kv_conv_clip_write(
+                    key_raw, value_raw,
+                    self.key_convolution.weight, self.value_convolution.weight,
+                    self.cache.key_history, self.cache.value_history, m,
+                    kv_pool=self.cache.kv,
+                    k_threshold=t.qk_clip, eps=t.eps, decode=is_decode,
+                    ring_len=self.ring, row_pages=self.cache.ring_row_pages,
+                )
+                kv_pool = self.cache.kv
+                if local_decode_ring is not None:
+                    pages, lengths = local_decode_ring
+                else:
+                    pages, lengths = rotated_ring_table(
+                        m.starts, m.lengths, m.state_rows,
+                        self.ring_decode_pages, self.ring_decode_lengths,
+                        ring_len=self.ring, window=self.window, row_pages=self.cache.ring_row_pages,
+                        page_tokens=PAGE_TOKENS,
+                    )
+        elif not self.local:  # prefill (global)
+            key_prev, val_prev = fused_kv_conv_clip_write(
+                key_raw, value_raw,
+                self.key_convolution.weight, self.value_convolution.weight,
+                self.cache.key_history, self.cache.value_history, m,
+                kv_pool=self.cache.kv, k_dyn=key_dyn, v_dyn=val_dyn,
+                tau_out=self.tau_buf, log_floor=t.log_scaling_floor, log_alpha=t.log_scaling_alpha,
+                k_threshold=t.qk_clip, eps=t.eps, decode=False,
+                token_page_table=m.token_page_table,
             )
+            self.key_convolution.commit(key_prev, key_raw, m)
+            self.value_convolution.commit(val_prev, value_raw, m)
             kv_pool = self.cache.kv
             pages = m.page_table
             lengths = global_lengths if global_lengths is not None else torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
-        elif self.mode == "decode":
-            clip_norm_write_kv(
-                key, value, self.cache.kv, m.positions,
-                k_threshold=t.qk_clip, eps=t.eps,
-                requests=m.requests, state_rows=m.state_rows,
-                ring_len=self.ring, row_pages=self.cache.ring_row_pages,
+        else:  # prefill (local)
+            key = torch.empty((tokens, self.kv_heads * self.dim), dtype=key_raw.dtype, device=key_raw.device)
+            value = torch.empty((tokens, self.kv_heads * self.dim), dtype=value_raw.dtype, device=value_raw.device)
+            key_prev, val_prev = fused_kv_conv_clip_write(
+                key_raw, value_raw,
+                self.key_convolution.weight, self.value_convolution.weight,
+                self.cache.key_history, self.cache.value_history, m,
+                decode=False, k_out=key, v_out=value,
             )
-            kv_pool = self.cache.kv
-            if local_decode_ring is not None:
-                pages, lengths = local_decode_ring
-            else:
-                pages, lengths = rotated_ring_table(
-                    m.starts, m.lengths, m.state_rows,
-                    self.ring_decode_pages, self.ring_decode_lengths,
-                    ring_len=self.ring, window=self.window, row_pages=self.cache.ring_row_pages,
-                    page_tokens=PAGE_TOKENS,
-                )
-        elif self.mode == "prefill":
+            self.key_convolution.commit(key_prev, key_raw, m)
+            self.value_convolution.commit(val_prev, value_raw, m)
             kv_pool, lengths = stage_local_kv_bf16(
                 self.cache.kv_rings, key, value, m.state_rows, m.starts, m.lengths,
                 m.query_start_loc, self.staged_kv, self.staged_lengths,
@@ -268,13 +294,6 @@ class PreparedSm103Attention(torch.nn.Module):
                 m.query_start_loc, ring_len=self.ring, max_query_tokens=self.max_query_tokens,
                 kv_dtype=KV_DTYPE, k_threshold=t.qk_clip, eps=t.eps,
                 hkv=self.kv_heads, head_dim=self.dim,
-            )
-            pages = self.staged_table
-        else:  # verify (local)
-            kv_pool, lengths = stage_local_kv_bf16(
-                self.cache.kv_rings, key, value, m.state_rows, m.starts, m.lengths,
-                m.query_start_loc, self.staged_kv, self.staged_lengths,
-                window=self.window, ring_len=self.ring, k_threshold=t.qk_clip, eps=t.eps,
             )
             pages = self.staged_table
 
@@ -310,7 +329,7 @@ class PreparedSm103Attention(torch.nn.Module):
 
         out = _bf16_linear(attended, self.weights.output, self.mm_ws)
         records = dict(
-            key=key, value=value, key_raw=key_raw, value_raw=value_raw,
+            key_raw=key_raw, value_raw=value_raw,
             key_previous=key_prev, value_previous=val_prev,
         )
         return out, records
@@ -318,14 +337,6 @@ class PreparedSm103Attention(torch.nn.Module):
     def commit(self, values, counts, metadata):
         self.key_convolution.commit(values["key_previous"], values["key_raw"], metadata, counts=counts)
         self.value_convolution.commit(values["value_previous"], values["value_raw"], metadata, counts=counts)
-        if self.local:
-            retain_local_kv_bf16(
-                self.cache.kv_rings, values["key"], values["value"],
-                metadata.state_rows, metadata.starts, counts.int(), metadata.query_start_loc,
-                ring_len=self.ring, max_query_tokens=self.max_query_tokens,
-                kv_dtype=KV_DTYPE, k_threshold=self.text.qk_clip, eps=self.text.eps,
-                hkv=self.kv_heads, head_dim=self.dim,
-            )
 
 
 def allocate_sm103_decoder_scratch(
@@ -338,24 +349,25 @@ def allocate_sm103_decoder_scratch(
     decode_tokens: int | None = None,
     decode_width: int = 8,
     compute_sms: int | None = None,
+    max_context: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Allocate shared attention and DSpark scratch buffers reused across all layers and graph capacities."""
+    del decode_width
     H, HKV, D = text.heads, text.kv_heads, text.head_dim
     num_sms = (
         int(torch.cuda.get_device_properties(device).multi_processor_count)
         if compute_sms is None
         else int(compute_sms)
     )
+    effective_ctx = 32768 if max_context is None else int(max_context)
     max_splits = max(
-        plan_decode_splits(False, 1, 1, H, HKV, text.window, num_sms),
-        plan_decode_splits(True, 1, 1, H, HKV, text.window, num_sms),
+        plan_decode_splits(False, 1, 1, H, HKV, text.window, num_sms, max_context=effective_ctx),
+        plan_decode_splits(True, 1, 1, H, HKV, text.window, num_sms, max_context=effective_ctx),
     )
     dec_tok = max_tokens if decode_tokens is None else int(decode_tokens)
-    prefill_staged = -(-(text.window - 1 + max_query_tokens) // PAGE_TOKENS)
-    verify_staged = max_requests * (-(-(text.window - 1 + decode_width) // PAGE_TOKENS))
-    staged_total = max(prefill_staged, verify_staged)
+    staged_total = -(-(text.window - 1 + max_query_tokens) // PAGE_TOKENS)
     fa4_f32_tokens = min(max_tokens, 1024 if max_query_tokens >= 2048 else max_query_tokens)
-    ring_pages_count = (text.window + PAGE_TOKENS) // PAGE_TOKENS
+    ring_pages_count = (text.window + 2 * PAGE_TOKENS) // PAGE_TOKENS
     bufs = {
         "ones_gain": persistent_empty((D,), torch.bfloat16, device).fill_(1.0),
         "q_buf": torch.empty((max_tokens, H, D), dtype=KV_DTYPE, device=device),
@@ -540,6 +552,278 @@ def _dspark_block8_merge_kernel(
     tl.store(out_ptrs, merged.to(tl.bfloat16))
 
 
+@triton.jit
+def _dspark_context_slots_kernel(
+    Positions,
+    Requests,
+    Starts,
+    Counts,
+    StateRows,
+    TokenPageTable,
+    FullSlots,
+    LocalSlots,
+    tpt_stride_r,
+    M,
+    NUM_BLOCKS: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    COMPUTE_LOCAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = tok < M
+    pos = tl.load(Positions + tok, mask=mask, other=-1).to(tl.int64)
+    req = tl.load(Requests + tok, mask=mask, other=0).to(tl.int64)
+    start = tl.load(Starts + req, mask=mask, other=0).to(tl.int64)
+    cnt = tl.load(Counts + req, mask=mask, other=0).to(tl.int64)
+    offset = pos - start
+    live = mask & (pos >= 0) & (offset >= 0) & (offset < cnt)
+
+    col = tl.maximum(pos, 0) // PAGE_TOKENS
+    safe_col = tl.minimum(col, NUM_BLOCKS - 1)
+    page = tl.load(TokenPageTable + tok * tpt_stride_r + safe_col, mask=mask, other=-1).to(tl.int64)
+    live_full = live & (page >= 0) & (col < NUM_BLOCKS)
+    full_slot = tl.where(live_full, page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+    tl.store(FullSlots + tok, full_slot, mask=mask)
+
+    if COMPUTE_LOCAL:
+        srow = tl.load(StateRows + req, mask=mask, other=-1).to(tl.int64)
+        live_loc = live & (srow >= 0) & (offset >= tl.maximum(cnt - WINDOW, 0))
+        loc_slot = tl.where(live_loc, srow * WINDOW + (pos % WINDOW), -1)
+        tl.store(LocalSlots + tok, loc_slot, mask=mask)
+
+
+@triton.jit
+def _dspark_mix_features_rmsnorm_kernel(
+    Features,
+    Alpha,
+    Weight,
+    Out,
+    QueryStartLoc,
+    Counts,
+    StateRows,
+    f_stride_m,
+    f_stride_t,
+    out_stride_m,
+    eps,
+    MAX_ROWS: tl.constexpr,
+    TAPS: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    GATHER_LAST: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if GATHER_LAST:
+        cnt = tl.load(Counts + row).to(tl.int64)
+        srow = tl.load(StateRows + row).to(tl.int64)
+        if cnt <= 0 or srow < 0:
+            return
+        qstart = tl.load(QueryStartLoc + row).to(tl.int64)
+        src_row = tl.minimum(tl.maximum(qstart + cnt - 1, 0), MAX_ROWS - 1)
+        dst_row = srow
+    else:
+        src_row = row
+        dst_row = row
+
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    mixed = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    base = Features + src_row * f_stride_m + cols
+    for tap in tl.static_range(TAPS):
+        a = tl.load(Alpha + tap).to(tl.float32)
+        f = tl.load(base + tap * f_stride_t, mask=mask, other=0.0).to(tl.float32)
+        mixed = mixed + f * a
+    rrms = tl.rsqrt(tl.sum(mixed * mixed, axis=0) * (1.0 / H) + eps)
+    w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+    out_val = (mixed * rrms * w).to(tl.bfloat16)
+    tl.store(Out + dst_row * out_stride_m + cols, out_val, mask=mask)
+
+
+@triton.jit
+def _dspark_ctx_kv_norm_rope_write_kernel(
+    KV,
+    KeyNorm,
+    Positions,
+    Inverse,
+    KVPool,
+    Slots,
+    kv_stride_m,
+    pool_stride_row,
+    pool_stride_tok,
+    eps,
+    ROW_LEN: tl.constexpr,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    IS_FP8: tl.constexpr,
+):
+    """Fused K RMSNorm + half-split RoPE + interleaved BF16/FP8 KV write; skips inactive slots."""
+    tok = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    slot = tl.load(Slots + tok).to(tl.int64)
+    if slot < 0:
+        return
+    row = slot // ROW_LEN
+    tok_in_row = slot % ROW_LEN
+    half_cols = tl.arange(0, HALF)
+
+    k_base = KV + tok * kv_stride_m + head * D
+    v_base = KV + tok * kv_stride_m + (HKV + head) * D
+    kl = tl.load(k_base + half_cols).to(tl.float32)
+    kr = tl.load(k_base + HALF + half_cols).to(tl.float32)
+    wl = tl.load(KeyNorm + half_cols).to(tl.float32)
+    wr = tl.load(KeyNorm + HALF + half_cols).to(tl.float32)
+    rrms = tl.rsqrt((tl.sum(kl * kl, axis=0) + tl.sum(kr * kr, axis=0)) * (1.0 / D) + eps)
+    nl = (kl * rrms * wl).to(tl.bfloat16).to(tl.float32)
+    nr = (kr * rrms * wr).to(tl.bfloat16).to(tl.float32)
+
+    pos = tl.maximum(tl.load(Positions + tok), 0).to(tl.float32)
+    angle = pos * tl.load(Inverse + half_cols).to(tl.float32)
+    cos = tl.cos(angle)
+    sin = tl.sin(angle)
+    ol = (nl * cos - nr * sin).to(tl.bfloat16)
+    or_ = (nr * cos + nl * sin).to(tl.bfloat16)
+
+    vl = tl.load(v_base + half_cols)
+    vr = tl.load(v_base + HALF + half_cols)
+    if IS_FP8:
+        ol = tl.minimum(tl.maximum(ol.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        or_ = tl.minimum(tl.maximum(or_.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        vl = tl.minimum(tl.maximum(vl.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        vr = tl.minimum(tl.maximum(vr.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+
+    dst = KVPool + row * pool_stride_row + tok_in_row * pool_stride_tok + head * (2 * D)
+    tl.store(dst + half_cols, ol)
+    tl.store(dst + HALF + half_cols, or_)
+    tl.store(dst + D + half_cols, vl)
+    tl.store(dst + D + HALF + half_cols, vr)
+
+
+@triton.jit
+def _dspark_qkv_rmsnorm_rope_kernel(
+    QKV,
+    QNorm,
+    KNorm,
+    Positions,
+    Inverse,
+    QOut,
+    KOut,
+    qkv_stride_m,
+    eps,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+):
+    """Fused Q/K per-head RMSNorm + half-split RoPE directly from packed QKV projection."""
+    tok = tl.program_id(0).to(tl.int64)
+    h_idx = tl.program_id(1).to(tl.int64)
+    is_q = h_idx < HQ
+    half_cols = tl.arange(0, HALF)
+
+    src = QKV + tok * qkv_stride_m + h_idx * D
+    xl = tl.load(src + half_cols).to(tl.float32)
+    xr = tl.load(src + HALF + half_cols).to(tl.float32)
+    norm_ptr = QNorm if is_q else KNorm
+    wl = tl.load(norm_ptr + half_cols).to(tl.float32)
+    wr = tl.load(norm_ptr + HALF + half_cols).to(tl.float32)
+    rrms = tl.rsqrt((tl.sum(xl * xl, axis=0) + tl.sum(xr * xr, axis=0)) * (1.0 / D) + eps)
+    nl = (xl * rrms * wl).to(tl.bfloat16).to(tl.float32)
+    nr = (xr * rrms * wr).to(tl.bfloat16).to(tl.float32)
+
+    pos = tl.maximum(tl.load(Positions + tok), 0).to(tl.float32)
+    angle = pos * tl.load(Inverse + half_cols).to(tl.float32)
+    cos = tl.cos(angle)
+    sin = tl.sin(angle)
+    ol = (nl * cos - nr * sin).to(tl.bfloat16)
+    or_ = (nr * cos + nl * sin).to(tl.bfloat16)
+
+    if is_q:
+        dst = QOut + (tok * HQ + h_idx) * D
+    else:
+        dst = KOut + (tok * HKV + (h_idx - HQ)) * D
+    tl.store(dst + half_cols, ol)
+    tl.store(dst + HALF + half_cols, or_)
+
+
+@triton.jit
+def _dspark_add_rmsnorm_kernel(
+    A,
+    B,
+    Weight,
+    SumOut,
+    NormOut,
+    SampleIndices,
+    a_stride_m,
+    b_stride_m,
+    sum_stride_m,
+    norm_stride_m,
+    eps,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_B: tl.constexpr,
+    WRITE_SUM: tl.constexpr,
+    GATHER_SAMPLES: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    src_row = tl.load(SampleIndices + row).to(tl.int64) if GATHER_SAMPLES else row
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    a = tl.load(A + src_row * a_stride_m + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_B:
+        b = tl.load(B + src_row * b_stride_m + cols, mask=mask, other=0.0).to(tl.float32)
+        summed_bf16 = (a + b).to(tl.bfloat16)
+    else:
+        summed_bf16 = a.to(tl.bfloat16)
+    if WRITE_SUM:
+        tl.store(SumOut + row * sum_stride_m + cols, summed_bf16, mask=mask)
+    s_f32 = summed_bf16.to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(s_f32 * s_f32, axis=0) * (1.0 / H) + eps)
+    w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+    normed = (s_f32 * rrms * w).to(tl.bfloat16)
+    tl.store(NormOut + row * norm_stride_m + cols, normed, mask=mask)
+
+
+@triton.jit
+def _dspark_embed_norm_mask_kernel(
+    TokenIds,
+    EmbedW,
+    NormW,
+    MaskEmb,
+    Out,
+    embed_stride_v,
+    out_stride_m,
+    eps,
+    VOCAB: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    if (row % BLOCK_SIZE) != 0:
+        m_val = tl.load(MaskEmb + cols, mask=mask, other=0.0).to(tl.bfloat16)
+        tl.store(Out + row * out_stride_m + cols, m_val, mask=mask)
+        return
+    tok_id = tl.load(TokenIds + row).to(tl.int64)
+    owned = (tok_id >= 0) & (tok_id < VOCAB)
+    safe_id = tl.minimum(tl.maximum(tok_id, 0), VOCAB - 1)
+    emb = tl.where(
+        owned & mask,
+        tl.load(EmbedW + safe_id * embed_stride_v + cols, mask=mask, other=0.0).to(tl.float32),
+        0.0,
+    )
+    rrms = tl.rsqrt(tl.sum(emb * emb, axis=0) * (1.0 / H) + eps)
+    w = tl.load(NormW + cols, mask=mask, other=0.0).to(tl.float32)
+    normed = (emb * rrms * w).to(tl.bfloat16)
+    tl.store(Out + row * out_stride_m + cols, normed, mask=mask)
+
+
+def _use_triton_dspark(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
+
+
 class PreparedSm103DraftContext:
     """Overwrite accepted proposal positions with target-tap projected context (interleaved BF16/FP8 KV)."""
 
@@ -583,6 +867,104 @@ class PreparedSm103DraftContext:
 
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
+        if _use_triton_dspark(auxiliary) and self.key_shape[-1] == 128:
+            M, taps, H = auxiliary.shape
+            block_h = triton.next_power_of_2(H)
+            compute_local = not self.global_only
+            full_slots = torch.empty((M,), dtype=torch.int64, device=auxiliary.device)
+            local_slots = (
+                torch.empty((M,), dtype=torch.int64, device=auxiliary.device)
+                if compute_local
+                else full_slots
+            )
+            _dspark_context_slots_kernel[(triton.cdiv(M, 256),)](
+                m.positions,
+                m.requests,
+                m.starts,
+                counts,
+                m.state_rows,
+                m.token_page_table,
+                full_slots,
+                local_slots,
+                m.token_page_table.stride(0),
+                M,
+                NUM_BLOCKS=m.token_page_table.shape[1],
+                PAGE_TOKENS=PAGE_TOKENS,
+                WINDOW=self.window,
+                COMPUTE_LOCAL=compute_local,
+                BLOCK=256,
+                num_warps=4,
+            )
+            context = torch.empty((M, H), dtype=torch.bfloat16, device=auxiliary.device)
+            hkv = self.key_shape[1]
+            for idx, (context_kv_w, key_norm_w, context_norm_w, kv_cache, local) in enumerate(self.stages):
+                if self.global_only and local:
+                    continue
+                _dspark_mix_features_rmsnorm_kernel[(M,)](
+                    auxiliary,
+                    self.alpha[idx],
+                    context_norm_w,
+                    context,
+                    m.query_start_loc,
+                    counts,
+                    m.state_rows,
+                    auxiliary.stride(0),
+                    auxiliary.stride(1),
+                    context.stride(0),
+                    float(self.eps),
+                    MAX_ROWS=M,
+                    TAPS=taps,
+                    H=H,
+                    BLOCK_H=block_h,
+                    GATHER_LAST=False,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+                kv = _bf16_linear(context, context_kv_w, self.mm_ws)
+                slots = local_slots if local else full_slots
+                _dspark_ctx_kv_norm_rope_write_kernel[(M, hkv)](
+                    kv,
+                    key_norm_w,
+                    m.positions,
+                    self.inverse,
+                    kv_cache,
+                    slots,
+                    kv.stride(0),
+                    kv_cache.stride(0),
+                    kv_cache.stride(1),
+                    float(self.eps),
+                    ROW_LEN=kv_cache.shape[1],
+                    HKV=hkv,
+                    D=128,
+                    HALF=64,
+                    IS_FP8=(kv_cache.dtype == torch.float8_e4m3fn),
+                    num_warps=2,
+                    enable_fp_fusion=False,
+                )
+            if not self.global_only:
+                rnn_region = self.pool.reserved_region("draft.rnn_context")
+                _dspark_mix_features_rmsnorm_kernel[(counts.numel(),)](
+                    auxiliary,
+                    self.alpha[-1],
+                    self.recurrent_norm,
+                    rnn_region,
+                    m.query_start_loc,
+                    counts,
+                    m.state_rows,
+                    auxiliary.stride(0),
+                    auxiliary.stride(1),
+                    rnn_region.stride(0),
+                    float(self.eps),
+                    MAX_ROWS=M,
+                    TAPS=taps,
+                    H=H,
+                    BLOCK_H=block_h,
+                    GATHER_LAST=True,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+            return
+
         full_slots = context_slots(m, counts, page_tokens=PAGE_TOKENS)
         local_slots = None if self.global_only else context_slots(m, counts, window=self.window, page_tokens=PAGE_TOKENS)
         for idx, (context_kv_w, key_norm_w, context_norm_w, kv_cache, local) in enumerate(self.stages):
@@ -618,6 +1000,7 @@ class Sm103DraftAttention:
         mm_ws: torch.Tensor,
         shared_scratch=None,
         compute_sms: int | None = None,
+        kernel_cache: Path | None = None,
     ):
         d = config.draft
         device = weights.qkv.device
@@ -673,16 +1056,45 @@ class Sm103DraftAttention:
             self.lse_part = torch.empty((self.splits, self.tokens, self.heads), dtype=torch.float32, device=device)
             self.out_buf = torch.empty((self.tokens, self.heads * self.dim), dtype=torch.bfloat16, device=device)
             self.lse_buf = None if self.local else torch.empty((self.tokens, self.heads), dtype=torch.float32, device=device)
+        self.dspark_ext = (
+            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            if (kernel_cache is not None and not self.local and self.block == 8 and self.dim == 128 and device.type == "cuda")
+            else None
+        )
 
     def __call__(self, hidden: torch.Tensor, m) -> torch.Tensor:
         q_w = self.heads * self.dim
         kv_w = self.kv_heads * self.dim
-        q, k, v = _bf16_linear(hidden, self.weights.qkv, self.mm_ws).split((q_w, kv_w, kv_w), -1)
-        q = fi_rmsnorm(q.contiguous().view(-1, self.dim), self.weights.query_norm, eps=self.eps).view(-1, self.heads, self.dim)
-        k = fi_rmsnorm(k.contiguous().view(-1, self.dim), self.weights.key_norm, eps=self.eps).view(-1, self.kv_heads, self.dim)
-        q = rotary(q, m.positions, self.inverse)
-        k = rotary(k, m.positions, self.inverse)
-        v = v.contiguous().view(-1, self.kv_heads, self.dim)
+        qkv = _bf16_linear(hidden, self.weights.qkv, self.mm_ws)
+        if _use_triton_dspark(qkv) and self.dim == 128:
+            M = qkv.shape[0]
+            q = torch.empty((M, self.heads, self.dim), dtype=torch.bfloat16, device=qkv.device)
+            k = torch.empty((M, self.kv_heads, self.dim), dtype=torch.bfloat16, device=qkv.device)
+            _dspark_qkv_rmsnorm_rope_kernel[(M, self.heads + self.kv_heads)](
+                qkv,
+                self.weights.query_norm,
+                self.weights.key_norm,
+                m.positions,
+                self.inverse,
+                q,
+                k,
+                qkv.stride(0),
+                float(self.eps),
+                HQ=self.heads,
+                HKV=self.kv_heads,
+                D=128,
+                HALF=64,
+                num_warps=2,
+                enable_fp_fusion=False,
+            )
+            v = qkv[:, (q_w + kv_w) :].view(M, self.kv_heads, self.dim)
+        else:
+            q, k, v = qkv.split((q_w, kv_w, kv_w), -1)
+            q = fi_rmsnorm(q.contiguous().view(-1, self.dim), self.weights.query_norm, eps=self.eps).view(-1, self.heads, self.dim)
+            k = fi_rmsnorm(k.contiguous().view(-1, self.dim), self.weights.key_norm, eps=self.eps).view(-1, self.kv_heads, self.dim)
+            q = rotary(q, m.positions, self.inverse)
+            k = rotary(k, m.positions, self.inverse)
+            v = v.contiguous().view(-1, self.kv_heads, self.dim)
 
         if self.local:
             staged_kv = _stage_draft_window_interleaved(
@@ -713,22 +1125,27 @@ class Sm103DraftAttention:
                     q_3d.stride(-1) == 1 and k_3d.stride(-1) == 1 and v_3d.stride(-1) == 1
                     and o_3d.stride(-1) == 1 and self.lse_buf.stride(-1) == 1
                 )
-                _dspark_block8_merge_kernel[(B, self.heads)](
-                    q_3d, k_3d, v_3d, o_3d, self.lse_buf,
-                    q_3d.stride(0), q_3d.stride(1),
-                    k_3d.stride(0), k_3d.stride(1),
-                    v_3d.stride(0), v_3d.stride(1),
-                    o_3d.stride(0), o_3d.stride(1),
-                    self.lse_buf.stride(0),
-                    self.scale,
-                    H=self.heads, HKV=self.kv_heads, W=W, D=self.dim,
-                    num_warps=4, enable_fp_fusion=False, launch_pdl=True,
-                )
+                if self.dspark_ext is not None and q.is_cuda:
+                    self.dspark_ext.launch_dspark_block8_merge(
+                        q_3d, k_3d, v_3d, o_3d, self.lse_buf, float(self.scale),
+                    )
+                else:
+                    _dspark_block8_merge_kernel[(B, self.heads)](
+                        q_3d, k_3d, v_3d, o_3d, self.lse_buf,
+                        q_3d.stride(0), q_3d.stride(1),
+                        k_3d.stride(0), k_3d.stride(1),
+                        v_3d.stride(0), v_3d.stride(1),
+                        o_3d.stride(0), o_3d.stride(1),
+                        self.lse_buf.stride(0),
+                        self.scale,
+                        H=self.heads, HKV=self.kv_heads, W=W, D=self.dim,
+                        num_warps=4, enable_fp_fusion=False, launch_pdl=True,
+                    )
                 attended = self.out_buf
             else:
-                q_b = q.view(B, W, self.heads, self.dim).float()
-                k_b = k.view(B, W, self.kv_heads, self.dim).repeat_interleave(self.heads // self.kv_heads, dim=2).float()
-                v_b = v.view(B, W, self.kv_heads, self.dim).repeat_interleave(self.heads // self.kv_heads, dim=2).float()
+                q_b = q.contiguous().view(B, W, self.heads, self.dim).float()
+                k_b = k.contiguous().view(B, W, self.kv_heads, self.dim).repeat_interleave(self.heads // self.kv_heads, dim=2).float()
+                v_b = v.contiguous().view(B, W, self.kv_heads, self.dim).repeat_interleave(self.heads // self.kv_heads, dim=2).float()
                 scores = torch.einsum("bqhd,bkhd->bhqk", q_b, k_b) * self.scale
                 lse_b = torch.logsumexp(scores, dim=-1).permute(0, 2, 1).reshape(B * W, self.heads)
                 probs_b = torch.softmax(scores, dim=-1)
@@ -759,6 +1176,7 @@ class Sm103DraftLayer:
         mm_ws,
         shared_scratch=None,
         compute_sms: int | None = None,
+        kernel_cache: Path | None = None,
     ):
         eps = owner.config.draft.text["rms_norm_eps"]
         self.eps = eps
@@ -767,19 +1185,115 @@ class Sm103DraftLayer:
         self.attention = Sm103DraftAttention(
             index, weights, owner.config, metadata, pool,
             mm_ws=mm_ws, shared_scratch=shared_scratch, compute_sms=compute_sms,
+            kernel_cache=kernel_cache,
         )
         s = scratch.mlp
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         self.gate_up = prepare_projection(
             scratch.hidden, weights.mlp.gate_up, s.gate_up,
             session=session, name=name + ".mlp.gate_up", workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
-        self.down = prepare_projection(
-            s.intermediate, weights.mlp.down, s.output,
-            session=session, name=name + ".mlp.down", workspace=workspace,
-        ).functional(session=session)
+        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+
+        self.fused_swiglu = (
+            sm103_projection.is_sm103(scratch.hidden.device)
+            and isinstance(weights.mlp.down, MXFP8LinearWeight)
+        )
+        if self.fused_swiglu:
+            self.down = prepare_projection(
+                s.gate_up, weights.mlp.down, s.output,
+                session=session, name=name + ".mlp.down", workspace=workspace,
+                source_activation="swiglu_bf16",
+                **proj_kw,
+            ).functional(session=session)
+        else:
+            self.down = prepare_projection(
+                s.intermediate, weights.mlp.down, s.output,
+                session=session, name=name + ".mlp.down", workspace=workspace,
+                **proj_kw,
+            ).functional(session=session)
         self.mid_buf = s.intermediate
 
     def __call__(self, hidden: torch.Tensor, residual: torch.Tensor | None, metadata):
+        if _use_triton_dspark(hidden):
+            M, H = hidden.shape
+            block_h = triton.next_power_of_2(H)
+            normed_in = torch.empty_like(hidden)
+            if residual is None:
+                residual = hidden
+                _dspark_add_rmsnorm_kernel[(M,)](
+                    hidden,
+                    hidden,
+                    self.input_norm_w,
+                    hidden,
+                    normed_in,
+                    metadata.positions,
+                    hidden.stride(0),
+                    hidden.stride(0),
+                    hidden.stride(0),
+                    normed_in.stride(0),
+                    float(self.eps),
+                    H=H,
+                    BLOCK_H=block_h,
+                    HAS_B=False,
+                    WRITE_SUM=False,
+                    GATHER_SAMPLES=False,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+            else:
+                res_next = torch.empty_like(hidden)
+                _dspark_add_rmsnorm_kernel[(M,)](
+                    hidden,
+                    residual,
+                    self.input_norm_w,
+                    res_next,
+                    normed_in,
+                    metadata.positions,
+                    hidden.stride(0),
+                    residual.stride(0),
+                    res_next.stride(0),
+                    normed_in.stride(0),
+                    float(self.eps),
+                    H=H,
+                    BLOCK_H=block_h,
+                    HAS_B=True,
+                    WRITE_SUM=True,
+                    GATHER_SAMPLES=False,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+                residual = res_next
+            attended = self.attention(normed_in, metadata)
+            summed = torch.empty_like(attended)
+            normed = torch.empty_like(attended)
+            _dspark_add_rmsnorm_kernel[(M,)](
+                attended,
+                residual,
+                self.post_norm_w,
+                summed,
+                normed,
+                metadata.positions,
+                attended.stride(0),
+                residual.stride(0),
+                summed.stride(0),
+                normed.stride(0),
+                float(self.eps),
+                H=H,
+                BLOCK_H=block_h,
+                HAS_B=True,
+                WRITE_SUM=True,
+                GATHER_SAMPLES=False,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+            gu = self.gate_up(normed)
+            if self.fused_swiglu:
+                return self.down(gu), summed
+            silu_and_mul(gu, out=self.mid_buf)
+            return self.down(self.mid_buf), summed
+
         if residual is None:
             residual = hidden
         else:
@@ -789,6 +1303,8 @@ class Sm103DraftLayer:
         summed = (attended.float() + residual.float()).bfloat16()
         normed = fi_rmsnorm(summed, self.post_norm_w, eps=self.eps)
         gu = self.gate_up(normed)
+        if self.fused_swiglu:
+            return self.down(gu), summed
         silu_and_mul(gu, out=self.mid_buf)
         return self.down(self.mid_buf), summed
 
@@ -809,7 +1325,6 @@ def _pack_state_and_embed_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < RANK
-    tl.extra.cuda.gdc_wait()
     tok_id = tl.load(Previous + row * prev_stride).to(tl.int64)
     tok_id = tl.minimum(tl.maximum(tok_id, 0), VOCAB - 1)
     s_vec = tl.load(State + row * state_stride + cols, mask=mask, other=0)
@@ -835,7 +1350,6 @@ def _recurrent_gate_sum3_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < RANK
-    tl.extra.cuda.gdc_wait()
 
     off0 = row * (3 * RANK) + cols
     off1 = off0 + RANK
@@ -878,7 +1392,6 @@ def _bias_corrected_logits_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < V
-    tl.extra.cuda.gdc_wait()
     corr_val = tl.load(Corr + row * corr_stride + cols, mask=mask, other=0.0).to(tl.float32)
     bias_val = tl.load(HeadBias + cols, mask=mask, other=0.0).to(tl.float32)
     corr_bf16 = (corr_val + bias_val).to(tl.bfloat16)
@@ -888,10 +1401,59 @@ def _bias_corrected_logits_kernel(
     tl.store(Out + row * out_stride + cols, capped, mask=mask)
 
 
+@triton.jit
+def _softcap_mask_logits_inplace_kernel(
+    Logits,
+    stride_r,
+    softcap,
+    valid_vocab,
+    TOTAL_V: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < TOTAL_V
+    ptr = Logits + row * stride_r + cols
+    raw = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+    capped = softcap * tldevice.tanh(tl.div_rn(raw, softcap))
+    out = tl.where(cols < valid_vocab, capped, float("-inf"))
+    tl.store(ptr, out, mask=mask)
+
+
+@triton.jit
+def _softcap_slice_logits_kernel(
+    RawLogits,
+    raw_stride_r,
+    OutLogits,
+    out_stride_r,
+    softcap,
+    VALID_V: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < VALID_V
+    raw = tl.load(RawLogits + row * raw_stride_r + cols, mask=mask, other=0.0).to(tl.float32)
+    capped = softcap * tldevice.tanh(tl.div_rn(raw, softcap))
+    tl.store(OutLogits + row * out_stride_r + cols, capped, mask=mask)
+
+
 class PreparedSm103RecurrentProposalHead:
     """SM103 RNN Markov correction head with once-per-block target-context projection."""
 
-    def __init__(self, weights, tokens, *, session, name, workspace=None, mm_workspace=None, shared_scratch=None):
+    def __init__(
+        self,
+        weights,
+        tokens,
+        *,
+        session,
+        name,
+        workspace=None,
+        mm_workspace=None,
+        shared_scratch=None,
+        compute_sms: int | None = None,
+        kernel_cache: Path | None = None,
+    ):
         rows, device = tokens.numel(), tokens.device
         rank = weights.embedding.shape[1]
         hidden = weights.context_weight.shape[1] // 2
@@ -931,10 +1493,17 @@ class PreparedSm103RecurrentProposalHead:
         self._cached_ctx_rows: int = 0
         self._cached_ctx_proj: torch.Tensor | None = None
         correction = torch.empty((rows, head_rows), dtype=torch.bfloat16, device=device)
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         self.output = prepare_projection(
             self.latent_buf, weights.head, correction,
             bias=None, session=session, name=name + ".output", workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
+        self.dspark_ext = (
+            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            if (kernel_cache is not None and device.type == "cuda")
+            else None
+        )
 
     def _clear_ctx_cache(self) -> None:
         self._cached_ctx_ref = None
@@ -977,7 +1546,26 @@ class PreparedSm103RecurrentProposalHead:
             return self.state_alt_buf[:B].zero_()
         return torch.zeros((B, self.rank), dtype=torch.bfloat16, device=hidden.device)
 
-    def step(self, state, previous, hidden, context, base):
+    def precompute_hidden(self, hidden_seq: torch.Tensor) -> torch.Tensor:
+        """Project all draft depths ``[depth, B, hidden]`` through ``w_hidden`` once before the step loop."""
+        depth, batch, hidden = hidden_seq.shape
+        flat_in = hidden_seq.reshape(depth * batch, hidden)
+        if not flat_in.is_contiguous():
+            flat_in = flat_in.contiguous()
+        flat_out = torch.empty((depth * batch, 3 * self.rank), dtype=torch.float32, device=hidden_seq.device)
+        if flat_in.numel() > 0:
+            mm_bf16(
+                flat_in,
+                self.w_hidden.T,
+                out=flat_out,
+                out_dtype=torch.float32,
+                backend="cublaslt",
+                workspace_buffer=self.mm_ws,
+            )
+        return flat_out.view(depth, batch, 3 * self.rank)
+
+    def step(self, state, previous, hidden, context, base, *, hid_proj: torch.Tensor | None = None,
+             out: torch.Tensor | None = None):
         B = hidden.shape[0]
         if (
             self._cached_ctx_ref is not None
@@ -991,43 +1579,57 @@ class PreparedSm103RecurrentProposalHead:
         else:
             ctx_proj = self._compute_ctx_proj(context)
 
-        hid_in = hidden if hidden.is_contiguous() else hidden.contiguous()
         if B <= self.rows:
-            hid_proj = self.hid_proj_buf[:B]
+            hid_buf = self.hid_proj_buf[:B]
             dyn_in = self.dyn_in_buf[:B]
             dyn_proj = self.dyn_proj_buf[:B]
             latent = self.latent_buf[:B]
-            logits_out = self.logits_out_buf[:B]
+            logits_out = self.logits_out_buf[:B] if out is None else out
             state_next = (
                 self.state_alt_buf[:B]
                 if state.data_ptr() == self.state_next_buf.data_ptr()
                 else self.state_next_buf[:B]
             )
         else:
-            hid_proj = torch.empty((B, 3 * self.rank), dtype=torch.float32, device=hidden.device)
+            hid_buf = torch.empty((B, 3 * self.rank), dtype=torch.float32, device=hidden.device)
             dyn_in = torch.empty((B, 2 * self.rank), dtype=torch.bfloat16, device=hidden.device)
             dyn_proj = torch.empty((B, 3 * self.rank), dtype=torch.float32, device=hidden.device)
             latent = torch.empty((B, self.rank), dtype=torch.bfloat16, device=hidden.device)
-            logits_out = torch.empty((B, self.head_rows), dtype=torch.bfloat16, device=hidden.device)
+            logits_out = (
+                torch.empty((B, self.head_rows), dtype=torch.bfloat16, device=hidden.device)
+                if out is None
+                else out
+            )
             state_next = torch.empty((B, self.rank), dtype=torch.bfloat16, device=hidden.device)
 
-        mm_bf16(
-            hid_in,
-            self.w_hidden.T,
-            out=hid_proj,
-            out_dtype=torch.float32,
-            backend="cublaslt",
-            workspace_buffer=self.mm_ws,
-        )
+        if hid_proj is None:
+            hid_in = hidden if hidden.is_contiguous() else hidden.contiguous()
+            mm_bf16(
+                hid_in,
+                self.w_hidden.T,
+                out=hid_buf,
+                out_dtype=torch.float32,
+                backend="cublaslt",
+                workspace_buffer=self.mm_ws,
+            )
+            hid_proj = hid_buf
+        elif not hid_proj.is_contiguous():
+            hid_proj = hid_proj.contiguous()
 
         assert state.stride(-1) == 1 and self.embedding_w.stride(-1) == 1
-        block_r = 256
-        _pack_state_and_embed_kernel[(B, triton.cdiv(self.rank, block_r))](
-            state, previous, self.embedding_w, dyn_in,
-            state.stride(0), previous.stride(0), self.embedding_w.stride(0),
-            VOCAB=self.embedding_w.shape[0], RANK=self.rank, BLOCK=block_r,
-            num_warps=4, launch_pdl=True,
-        )
+        use_cuda_dspark = self.dspark_ext is not None and latent.is_cuda
+        if use_cuda_dspark:
+            self.dspark_ext.launch_pack_state_and_embed(
+                state, previous, self.embedding_w, dyn_in, self.embedding_w.shape[0],
+            )
+        else:
+            block_r = 256
+            _pack_state_and_embed_kernel[(B, triton.cdiv(self.rank, block_r))](
+                state, previous, self.embedding_w, dyn_in,
+                state.stride(0), previous.stride(0), self.embedding_w.stride(0),
+                VOCAB=self.embedding_w.shape[0], RANK=self.rank, BLOCK=block_r,
+                num_warps=4,
+            )
 
         mm_bf16(
             dyn_in,
@@ -1038,24 +1640,34 @@ class PreparedSm103RecurrentProposalHead:
             workspace_buffer=self.mm_ws,
         )
 
-        gate_block = 128
-        _recurrent_gate_sum3_kernel[(B, triton.cdiv(self.rank, gate_block))](
-            dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
-            state.stride(0),
-            RANK=self.rank, BLOCK=gate_block,
-            num_warps=4, enable_fp_fusion=False, launch_pdl=True,
-        )
+        if use_cuda_dspark:
+            self.dspark_ext.launch_recurrent_gate_sum3(
+                dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
+            )
+        else:
+            gate_block = 128
+            _recurrent_gate_sum3_kernel[(B, triton.cdiv(self.rank, gate_block))](
+                dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
+                state.stride(0),
+                RANK=self.rank, BLOCK=gate_block,
+                num_warps=4, enable_fp_fusion=False,
+            )
 
         corr = self.output(latent)
         assert corr.stride(-1) == 1 and base.stride(-1) == 1 and self.head_bias.stride(0) == 1
-        vocab_block = 1024
-        _bias_corrected_logits_kernel[(B, triton.cdiv(self.head_rows, vocab_block))](
-            corr, self.head_bias, base, logits_out,
-            corr.stride(0), base.stride(0), logits_out.stride(0),
-            self.softcap,
-            V=self.head_rows, BLOCK=vocab_block,
-            num_warps=4, enable_fp_fusion=False, launch_pdl=True,
-        )
+        if use_cuda_dspark and logits_out.stride(-1) == 1:
+            self.dspark_ext.launch_bias_corrected_logits(
+                corr, self.head_bias, base, logits_out, self.softcap,
+            )
+        else:
+            vocab_block = 1024
+            _bias_corrected_logits_kernel[(B, triton.cdiv(self.head_rows, vocab_block))](
+                corr, self.head_bias, base, logits_out,
+                corr.stride(0), base.stride(0), logits_out.stride(0),
+                self.softcap,
+                V=self.head_rows, BLOCK=vocab_block,
+                num_warps=4, enable_fp_fusion=False,
+            )
         return state_next, logits_out
 
 
@@ -1074,6 +1686,7 @@ class PreparedSm103Draft:
         workspace,
         shared_scratch=None,
         compute_sms: int | None = None,
+        kernel_cache: Path | None = None,
         **kwargs,
     ):
         del kwargs
@@ -1099,20 +1712,24 @@ class PreparedSm103Draft:
                 i, layer, weights, scratch, metadata, pool,
                 session=session, name=f"{name}.{i}", workspace=workspace, mm_ws=self.mm_ws,
                 shared_scratch=shared_scratch, compute_sms=compute_sms,
+                kernel_cache=kernel_cache,
             )
             for i, layer in enumerate(weights.draft.layers)
         ]
         draft_head = getattr(weights.draft, "draft_head", None)
         head_weight = draft_head if draft_head is not None else weights.head
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         self.head = prepare_projection(
             scratch.hidden, head_weight, scratch.local_logits,
             session=session, name=name + ".head", workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
         self.recurrent = PreparedSm103RecurrentProposalHead(
             weights.draft.recurrent,
             torch.zeros(metadata.lengths.numel(), dtype=torch.int64, device=device),
             session=session, name=name + ".recurrent", workspace=workspace,
             mm_workspace=self.mm_ws, shared_scratch=shared_scratch,
+            compute_sms=compute_sms, kernel_cache=kernel_cache,
         )
 
     def release_outputs(self):
@@ -1121,15 +1738,63 @@ class PreparedSm103Draft:
 
     def __call__(self, metadata):
         ids = metadata.token_ids
-        owned = (ids >= 0) & (ids < self.embedding_weight.shape[0])
-        local = F.embedding(ids.clamp(0, self.embedding_weight.shape[0] - 1), self.embedding_weight)
-        hidden = fi_rmsnorm(torch.where(owned[:, None], local, 0), self.embed_norm_w, eps=self.eps)
-        positions = torch.arange(hidden.shape[0], device=hidden.device) % self.block
-        hidden = torch.where((positions == 0)[:, None], hidden, self.mask)
-        residual = None
-        for layer in self.layers:
-            hidden, residual = layer(hidden, residual, metadata)
-        hidden = fi_rmsnorm((hidden.float() + residual.float()).bfloat16(), self.norm_w, eps=self.eps)[metadata.sample_indices]
+        if _use_triton_dspark(ids):
+            M = ids.numel()
+            H = self.embedding_weight.shape[1]
+            block_h = triton.next_power_of_2(H)
+            hidden = torch.empty((M, H), dtype=torch.bfloat16, device=ids.device)
+            _dspark_embed_norm_mask_kernel[(M,)](
+                ids,
+                self.embedding_weight,
+                self.embed_norm_w,
+                self.mask,
+                hidden,
+                self.embedding_weight.stride(0),
+                hidden.stride(0),
+                float(self.eps),
+                VOCAB=self.embedding_weight.shape[0],
+                BLOCK_SIZE=self.block,
+                H=H,
+                BLOCK_H=block_h,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+            residual = None
+            for layer in self.layers:
+                hidden, residual = layer(hidden, residual, metadata)
+            S = metadata.sample_indices.numel()
+            sampled_hidden = torch.empty((S, H), dtype=torch.bfloat16, device=ids.device)
+            _dspark_add_rmsnorm_kernel[(S,)](
+                hidden,
+                residual,
+                self.norm_w,
+                sampled_hidden,
+                sampled_hidden,
+                metadata.sample_indices,
+                hidden.stride(0),
+                residual.stride(0),
+                sampled_hidden.stride(0),
+                sampled_hidden.stride(0),
+                float(self.eps),
+                H=H,
+                BLOCK_H=block_h,
+                HAS_B=True,
+                WRITE_SUM=False,
+                GATHER_SAMPLES=True,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+            hidden = sampled_hidden
+        else:
+            owned = (ids >= 0) & (ids < self.embedding_weight.shape[0])
+            local = F.embedding(ids.clamp(0, self.embedding_weight.shape[0] - 1), self.embedding_weight)
+            hidden = fi_rmsnorm(torch.where(owned[:, None], local, 0), self.embed_norm_w, eps=self.eps)
+            positions = torch.arange(hidden.shape[0], device=hidden.device) % self.block
+            hidden = torch.where((positions == 0)[:, None], hidden, self.mask)
+            residual = None
+            for layer in self.layers:
+                hidden, residual = layer(hidden, residual, metadata)
+            hidden = fi_rmsnorm((hidden.float() + residual.float()).bfloat16(), self.norm_w, eps=self.eps)[metadata.sample_indices]
         logits = self.head(hidden)
         context = torch.empty(
             (metadata.state_rows.numel(), self.recurrent_context.shape[1]),
@@ -1153,8 +1818,19 @@ class Sm103SpeculativePreparation:
         self.session, self.workspace, self.collectives = session, workspace, collectives
         self.block_size, self.logit_offset = weights.config.draft.block_size, 1
         shared_s = collectives.get("shared_scratch") if isinstance(collectives, dict) else None
+        compute_sms = collectives.get("compute_sms") if isinstance(collectives, dict) else None
+        kernel_cache = collectives.get("kernel_cache") if isinstance(collectives, dict) else None
         ctx_ctor = partial(PreparedSm103DraftContext, shared_scratch=shared_s) if shared_s is not None else PreparedSm103DraftContext
-        self.forwards = DraftForwards(decoder, ctx_ctor, PreparedSm103Draft)
+        draft_kw = {
+            k: v for k, v in (
+                ("shared_scratch", shared_s),
+                ("compute_sms", compute_sms),
+                ("kernel_cache", kernel_cache),
+            )
+            if v is not None
+        }
+        draft_ctor = partial(PreparedSm103Draft, **draft_kw) if draft_kw else PreparedSm103Draft
+        self.forwards = DraftForwards(decoder, ctx_ctor, draft_ctor)
         self.vocabulary_parallel_sampling = True
         self.markov_runtime = self.sampling_runtime = self.logprob_runtime = None
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)

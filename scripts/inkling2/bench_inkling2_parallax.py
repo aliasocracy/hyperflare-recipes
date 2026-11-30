@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import struct
 import sys
 import time
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 BASE = "http://127.0.0.1:18090"
@@ -124,6 +127,60 @@ def run_sanity():
     print(f"[Code] prompt={r2['prompt_tokens']} comp={r2['completion_tokens']} (reason={r2['reasoning_tokens']}) "
           f"TTFT={r2['ttft_s']*1000:.1f}ms decode={r2['decode_tps']:.1f} tok/s", flush=True)
     print(f"  content[:300]: {r2['content'][:300]!r}", flush=True)
+
+
+def _make_quadrant_png_data_uri(width: int = 320, height: int = 320) -> str:
+    rows = []
+    half_h, half_w = height // 2, width // 2
+    for y in range(height):
+        row = bytearray([0])  # filter type 0
+        for x in range(width):
+            if y < half_h and x < half_w:
+                row.extend((255, 0, 0))       # top-left: red
+            elif y < half_h:
+                row.extend((0, 255, 0))       # top-right: green
+            elif x < half_w:
+                row.extend((0, 0, 255))       # bottom-left: blue
+            else:
+                row.extend((255, 255, 0))     # bottom-right: yellow
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def _chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, 6)) + _chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def run_vision_check():
+    print("\n=== 1B. MULTIMODAL VISION CHECK (SM103 23-Layer Vision + tml-fa4) ===", flush=True)
+    uri = _make_quadrant_png_data_uri(320, 320)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": uri}},
+                {
+                    "type": "text",
+                    "text": (
+                        "What are the exact colors of the four quadrants (top-left, top-right, "
+                        "bottom-left, bottom-right) in this image? Reply concisely."
+                    ),
+                },
+            ],
+        }
+    ]
+    r = chat_stream(messages, max_tokens=256, temperature=0.0)
+    combined = (r["content"] + " " + r["reasoning"]).lower()
+    hits = {c: (c in combined) for c in ("red", "green", "blue", "yellow")}
+    print(
+        f"[Vision] prompt={r['prompt_tokens']} comp={r['completion_tokens']} (reason={r['reasoning_tokens']}) "
+        f"TTFT={r['ttft_s']*1000:.1f}ms decode={r['decode_tps']:.1f} tok/s quadrant_hits={hits}",
+        flush=True,
+    )
+    print(f"  content: {r['content']!r}", flush=True)
 
 
 def run_prefill_bench():
@@ -253,6 +310,8 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
     if mode in ("all", "sanity"):
         run_sanity()
+    if mode in ("all", "vision"):
+        run_vision_check()
     if mode in ("all", "prefill"):
         run_prefill_bench()
     if mode in ("all", "concurrency"):

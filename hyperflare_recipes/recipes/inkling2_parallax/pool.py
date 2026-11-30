@@ -46,7 +46,10 @@ class RankGeometry:
 
     @property
     def ring(self) -> int:
-        return self.window + PAGE_TOKENS
+        # 18 pages (1,152 tokens for window=1,024) provide 128 tokens of headroom
+        # beyond the 1,023-token causal window so W<=8 verification writes directly
+        # to the ring without overwriting committed history before rollback.
+        return self.window + 2 * PAGE_TOKENS
 
     @property
     def kv_page_bytes(self) -> int:

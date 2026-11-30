@@ -21,9 +21,10 @@ CSF_CU = REPO_ROOT / "hyperflare_recipes/components/sm103_nvfp4_csf_kernel/nvfp4
 
 
 class _FakeStream:
-    def __init__(self, name: str, trace: list[tuple]):
+    def __init__(self, name: str, trace: list[tuple], priority: int = 0):
         self.name = name
         self.trace = trace
+        self.priority = priority
 
     def wait_stream(self, other: "_FakeStream") -> None:
         self.trace.append(("wait_stream", self.name, other.name))
@@ -81,9 +82,11 @@ def _setup_fake_moe(
 
     created_streams = [cold_stream, shared_stream]
 
-    def _make_stream(*, device=None):
+    def _make_stream(*, device=None, priority: int = 0):
         del device
-        return created_streams.pop(0)
+        stream = created_streams.pop(0)
+        stream.priority = priority
+        return stream
 
     @contextmanager
     def _stream_ctx(stream):
@@ -196,10 +199,11 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
     mover_src = MOVER_CU.read_text()
     csf_src = CSF_CU.read_text()
 
+    assert QUEUE_HEADER_BYTES == 270784
     assert re.search(r"static_assert\(sizeof\(StageRequest\)\s*==\s*64", mover_src)
     assert re.search(r"static_assert\(sizeof\(StageRequestMirror\)\s*==\s*64", csf_src)
-    assert re.search(r"static_assert\(sizeof\(MoverQueueHeader\)\s*==\s*139712", mover_src)
-    assert re.search(r"static_assert\(sizeof\(MoverQueueHeaderMirror\)\s*==\s*139712", csf_src)
+    assert re.search(r"static_assert\(sizeof\(MoverQueueHeader\)\s*==\s*270784", mover_src)
+    assert re.search(r"static_assert\(sizeof\(MoverQueueHeaderMirror\)\s*==\s*270784", csf_src)
 
     for field, expected_off in (
         ("staged_mask", 32),
@@ -258,15 +262,17 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
 def test_forward_layer_zero_cold_miss_direct_out_and_shared_path(monkeypatch):
     trace, moe, _, layer, x_bf16, router_logits, correction_bias, out = _setup_fake_moe(monkeypatch)
 
+    assert moe.cold_stream.priority == -1 and moe.shared_stream.priority == -1
     moe.forward_layer(x_bf16, router_logits, correction_bias, layer, None, out)
     names = [entry[0] for entry in trace]
     hbm_runs = [entry for entry in trace if entry[0] == "hbm_runner"]
     assert len(hbm_runs) == 1 and hbm_runs[0][2] is out
     assert "launch_add2_bf16" not in names and "launch_add3_bf16" not in names
-    wait_idx = trace.index(("wait_stream", "main", "cold"))
+    hbm_idx = names.index("hbm_runner")
     exit_idx = names.index("launch_layer_exit")
+    wait_idx = trace.index(("wait_stream", "main", "cold"))
     accum_idx = names.index("launch_accum_cold_bf16")
-    assert wait_idx < exit_idx < accum_idx
+    assert hbm_idx < exit_idx < wait_idx < accum_idx
     assert trace[accum_idx][2] == (out, moe.cold_out, moe.cold_active_count)
 
     trace.clear()
@@ -355,6 +361,41 @@ def test_forward_layer_pingpong_and_selective_staging_contracts(monkeypatch):
     assert hbm_run_idx < join_idx < accum_idx
     # Selective staging runs on cold_stream after routing rather than blocking main_stream beforehand.
     assert route_idx < wait_idx
+
+    # When persistent mover is active (worker_running != 0), selective_cold_fallback_copy is skipped.
+    trace2.clear()
+    moe2.queue_header[80:84].view(torch.int32).fill_(1)
+    moe2.forward_layer(
+        x_bf16_2,
+        logits2,
+        bias2,
+        layer2,
+        None,
+        out2,
+        prefill_stager=stager2,
+        stage_buf_idx=5,
+        wait_stage=True,
+        selective_stage=True,
+    )
+    assert "launch_selective_cold_fallback_copy" not in [entry[0] for entry in trace2]
+
+
+def test_fused_bf16_router_dispatch_and_shape_guards(monkeypatch):
+    trace, moe, _, layer, x_bf16, _, correction_bias, out = _setup_fake_moe(
+        monkeypatch, num_tokens=8, num_experts=384, hbm_slots=234, cold_local_experts=384,
+        hidden_size=4608, intermediate_size=1536, top_k=8,
+    )
+    rw_ok = torch.empty((384, 4608), dtype=torch.bfloat16)
+    rw_bad_shape = torch.empty((384, 256), dtype=torch.bfloat16)
+    rw_bad_dtype = torch.empty((384, 4608), dtype=torch.float32)
+    assert moe.supports_fused_bf16_router(rw_ok) is True
+    assert moe.supports_fused_bf16_router(rw_bad_shape) is False
+    assert moe.supports_fused_bf16_router(rw_bad_dtype) is False
+
+    moe.forward_layer(x_bf16, None, correction_bias, layer, None, out, router_weight=rw_ok)
+    names = [entry[0] for entry in trace]
+    assert "launch_inkling2_bf16_router_split" in names
+    assert "launch_glm_route_split" not in names
 
 
 def test_selective_stager_capacity_guard_and_direct_fallback(monkeypatch):

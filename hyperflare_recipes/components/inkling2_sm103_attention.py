@@ -162,6 +162,7 @@ def _qr_clip_shear_kernel(
         pad = tl.load(table + D_REL * W + col)
         rel = tl.dot(r_val, proj) + pad.to(tl.float32)
         tl.store(RelOut + tok * (H * E_PAD) + heads * E_PAD + col, rel.to(RelOut.dtype.element_ty), h_mask)
+    tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -233,6 +234,7 @@ def _qr_clip_shear_loop_kernel(
         pad = tl.load(table + D_REL * W + col)
         rel = tl.dot(r_val, proj) + pad.to(tl.float32)
         tl.store(rel_base + col, rel.to(RelOut.dtype.element_ty), h_mask)
+    tl.extra.cuda.gdc_launch_dependents()
 
 
 def qr_clip_and_shear(
@@ -341,6 +343,32 @@ def qr_clip_and_shear(
 # ---------------------------------------------------------------------------
 
 @triton.jit
+def _clip_k_norm_v_vals(
+    k_f32,
+    v_f32,
+    k_threshold,
+    eps,
+    D: tl.constexpr,
+    IS_FP8: tl.constexpr,
+):
+    """Clip FP32 K to L2 threshold and apply gainless RMSNorm to FP32 V with BF16 rounding."""
+    k_sq = tl.sum(k_f32 * k_f32, axis=0)
+    k_norm = tl.where(k_sq > 0.0, k_sq * _rsqrt_approx(k_sq), 0.0)
+    k_bf16 = (k_f32 * tl.minimum(tl.div_rn(k_threshold, k_norm + eps), 1.0)).to(tl.bfloat16)
+
+    v_inv = tl.rsqrt(tl.sum(v_f32 * v_f32, axis=0) * (1.0 / D) + eps)
+    v_bf16 = (v_f32 * v_inv).to(tl.bfloat16)
+
+    if IS_FP8:
+        k_out = tl.minimum(tl.maximum(k_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        v_out = tl.minimum(tl.maximum(v_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+    else:
+        k_out = k_bf16
+        v_out = v_bf16
+    return k_out, v_out
+
+
+@triton.jit
 def _clip_k_norm_v_1d(
     KPtr,
     VPtr,
@@ -353,21 +381,435 @@ def _clip_k_norm_v_1d(
 ):
     """Clip K to L2 threshold and apply gainless RMSNorm to V with exact BF16 intermediate rounding."""
     k_f32 = tl.load(KPtr + cols, mask=mask, other=0.0).to(tl.float32)
-    k_sq = tl.sum(k_f32 * k_f32, axis=0)
-    k_norm = tl.where(k_sq > 0.0, k_sq * _rsqrt_approx(k_sq), 0.0)
-    k_bf16 = (k_f32 * tl.minimum(tl.div_rn(k_threshold, k_norm + eps), 1.0)).to(tl.bfloat16)
-
     v_f32 = tl.load(VPtr + cols, mask=mask, other=0.0).to(tl.float32)
-    v_inv = tl.rsqrt(tl.sum(v_f32 * v_f32, axis=0) * (1.0 / D) + eps)
-    v_bf16 = (v_f32 * v_inv).to(tl.bfloat16)
+    return _clip_k_norm_v_vals(k_f32, v_f32, k_threshold, eps, D=D, IS_FP8=IS_FP8)
 
-    if IS_FP8:
-        k_out = tl.minimum(tl.maximum(k_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
-        v_out = tl.minimum(tl.maximum(v_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+
+@triton.jit
+def _fused_kv_conv_clip_write_kernel(
+    KIn,
+    VIn,
+    KWeight,
+    VWeight,
+    KDyn,
+    VDyn,
+    KHistory,
+    VHistory,
+    Requests,
+    Positions,
+    Starts,
+    Lengths,
+    QueryStarts,
+    Slots,
+    KVPool,
+    TokenPageTable,
+    Tau,
+    KOut,
+    VOut,
+    KPrevious,
+    VPrevious,
+    k_stride_t,
+    v_stride_t,
+    k_ws0,
+    k_ws1,
+    v_ws0,
+    v_ws1,
+    k_ds0,
+    k_ds1,
+    k_ds2,
+    v_ds0,
+    v_ds1,
+    v_ds2,
+    k_hs0,
+    k_hs1,
+    v_hs0,
+    v_hs1,
+    pool_stride_row,
+    pool_stride_tok,
+    tpt_stride_row,
+    k_out_stride_t,
+    v_out_stride_t,
+    num_blocks,
+    k_threshold,
+    eps,
+    TOKENS: tl.constexpr,
+    SEQS: tl.constexpr,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    WIDTH: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+    SCALE: tl.constexpr,
+    HAS_TAU: tl.constexpr,
+    LOG_FLOOR: tl.constexpr,
+    LOG_ALPHA: tl.constexpr,
+    IS_DECODE: tl.constexpr,
+    WRITE_PREVIOUS: tl.constexpr,
+    WRITE_BF16: tl.constexpr,
+    WRITE_KV: tl.constexpr,
+    IS_RING: tl.constexpr,
+    IS_FP8: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr,
+    RING_LEN: tl.constexpr,
+    ROW_PAGES: tl.constexpr,
+):
+    """Fused K/V causal short convolution, global log-scaling tau, K L2-clip, V RMSNorm, and FP8 KV write.
+
+    Executes with full PDL overlap (``gdc_wait`` at entry and ``gdc_launch_dependents``
+    after stores). Each CTA processes one ``(token_or_request, kv_head)`` slice.
+    """
+    CHANNELS: tl.constexpr = HKV * D
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    ch = head * D + cols
+    tl.extra.cuda.gdc_wait()
+
+    if IS_DECODE:
+        if HAS_TAU and head == 0 and row < TOKENS:
+            pos_tau = tl.load(Positions + row)
+            ratio = tl.maximum((pos_tau + 1).to(tl.float32) * (1.0 / LOG_FLOOR), 1.0)
+            tl.store(Tau + row, 1.0 + LOG_ALPHA * tldevice.log(ratio))
+        length = tl.load(Lengths + row)
+        slot = tl.load(Slots + row).to(tl.int64)
+        live = (length > 0) & (slot >= 0)
+        if live:
+            start = tl.load(Starts + row).to(tl.int64)
+            tok = tl.load(QueryStarts + row).to(tl.int64)
+            k_cur_bf16 = tl.load(KIn + tok * k_stride_t + ch, mask=mask, other=0)
+            v_cur_bf16 = tl.load(VIn + tok * v_stride_t + ch, mask=mask, other=0)
+            k_total = tl.full((BLOCK_D,), 0.0, tl.float32)
+            v_total = tl.full((BLOCK_D,), 0.0, tl.float32)
+            for tap in tl.static_range(WIDTH):
+                lag = tap if DYNAMIC else WIDTH - 1 - tap
+                valid = (start - lag) >= 0
+                if lag == 0:
+                    k_val = k_cur_bf16.to(tl.float32)
+                    v_val = v_cur_bf16.to(tl.float32)
+                else:
+                    hist_off = slot * k_hs0 + (WIDTH - 1 - lag) * k_hs1 + ch
+                    v_hist_off = slot * v_hs0 + (WIDTH - 1 - lag) * v_hs1 + ch
+                    k_val = tl.load(KHistory + hist_off, mask=mask & valid, other=0).to(tl.float32)
+                    v_val = tl.load(VHistory + v_hist_off, mask=mask & valid, other=0).to(tl.float32)
+                if DYNAMIC:
+                    kw = tl.load(KWeight + tap * k_ws0 + ch * k_ws1, mask=mask, other=0).to(tl.float32)
+                    vw = tl.load(VWeight + tap * v_ws0 + ch * v_ws1, mask=mask, other=0).to(tl.float32)
+                    kd = tl.load(KDyn + tok * k_ds0 + head * k_ds1 + tap * k_ds2).to(tl.float32)
+                    vd = tl.load(VDyn + tok * v_ds0 + head * v_ds1 + tap * v_ds2).to(tl.float32)
+                    kw = kw + kd
+                    vw = vw + vd
+                else:
+                    kw = tl.load(KWeight + ch * k_ws0 + tap * k_ws1, mask=mask, other=0).to(tl.float32)
+                    vw = tl.load(VWeight + ch * v_ws0 + tap * v_ws1, mask=mask, other=0).to(tl.float32)
+                k_prod = k_val * kw
+                v_prod = v_val * vw
+                if tap == 0:
+                    k_total = k_prod
+                    v_total = v_prod
+                else:
+                    k_total = k_total + k_prod
+                    v_total = v_total + v_prod
+            k_bf16 = ((k_total + k_cur_bf16.to(tl.float32)) * SCALE).to(tl.bfloat16)
+            v_bf16 = ((v_total + v_cur_bf16.to(tl.float32)) * SCALE).to(tl.bfloat16)
+
+            for lag in tl.static_range(WIDTH - 2):
+                k_older = tl.load(KHistory + slot * k_hs0 + (lag + 1) * k_hs1 + ch, mask=mask, other=0)
+                v_older = tl.load(VHistory + slot * v_hs0 + (lag + 1) * v_hs1 + ch, mask=mask, other=0)
+                keep_old = start - (WIDTH - 2 - lag) >= 0
+                tl.store(KHistory + slot * k_hs0 + lag * k_hs1 + ch, tl.where(keep_old, k_older, 0), mask=mask)
+                tl.store(VHistory + slot * v_hs0 + lag * v_hs1 + ch, tl.where(keep_old, v_older, 0), mask=mask)
+            keep_cur = start >= 0
+            tl.store(KHistory + slot * k_hs0 + (WIDTH - 2) * k_hs1 + ch, tl.where(keep_cur, k_cur_bf16, 0), mask=mask)
+            tl.store(VHistory + slot * v_hs0 + (WIDTH - 2) * v_hs1 + ch, tl.where(keep_cur, v_cur_bf16, 0), mask=mask)
+
+            pos = tl.load(Positions + tok).to(tl.int64)
+            if WRITE_KV and pos >= 0:
+                if IS_RING:
+                    ring_slot = pos % RING_LEN
+                    dst_row = slot * ROW_PAGES + ring_slot // PAGE_TOKENS
+                    tok_in_row = ring_slot % PAGE_TOKENS
+                    k_out, v_out = _clip_k_norm_v_vals(
+                        tl.where(mask, k_bf16.to(tl.float32), 0.0),
+                        tl.where(mask, v_bf16.to(tl.float32), 0.0),
+                        k_threshold, eps, D=D, IS_FP8=IS_FP8,
+                    )
+                    dst = KVPool + dst_row * pool_stride_row + tok_in_row * pool_stride_tok + head * (2 * D)
+                    tl.store(dst + cols, k_out, mask=mask)
+                    tl.store(dst + D + cols, v_out, mask=mask)
+                else:
+                    page_col = pos // PAGE_TOKENS
+                    if page_col < num_blocks:
+                        page = tl.load(TokenPageTable + tok * tpt_stride_row + page_col).to(tl.int64)
+                        if page >= 0:
+                            k_out, v_out = _clip_k_norm_v_vals(
+                                tl.where(mask, k_bf16.to(tl.float32), 0.0),
+                                tl.where(mask, v_bf16.to(tl.float32), 0.0),
+                                k_threshold, eps, D=D, IS_FP8=IS_FP8,
+                            )
+                            dst = KVPool + page * pool_stride_row + (pos % PAGE_TOKENS) * pool_stride_tok + head * (2 * D)
+                            tl.store(dst + cols, k_out, mask=mask)
+                            tl.store(dst + D + cols, v_out, mask=mask)
+        tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    if WRITE_PREVIOUS and row < SEQS:
+        s_slot = tl.load(Slots + row).to(tl.int64)
+        s_valid = (s_slot >= 0) & mask
+        for lag in tl.static_range(WIDTH - 1):
+            kh = tl.load(KHistory + s_slot * k_hs0 + lag * k_hs1 + ch, mask=s_valid, other=0)
+            vh = tl.load(VHistory + s_slot * v_hs0 + lag * v_hs1 + ch, mask=s_valid, other=0)
+            tl.store(KPrevious + (row * (WIDTH - 1) + lag) * CHANNELS + ch, kh, mask=mask)
+            tl.store(VPrevious + (row * (WIDTH - 1) + lag) * CHANNELS + ch, vh, mask=mask)
+
+    if row < TOKENS:
+        if HAS_TAU and head == 0:
+            pos_tau = tl.load(Positions + row)
+            ratio = tl.maximum((pos_tau + 1).to(tl.float32) * (1.0 / LOG_FLOOR), 1.0)
+            tl.store(Tau + row, 1.0 + LOG_ALPHA * tldevice.log(ratio))
+        request = tl.load(Requests + row).to(tl.int64)
+        position = tl.load(Positions + row).to(tl.int64)
+        live = (position >= 0) & (request >= 0) & (request < SEQS)
+        begin = tl.load(QueryStarts + request, mask=live, other=0).to(tl.int64)
+        slot = tl.load(Slots + request, mask=live, other=-1).to(tl.int64)
+        k_cur_bf16 = tl.load(KIn + row * k_stride_t + ch, mask=mask & live, other=0)
+        v_cur_bf16 = tl.load(VIn + row * v_stride_t + ch, mask=mask & live, other=0)
+        k_total = tl.full((BLOCK_D,), 0.0, tl.float32)
+        v_total = tl.full((BLOCK_D,), 0.0, tl.float32)
+        for tap in tl.static_range(WIDTH):
+            lag = tap if DYNAMIC else WIDTH - 1 - tap
+            relative = row - begin - lag
+            from_batch = relative >= 0
+            valid = live & (position - lag >= 0)
+            k_b = tl.load(KIn + (row - lag) * k_stride_t + ch, mask=mask & valid & from_batch, other=0).to(tl.float32)
+            v_b = tl.load(VIn + (row - lag) * v_stride_t + ch, mask=mask & valid & from_batch, other=0).to(tl.float32)
+            hist_ok = valid & (~from_batch) & (slot >= 0)
+            k_h = tl.load(
+                KHistory + slot * k_hs0 + (WIDTH - 1 + relative) * k_hs1 + ch,
+                mask=mask & hist_ok, other=0,
+            ).to(tl.float32)
+            v_h = tl.load(
+                VHistory + slot * v_hs0 + (WIDTH - 1 + relative) * v_hs1 + ch,
+                mask=mask & hist_ok, other=0,
+            ).to(tl.float32)
+            k_val = tl.where(from_batch, k_b, k_h)
+            v_val = tl.where(from_batch, v_b, v_h)
+            if DYNAMIC:
+                kw = tl.load(KWeight + tap * k_ws0 + ch * k_ws1, mask=mask, other=0).to(tl.float32)
+                vw = tl.load(VWeight + tap * v_ws0 + ch * v_ws1, mask=mask, other=0).to(tl.float32)
+                kd = tl.load(KDyn + row * k_ds0 + head * k_ds1 + tap * k_ds2, mask=live, other=0).to(tl.float32)
+                vd = tl.load(VDyn + row * v_ds0 + head * v_ds1 + tap * v_ds2, mask=live, other=0).to(tl.float32)
+                kw = kw + kd
+                vw = vw + vd
+            else:
+                kw = tl.load(KWeight + ch * k_ws0 + tap * k_ws1, mask=mask, other=0).to(tl.float32)
+                vw = tl.load(VWeight + ch * v_ws0 + tap * v_ws1, mask=mask, other=0).to(tl.float32)
+            k_prod = k_val * kw
+            v_prod = v_val * vw
+            if tap == 0:
+                k_total = k_prod
+                v_total = v_prod
+            else:
+                k_total = k_total + k_prod
+                v_total = v_total + v_prod
+        k_bf16 = tl.where(live, (k_total + k_cur_bf16.to(tl.float32)) * SCALE, 0.0).to(tl.bfloat16)
+        v_bf16 = tl.where(live, (v_total + v_cur_bf16.to(tl.float32)) * SCALE, 0.0).to(tl.bfloat16)
+
+        if WRITE_BF16:
+            tl.store(KOut + row * k_out_stride_t + ch, k_bf16, mask=mask)
+            tl.store(VOut + row * v_out_stride_t + ch, v_bf16, mask=mask)
+        if WRITE_KV and live:
+            if IS_RING:
+                if slot >= 0:
+                    ring_slot = position % RING_LEN
+                    dst_row = slot * ROW_PAGES + ring_slot // PAGE_TOKENS
+                    tok_in_row = ring_slot % PAGE_TOKENS
+                    k_out, v_out = _clip_k_norm_v_vals(
+                        tl.where(mask, k_bf16.to(tl.float32), 0.0),
+                        tl.where(mask, v_bf16.to(tl.float32), 0.0),
+                        k_threshold, eps, D=D, IS_FP8=IS_FP8,
+                    )
+                    dst = KVPool + dst_row * pool_stride_row + tok_in_row * pool_stride_tok + head * (2 * D)
+                    tl.store(dst + cols, k_out, mask=mask)
+                    tl.store(dst + D + cols, v_out, mask=mask)
+            else:
+                page_col = position // PAGE_TOKENS
+                if page_col < num_blocks:
+                    page = tl.load(TokenPageTable + row * tpt_stride_row + page_col).to(tl.int64)
+                    if page >= 0:
+                        k_out, v_out = _clip_k_norm_v_vals(
+                            tl.where(mask, k_bf16.to(tl.float32), 0.0),
+                            tl.where(mask, v_bf16.to(tl.float32), 0.0),
+                            k_threshold, eps, D=D, IS_FP8=IS_FP8,
+                        )
+                        dst = KVPool + page * pool_stride_row + (position % PAGE_TOKENS) * pool_stride_tok + head * (2 * D)
+                        tl.store(dst + cols, k_out, mask=mask)
+                        tl.store(dst + D + cols, v_out, mask=mask)
+    tl.extra.cuda.gdc_launch_dependents()
+
+
+def fused_kv_conv_clip_write(
+    key_raw: torch.Tensor,
+    value_raw: torch.Tensor,
+    k_weight: torch.Tensor,
+    v_weight: torch.Tensor,
+    k_history: torch.Tensor,
+    v_history: torch.Tensor,
+    metadata,
+    *,
+    kv_pool: torch.Tensor | None = None,
+    k_dyn: torch.Tensor | None = None,
+    v_dyn: torch.Tensor | None = None,
+    tau_out: torch.Tensor | None = None,
+    log_floor: int = 128000,
+    log_alpha: float = 0.1,
+    k_threshold: float = 22.627416997969522,
+    eps: float = 1e-6,
+    decode: bool = False,
+    token_page_table: torch.Tensor | None = None,
+    ring_len: int = 0,
+    row_pages: int = 0,
+    k_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Run fused K/V causal short convolution, global ``tau``, K L2-clip, V RMSNorm, and FP8 KV write.
+
+    When ``decode=True``, updates ``k_history`` and ``v_history`` in-place and returns
+    ``(None, None)``. Otherwise snapshots ``(k_previous, v_previous)`` for deferred
+    ``commit()`` without modifying persistent convolution histories.
+    """
+    tokens = key_raw.shape[0]
+    seqs = metadata.state_rows.numel()
+    width = k_history.shape[1] + 1
+    channels = k_history.shape[2]
+    hkv = kv_pool.shape[2] if kv_pool is not None else k_dyn.shape[1] if k_dyn is not None else channels // 128
+    dim = channels // hkv
+    dynamic = k_dyn is not None
+    if dynamic:
+        assert v_dyn is not None
+        kw, vw = k_weight, v_weight
+        k_ds, v_ds = k_dyn.stride(), v_dyn.stride()
+        kd_buf, vd_buf = k_dyn, v_dyn
     else:
-        k_out = k_bf16
-        v_out = v_bf16
-    return k_out, v_out
+        assert v_dyn is None
+        kw, vw = k_weight.view(channels, width), v_weight.view(channels, width)
+        k_ds = v_ds = (0, 0, 0)
+        kd_buf = vd_buf = key_raw
+    scale = (width * (2 if dynamic else 1) + 1) ** -0.5
+
+    write_kv = kv_pool is not None
+    write_bf16 = k_out is not None
+    assert (k_out is None) == (v_out is None)
+    is_ring = token_page_table is None
+    if write_kv:
+        page_tokens = kv_pool.shape[1]
+        is_fp8 = kv_pool.dtype == torch.float8_e4m3fn
+        pool_buf = kv_pool
+        pool_s0, pool_s1 = kv_pool.stride(0), kv_pool.stride(1)
+        if is_ring:
+            assert ring_len > 0 and row_pages > 0
+            tpt_buf, tpt_s0, num_blocks = metadata.positions, 0, 0
+        else:
+            assert token_page_table.stride(1) == 1
+            tpt_buf, tpt_s0, num_blocks = token_page_table, token_page_table.stride(0), token_page_table.shape[1]
+            ring_len, row_pages = page_tokens, 1
+    else:
+        page_tokens, is_fp8 = 64, False
+        pool_buf = key_raw
+        pool_s0 = pool_s1 = 0
+        tpt_buf, tpt_s0, num_blocks = metadata.positions, 0, 0
+        ring_len, row_pages = page_tokens, 1
+
+    has_tau = tau_out is not None
+    tau_buf = tau_out if has_tau else metadata.positions
+    if write_bf16:
+        k_out_2d = k_out.reshape(tokens, channels)
+        v_out_2d = v_out.reshape(tokens, channels)
+        ko_s0, vo_s0 = k_out_2d.stride(0), v_out_2d.stride(0)
+    else:
+        k_out_2d = v_out_2d = key_raw
+        ko_s0 = vo_s0 = 0
+
+    if decode:
+        assert tokens == seqs
+        k_prev = v_prev = None
+        kp_buf = vp_buf = key_raw
+        write_prev = False
+        grid = (seqs, hkv)
+    else:
+        k_prev = torch.empty((seqs, width - 1, channels), dtype=key_raw.dtype, device=key_raw.device)
+        v_prev = torch.empty((seqs, width - 1, channels), dtype=value_raw.dtype, device=value_raw.device)
+        kp_buf, vp_buf = k_prev, v_prev
+        write_prev = True
+        grid = (max(tokens, seqs), hkv)
+
+    _fused_kv_conv_clip_write_kernel[grid](
+        key_raw,
+        value_raw,
+        kw,
+        vw,
+        kd_buf,
+        vd_buf,
+        k_history,
+        v_history,
+        metadata.requests,
+        metadata.positions,
+        metadata.starts,
+        metadata.lengths,
+        metadata.query_start_loc,
+        metadata.state_rows,
+        pool_buf,
+        tpt_buf,
+        tau_buf,
+        k_out_2d,
+        v_out_2d,
+        kp_buf,
+        vp_buf,
+        key_raw.stride(0),
+        value_raw.stride(0),
+        kw.stride(0),
+        kw.stride(1),
+        vw.stride(0),
+        vw.stride(1),
+        *k_ds,
+        *v_ds,
+        k_history.stride(0),
+        k_history.stride(1),
+        v_history.stride(0),
+        v_history.stride(1),
+        pool_s0,
+        pool_s1,
+        tpt_s0,
+        ko_s0,
+        vo_s0,
+        num_blocks,
+        float(k_threshold),
+        float(eps),
+        TOKENS=tokens,
+        SEQS=seqs,
+        HKV=hkv,
+        D=dim,
+        BLOCK_D=triton.next_power_of_2(dim),
+        WIDTH=width,
+        DYNAMIC=dynamic,
+        SCALE=scale,
+        HAS_TAU=has_tau,
+        LOG_FLOOR=int(log_floor),
+        LOG_ALPHA=float(log_alpha),
+        IS_DECODE=decode,
+        WRITE_PREVIOUS=write_prev,
+        WRITE_BF16=write_bf16,
+        WRITE_KV=write_kv,
+        IS_RING=is_ring,
+        IS_FP8=is_fp8,
+        PAGE_TOKENS=page_tokens,
+        RING_LEN=ring_len,
+        ROW_PAGES=row_pages,
+        num_warps=2,
+        enable_fp_fusion=False,
+        launch_pdl=True,
+    )
+    return k_prev, v_prev
 
 
 @triton.jit
@@ -529,7 +971,9 @@ def _rotated_ring_kernel(
     raw_srow = tl.load(StateRows + rows, mask=r_mask, other=0).to(tl.int64)
     srow = tl.maximum(raw_srow, 0)
     current = tl.maximum(start + length - 1, 0)
-    first = tl.maximum(current - WINDOW + 1, 0) // PAGE_TOKENS
+    # Anchor the first page from the earliest query position (start) so W>1 batches
+    # do not drop the oldest visible page when current - window + 1 crosses a page boundary.
+    first = tl.maximum(start - WINDOW + 1, 0) // PAGE_TOKENS
     out_len = tl.where((length > 0) & (raw_srow >= 0), current + 1 - first * PAGE_TOKENS, 0).to(tl.int32)
     tl.store(OutLengths + rows, out_len, mask=r_mask)
     cols = tl.arange(0, BLOCK_C)
@@ -887,21 +1331,6 @@ def gate_sink(
 # ---------------------------------------------------------------------------
 
 _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
-_EX2_EMU_ASM = tl.constexpr("""{
-    .reg .f32 c, r, rb, f, p;
-    .reg .b32 e;
-    max.ftz.f32 c, $1, 0fC2FE0000;
-    add.rm.ftz.f32 r, c, 0f4B400000;
-    sub.rn.ftz.f32 rb, r, 0f4B400000;
-    sub.rn.ftz.f32 f, c, rb;
-    fma.rn.ftz.f32 p, f, 0f3D9DF09D, 0f3E6906A4;
-    fma.rn.ftz.f32 p, p, f, 0f3F31F519;
-    fma.rn.ftz.f32 p, p, f, 0f3F800000;
-    mov.b32 e, r;
-    shl.b32 e, e, 23;
-    mov.b32 $0, p;
-    add.s32 $0, $0, e;
-    }""")
 _RCP_ASM = tl.constexpr("rcp.approx.ftz.f32 $0, $1;")
 _LG2_ASM = tl.constexpr("lg2.approx.ftz.f32 $0, $1;")
 
@@ -918,24 +1347,60 @@ def _lg2(x):
 
 @triton.jit
 def _rel_decode_combine_kernel(
-    OPart, LsePart, Gate, Sink, Y, LseOut,
+    OPart, LsePart, Gate, Sink, Y, LseOut, SeqLens, CuSeqlensQ,
     num_tokens, stride_gate, stride_sink,
     H: tl.constexpr, D: tl.constexpr, NUM_SPLITS: tl.constexpr,
     BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr, GATED: tl.constexpr,
-    WRITE_LSE: tl.constexpr,
+    WRITE_LSE: tl.constexpr, B: tl.constexpr, BLOCK_B: tl.constexpr,
+    BLOCK_N: tl.constexpr, IS_LOCAL: tl.constexpr, DRAFT: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     pid_d = tl.program_id(2)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    ends = tl.load(CuSeqlensQ + 1 + tl.arange(0, BLOCK_B), mask=tl.arange(0, BLOCK_B) < B, other=num_tokens + 1)
+    req = tl.sum((row >= ends).to(tl.int32))
+    y_ptrs = Y + row * H * D + head * D + offs_d
+    if req >= B:
+        tl.extra.cuda.gdc_wait()
+        if WRITE_LSE and pid_d == 0:
+            tl.store(LseOut + row * H + head, float("-inf"))
+        tl.store(y_ptrs, tl.zeros((BLOCK_D,), dtype=Y.dtype.element_ty))
+        tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    q_start = tl.load(CuSeqlensQ + req)
+    q_len = tl.load(CuSeqlensQ + req + 1) - q_start
+    seqlen_k = tl.load(SeqLens + req)
+    pos0 = (seqlen_k - 1) if DRAFT else (seqlen_k - q_len)
+    n_start = tl.maximum(pos0 - (WINDOW - 1), 0) // BLOCK_N if IS_LOCAL else 0
+    n_end = tl.cdiv(seqlen_k, BLOCK_N)
+    total_blocks = tl.maximum(n_end - n_start, 0)
+    eff_splits = tl.minimum(NUM_SPLITS, tl.maximum(total_blocks, 1))
+
     if GATED:
         gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
         sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
     tl.extra.cuda.gdc_wait()
-    y_ptrs = Y + row * H * D + head * D + offs_d
+
+    if eff_splits == 1:
+        part0 = row * H + head
+        lse_0 = tl.load(LsePart + part0)
+        o_0 = tl.load(OPart + part0 * D + offs_d)
+        if GATED or WRITE_LSE:
+            lse_nat = tl.where(lse_0 == float("-inf"), float("-inf"), lse_0 * 0.6931471805599453)
+            if WRITE_LSE and pid_d == 0:
+                tl.store(LseOut + row * H + head, lse_nat)
+            if GATED:
+                o_0 = o_0 * _sigmoid_fast(gate) * _sigmoid_fast(lse_nat - sink)
+        tl.store(y_ptrs, o_0.to(Y.dtype.element_ty))
+        tl.extra.cuda.gdc_launch_dependents()
+        return
+
     splits = tl.arange(0, BLOCK_S)
     part = (splits * num_tokens + row) * H + head
-    lse_s = tl.load(LsePart + part, mask=splits < NUM_SPLITS, other=float("-inf"))
+    lse_s = tl.load(LsePart + part, mask=splits < eff_splits, other=float("-inf"))
     lse_max = tl.max(lse_s)
     lse_max = tl.where(lse_max == float("-inf"), 0.0, lse_max)
     w = _ex2(lse_s - lse_max)
@@ -949,16 +1414,12 @@ def _rel_decode_combine_kernel(
         if GATED:
             o = o * _sigmoid_fast(gate) * _sigmoid_fast(lse - sink)
     tl.store(y_ptrs, o.to(Y.dtype.element_ty))
+    tl.extra.cuda.gdc_launch_dependents()
 
 
 @gluon.jit
 def _gl_ex2(x):
     return gl.inline_asm_elementwise(_EX2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1)
-
-
-@gluon.jit
-def _gl_ex2_emu(x):
-    return gl.inline_asm_elementwise(_EX2_EMU_ASM, "=r,f", [x], dtype=gl.float32, is_pure=True, pack=1)
 
 
 @gluon.jit
@@ -984,13 +1445,13 @@ def _gl_lg2(x):
 @gluon.jit
 def _verify_load_block_tma(
     kv_desc, k_smem, v_smem, kv_ready, BlockTable, req, kv_head, stride_bt,
-    n_first, num_splits, i, page_rows, head_rows, head_cols,
+    n_first, eff_splits, i, page_rows, head_rows, head_cols,
     PAGE: gl.constexpr, BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES: gl.constexpr,
     ELEM_BYTES: gl.constexpr,
 ):
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     block_table = BlockTable + req * stride_bt
-    key = (n_first + i * num_splits) * BLOCK_N
+    key = (n_first + i * eff_splits) * BLOCK_N
     stage = i % STAGES
     _bw.mbarrier.expect(kv_ready.index(stage), 2 * BLOCK_N * D * ELEM_BYTES)
     for t in gl.static_range(BLOCK_N // SUB):
@@ -1006,7 +1467,7 @@ def _verify_load_block_tma(
 @gluon.jit
 def _verify_load_tma(
     kv_desc, k_smem, v_smem, kv_ready, kv_empty, BlockTable, req, kv_head, stride_bt,
-    n_first, num_splits, num_pre, num_iters, page_rows, head_rows, head_cols,
+    n_first, eff_splits, num_pre, num_iters, page_rows, head_rows, head_cols,
     PAGE: gl.constexpr, BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES: gl.constexpr,
     ELEM_BYTES: gl.constexpr,
 ):
@@ -1014,7 +1475,7 @@ def _verify_load_tma(
         _bw.mbarrier.wait(kv_empty.index(i % STAGES), (i // STAGES & 1) ^ 1)
         _verify_load_block_tma(
             kv_desc, k_smem, v_smem, kv_ready, BlockTable, req, kv_head, stride_bt,
-            n_first, num_splits, i, page_rows, head_rows, head_cols, PAGE, BLOCK_N, D, STAGES, ELEM_BYTES,
+            n_first, eff_splits, i, page_rows, head_rows, head_cols, PAGE, BLOCK_N, D, STAGES, ELEM_BYTES,
         )
 
 
@@ -1057,8 +1518,8 @@ def _verify_mma(
 def _verify_softmax(
     s_tmem, o_tmem, s_ready, p_ready, o_done, o_final,
     Rel, OPart, LsePart, Gate, Sink, Y, stride_gate, stride_sink,
-    q_start, q_len, seqlen_k, pos0, kv_head, split, num_splits, num_tokens,
-    n_first, n_bias, num_iters, fa_mask_left, fa_mask_right, softmax_scale,
+    q_start, q_len, seqlen_k, pos0, kv_head, split, eff_splits, num_tokens,
+    n_first, n_bias, num_iters, softmax_scale,
     stride_rel_t, rel_base,
     H: gl.constexpr, G: gl.constexpr, D: gl.constexpr, REL: gl.constexpr, REL_PAD: gl.constexpr,
     IS_LOCAL: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, FA_BLOCK: gl.constexpr,
@@ -1076,7 +1537,6 @@ def _verify_softmax(
     pos = gl.full([BLOCK_M], 0, gl.int32, row_layout) + pos0 if DRAFT else pos0 + tok
     offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, s_layout))
     gl.static_assert(BLOCK_N == FA_BLOCK)
-    emu_col = (offs_n // 32 % 3 != 0) & (offs_n % 16 >= 12)
     head = kv_head * G + rows % G
     token = (q_start + tok).to(gl.int64)
 
@@ -1095,17 +1555,16 @@ def _verify_softmax(
             other=0.0,
         )
     for i in range(num_iters):
-        n = n_first + i * num_splits
+        n = n_first + i * eff_splits
         if not DRAFT:
             bias = bias_next
             bias_next = gl.load(
-                b_ptrs + (n + num_splits) * BLOCK_N,
-                mask=row_valid[:, None] & (n + num_splits >= n_bias) & (i + 1 < num_iters),
+                b_ptrs + (n + eff_splits) * BLOCK_N,
+                mask=row_valid[:, None] & (n + eff_splits >= n_bias) & (i + 1 < num_iters),
                 other=0.0,
             )
         _bw.mbarrier.wait(s_ready.index(i % 2), i // 2 & 1)
         s = s_tmem.index(i % 2).load(s_layout)
-        emu = emu_col
         if n >= n_bias:
             if not DRAFT:
                 s = gl.fma(bias.to(gl.float32), inv_scale, s)
@@ -1116,8 +1575,6 @@ def _verify_softmax(
                 if IS_LOCAL:
                     visible &= dist < WINDOW
                 s = gl.where(visible, s, float("-inf"))
-            fa_block = key0 // FA_BLOCK
-            emu &= (fa_block < fa_mask_right) & (fa_block >= fa_mask_left)
 
         m_new = gl.maximum(m_i, gl.max(s, 1))
         m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
@@ -1127,7 +1584,7 @@ def _verify_softmax(
         m_use = gl.where(keep, m_i, m_safe)
         m_i = gl.where(keep, m_i, m_new)
         x = gl.fma(s, scale_log2, (MAX_OFFSET - m_use * scale_log2)[:, None])
-        p = gl.where(emu[None, :], _gl_ex2_emu(x), _gl_ex2(x))
+        p = _gl_ex2(x)
         l_i = l_i * alpha + gl.sum(p, 1)
         if i > 0:
             _bw.mbarrier.wait(o_done, i - 1 & 1)
@@ -1197,14 +1654,15 @@ def _rel_verify_tma_kernel(
     else:
         pos0 = past
         n_bias = gl.maximum(past - (REL - 1), 0) // BLOCK_N
-    n_first = split
-    fa_mask_left = 0
-    if IS_LOCAL:
-        n_first += gl.maximum(pos0 - (WINDOW - 1), 0) // BLOCK_N
-        fa_mask_left = gl.cdiv(pos0 + FA_BLOCK - (WINDOW - 1), FA_BLOCK)
-    fa_mask_right = pos0 // FA_BLOCK
+    n_start = gl.maximum(pos0 - (WINDOW - 1), 0) // BLOCK_N if IS_LOCAL else 0
+    n_end = gl.cdiv(seqlen_k, BLOCK_N)
+    total_blocks = gl.maximum(n_end - n_start, 0)
+    eff_splits = gl.minimum(num_splits, gl.maximum(total_blocks, 1))
+    if split >= eff_splits:
+        return
+    n_first = n_start + split
     rel_base = gl.cdiv(seqlen_k, FA_BLOCK) * FA_BLOCK - REL_PAD
-    num_iters = gl.maximum(gl.cdiv(gl.cdiv(seqlen_k, BLOCK_N) - n_first, num_splits), 0)
+    num_iters = gl.maximum(gl.cdiv(n_end - n_first, eff_splits), 0)
 
     smem_layout: gl.constexpr = gl.NVMMASharedLayout(
         swizzle_byte_width=128, element_bitwidth=8 if IS_FP8 else 16
@@ -1243,13 +1701,13 @@ def _rel_verify_tma_kernel(
 
     _bw.fence_async_shared()
     gl.barrier()
-    num_old = gl.maximum(gl.cdiv(past // BLOCK_N - n_first, num_splits), 0)
+    num_old = gl.maximum(gl.cdiv(past // BLOCK_N - n_first, eff_splits), 0)
     num_pre = gl.minimum(gl.minimum(num_old, num_iters), STAGES)
     for i in gl.static_range(STAGES):
         if i < num_pre:
             _verify_load_block_tma(
                 kv_desc, k_smem, v_smem, kv_ready, BlockTable, req, kv_head, stride_bt,
-                n_first, num_splits, i, page_rows, head_rows, head_cols, PAGE, BLOCK_N, D, STAGES, ELEM_BYTES,
+                n_first, eff_splits, i, page_rows, head_rows, head_cols, PAGE, BLOCK_N, D, STAGES, ELEM_BYTES,
             )
     gl.inline_asm_elementwise(
         "griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1
@@ -1263,14 +1721,14 @@ def _rel_verify_tma_kernel(
             (_verify_softmax, (
                 s_tmem, o_tmem, s_ready, p_ready, o_done, o_final,
                 Rel, OPart, LsePart, Gate, Sink, Y, stride_gate, stride_sink,
-                q_start, q_len, seqlen_k, pos0, kv_head, split, num_splits, num_tokens,
-                n_first, n_bias, num_iters, fa_mask_left, fa_mask_right, softmax_scale,
+                q_start, q_len, seqlen_k, pos0, kv_head, split, eff_splits, num_tokens,
+                n_first, n_bias, num_iters, softmax_scale,
                 stride_rel_t, rel_base,
                 H, G, D, REL, REL_PAD, IS_LOCAL, BLOCK_M, BLOCK_N, FA_BLOCK, FUSE_GATE, DRAFT, WINDOW, IS_FP8,
             )),
             (_verify_load_tma, (
                 kv_desc, k_smem, v_smem, kv_ready, kv_empty, BlockTable, req, kv_head, stride_bt,
-                n_first, num_splits, num_pre, num_iters, page_rows, head_rows, head_cols,
+                n_first, eff_splits, num_pre, num_iters, page_rows, head_rows, head_cols,
                 PAGE, BLOCK_N, D, STAGES, ELEM_BYTES,
             )),
             (_verify_mma, (
@@ -1292,14 +1750,23 @@ def plan_decode_splits(
     num_kv_heads: int,
     window: int,
     num_sms: int,
+    max_context: int | None = None,
 ) -> int:
-    """Compute split-KV factor floored at 1 for the active compute-SM partition."""
+    """Compute split-KV factor floored at 1 for the active compute-SM partition.
+
+    For global layers with ``max_context >= 32768`` and ``num_reqs <= 4``, schedules
+    2 CTAs per SM (``36`` splits across 8 KV heads on 144 compute SMs) to double
+    concurrent TMA streams while device-side ``eff_splits`` clamping avoids idle CTAs
+    at short contexts.
+    """
     del num_heads
     work = num_reqs * num_kv_heads
     if is_local:
         if work <= (16 if max_query_len <= 2 else 8):
             return triton.cdiv(max(window - 1, 1), _FA4_BLOCK_N) + 1
         return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
+    if max_context is not None and max_context >= 32768 and num_reqs <= 4:
+        return max(1, (2 * num_sms) // num_kv_heads)
     return max(1, max(num_sms // work, min(num_sms // 8, 6 * num_sms // work)))
 
 
@@ -1357,8 +1824,9 @@ def sm103_gluon_decode_attention(
     if lse_part is None:
         lse_part = q.new_empty((0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32)
     lse_dst = lse_out if write_lse else lse_part
+    num_reqs = cache_seqlens.shape[0]
 
-    grid = (num_splits, num_kv_heads, cache_seqlens.shape[0])
+    grid = (num_splits, num_kv_heads, num_reqs)
     _rel_verify_tma_kernel[grid](
         q, kv_desc, rel_buf, block_table, cache_seqlens, cu_seqlens_q,
         o_part, lse_part, gate_buf, sink_buf, out,
@@ -1374,16 +1842,17 @@ def sm103_gluon_decode_attention(
         IS_FP8=is_fp8, num_warps=4, launch_pdl=True,
     )
     if not fuse_gate:
-        if num_tokens * num_heads >= 512:
-            block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
-        else:
-            block_d, num_warps = 32, 4
+        block_d = min(128, head_dim)
+        num_warps = 4 if num_splits > 32 else (2 if num_splits > 16 else 1)
         _rel_decode_combine_kernel[(num_tokens, num_heads, head_dim // block_d)](
-            o_part, lse_part, gate_buf, sink_buf, out, lse_dst,
+            o_part, lse_part, gate_buf, sink_buf, out, lse_dst, cache_seqlens, cu_seqlens_q,
             num_tokens, gate_buf.stride(0), sink_buf.stride(0),
             H=num_heads, D=head_dim, NUM_SPLITS=num_splits,
             BLOCK_S=triton.next_power_of_2(num_splits), BLOCK_D=block_d,
-            GATED=not draft, WRITE_LSE=write_lse, num_warps=num_warps, launch_pdl=True,
+            GATED=not draft, WRITE_LSE=write_lse, B=num_reqs,
+            BLOCK_B=max(1, triton.next_power_of_2(num_reqs)),
+            BLOCK_N=_FA4_BLOCK_N, IS_LOCAL=window > 0, DRAFT=draft, WINDOW=window,
+            num_warps=num_warps, launch_pdl=True,
         )
     return out
 

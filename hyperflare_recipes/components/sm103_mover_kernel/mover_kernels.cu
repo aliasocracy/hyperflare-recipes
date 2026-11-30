@@ -27,7 +27,7 @@ static constexpr uint32_t kNumStageSlots = 4u;
 static constexpr uint32_t kStageSlotMask = kNumStageSlots - 1u;
 static constexpr uint32_t kPredictRingSize = 64u;
 static constexpr uint32_t kPredictRingMask = kPredictRingSize - 1u;
-static constexpr uint32_t kMaxPredictRoutes = 1024u; // covers up to 128 rows x 8 topk
+static constexpr uint32_t kMaxPredictRoutes = 2048u; // covers up to 256 rows x 8 topk
 
 struct alignas(64) LayerMoverDesc {
     uint64_t host_planes[4];     // HOST_NUMA base pointers: gate_up, gate_up_sf, down, down_sf
@@ -91,7 +91,7 @@ struct alignas(64) PredictEntry {
     int16_t  routes[kMaxPredictRoutes]; // routed expert IDs (-1 = padded)
 };
 
-static_assert(sizeof(PredictEntry) == 2112, "PredictEntry layout mismatch");
+static_assert(sizeof(PredictEntry) == 4160, "PredictEntry layout mismatch");
 
 struct alignas(64) MoverQueueHeader {
     uint32_t head;
@@ -131,7 +131,7 @@ struct alignas(64) MoverQueueHeader {
     PredictEntry predict_ring[kPredictRingSize];
 };
 
-static_assert(sizeof(MoverQueueHeader) == 139712, "MoverQueueHeader layout mismatch");
+static_assert(sizeof(MoverQueueHeader) == 270784, "MoverQueueHeader layout mismatch");
 static_assert(offsetof(MoverQueueHeader, worker_running) == 80, "MoverQueueHeader worker_running offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_req_seq) == 84, "MoverQueueHeader stage_req_seq offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_head_seq) == 88, "MoverQueueHeader stage_head_seq offset mismatch");
@@ -177,9 +177,10 @@ __device__ __forceinline__ void worker_grid_barrier(MoverQueueHeader* hdr, uint3
             uint32_t cur = 0;
             do {
                 asm volatile("nanosleep.u32 32;");
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(cur) : "l"(&hdr->barrier_sense) : "memory");
             } while (cur != target_sense);
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
         }
         local_sense = target_sense;
     }
@@ -446,9 +447,11 @@ __global__ void sm103_selective_stage_request_kernel(
     uint32_t max_list_rows
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    asm volatile("griddepcontrol.wait;" ::: "memory");
     const int32_t raw_cnt = *cold_active_count;
     if (raw_cnt <= 0 || max_staged_rows == 0u || max_list_rows == 0u) {
         *req_seq_out = 0u;
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
         return;
     }
     const uint32_t list_cap = max_staged_rows < max_list_rows ? max_staged_rows : max_list_rows;
@@ -460,6 +463,7 @@ __global__ void sm103_selective_stage_request_kernel(
                  : "=r"(running) : "l"(&hdr->worker_running) : "memory");
     if (running == 0u) {
         *req_seq_out = 0u;
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
         return;
     }
     const uint32_t seq = alloc_stage_seq(&hdr->stage_req_seq);
@@ -467,13 +471,18 @@ __global__ void sm103_selective_stage_request_kernel(
     StageRequest* slot = &hdr->stage_slots[s];
     while (true) {
         uint32_t cur_req = 0u, cur_done = 0u;
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur_req) : "l"(&slot->req_seq) : "memory");
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur_done) : "l"(&slot->done_seq) : "memory");
-        if (cur_done == cur_req) break;
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_req) : "l"(&slot->req_seq) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_done) : "l"(&slot->done_seq) : "memory");
+        if (cur_done == cur_req) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            break;
+        }
         uint32_t still_up = 0u;
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(still_up) : "l"(&hdr->worker_running) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(still_up) : "l"(&hdr->worker_running) : "memory");
         if (still_up == 0u) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
             *req_seq_out = 0u;
+            asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
             return;
         }
         asm volatile("nanosleep.u32 32;");
@@ -494,6 +503,7 @@ __global__ void sm103_selective_stage_request_kernel(
     asm volatile("st.release.gpu.global.u32 [%0], %1;"
                  :: "l"(&slot->req_seq), "r"(seq) : "memory");
     *req_seq_out = seq;
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 __global__ void sm103_layer_enter_staged_kernel(
@@ -950,8 +960,15 @@ __global__ void sm103_layer_enter_predict_kernel(
 
                 if (eval_swap && queue_hdr != nullptr && queue_ring != nullptr) {
                     const uint32_t k_max = pred->max_enqueues < 4u ? pred->max_enqueues : 4u;
-                    uint64_t top_cold[4] = {0ull, 0ull, 0ull, 0ull};
-                    uint64_t top_vic[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+                    __shared__ uint64_t s_top_cold[4];
+                    __shared__ uint64_t s_top_vic[4];
+                    __shared__ int32_t s_enq_cold[4];
+                    __shared__ int32_t s_enq_vic[4];
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        s_top_cold[p] = 0ull;
+                        s_top_vic[p] = ~0ull;
+                    }
                     uint32_t n_cold = 0u;
                     uint32_t n_vic = 0u;
 
@@ -962,17 +979,17 @@ __global__ void sm103_layer_enter_predict_kernel(
                             uint32_t pos = n_cold;
                             if (pos < k_max) {
                                 n_cold += 1u;
-                            } else if (ck <= top_cold[k_max - 1u]) {
+                            } else if (ck <= s_top_cold[k_max - 1u]) {
                                 pos = 4u;
                             } else {
                                 pos = k_max - 1u;
                             }
                             if (pos < 4u) {
-                                while (pos > 0u && ck > top_cold[pos - 1u]) {
-                                    top_cold[pos] = top_cold[pos - 1u];
+                                while (pos > 0u && ck > s_top_cold[pos - 1u]) {
+                                    s_top_cold[pos] = s_top_cold[pos - 1u];
                                     pos -= 1u;
                                 }
-                                top_cold[pos] = ck;
+                                s_top_cold[pos] = ck;
                             }
                         }
                         const uint64_t vk = s_warp_vic[w];
@@ -980,33 +997,31 @@ __global__ void sm103_layer_enter_predict_kernel(
                             uint32_t pos = n_vic;
                             if (pos < k_max) {
                                 n_vic += 1u;
-                            } else if (vk >= top_vic[k_max - 1u]) {
+                            } else if (vk >= s_top_vic[k_max - 1u]) {
                                 pos = 4u;
                             } else {
                                 pos = k_max - 1u;
                             }
                             if (pos < 4u) {
-                                while (pos > 0u && vk < top_vic[pos - 1u]) {
-                                    top_vic[pos] = top_vic[pos - 1u];
+                                while (pos > 0u && vk < s_top_vic[pos - 1u]) {
+                                    s_top_vic[pos] = s_top_vic[pos - 1u];
                                     pos -= 1u;
                                 }
-                                top_vic[pos] = vk;
+                                s_top_vic[pos] = vk;
                             }
                         }
                     }
 
                     const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
-                    int32_t enq_cold[4];
-                    int32_t enq_vic[4];
                     uint32_t n_valid = 0u;
                     for (uint32_t p = 0u; p < pairs; ++p) {
-                        const uint32_t c_sc = static_cast<uint32_t>(top_cold[p] >> 32);
-                        const uint32_t v_fb = static_cast<uint32_t>(top_vic[p] >> 48);
-                        const int32_t ce = static_cast<int32_t>((top_cold[p] & 0xFFFFFFFFull) - 1ull);
-                        const int32_t ve = static_cast<int32_t>(top_vic[p] & 0xFFFFull);
+                        const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
+                        const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
+                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
+                        const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
                         if (v_fb == 0u || c_sc >= scores[ve]) {
-                            enq_cold[n_valid] = ce;
-                            enq_vic[n_valid] = ve;
+                            s_enq_cold[n_valid] = ce;
+                            s_enq_vic[n_valid] = ve;
                             n_valid += 1u;
                         }
                     }
@@ -1020,9 +1035,9 @@ __global__ void sm103_layer_enter_predict_kernel(
                         for (uint32_t p = 0u; p < n_valid; ++p) {
                             MoverRequest* rslot = queue_ring + ((base_idx + p) & mask);
                             rslot->layer_idx = pred->layer_idx;
-                            rslot->expert_in = enq_cold[p];
-                            rslot->victim_expert = enq_vic[p];
-                            cooldown[enq_cold[p]] = step_now;
+                            rslot->expert_in = s_enq_cold[p];
+                            rslot->victim_expert = s_enq_vic[p];
+                            cooldown[s_enq_cold[p]] = step_now;
                         }
                         pred->last_enqueue_step = step_now;
                         asm volatile("fence.acq_rel.gpu;" ::: "memory");
@@ -1100,16 +1115,11 @@ __global__ void sm103_persistent_mover_kernel(
 ) {
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ __align__(8) uint64_t mbar[kTmaStages];
-    __shared__ uint16_t s_pred_hits[kMaxPredictExperts];
+    __shared__ __align__(8) uint16_t s_pred_hits[kMaxPredictExperts];
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane_id = threadIdx.x & 31u;
-    uint8_t* my_buf[kTmaStagesPerWarp];
-    if (warp_id < kTmaWarps) {
-        #pragma unroll
-        for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
-            my_buf[s] = smem + (warp_id * kTmaStagesPerWarp + s) * kTmaChunkBytes;
-        }
-    }
+    uint8_t* const my_buf0 = (warp_id < kTmaWarps) ? (smem + (warp_id * kTmaStagesPerWarp + 0u) * kTmaChunkBytes) : nullptr;
+    uint8_t* const my_buf1 = (warp_id < kTmaWarps) ? (smem + (warp_id * kTmaStagesPerWarp + 1u) * kTmaChunkBytes) : nullptr;
 
     if (threadIdx.x == 0) {
         #pragma unroll
@@ -1121,11 +1131,8 @@ __global__ void sm103_persistent_mover_kernel(
     }
     __syncthreads();
 
-    uint32_t phase[kTmaStagesPerWarp];
-    #pragma unroll
-    for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
-        phase[s] = 0u;
-    }
+    uint32_t phase0 = 0u;
+    uint32_t phase1 = 0u;
     uint32_t local_sense = 0u;
     uint64_t swaps_completed = 0ull;
     uint64_t bytes_copied = 0ull;
@@ -1134,6 +1141,7 @@ __global__ void sm103_persistent_mover_kernel(
     uint64_t mirrored_hits = 0ull;
     uint64_t mirrored_misses = 0ull;
     uint64_t mirrored_enqueues = 0ull;
+    uint32_t pred_offload_count = 0u;
     uint32_t urgent_active_seq = 0u;
     uint32_t urgent_next_idx = 0u;
 
@@ -1175,15 +1183,26 @@ __global__ void sm103_persistent_mover_kernel(
             uint32_t chosen_stage_slot = 0u;
             uint32_t chosen_cold_count = 0u;
 
+            // Step 1 uses TMA smem[0..127] exclusively on CTA 0 thread 0 (all other threads wait at Step 2 barrier)
+            // to eliminate .local stack spills for small sorting/enqueue scratch arrays.
+            uint64_t* const s_top_cold = reinterpret_cast<uint64_t*>(smem);
+            uint64_t* const s_top_vic = reinterpret_cast<uint64_t*>(smem + 32u);
+            int32_t* const s_enq_cold = reinterpret_cast<int32_t*>(smem + 64u);
+            int32_t* const s_enq_vic = reinterpret_cast<int32_t*>(smem + 80u);
+            int32_t* const s_u_exps = reinterpret_cast<int32_t*>(smem + 96u);
+
+            uint32_t idle_iters = 0u;
             while (true) {
-                mirror_predictor_metrics();
-                uint32_t stop = 0u;
-                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                             : "=r"(stop) : "l"(stop_flag) : "memory");
-                if (stop != 0u) {
-                    mirror_predictor_metrics();
-                    should_stop = 1u;
-                    break;
+                if ((idle_iters & 1023u) == 0u) {
+                    uint32_t stop = 0u;
+                    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                                 : "=r"(stop) : "l"(stop_flag) : "memory");
+                    if (stop != 0u) {
+                        mirror_predictor_metrics();
+                        store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                        should_stop = 1u;
+                        break;
+                    }
                 }
 
                 // Priority 1: prefill cold-expert staging (zero compute SM contention, pauses decode swaps).
@@ -1191,9 +1210,11 @@ __global__ void sm103_persistent_mover_kernel(
                 const uint32_t s_idx = (stage_next - 1u) & kStageSlotMask;
                 StageRequest* sslot = &hdr->stage_slots[s_idx];
                 uint32_t s_req = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(s_req) : "l"(&sslot->req_seq) : "memory");
                 if (s_req == stage_next) {
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                    idle_iters = 0u;
                     const uint32_t s_layer = sslot->layer_idx;
                     const uint32_t min_cold = sslot->min_cold;
                     const uint32_t max_staged = sslot->max_staged_rows;
@@ -1219,7 +1240,7 @@ __global__ void sm103_persistent_mover_kernel(
                             if (cold_list != nullptr && copy_limit > 0u && host_limit > 0u) {
                                 for (uint32_t i = 0u; i < copy_limit; ++i) {
                                     int32_t row = -1;
-                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                                                  : "=r"(row) : "l"(cold_list + i) : "memory");
                                     // Preserve 1-to-1 compact slot alignment with sm103_selective_cold_prepare_kernel:
                                     // out-of-range entries stage dummy row 0 into unused slot i.
@@ -1235,7 +1256,7 @@ __global__ void sm103_persistent_mover_kernel(
                             if (mask_out != nullptr) {
                                 for (uint32_t e = 0u; e < mask_limit; ++e) {
                                     int32_t slot_val = -1;
-                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                                                  : "=r"(slot_val) : "l"(live_map + e) : "memory");
                                     if (slot_val < 0) {
                                         if (max_staged > 0u && cold_count >= max_staged) {
@@ -1277,13 +1298,15 @@ __global__ void sm103_persistent_mover_kernel(
                 // Runs while layer_epoch is even (during MLA) so TMA copy finishes before MoE enters with 0 RCU wait.
                 {
                     uint32_t u_in_flight = 0u;
-                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                  : "=r"(u_in_flight) : "l"(&hdr->stage_in_flight) : "memory");
                     if (u_in_flight == 0u) {
                         uint32_t u_seq = 0u;
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                      : "=r"(u_seq) : "l"(&hdr->urgent_seq) : "memory");
                         if (u_seq != hdr->urgent_consumed && (u_seq & 1u) == 0u) {
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                            idle_iters = 0u;
                             if (u_seq != urgent_active_seq) {
                                 urgent_active_seq = u_seq;
                                 urgent_next_idx = 0u;
@@ -1291,12 +1314,11 @@ __global__ void sm103_persistent_mover_kernel(
                             const uint32_t u_layer = hdr->urgent_layer;
                             const uint32_t u_cnt_raw = hdr->urgent_count;
                             const uint32_t u_cnt = u_cnt_raw <= 4u ? u_cnt_raw : 4u;
-                            int32_t u_exps[4];
                             #pragma unroll
-                            for (uint32_t k = 0u; k < 4u; ++k) u_exps[k] = hdr->urgent_experts[k];
+                            for (uint32_t k = 0u; k < 4u; ++k) s_u_exps[k] = hdr->urgent_experts[k];
                             asm volatile("fence.acq_rel.gpu;" ::: "memory");
                             uint32_t u_seq2 = 0u;
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                          : "=r"(u_seq2) : "l"(&hdr->urgent_seq) : "memory");
                             if (u_seq2 != u_seq) {
                                 continue;
@@ -1306,7 +1328,7 @@ __global__ void sm103_persistent_mover_kernel(
                                 layers[u_layer].predictor_state != 0ull) {
                                 LayerMoverDesc& Lu = layers[u_layer];
                                 uint32_t ep_now = 0u;
-                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                              : "=r"(ep_now) : "l"(reinterpret_cast<const uint32_t*>(Lu.layer_epoch)) : "memory");
                                 if ((ep_now & 1u) == 0u) {
                                     const uint32_t host_limit =
@@ -1334,7 +1356,7 @@ __global__ void sm103_persistent_mover_kernel(
                                     }
                                     if (spare_slot >= 0) {
                                         while (urgent_next_idx < u_cnt) {
-                                            const int32_t cand_e = u_exps[urgent_next_idx++];
+                                            const int32_t cand_e = s_u_exps[urgent_next_idx++];
                                             if (cand_e < 0 || static_cast<uint32_t>(cand_e) >= host_limit ||
                                                 live_map[cand_e] >= 0) {
                                                 continue;
@@ -1357,7 +1379,7 @@ __global__ void sm103_persistent_mover_kernel(
                                                 bool in_urgent = false;
                                                 #pragma unroll
                                                 for (uint32_t k = 0u; k < 4u; ++k) {
-                                                    if (k < u_cnt && u_exps[k] == static_cast<int32_t>(e)) in_urgent = true;
+                                                    if (k < u_cnt && s_u_exps[k] == static_cast<int32_t>(e)) in_urgent = true;
                                                 }
                                                 if (in_urgent) continue;
                                                 const uint32_t b = born[e];
@@ -1417,15 +1439,17 @@ __global__ void sm103_persistent_mover_kernel(
 
                 // Priority 2: worker-offloaded decode predictor scoring & swap enqueue (off compute stream).
                 uint32_t ptail = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(ptail) : "l"(&hdr->predict_tail) : "memory");
                 const uint32_t phead = hdr->predict_head;
                 if (ptail != phead) {
                     PredictEntry* pe = &hdr->predict_ring[phead & kPredictRingMask];
                     uint32_t pseq = 0u;
-                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                  : "=r"(pseq) : "l"(&pe->seq) : "memory");
                     if (pseq == phead + 1u) {
+                        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                        idle_iters = 0u;
                         const uint32_t p_layer = pe->layer_idx;
                         const uint32_t p_routes = pe->num_routes <= kMaxPredictRoutes ? pe->num_routes : kMaxPredictRoutes;
                         if (p_layer < num_layers && layers[p_layer].predictor_state != 0ull) {
@@ -1474,8 +1498,11 @@ __global__ void sm103_persistent_mover_kernel(
                                         ? pred->num_host_experts
                                         : num_exp;
                                 const uint32_t k_max = raw_k_max < 4u ? raw_k_max : 4u;
-                                uint64_t top_cold[4] = {0ull, 0ull, 0ull, 0ull};
-                                uint64_t top_vic[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+                                #pragma unroll
+                                for (uint32_t p = 0u; p < 4u; ++p) {
+                                    s_top_cold[p] = 0ull;
+                                    s_top_vic[p] = ~0ull;
+                                }
                                 uint32_t n_cold = 0u;
                                 uint32_t n_vic = 0u;
 
@@ -1515,17 +1542,17 @@ __global__ void sm103_persistent_mover_kernel(
                                                 uint32_t pos = n_vic;
                                                 if (pos < k_max) {
                                                     n_vic += 1u;
-                                                } else if (vk >= top_vic[k_max - 1u]) {
+                                                } else if (vk >= s_top_vic[k_max - 1u]) {
                                                     pos = 4u;
                                                 } else {
                                                     pos = k_max - 1u;
                                                 }
                                                 if (pos < 4u) {
-                                                    while (pos > 0u && vk < top_vic[pos - 1u]) {
-                                                        top_vic[pos] = top_vic[pos - 1u];
+                                                    while (pos > 0u && vk < s_top_vic[pos - 1u]) {
+                                                        s_top_vic[pos] = s_top_vic[pos - 1u];
                                                         pos -= 1u;
                                                     }
-                                                    top_vic[pos] = vk;
+                                                    s_top_vic[pos] = vk;
                                                 }
                                             }
                                         }
@@ -1537,17 +1564,17 @@ __global__ void sm103_persistent_mover_kernel(
                                             uint32_t pos = n_cold;
                                             if (pos < k_max) {
                                                 n_cold += 1u;
-                                            } else if (ck <= top_cold[k_max - 1u]) {
+                                            } else if (ck <= s_top_cold[k_max - 1u]) {
                                                 pos = 4u;
                                             } else {
                                                 pos = k_max - 1u;
                                             }
                                             if (pos < 4u) {
-                                                while (pos > 0u && ck > top_cold[pos - 1u]) {
-                                                    top_cold[pos] = top_cold[pos - 1u];
+                                                while (pos > 0u && ck > s_top_cold[pos - 1u]) {
+                                                    s_top_cold[pos] = s_top_cold[pos - 1u];
                                                     pos -= 1u;
                                                 }
-                                                top_cold[pos] = ck;
+                                                s_top_cold[pos] = ck;
                                             }
                                         }
                                     }
@@ -1562,17 +1589,15 @@ __global__ void sm103_persistent_mover_kernel(
 
                                 const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
                                 if (eval_swap && pairs > 0u) {
-                                    int32_t enq_cold[4];
-                                    int32_t enq_vic[4];
                                     uint32_t n_valid = 0u;
                                     for (uint32_t p = 0u; p < pairs; ++p) {
-                                        const uint32_t c_sc = static_cast<uint32_t>(top_cold[p] >> 32);
-                                        const uint32_t v_fb = static_cast<uint32_t>(top_vic[p] >> 48);
-                                        const int32_t ce = static_cast<int32_t>((top_cold[p] & 0xFFFFFFFFull) - 1ull);
-                                        const int32_t ve = static_cast<int32_t>(top_vic[p] & 0xFFFFull);
+                                        const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
+                                        const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
+                                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
+                                        const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
                                         if (v_fb == 0u || c_sc >= scores[ve]) {
-                                            enq_cold[n_valid] = ce;
-                                            enq_vic[n_valid] = ve;
+                                            s_enq_cold[n_valid] = ce;
+                                            s_enq_vic[n_valid] = ve;
                                             n_valid += 1u;
                                         }
                                     }
@@ -1583,8 +1608,8 @@ __global__ void sm103_persistent_mover_kernel(
                                     if (n_valid > 0u) {
                                         const uint32_t mask = hdr->mask;
                                         for (uint32_t p = 0u; p < n_valid; ++p) {
-                                            const int32_t cold_e = enq_cold[p];
-                                            const int32_t vic_e = enq_vic[p];
+                                            const int32_t cold_e = s_enq_cold[p];
+                                            const int32_t vic_e = s_enq_vic[p];
                                             MoverRequest* rslot = ring + ((base_idx + p) & mask);
                                             rslot->layer_idx = p_layer;
                                             rslot->expert_in = cold_e;
@@ -1607,37 +1632,46 @@ __global__ void sm103_persistent_mover_kernel(
                         }
                         asm volatile("st.release.gpu.global.u32 [%0], %1;"
                                      :: "l"(&hdr->predict_head), "r"(phead + 1u) : "memory");
+                        pred_offload_count += 1u;
+                        if ((pred_offload_count & 255u) == 0u) {
+                            mirror_predictor_metrics();
+                        }
                         continue;
                     }
                 }
 
                 // Priority 3: background decode expert swaps (paused while any prefill stage is in flight).
                 uint32_t in_flight = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(in_flight) : "l"(&hdr->stage_in_flight) : "memory");
                 if (in_flight != 0u) {
-                    asm volatile("nanosleep.u32 32;");
+                    asm volatile("nanosleep.u32 384;");
+                    idle_iters += 1u;
                     continue;
                 }
 
                 uint32_t tail = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(tail) : "l"(&hdr->tail) : "memory");
                 const uint32_t head = hdr->head;
                 if (tail == head) {
-                    asm volatile("nanosleep.u32 64;");
+                    asm volatile("nanosleep.u32 384;");
+                    idle_iters += 1u;
                     continue;
                 }
 
                 MoverRequest* slot = ring + (head & hdr->mask);
                 uint32_t seq = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(seq) : "l"(&slot->seq) : "memory");
                 if (seq != head + 1u) {
                     // Producer reserved tail and is still writing payload fields.
-                    asm volatile("nanosleep.u32 32;");
+                    asm volatile("nanosleep.u32 64;");
+                    idle_iters += 1u;
                     continue;
                 }
+                asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                idle_iters = 0u;
 
                 const uint32_t layer_idx = slot->layer_idx;
                 const int32_t expert_in = slot->expert_in;
@@ -1661,7 +1695,9 @@ __global__ void sm103_persistent_mover_kernel(
 
                 if (live_map[expert_in] >= 0) {
                     skipped_resident += 1ull;
-                    store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                    if ((skipped_resident & 255ull) == 0ull) {
+                        store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                    }
                     continue;
                 }
 
@@ -1728,46 +1764,47 @@ __global__ void sm103_persistent_mover_kernel(
         // Step 2: Inter-CTA Barrier #1 broadcasts command (or stop) to all worker CTAs.
         worker_grid_barrier(hdr, local_sense);
         uint32_t stop_cmd = 0u;
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(stop_cmd) : "l"(&hdr->active_stop) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(stop_cmd) : "l"(&hdr->active_stop) : "memory");
         if (stop_cmd != 0u) {
             break;
         }
 
         uint32_t active_cmd = 0u;
         uint32_t layer_idx = 0u;
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(active_cmd) : "l"(&hdr->active_cmd) : "memory");
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(layer_idx) : "l"(&hdr->active_layer) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(active_cmd) : "l"(&hdr->active_cmd) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(layer_idx) : "l"(&hdr->active_layer) : "memory");
         const LayerMoverDesc& L = layers[layer_idx];
 
         // Step 3: Parallel 8-SM x 7-warp 2-stage pipelined 16 KiB 1D TMA copy across all 4 MXFP4 planes.
         // 56 independent TMA pipelines sustain ~367 GB/s idle and ~276 GB/s under concurrent HBM/GEMM load.
         if (warp_id < kTmaWarps && lane_id == 0u) {
-            uint32_t plane_chunks[4];
-            uint32_t plane_prefix[5];
+            // Each TMA warp owns a 64-byte slice of s_pred_hits (unused during Step 3) to avoid .local spills.
+            uint64_t* const warp_scratch64 = reinterpret_cast<uint64_t*>(s_pred_hits) + warp_id * 8u;
+            uint64_t* const dst_bases = warp_scratch64;
+            uint32_t* const plane_prefix = reinterpret_cast<uint32_t*>(warp_scratch64 + 4u);
             plane_prefix[0] = 0u;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint64_t rb = L.plane_row_bytes[p];
-                plane_chunks[p] = rb == 0ull ? 0u : static_cast<uint32_t>((rb + kTmaChunkBytes - 1ull) / kTmaChunkBytes);
-                plane_prefix[p + 1] = plane_prefix[p] + plane_chunks[p];
+                const uint32_t pc = rb == 0ull ? 0u : static_cast<uint32_t>((rb + kTmaChunkBytes - 1ull) / kTmaChunkBytes);
+                plane_prefix[p + 1] = plane_prefix[p] + pc;
             }
             const uint32_t chunks_per_expert = plane_prefix[4];
             uint32_t num_rows_copy = 1u;
             int32_t swap_src_row = 0;
             int32_t swap_dst_row = 0;
             bool is_compact = false;
-            uint64_t dst_bases[4];
             if (active_cmd == 2u) {
                 uint32_t s_idx = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(s_idx) : "l"(&hdr->active_stage_slot) : "memory");
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(num_rows_copy) : "l"(&hdr->active_cold_count) : "memory");
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(s_idx) : "l"(&hdr->active_stage_slot) : "memory");
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(num_rows_copy) : "l"(&hdr->active_cold_count) : "memory");
                 const StageRequest& sslot = hdr->stage_slots[s_idx];
                 is_compact = (sslot.max_staged_rows > 0u);
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) dst_bases[p] = sslot.dst_planes[p];
             } else {
-                asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(swap_src_row) : "l"(&hdr->active_expert_in) : "memory");
-                asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(swap_dst_row) : "l"(&hdr->active_spare_slot) : "memory");
+                asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(swap_src_row) : "l"(&hdr->active_expert_in) : "memory");
+                asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(swap_dst_row) : "l"(&hdr->active_spare_slot) : "memory");
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) dst_bases[p] = L.hbm_planes[p];
             }
@@ -1776,35 +1813,40 @@ __global__ void sm103_persistent_mover_kernel(
             const uint32_t chunk_start = blockIdx.x * kTmaWarps + warp_id;
             uint64_t* const my_mbar = mbar + warp_id * kTmaStagesPerWarp;
 
-            uint8_t* pending_dst[kTmaStagesPerWarp];
-            uint32_t pending_bytes[kTmaStagesPerWarp];
-            #pragma unroll
-            for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
-                pending_dst[s] = nullptr;
-                pending_bytes[s] = 0u;
-            }
+            uint8_t* pending_dst0 = nullptr;
+            uint8_t* pending_dst1 = nullptr;
+            uint32_t pending_bytes0 = 0u;
+            uint32_t pending_bytes1 = 0u;
             uint32_t iter = 0u;
             uint32_t st = 0u;
             uint32_t store_st = 0u;
 
             auto issue_store = [&](uint32_t stage) {
                 const uint32_t b_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&my_mbar[stage]));
+                uint32_t cur_phase = (stage == 0u) ? phase0 : phase1;
                 uint32_t done = 0u;
                 do {
                     asm volatile(
                         "{ .reg .pred p; "
                         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2; "
                         "selp.b32 %0, 1, 0, p; }"
-                        : "=r"(done) : "r"(b_addr), "r"(phase[stage]) : "memory"
+                        : "=r"(done) : "r"(b_addr), "r"(cur_phase) : "memory"
                     );
                 } while (!done);
-                phase[stage] ^= 1u;
+                if (stage == 0u) {
+                    phase0 ^= 1u;
+                } else {
+                    phase1 ^= 1u;
+                }
                 asm volatile("fence.proxy.async.shared::cta;");
-                const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(my_buf[stage]));
+                uint8_t* const stage_buf = (stage == 0u) ? my_buf0 : my_buf1;
+                uint8_t* const stage_dst = (stage == 0u) ? pending_dst0 : pending_dst1;
+                const uint32_t stage_bytes = (stage == 0u) ? pending_bytes0 : pending_bytes1;
+                const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(stage_buf));
                 asm volatile(
                     "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n"
                     "cp.async.bulk.commit_group;\n"
-                    :: "l"(pending_dst[stage]), "r"(s_addr), "r"(pending_bytes[stage]) : "memory"
+                    :: "l"(stage_dst), "r"(s_addr), "r"(stage_bytes) : "memory"
                 );
             };
 
@@ -1842,10 +1884,16 @@ __global__ void sm103_persistent_mover_kernel(
                     // With 2 stages/warp and lead 1, wait until the preceding store finishes reading my_buf[st].
                     asm volatile("cp.async.bulk.wait_group.read 0;");
                 }
-                const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(my_buf[st]));
+                uint8_t* const st_buf = (st == 0u) ? my_buf0 : my_buf1;
+                const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(st_buf));
                 const uint32_t b_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&my_mbar[st]));
-                pending_dst[st] = dst_ptr;
-                pending_bytes[st] = chunk_bytes;
+                if (st == 0u) {
+                    pending_dst0 = dst_ptr;
+                    pending_bytes0 = chunk_bytes;
+                } else {
+                    pending_dst1 = dst_ptr;
+                    pending_bytes1 = chunk_bytes;
+                }
                 asm volatile(
                     "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%2], [%3], %1, [%0];\n"
@@ -1872,7 +1920,7 @@ __global__ void sm103_persistent_mover_kernel(
         // Step 4.5: Optional inline CSF -> F8_128x4 scale expansion into pre-expanded HBM scale pools.
         if (active_cmd == 1u && L.hbm_w13_scale != 0ull && L.hbm_w2_scale != 0ull && L.hbm_planes[3] != 0ull) {
             int32_t exp_spare_slot = 0;
-            asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                          : "=r"(exp_spare_slot) : "l"(&hdr->active_spare_slot) : "memory");
             if (exp_spare_slot >= 0) {
                 mover_expand_csf_row_grid(L, exp_spare_slot, smem);
@@ -1914,15 +1962,20 @@ __global__ void sm103_persistent_mover_kernel(
                 if (ep & 1u) {
                     rcu_waits += 1ull;
                     uint32_t cur = ep;
+                    uint32_t rcu_iters = 0u;
                     while (cur == ep) {
-                        uint32_t stop = 0u;
-                        asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                                     : "=r"(stop) : "l"(stop_flag) : "memory");
-                        if (stop != 0u) break;
+                        if ((rcu_iters & 1023u) == 0u) {
+                            uint32_t stop = 0u;
+                            asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                                         : "=r"(stop) : "l"(stop_flag) : "memory");
+                            if (stop != 0u) break;
+                        }
+                        rcu_iters += 1u;
                         asm volatile("nanosleep.u32 32;");
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                      : "=r"(cur) : "l"(epoch_ptr) : "memory");
                     }
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 }
 
                 // Victim slot is now guaranteed unused by any active MegaMoE invocation.
@@ -1936,6 +1989,7 @@ __global__ void sm103_persistent_mover_kernel(
                 store_metric_sys(metrics, metrics_count, 2u, rcu_waits);
                 store_metric_sys(metrics, metrics_count, 4u,
                                  (static_cast<uint64_t>(layer_idx) << 32) | static_cast<uint32_t>(expert_in));
+                mirror_predictor_metrics();
             }
         }
     }
@@ -2097,7 +2151,19 @@ void launch_selective_stage_request(
     ));
     const c10::cuda::CUDAGuard device_guard(queue_header.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
-    sm103_selective_stage_request_kernel<<<1, 1, 0, stream>>>(
+    cudaLaunchConfig_t config = {};
+    config.gridDim = dim3(1u, 1u, 1u);
+    config.blockDim = dim3(1u, 1u, 1u);
+    config.dynamicSmemBytes = 0u;
+    config.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = attr;
+    config.numAttrs = 1;
+    cudaError_t err = cudaLaunchKernelEx(
+        &config,
+        sm103_selective_stage_request_kernel,
         reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr()),
         static_cast<uint32_t>(layer_idx),
         reinterpret_cast<uint64_t>(plane0.data_ptr()),
@@ -2110,7 +2176,7 @@ void launch_selective_stage_request(
         static_cast<uint32_t>(max_staged_rows),
         max_list_rows
     );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    TORCH_CHECK(err == cudaSuccess, "launch_selective_stage_request failed: ", cudaGetErrorString(err));
 }
 
 static void launch_layer_enter_staged_impl(

@@ -490,6 +490,7 @@ def _correction_tiles(
     P,
     Q,
     Selected,
+    PMass,
     Partials,
     Limits,
     Seeds,
@@ -508,18 +509,29 @@ def _correction_tiles(
     BLOCK: tl.constexpr,
     HAS_LIMITS: tl.constexpr,
     WORDS: tl.constexpr,
+    PRECOMPUTED_MASSES: tl.constexpr = False,
 ):
     tile, row = tl.program_id(0), tl.program_id(1)
     first_position = tl.program_id(2) * POS_PAD
     position = first_position + tl.arange(0, POS_PAD)
     limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
     if HAS_LIMITS:
         if first_position >= limit:
-            base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
             tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             return
+    active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
+    if PRECOMPUTED_MASSES:
+        pmass = tl.load(PMass + (row * WIDTH + position) * BLOCKS + tile, active_pos & (position < WIDTH), other=0.0)
+    else:
+        pmass = tl.load(base, active_pos & (position < WIDTH), other=0.0)
+    if tl.sum((pmass != 0.0).to(tl.int32), 0) == 0:
+        tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+        tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+        tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+        return
     rank = tl.arange(0, RANK_PAD)
     selected = Selected + (row * WORLD + rank) * WORDS
     log_prefix = tl.full((), 0.0, tl.float32)
@@ -534,7 +546,6 @@ def _correction_tiles(
                 log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
     local = tile * BLOCK + tl.arange(0, BLOCK)
     token = tl.load(VocabularyOffset) + local
-    active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
     inside = active_pos[:, None] & (position[:, None] < WIDTH) & (local[None, :] < LOCAL) & (token[None, :] < VOCAB)
     p = tl.load(P + (row * WIDTH + position[:, None]) * LOCAL + local[None, :], inside, other=0.0)
     q = tl.load(
@@ -1168,6 +1179,7 @@ class PreparedVocabularyBlockVerification:
                 self.p,
                 self.q,
                 s["selected"],
+                self.target_tile_masses,
                 s["partials"],
                 self.limits,
                 state.seed,
@@ -1188,6 +1200,7 @@ class PreparedVocabularyBlockVerification:
             BLOCK=256,
             HAS_LIMITS=self.limits is not None,
             WORDS=self.summary_words,
+            PRECOMPUTED_MASSES=self.precomputed_masses,
             num_warps=4,
             enable_fp_fusion=False,
         )
