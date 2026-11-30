@@ -54,7 +54,8 @@ def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch,
         shared, options = calls.pop()
         assert shared is layer.shared
         assert options == dict(parallel_plans=(layer.router_projection.plan, layer.router.plan,
-            layer.experts.plan), session=session, workspace=workspace, defer_launch=rows > 4)
+            layer.experts.plan), session=session, workspace=workspace,
+            defer_launch=(rows <= 4) or (rows > 64))
     assert not calls
 
 

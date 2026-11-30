@@ -136,6 +136,8 @@ def _roce_supports_addend(runtime, source) -> bool:
     """True when this RoCE runtime fuses ``addend`` in-kernel for ``source``."""
     if not _accepts_keyword(getattr(runtime, "all_reduce", None), "addend"):
         return False
+    if getattr(runtime, "supports_all_peer_auxiliary", False):
+        return True
     predicate = getattr(runtime, "should_allreduce_addend", None)
     if callable(predicate):
         return bool(predicate(source))

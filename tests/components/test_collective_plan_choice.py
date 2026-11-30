@@ -315,6 +315,9 @@ def test_roce_supports_addend_matches_live_ring2_contract(
     from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
     from hyperflare_recipes.components import collectives
 
+    if not hasattr(RoceOneshotAllReduce, "_uses_ring2"):
+        pytest.skip("installed b12x predates RoCE ring2 addend/gate support")
+
     runtime = object.__new__(RoceOneshotAllReduce)
     runtime.world_size = world_size
     runtime.ring = ring
@@ -325,11 +328,41 @@ def test_roce_supports_addend_matches_live_ring2_contract(
     runtime._slot_bytes = slot_bytes
 
     source = torch.empty(shape, dtype=dtype)
-    assert collectives._roce_supports_addend(runtime, source) is expect_fused
+    assert runtime._uses_ring2(dtype, source.numel() * source.element_size()) is expect_fused
+    expected = True if getattr(runtime, "supports_all_peer_auxiliary", False) else expect_fused
+    assert collectives._roce_supports_addend(runtime, source) is expected
     assert collectives._accepts_keyword(roce_prep._PreparedRoce.all_reduce, "addend") is True
     assert collectives._accepts_keyword(RoceOneshotAllReduce.all_gather, "gate") is True
     assert collectives._accepts_keyword(RoceOneshotAllReduce._run_prepared_all_gather, "gate") is True
     assert collectives._accepts_keyword(roce_prep._PreparedRoce.all_gather, "gate") is True
+
+
+def test_roce_supports_addend_prefers_all_peer_auxiliary_over_ring2_fallback():
+    from hyperflare_recipes.components import collectives
+
+    class _AllPeerAndRing2Runtime:
+        supports_all_peer_auxiliary = True
+
+        def all_reduce(self, inp, *, out=None, addend=None, plan=None):
+            return out
+
+        def _uses_ring2(self, dtype, nbytes):
+            return False
+
+    class _Ring2OnlyRuntime:
+        supports_all_peer_auxiliary = False
+
+        def all_reduce(self, inp, *, out=None, addend=None, plan=None):
+            return out
+
+        def _uses_ring2(self, dtype, nbytes):
+            return nbytes % 32 == 0
+
+    small_16b = torch.empty((1, 8), dtype=torch.bfloat16)
+    wide_32b = torch.empty((1, 16), dtype=torch.bfloat16)
+    assert collectives._roce_supports_addend(_AllPeerAndRing2Runtime(), small_16b) is True
+    assert collectives._roce_supports_addend(_Ring2OnlyRuntime(), small_16b) is False
+    assert collectives._roce_supports_addend(_Ring2OnlyRuntime(), wide_32b) is True
 
 
 @pytest.mark.parametrize(
