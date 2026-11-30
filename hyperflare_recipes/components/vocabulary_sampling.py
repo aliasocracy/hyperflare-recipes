@@ -796,9 +796,10 @@ def _complete_block(
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
     offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
-    log_prefix, survival = tl.full((), 0.0, tl.float32), tl.full((), 1.0, tl.float32)
+    log_prefix = tl.full((), 0.0, tl.float32)
     accepted = tl.full((), 0, tl.int32)
     step_ids = tl.arange(0, POSITIONS)
+    probs = tl.full((POSITIONS,), 0.0, tl.float32)
     survivals = tl.full((POSITIONS,), -1.0, tl.float32)
     for step in tl.static_range(WIDTH):
         if step < limit:
@@ -829,8 +830,22 @@ def _complete_block(
                     bits, _, _, _ = tl.philox(seed, counter.to(tl.uint32), (counter >> 32).to(tl.uint32), 0, 0)
                     draw = (bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10
                     accepted = tl.where(draw <= probability, step + 1, accepted)
-                    survival *= tl.minimum(tl.div_rn(p, q), 1.0)
-                    survivals = tl.where(step_ids == step, survival, survivals)
+                    clamped_prob = tl.where(
+                        probability == probability, tl.minimum(tl.maximum(probability, 0.0), 1.0), 0.0
+                    )
+                    probs = tl.where(step_ids == step, clamped_prob, probs)
+    # Block verification accepts prefix >= s + 1 iff at least one independent test
+    # k in s..(limit - 1) satisfies draw_k <= h_k, giving conditional survival
+    # P(accepted >= s + 1 | drafts) = 1 - prod_{k=s}^{limit - 2} (1 - h_k).
+    # Evaluating backward via S_s = S_{s+1} + h_s * (1 - S_{s+1}) preserves FP32
+    # monotonicity and avoids catastrophic cancellation near 0.
+    suffix = tl.full((), 0.0, tl.float32)
+    for back in tl.static_range(WIDTH - 1):
+        step = WIDTH - 2 - back
+        if step < limit - 1:
+            h = tl.sum(tl.where(step_ids == step, probs, 0.0), 0)
+            suffix = tl.minimum(suffix + h * (1.0 - suffix), 1.0)
+            survivals = tl.where(step_ids == step, suffix, survivals)
     correction = Residual + ((row * WIDTH + accepted) * WORLD + rank) * WORDS
     winners = tl.load(correction + 1, rank < WORLD, other=-float("inf"))
     selected_rank = tl.argmax(winners, 0, tie_break_left=True)
