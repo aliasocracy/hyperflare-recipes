@@ -236,8 +236,13 @@ class SM103Config:
         if self.prefill_staging is None:
             return 0
         per_expert = 3 * model.text["hidden_size"] * model.text["moe_intermediate_size"] * 17 // 32
-        rows = [len(p.host) for name, p in self.placements if name.startswith("layers.")
-                and len(p.host) >= self.prefill_staging.min_cold_experts]
+        rows = [
+            (min(len(p.host), p.experts - len(p.hbm)) if self.dynamic_mover is not None else len(p.host))
+            for name, p in self.placements
+            if name.startswith("layers.")
+            and (min(len(p.host), p.experts - len(p.hbm)) if self.dynamic_mover is not None else len(p.host))
+            >= self.prefill_staging.min_cold_experts
+        ]
         if not rows:
             raise ValueError("prefill staging requires a target host tier that can meet its cold-demand threshold")
         return 3 * max(rows) * per_expert

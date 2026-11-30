@@ -5,6 +5,7 @@
 """Prepare DeepSeek text weights, file-backed Engram tables, and native graph catalogs."""
 
 import contextlib
+import ctypes
 import hashlib
 import json
 from dataclasses import dataclass, replace
@@ -367,7 +368,8 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     from .reference_checkpoint import ReferenceCheckpoint
     from .reference_engram import ReferenceEngramDelivery
     from .reference_model import (
-        ReferenceExpertPreparation, ReferenceModel, reference_yoco_keep_tokens,
+        ReferenceExpertPreparation, ReferenceModel,
+        _restore_reference_process_globals, reference_yoco_keep_tokens,
     )
     from .reference_parameters import ReferenceParameters
 
@@ -483,7 +485,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
     from .reference_engram import ReferenceEngramHistory
     from .reference_generation import ReferenceGeneration, ReferencePrefill
-    from .reference_model import declare_reference_weights
+    from .reference_model import _restore_reference_process_globals, declare_reference_weights
     from .reference_resume import ReferenceResume
     from .reference_speculation import ReferenceSpeculation
     from .reference_vision import ReferenceVision
@@ -514,8 +516,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         b * (w - 1) for b, w, _ in config.packed_speculative_depth_shapes
         if 1 <= b * (w - 1) <= LOW_LATENCY_FP8_MAX_ROWS
     })
+    _restore_reference_process_globals(compute_sm_count)
     model.bind_low_latency_fp8_projections(
-        target_rows=target_small_rows, draft_rows=draft_small_rows, session=session)
+        target_rows=target_small_rows, draft_rows=draft_small_rows,
+        session=session, kernel_cache=config.kernel_cache)
     sm103_decode_resources = model.bind_sm103_decode_optimizations(
         target_rows=target_small_rows, draft_rows=draft_small_rows,
         kernel_cache=config.kernel_cache, session=session,
@@ -582,36 +586,34 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         if staging is not None:
             from hyperflare_recipes.components.megamoe_staging import PreparedExpertStage
 
-            streams = ([torch.cuda.Stream(device=device) for _ in range(2)] if config.stream_overlap
-                       else [None, None])
+            streams = ([torch.cuda.Stream(device=device, priority=-1) for _ in range(2)]
+                       if config.stream_overlap else [None, None])
             placements = dict(config.sm103.placements)
             stage_limit = (model.model.yoco_boundary_layer_idx
                            if model.yoco_keep_tokens is not None and model.yoco_keep_tokens < staging.min_rows
                            else len(model.model.layers))
-            mover_layer_indices = (
-                {tier: idx for idx, (tier, _) in enumerate(experts.mover.layers)}
-                if experts.mover is not None else {}
-            )
             for index in range(stage_limit):
                 expert = experts.weights[f"layers.{index}.ffn"]
-                host_experts = placements[f"layers.{index}.ffn"].host
-                if expert.host_tier is not None and expert.host_tier.rows >= staging.min_cold_experts:
-                    worker_mover = None
-                    mover_layer_idx = None
-                    if getattr(expert.host_tier, "indirection", False):
+                placement = placements[f"layers.{index}.ffn"]
+                host_experts = placement.host
+                is_indir = bool(expert.host_tier is not None and getattr(expert.host_tier, "indirection", False))
+                cold_budget = (placement.experts - len(placement.hbm)) if is_indir else (
+                    0 if expert.host_tier is None else expert.host_tier.rows
+                )
+                if expert.host_tier is not None and cold_budget >= staging.min_cold_experts:
+                    if is_indir:
                         stage_map = expert.host_tier.live_slot_map
                         stage_ids = range(expert.host_tier.rows)
-                        if expert.host_tier in mover_layer_indices:
-                            worker_mover = experts.mover
-                            mover_layer_idx = mover_layer_indices[expert.host_tier]
+                        max_cold_rows = cold_budget
                     else:
                         stage_map = expert.expert_map
                         stage_ids = host_experts
+                        max_cold_rows = None
                     expert_stagers[index] = PreparedExpertStage(
                         expert.host_tier, streams[len(expert_stagers) % 2],
                         stage_map, stage_ids, session=session, workspace=arena,
                         name=f"prefill-stage-{index}", min_cold=staging.min_cold_experts,
-                        worker_mover=worker_mover, layer_idx=mover_layer_idx)
+                        max_cold_rows=max_cold_rows)
             if not expert_stagers:
                 raise ValueError("prefill staging requires eligible target host experts")
         model.bind_prefill_staging(expert_stagers, min_rows=1024 if staging is None else staging.min_rows)
@@ -753,7 +755,32 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                  f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
 
+    unbacked_dynamic = []
+
+    def release_dynamic_regions():
+        # Dynamic KV and state regions are unbacked while CompilePool workers run because
+        # materialize() restores them before warmup and CUDA graph capture.
+        if not config.compile_decoder:
+            return
+        torch.cuda.synchronize(device)
+        for region in core_storage.dynamic_regions:
+            if region.nbytes <= 0:
+                continue
+            unbacked_dynamic.append((region, region.nbytes))
+            while region.mappings:
+                addr, sz = region.mappings[-1]
+                region.cuda.call("cuMemUnmap", ctypes.c_uint64(addr), ctypes.c_size_t(sz))
+                region.mappings.pop()
+                region.nbytes -= sz
+
+    def restore_dynamic_regions():
+        while unbacked_dynamic:
+            region, saved_nbytes = unbacked_dynamic[-1]
+            region.grow(saved_nbytes)
+            unbacked_dynamic.pop()
+
     def materialize():
+        restore_dynamic_regions()
         if feature_pool is not None:
             feature_pool.materialize()
         pool.clear_for_preparation()
@@ -848,6 +875,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
              _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
         torch.cuda.empty_cache()
+        release_dynamic_regions()
         capture_kwargs = {}
         if "compile_options" in inspect.signature(capture_forwards).parameters:
             capture_kwargs["compile_options"] = compile_options
@@ -864,6 +892,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             )
             buffers[experts.mover.control_buffer_name] = experts.mover.control_region.device_view
     finally:
+        restore_dynamic_regions()
         if feature_pool is not None:
             feature_pool.materialize()
     session.freeze()
@@ -1240,7 +1269,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
                  f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
+    unbacked_dynamic = []
+
+    def release_dynamic_regions():
+        # Dynamic KV and state regions are unbacked while CompilePool workers run because
+        # materialize() restores them before warmup and CUDA graph capture.
+        if not config.compile_decoder:
+            return
+        torch.cuda.synchronize(device)
+        for region in core_storage.dynamic_regions:
+            if region.nbytes <= 0:
+                continue
+            unbacked_dynamic.append((region, region.nbytes))
+            while region.mappings:
+                addr, sz = region.mappings[-1]
+                region.cuda.call("cuMemUnmap", ctypes.c_uint64(addr), ctypes.c_size_t(sz))
+                region.mappings.pop()
+                region.nbytes -= sz
+
+    def restore_dynamic_regions():
+        while unbacked_dynamic:
+            region, saved_nbytes = unbacked_dynamic[-1]
+            region.grow(saved_nbytes)
+            unbacked_dynamic.pop()
+
     def materialize():
+        restore_dynamic_regions()
         if feature_pool is not None:
             feature_pool.materialize()
         pool.clear_for_preparation()

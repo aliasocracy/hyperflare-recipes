@@ -151,6 +151,9 @@ __global__ void __launch_bounds__(w8::kBlockThreads, 1) attn_par_kernel(const __
                 asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p.epoch), "r"(next_tag) : "memory");
             }
             if (p.prefetch_n > 0) w7::prefetch_stage(p.prefetch_table, p.prefetch_n, blockIdx.x, gridDim.x);
+            if (p.prefetch_bytes0 > 0 || p.prefetch_bytes1 > 0)
+                w7::prefetch_pair(p.prefetch_ptr0, p.prefetch_bytes0, p.prefetch_ptr1, p.prefetch_bytes1,
+                                  blockIdx.x, gridDim.x);
         }
         return;
     }
@@ -187,10 +190,10 @@ __global__ void __launch_bounds__(w8::kBlockThreads, 1) attn_par_kernel(const __
     }
 }
 
-// Split-dims sequential mode (SS, stage_attn_ss.cuh): no cross-CTA hand-over; task = (token, 32-head group, T dim tiles)
-template <int T>
+// Split-dims sequential mode (SS, stage_attn_ss.cuh): no cross-CTA hand-over; task = (token, 32-head group, hs, T dim tiles)
+template <int T, int HS = 1>
 __global__ void __launch_bounds__(w8::kBlockThreads, 1) attn_ss_kernel(const __grid_constant__ w1::AttnParams p) {
-    using SS = w1::AttnSS<T>;
+    using SS = w1::AttnSS<T, HS>;
     extern __shared__ uint8_t smem_raw[];
     __shared__ uint32_t tmem_slot;
     __shared__ __align__(8) uint64_t ss_bars[6 + SS::kMaxBlocks];
@@ -217,10 +220,13 @@ __global__ void __launch_bounds__(w8::kBlockThreads, 1) attn_ss_kernel(const __g
     w8::StandaloneSync sync;
     const int ntask = p.s_q * SS::kTasksPerToken;
     if (warp == w8::kProducerWarp) {
-        // warp 8: W7 prefetch, then the MMA issuer
+        // warp 8: issue MMAs immediately, then W7 prefetch while compute warps execute PV/epilogue
         if (lane == 0) {
-            if (p.prefetch_n > 0) w7::prefetch_stage(p.prefetch_table, p.prefetch_n, blockIdx.x, gridDim.x);
             for (int task = blockIdx.x; task < ntask; task += gridDim.x) SS::issue_loop(p, task, sync, smem, tmem, bars);
+            if (p.prefetch_n > 0) w7::prefetch_stage(p.prefetch_table, p.prefetch_n, blockIdx.x, gridDim.x);
+            if (p.prefetch_bytes0 > 0 || p.prefetch_bytes1 > 0)
+                w7::prefetch_pair(p.prefetch_ptr0, p.prefetch_bytes0, p.prefetch_ptr1, p.prefetch_bytes1,
+                                  blockIdx.x, gridDim.x);
         }
         return;
     }
@@ -282,6 +288,11 @@ int num_sms() {
     return override_sms > 0 ? std::min(override_sms, dev_sms) : dev_sms;
 }
 
+int cap_sms(int64_t max_ctas) {
+    if (max_ctas > 0) return std::min<int>((int)max_ctas, device_num_sms());
+    return num_sms();
+}
+
 void set_num_sms(int n) {
     TORCH_CHECK(n >= 0, "w1_attn num_sms override must be non-negative");
     g_num_sms_override.store(n, std::memory_order_relaxed);
@@ -305,12 +316,12 @@ uint32_t configure_par() {
     }
     return kSmemPar;
 }
-template <int T>
+template <int T, int HS = 1>
 uint32_t configure_ss() {
     static bool done = false;
-    constexpr uint32_t smem = w1::AttnSS<T>::kSmemBytes + 1024;
+    constexpr uint32_t smem = w1::AttnSS<T, HS>::kSmemBytes + 1024;
     if (!done) {
-        TORCH_CHECK(cudaFuncSetAttribute(attn_ss_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) ==
+        TORCH_CHECK((cudaFuncSetAttribute(attn_ss_kernel<T, HS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)) ==
                     cudaSuccess);
         done = true;
     }
@@ -326,10 +337,12 @@ uint32_t configure_cx() {
     }
     return smem;
 }
-void launch_cx(const w1::AttnParams& p, int S, bool pdl) {
+void launch_cx(const w1::AttnParams& p, int S, bool pdl, int64_t max_ctas) {
+    const int grid = 2 * S;
+    TORCH_CHECK(max_ctas <= 0 || grid <= cap_sms(max_ctas), "w1 cx grid exceeds compute_sm_count");
     const uint32_t smem = configure_cx();
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(2 * S);
+    cfg.gridDim = dim3(grid);
     cfg.blockDim = dim3(w1::AttnCX::kThreads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -345,22 +358,23 @@ void launch_cx(const w1::AttnParams& p, int S, bool pdl) {
     cudaError_t e = cudaLaunchKernelEx(&cfg, attn_cx_kernel, p);
     TORCH_CHECK(e == cudaSuccess, "w1 cx launch failed: ", cudaGetErrorString(e));
 }
-template <int T>
+template <int T, int HS = 1>
 void launch_ss(const w1::AttnParams& p, int S, bool pdl, int64_t max_ctas) {
-    const uint32_t smem = configure_ss<T>();
-    int grid = std::min(S * w1::AttnSS<T>::kTasksPerToken, num_sms());
-    if (max_ctas > 0) grid = std::min<int>(grid, (int)max_ctas);
+    const uint32_t smem = configure_ss<T, HS>();
+    const int grid = std::min(S * w1::AttnSS<T, HS>::kTasksPerToken, cap_sms(max_ctas));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(grid);
     cfg.blockDim = dim3(w8::kBlockThreads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = c10::cuda::getCurrentCUDAStream().stream();
-    cudaLaunchAttribute attr[1];
+    cudaLaunchAttribute attr[2] = {};
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+    attr[1].id = cudaLaunchAttributePriority;
+    attr[1].val.priority = -1;
     cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, attn_ss_kernel<T>, p);
+    cfg.numAttrs = 2;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, attn_ss_kernel<T, HS>, p);
     TORCH_CHECK(e == cudaSuccess, "w1 ss launch failed: ", cudaGetErrorString(e));
 }
 
@@ -387,7 +401,9 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
                     c10::optional<torch::Tensor> comp_lens, torch::Tensor out_fp8, torch::Tensor out_sf,
                     torch::Tensor part_o, torch::Tensor part_ml, torch::Tensor flags, torch::Tensor epoch,
                     c10::optional<torch::Tensor> prefetch_table, int64_t n_chunks, int64_t nsub, bool pdl,
-                    int64_t max_ctas, c10::optional<torch::Tensor> dbg_ts, bool token_interleaved = false) {
+                    int64_t max_ctas, c10::optional<torch::Tensor> dbg_ts, bool token_interleaved = false,
+                    c10::optional<torch::Tensor> prefetch_t0 = c10::nullopt,
+                    c10::optional<torch::Tensor> prefetch_t1 = c10::nullopt) {
     const c10::cuda::OptionalCUDAGuard device_guard(q.device());
     const int S = (int)q.size(0);
     TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && q.size(1) == 64 && q.size(2) == 512 &&
@@ -397,7 +413,7 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
     const bool ss = n_chunks == -2;
     const bool par = n_chunks == -1;
     const bool cx = n_chunks == -3;
-    TORCH_CHECK(bitwise || par || cx || (ss && (nsub == 1 || nsub == 2 || nsub == 4)) ||
+    TORCH_CHECK(bitwise || par || cx || (ss && (nsub == -2 || nsub == 1 || nsub == 2 || nsub == 4)) ||
                 (nsub >= 1 && nsub <= 2 && n_chunks >= 1 && n_chunks <= 10));
     w1::AttnParams p = {};
     p.q = reinterpret_cast<const uint16_t*>(q.data_ptr());
@@ -445,6 +461,14 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
         p.prefetch_table = prefetch_table->data_ptr<int64_t>();
         p.prefetch_n = (int)prefetch_table->size(0);
     }
+    if (prefetch_t0.has_value() && prefetch_t0->defined()) {
+        p.prefetch_ptr0 = prefetch_t0->data_ptr();
+        p.prefetch_bytes0 = prefetch_t0->numel() * prefetch_t0->element_size();
+    }
+    if (prefetch_t1.has_value() && prefetch_t1->defined()) {
+        p.prefetch_ptr1 = prefetch_t1->data_ptr();
+        p.prefetch_bytes1 = prefetch_t1->numel() * prefetch_t1->element_size();
+    }
     p.out_fp8 = reinterpret_cast<uint8_t*>(out_fp8.data_ptr());
     p.out_sf = out_sf.data_ptr<int32_t>();
     p.sf_stride_tok = out_sf.stride(0);
@@ -455,17 +479,19 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
     if (cx) {
         TORCH_CHECK((total + 63) / 64 <= w1::AttnCX::kMaxBlocks, "too many key blocks for the CX mode");
         TORCH_CHECK(p.swa_width <= 128, "CX: window slots must fit the first key pair");
-        launch_cx(p, S, pdl);
+        launch_cx(p, S, pdl, max_ctas);
         return;
     }
     if (ss) {
         TORCH_CHECK((total + 63) / 64 <= w1::AttnSS<1>::kMaxBlocks, "too many key blocks for the SS mode");
-        if (nsub == 1)
-            launch_ss<1>(p, S, pdl, max_ctas);
+        if (nsub == -2)
+            launch_ss<1, 2>(p, S, pdl, max_ctas);
+        else if (nsub == 1)
+            launch_ss<1, 1>(p, S, pdl, max_ctas);
         else if (nsub == 2)
-            launch_ss<2>(p, S, pdl, max_ctas);
+            launch_ss<2, 1>(p, S, pdl, max_ctas);
         else
-            launch_ss<4>(p, S, pdl, max_ctas);
+            launch_ss<4, 1>(p, S, pdl, max_ctas);
         return;
     }
     if (par) {
@@ -481,8 +507,7 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
                     "scratch too small for the bitwise-parallel mode");
         p.par_nb = NB;
         const uint32_t smem_par = configure_par();
-        int grid = std::min(S * NB + S * 8, num_sms());
-        if (max_ctas > 0) grid = std::min<int>(grid, (int)max_ctas);
+        const int grid = std::min(S * NB + S * 8, cap_sms(max_ctas));
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(grid);
         cfg.blockDim = dim3(w8::kBlockThreads);
@@ -506,8 +531,7 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
                         cudaSuccess);
             cfg_seq = true;
         }
-        int grid = std::min(w1::AttnSeq::num_tasks(p, S), num_sms());
-        if (max_ctas > 0) grid = std::min<int>(grid, (int)max_ctas);
+        const int grid = std::min(w1::AttnSeq::num_tasks(p, S), cap_sms(max_ctas));
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(grid);
         cfg.blockDim = dim3(w8::kBlockThreads);
@@ -529,8 +553,7 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
         configured = true;
     }
     const int tasks = std::max(Split::num_tasks(p, S), Combine::num_tasks(p, S));
-    int grid = std::min(tasks, num_sms());
-    if (max_ctas > 0) grid = std::min<int>(grid, (int)max_ctas);
+    const int grid = std::min(tasks, cap_sms(max_ctas));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(grid);
     cfg.blockDim = dim3(w8::kBlockThreads);
@@ -548,9 +571,10 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
 void w1_attn_prepare() {
     configure_par();
     configure_cx();
-    configure_ss<1>();
-    configure_ss<2>();
-    configure_ss<4>();
+    configure_ss<1, 2>();
+    configure_ss<1, 1>();
+    configure_ss<2, 1>();
+    configure_ss<4, 1>();
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -561,7 +585,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out_fp8"), py::arg("out_sf"), py::arg("part_o"), py::arg("part_ml"),
           py::arg("flags"), py::arg("epoch"), py::arg("prefetch_table"),
           py::arg("n_chunks"), py::arg("nsub"), py::arg("pdl"),
-          py::arg("max_ctas"), py::arg("dbg_ts"), py::arg("token_interleaved") = false);
+          py::arg("max_ctas"), py::arg("dbg_ts"), py::arg("token_interleaved") = false,
+          py::arg("prefetch_t0") = c10::nullopt, py::arg("prefetch_t1") = c10::nullopt);
     m.def("w1_attn_prepare", &w1_attn_prepare);
     m.def("set_num_sms", &set_num_sms, py::arg("n"));
     m.def("get_num_sms", &get_num_sms);

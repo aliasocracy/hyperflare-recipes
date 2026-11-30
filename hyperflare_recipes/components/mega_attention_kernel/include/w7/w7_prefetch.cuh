@@ -37,4 +37,13 @@ __device__ __forceinline__ void prefetch_stage(const int64_t* __restrict__ table
   }
 }
 
+__device__ __forceinline__ void prefetch_pair(const void* ptr0, int64_t nbytes0, const void* ptr1, int64_t nbytes1,
+                                              int64_t worker, int64_t workers) {
+  const int64_t ranges[4] = {
+      reinterpret_cast<int64_t>(ptr0), nbytes0,
+      reinterpret_cast<int64_t>(ptr1), nbytes1,
+  };
+  prefetch_stage(ranges, 2, worker, workers);
+}
+
 }  // namespace w7

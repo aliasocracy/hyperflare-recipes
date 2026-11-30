@@ -100,7 +100,7 @@ sm103_router_gemm_kernel(
     __nv_bfloat16* s_w = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     __nv_bfloat16* s_x = s_w + 4 * N_TILE * K_STRIDE;
 
-    auto issue_stage = [&](int st) {
+    auto issue_w_stage = [&](int st) {
         const int k_off = k_base + st * 128;
         #pragma unroll
         for (int idx = tid; idx < N_TILE * 16; idx += 256) {
@@ -109,6 +109,10 @@ sm103_router_gemm_kernel(
             cp_async16(s_w + (st * N_TILE + r) * K_STRIDE + c8 * 8,
                        W + static_cast<size_t>(e_base + r) * K + k_off + c8 * 8);
         }
+    };
+
+    auto issue_x_stage = [&](int st) {
+        const int k_off = k_base + st * 128;
         #pragma unroll
         for (int idx = tid; idx < M_MAX_TILE * 16; idx += 256) {
             int r = idx >> 4;
@@ -120,10 +124,21 @@ sm103_router_gemm_kernel(
                 *reinterpret_cast<uint4*>(s_x + (st * M_MAX_TILE + r) * K_STRIDE + c8 * 8) = make_uint4(0, 0, 0, 0);
             }
         }
+    };
+
+    auto issue_stage = [&](int st) {
+        issue_w_stage(st);
+        issue_x_stage(st);
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
-    issue_stage(0);
+    // Preload static weights for stage 0 before waiting on predecessor-produced X.
+    issue_w_stage(0);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+    issue_x_stage(0);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     issue_stage(1);
     issue_stage(2);
     issue_stage(3);

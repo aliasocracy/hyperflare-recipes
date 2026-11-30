@@ -503,7 +503,7 @@ class SM103ExpertMoverRuntime:
         self, *, name: str = "sm103_expert_mover", retain_graphs: bool = True, stream=None
     ) -> PersistentWorker:
         """Capture the persistent mover kernel into a dedicated CUDA graph without executing it."""
-        graph = capture_graph(retain_graphs=retain_graphs)
+        graph = torch.cuda.CUDAGraph(keep_graph=True) if retain_graphs else capture_graph(retain_graphs=False)
         capture_stream = torch.cuda.Stream(device=self.device) if stream is None else stream
         with torch.cuda.device(self.device), torch.cuda.stream(capture_stream):
             with torch.cuda.graph(graph, pool=self.storage.graph_pool, stream=capture_stream):

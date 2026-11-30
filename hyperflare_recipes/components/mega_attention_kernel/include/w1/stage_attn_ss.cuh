@@ -21,12 +21,16 @@
 
 namespace w1 {
 
-template <int T>  // 128-dim tiles per task: 1 (8 tasks / token), 2 (4) or 4 (2)
+template <int T, int HS = 1>  // T: 128-dim tiles per task (1, 2, 4); HS: 1 (32 heads) or 2 (16 heads, T=1)
 struct AttnSS {
     static_assert(T == 1 || T == 2 || T == 4, "T");
+    static_assert(HS == 1 || (HS == 2 && T == 1), "HS");
     static constexpr int NH = 32;
+    static constexpr int kOutHeads = NH / HS;
+    static constexpr int kWarpHeads = kOutHeads / 2;
+    static constexpr int kOutGroups = kOutHeads / 8;
     static constexpr int kMaxBlocks = 10;
-    static constexpr int kTasksPerToken = 2 * (4 / T);
+    static constexpr int kTasksPerToken = 2 * HS * (4 / T);
     static constexpr int kXS = 33;            // xch row stride (floats): rows and columns conflict free
     static constexpr int kRawStride = 528;    // raw staging row: data (512 fp8 / 256 fp4) then its scales
 
@@ -152,10 +156,11 @@ struct AttnSS {
         tc_commit(bar);
     }
 
-    __device__ static void issue_pv(uint8_t* smem, int buf, int b, int mtb, uint32_t tmem_base, uint64_t* bar) {
+    __device__ static void issue_pv(uint8_t* smem, int buf, int b, int hs, int mtb, uint32_t tmem_base, uint64_t* bar) {
         tc_fence_after();
-        const uint32_t idesc = umma_idesc_bf16(128, NH, true, false);
-        const uint32_t va = smem_u32(smem + kTileOff + buf * 65536), pa = smem_u32(smem + kPOff + buf * 4096);
+        const uint32_t idesc = umma_idesc_bf16(128, kOutHeads, true, false);
+        const uint32_t va = smem_u32(smem + kTileOff + buf * 65536),
+                       pa = smem_u32(smem + kPOff + buf * 4096 + hs * kOutHeads * 128);
 #pragma unroll
         for (int u = 0; u < T; ++u) {
             const int m = T * mtb + u;
@@ -172,7 +177,7 @@ struct AttnSS {
     __device__ static void issue_loop(const AttnParams& p, int task, Sync& sync, uint8_t* smem, uint32_t tmem_base,
                                       Bars& bars) {
         const int t = task / kTasksPerToken, rem = task - t * kTasksPerToken;
-        const int mtb = rem - (rem / (4 / T)) * (4 / T);
+        const int g_hs = rem / (4 / T), hs = HS == 1 ? 0 : (g_hs & 1), mtb = rem - g_hs * (4 / T);
         sync.wait_extern();
         const int nb = AttnSeq::num_blocks(p, t);
         auto wait_tile = [&](int buf) {
@@ -200,7 +205,7 @@ struct AttnSS {
                 mbar_wait(bars.pready + 1, bars.n_pr1 & 1);
                 ++bars.n_pr1;
             }
-            issue_pv(smem, buf, b, mtb, tmem_base, bars.pvc + b);
+            issue_pv(smem, buf, b, hs, mtb, tmem_base, bars.pvc + b);
             if (b + 2 < nb) {
                 wait_tile(buf);
                 issue_qk(smem, buf, tmem_base, bars.qk + buf);
@@ -216,7 +221,8 @@ struct AttnSS {
                                    Bars& bars) {
         const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
         const int t = task / kTasksPerToken, rem = task - t * kTasksPerToken;
-        const int g = rem / (4 / T), mtb = rem - g * (4 / T);
+        const int g_hs = rem / (4 / T), g = HS == 1 ? g_hs : (g_hs >> 1), hs = HS == 1 ? 0 : (g_hs & 1),
+                  mtb = rem - g_hs * (4 / T);
         const int h0 = NH * g;
         sync.wait_extern();
         const int nb = AttnSeq::num_blocks(p, t);
@@ -473,16 +479,16 @@ struct AttnSS {
                 mbar_wait(bars.pvc + b - 1, ph);
                 tc_fence_after();
                 if (warp < 8) {
-                    const float* f = red + 3 * NH + 16 * hh;
+                    const float* f = red + 3 * NH + kOutHeads * hs + kWarpHeads * hh;
 #pragma unroll
                     for (int u = 0; u < T; ++u) {
-                        uint32_t v[16];
-                        const uint32_t ta = tmem_base + kTmemO + 32 * u + lane_base + 16 * hh;
-                        tc_ld_32x32b<16>(ta, v);
+                        uint32_t v[kWarpHeads];
+                        const uint32_t ta = tmem_base + kTmemO + 32 * u + lane_base + kWarpHeads * hh;
+                        tc_ld_32x32b<kWarpHeads>(ta, v);
                         tc_wait_ld();
 #pragma unroll
-                        for (int i = 0; i < 16; ++i) v[i] = __float_as_uint(__uint_as_float(v[i]) * f[i]);
-                        tc_st_32x32b<16>(ta, v);
+                        for (int i = 0; i < kWarpHeads; ++i) v[i] = __float_as_uint(__uint_as_float(v[i]) * f[i]);
+                        tc_st_32x32b<kWarpHeads>(ta, v);
                     }
                     tc_wait_st();
                 }
@@ -533,7 +539,7 @@ struct AttnSS {
             const float* oscv = reinterpret_cast<const float*>(smem + kOscOff);
             float* E = reinterpret_cast<float*>(smem + kEOff) + warp * (16 * 33);
             float* MU = reinterpret_cast<float*>(smem + kMuOff) + warp * 16;
-            const int hb = 16 * hh;
+            const int hb = kOutHeads * hs + kWarpHeads * hh;
 #pragma unroll 1
             for (int u = 0; u < T; ++u) {
                 const int m = T * mtb + u;
@@ -541,12 +547,12 @@ struct AttnSS {
                 const int dim = 128 * m + 32 * q4 + lane;
                 const int j = dim >> 5;
                 const bool rope = dim >= kHeadDim - kRopeDim;  // warp-uniform
-                uint32_t v[16];
-                tc_ld_32x32b<16>(tmem_base + kTmemO + 32 * u + lane_base + hb, v);
+                uint32_t v[kWarpHeads];
+                tc_ld_32x32b<kWarpHeads>(tmem_base + kTmemO + 32 * u + lane_base + kWarpHeads * hh, v);
                 tc_wait_ld();
-                float y[16];
+                float y[kWarpHeads];
 #pragma unroll
-                for (int e = 0; e < 16; ++e) {
+                for (int e = 0; e < kWarpHeads; ++e) {
                     y[e] = __uint_as_float(v[e]);
                     E[e * 33 + lane] = y[e];
                 }
@@ -555,17 +561,17 @@ struct AttnSS {
                     const int i = (dim - (kHeadDim - kRopeDim)) >> 1;
                     const float cc = cs[i], sn = -cs[32 + i];
 #pragma unroll
-                    for (int e = 0; e < 16; ++e) {
+                    for (int e = 0; e < kWarpHeads; ++e) {
                         const float other = E[e * 33 + (lane ^ 1)];
                         const float x0 = (lane & 1) ? other : y[e], x1 = (lane & 1) ? y[e] : other;
                         y[e] = (lane & 1) ? fmaf(x0, sn, x1 * cc) : fmaf(x0, cc, (-x1) * sn);
                     }
                     __syncwarp();
 #pragma unroll
-                    for (int e = 0; e < 16; ++e) E[e * 33 + lane] = y[e];
+                    for (int e = 0; e < kWarpHeads; ++e) E[e * 33 + lane] = y[e];
                     __syncwarp();
                 }
-                if (lane < 16) {
+                if (lane < kWarpHeads) {
                     const int h = hb + lane;
                     const float* row = E + lane * 33;
                     float a[32];
@@ -588,24 +594,28 @@ struct AttnSS {
                 }
                 __syncwarp();
 #pragma unroll
-                for (int e = 0; e < 16; ++e) {
-                    const int h = hb + e;
+                for (int e = 0; e < kWarpHeads; ++e) {
+                    const int h_sub = kWarpHeads * hh + e;
                     const uint8_t q8 = (uint8_t)(f32x2_to_e4m3x2(y[e] * MU[e], 0.f) & 0xFF);
-                    stage[(h >> 3) * 1024 + ((j & 3) * 8 + (h & 7)) * 32 + lane] = q8;
+                    stage[(h_sub >> 3) * 1024 + ((j & 3) * 8 + (h_sub & 7)) * 32 + lane] = q8;
                 }
                 __syncwarp();
             }
         }
         w8::compute_sync();
         {
-            // T x 4 wv groups x 1 KB, each contiguous in the output
+            // T x kOutGroups wv groups x 1 KB, each contiguous in the output
+            constexpr int kOutVecs = kOutGroups * 64;
+            if (tid < kOutVecs) {
 #pragma unroll
-            for (int u = 0; u < T; ++u) {
-                const int m = T * mtb + u;
-                const int grp = tid >> 6, off = (tid & 63) * 16;
-                uint8_t* dst = p.out_fp8 + (int64_t)t * (kHeads * kHeadDim) + ((h0 >> 3) + grp) * 4096 + m * 1024 + off;
-                *reinterpret_cast<uint4*>(dst) =
-                    *reinterpret_cast<const uint4*>(smem + kStageOff + u * 4096 + grp * 1024 + off);
+                for (int u = 0; u < T; ++u) {
+                    const int m = T * mtb + u;
+                    const int grp = tid >> 6, off = (tid & 63) * 16;
+                    uint8_t* dst =
+                        p.out_fp8 + (int64_t)t * (kHeads * kHeadDim) + ((h0 >> 3) + kOutGroups * hs + grp) * 4096 + m * 1024 + off;
+                    *reinterpret_cast<uint4*>(dst) =
+                        *reinterpret_cast<const uint4*>(smem + kStageOff + u * 4096 + grp * 1024 + off);
+                }
             }
         }
         cta_stamp(p, 5);

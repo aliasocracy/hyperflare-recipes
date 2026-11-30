@@ -29,6 +29,42 @@ def _rows(inputs):
     return inputs
 
 
+@torch.library.custom_op(
+    "flare::publish_engram_split4",
+    mutates_args=("req0", "req1", "req2", "req3", "mb0", "mb1", "mb2", "mb3", "valid0", "valid1"),
+)
+def _publish_engram_split4(
+    hashes: torch.Tensor,
+    req0: torch.Tensor,
+    req1: torch.Tensor,
+    req2: torch.Tensor,
+    req3: torch.Tensor,
+    mb0: torch.Tensor,
+    mb1: torch.Tensor,
+    mb2: torch.Tensor,
+    mb3: torch.Tensor,
+    valid0: torch.Tensor,
+    valid1: torch.Tensor,
+    sequence: torch.Tensor,
+    row_start_l0_p1: int,
+    row_start_l1_p1: int,
+) -> None:
+    from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
+
+    prepare_swizzle().launch_publish_engram_split4(
+        hashes, req0, req1, req2, req3, mb0, mb1, mb2, mb3,
+        valid0, valid1, sequence, row_start_l0_p1, row_start_l1_p1,
+    )
+
+
+@_publish_engram_split4.register_fake
+def _publish_engram_split4_fake(
+    hashes, req0, req1, req2, req3, mb0, mb1, mb2, mb3,
+    valid0, valid1, sequence, row_start_l0_p1, row_start_l1_p1,
+):
+    pass
+
+
 @dataclass(frozen=True)
 class ReferenceEngramTokens:
     ngrams: torch.Tensor
@@ -290,6 +326,23 @@ class ReferenceEngramDelivery:
             event = torch.cuda.Event(external=True)
             event.record(torch.cuda.current_stream(device))
             self.events[part.key] = event
+        from hyperflare_recipes.components.sm103_projection import is_sm103
+
+        self._fast_split4 = False
+        if (is_sm103(device) and len(self.sources) == 2 and self.heads == 24
+                and len(self._partitions) == 4):
+            src_layers = tuple(self.sources)
+            p_l0 = self._layer_partitions[src_layers[0]]
+            p_l1 = self._layer_partitions[src_layers[1]]
+            if (len(p_l0) == 2 and len(p_l1) == 2
+                    and p_l0[0].head_start == 0 and p_l0[0].head_end == 12 and p_l0[0].row_start == 0
+                    and p_l0[1].head_start == 12 and p_l0[1].head_end == 24
+                    and p_l1[0].head_start == 0 and p_l1[0].head_end == 12 and p_l1[0].row_start == 0
+                    and p_l1[1].head_start == 12 and p_l1[1].head_end == 24):
+                from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
+
+                prepare_swizzle()
+                self._fast_split4 = True
 
     @property
     def num_tables(self) -> int:
@@ -386,6 +439,48 @@ class ReferenceEngramDelivery:
                 or hashes.device != self.sequence.device):
             raise ValueError("reference Engram hashes exceed prepared native delivery geometry")
         tokens = hashes.shape[1]
+        if getattr(self, "_fast_split4", False):
+            src_layers = tuple(self.sources)
+            p00, p01 = self._layer_partitions[src_layers[0]]
+            p10, p11 = self._layer_partitions[src_layers[1]]
+            w00, s00, r00 = self.planes[p00.key]
+            w01, s01, r01 = self.planes[p01.key]
+            w10, s10, r10 = self.planes[p10.key]
+            w11, s11, r11 = self.planes[p11.key]
+            mb00 = self.mailboxes[p00.key].device_view
+            mb01 = self.mailboxes[p01.key].device_view
+            mb10 = self.mailboxes[p10.key].device_view
+            mb11 = self.mailboxes[p11.key].device_view
+            req00, req01, req10, req11 = r00[:tokens], r01[:tokens], r10[:tokens], r11[:tokens]
+            valid0 = torch.empty((tokens,), dtype=torch.bool, device=hashes.device)
+            valid1 = torch.empty((tokens,), dtype=torch.bool, device=hashes.device)
+            _publish_engram_split4(
+                hashes.contiguous(), req00, req01, req10, req11,
+                mb00, mb01, mb10, mb11, valid0, valid1, self.sequence,
+                int(p01.row_start), int(p11.row_start),
+            )
+            active_count = tokens * 12
+            val_w = 12 * self.width
+            scl_w = 12 * (self.width // 32)
+            in0 = DeliveredFP8SplitRows(
+                (w00[:active_count].view(torch.float8_e4m3fn).view(tokens, val_w),
+                 w01[:active_count].view(torch.float8_e4m3fn).view(tokens, val_w)),
+                (s00[:active_count].view(tokens, scl_w),
+                 s01[:active_count].view(tokens, scl_w)),
+                valid0,
+                (req00, req01),
+                (mb00, mb01),
+            )
+            in1 = DeliveredFP8SplitRows(
+                (w10[:active_count].view(torch.float8_e4m3fn).view(tokens, val_w),
+                 w11[:active_count].view(torch.float8_e4m3fn).view(tokens, val_w)),
+                (s10[:active_count].view(tokens, scl_w),
+                 s11[:active_count].view(tokens, scl_w)),
+                valid1,
+                (req10, req11),
+                (mb10, mb11),
+            )
+            return {src_layers[0]: partial(_rows, in0), src_layers[1]: partial(_rows, in1)}
         hooks = {}
         for index, layer in enumerate(self.sources):
             parts = self._layer_partitions[layer]

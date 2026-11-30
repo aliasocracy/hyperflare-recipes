@@ -167,9 +167,10 @@ __device__ __forceinline__ void worker_grid_barrier(MoverQueueHeader* hdr, uint3
             uint32_t cur = 0;
             do {
                 asm volatile("nanosleep.u32 32;");
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(cur) : "l"(&hdr->barrier_sense) : "memory");
             } while (cur != target_sense);
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
         }
         local_sense = target_sense;
     }
@@ -1013,6 +1014,7 @@ __global__ void sm103_persistent_mover_kernel(
     uint64_t mirrored_hits = 0ull;
     uint64_t mirrored_misses = 0ull;
     uint64_t mirrored_enqueues = 0ull;
+    uint32_t pred_offload_count = 0u;
     uint32_t urgent_active_seq = 0u;
     uint32_t urgent_next_idx = 0u;
 
@@ -1054,15 +1056,18 @@ __global__ void sm103_persistent_mover_kernel(
             uint32_t chosen_stage_slot = 0u;
             uint32_t chosen_cold_count = 0u;
 
+            uint32_t idle_iters = 0u;
             while (true) {
-                mirror_predictor_metrics();
-                uint32_t stop = 0u;
-                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                             : "=r"(stop) : "l"(stop_flag) : "memory");
-                if (stop != 0u) {
-                    mirror_predictor_metrics();
-                    should_stop = 1u;
-                    break;
+                if ((idle_iters & 1023u) == 0u) {
+                    uint32_t stop = 0u;
+                    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                                 : "=r"(stop) : "l"(stop_flag) : "memory");
+                    if (stop != 0u) {
+                        mirror_predictor_metrics();
+                        store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                        should_stop = 1u;
+                        break;
+                    }
                 }
 
                 // Priority 1: prefill cold-expert staging (zero compute SM contention, pauses decode swaps).
@@ -1070,9 +1075,11 @@ __global__ void sm103_persistent_mover_kernel(
                 const uint32_t s_idx = (stage_next - 1u) & kStageSlotMask;
                 StageRequest* sslot = &hdr->stage_slots[s_idx];
                 uint32_t s_req = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(s_req) : "l"(&sslot->req_seq) : "memory");
                 if (s_req == stage_next) {
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                    idle_iters = 0u;
                     const uint32_t s_layer = sslot->layer_idx;
                     const uint32_t min_cold = sslot->min_cold;
                     const uint32_t max_staged = sslot->max_staged_rows;
@@ -1098,7 +1105,7 @@ __global__ void sm103_persistent_mover_kernel(
                             if (cold_list != nullptr && copy_limit > 0u && host_limit > 0u) {
                                 for (uint32_t i = 0u; i < copy_limit; ++i) {
                                     int32_t row = -1;
-                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                                                  : "=r"(row) : "l"(cold_list + i) : "memory");
                                     // Preserve 1-to-1 compact slot alignment with sm103_selective_cold_prepare_kernel:
                                     // out-of-range entries stage dummy row 0 into unused slot i.
@@ -1114,7 +1121,7 @@ __global__ void sm103_persistent_mover_kernel(
                             if (mask_out != nullptr) {
                                 for (uint32_t e = 0u; e < mask_limit; ++e) {
                                     int32_t slot_val = -1;
-                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                                                  : "=r"(slot_val) : "l"(live_map + e) : "memory");
                                     if (slot_val < 0) {
                                         if (max_staged > 0u && cold_count >= max_staged) {
@@ -1156,13 +1163,15 @@ __global__ void sm103_persistent_mover_kernel(
                 // Runs while layer_epoch is even (during MLA) so TMA copy finishes before MoE enters with 0 RCU wait.
                 {
                     uint32_t u_in_flight = 0u;
-                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                  : "=r"(u_in_flight) : "l"(&hdr->stage_in_flight) : "memory");
                     if (u_in_flight == 0u) {
                         uint32_t u_seq = 0u;
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                      : "=r"(u_seq) : "l"(&hdr->urgent_seq) : "memory");
                         if (u_seq != hdr->urgent_consumed && (u_seq & 1u) == 0u) {
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                            idle_iters = 0u;
                             if (u_seq != urgent_active_seq) {
                                 urgent_active_seq = u_seq;
                                 urgent_next_idx = 0u;
@@ -1175,7 +1184,7 @@ __global__ void sm103_persistent_mover_kernel(
                             for (uint32_t k = 0u; k < 4u; ++k) u_exps[k] = hdr->urgent_experts[k];
                             asm volatile("fence.acq_rel.gpu;" ::: "memory");
                             uint32_t u_seq2 = 0u;
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                          : "=r"(u_seq2) : "l"(&hdr->urgent_seq) : "memory");
                             if (u_seq2 != u_seq) {
                                 continue;
@@ -1185,7 +1194,7 @@ __global__ void sm103_persistent_mover_kernel(
                                 layers[u_layer].predictor_state != 0ull) {
                                 LayerMoverDesc& Lu = layers[u_layer];
                                 uint32_t ep_now = 0u;
-                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                              : "=r"(ep_now) : "l"(reinterpret_cast<const uint32_t*>(Lu.layer_epoch)) : "memory");
                                 if ((ep_now & 1u) == 0u) {
                                     const uint32_t host_limit =
@@ -1296,15 +1305,17 @@ __global__ void sm103_persistent_mover_kernel(
 
                 // Priority 2: worker-offloaded decode predictor scoring & swap enqueue (off compute stream).
                 uint32_t ptail = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(ptail) : "l"(&hdr->predict_tail) : "memory");
                 const uint32_t phead = hdr->predict_head;
                 if (ptail != phead) {
                     PredictEntry* pe = &hdr->predict_ring[phead & kPredictRingMask];
                     uint32_t pseq = 0u;
-                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                  : "=r"(pseq) : "l"(&pe->seq) : "memory");
                     if (pseq == phead + 1u) {
+                        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                        idle_iters = 0u;
                         const uint32_t p_layer = pe->layer_idx;
                         const uint32_t p_routes = pe->num_routes <= kMaxPredictRoutes ? pe->num_routes : kMaxPredictRoutes;
                         if (p_layer < num_layers && layers[p_layer].predictor_state != 0ull) {
@@ -1486,37 +1497,46 @@ __global__ void sm103_persistent_mover_kernel(
                         }
                         asm volatile("st.release.gpu.global.u32 [%0], %1;"
                                      :: "l"(&hdr->predict_head), "r"(phead + 1u) : "memory");
+                        pred_offload_count += 1u;
+                        if ((pred_offload_count & 255u) == 0u) {
+                            mirror_predictor_metrics();
+                        }
                         continue;
                     }
                 }
 
                 // Priority 3: background decode expert swaps (paused while any prefill stage is in flight).
                 uint32_t in_flight = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(in_flight) : "l"(&hdr->stage_in_flight) : "memory");
                 if (in_flight != 0u) {
-                    asm volatile("nanosleep.u32 32;");
+                    asm volatile("nanosleep.u32 384;");
+                    idle_iters += 1u;
                     continue;
                 }
 
                 uint32_t tail = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(tail) : "l"(&hdr->tail) : "memory");
                 const uint32_t head = hdr->head;
                 if (tail == head) {
-                    asm volatile("nanosleep.u32 64;");
+                    asm volatile("nanosleep.u32 384;");
+                    idle_iters += 1u;
                     continue;
                 }
 
                 MoverRequest* slot = ring + (head & hdr->mask);
                 uint32_t seq = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                              : "=r"(seq) : "l"(&slot->seq) : "memory");
                 if (seq != head + 1u) {
                     // Producer reserved tail and is still writing payload fields.
-                    asm volatile("nanosleep.u32 32;");
+                    asm volatile("nanosleep.u32 64;");
+                    idle_iters += 1u;
                     continue;
                 }
+                asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                idle_iters = 0u;
 
                 const uint32_t layer_idx = slot->layer_idx;
                 const int32_t expert_in = slot->expert_in;
@@ -1540,7 +1560,9 @@ __global__ void sm103_persistent_mover_kernel(
 
                 if (live_map[expert_in] >= 0) {
                     skipped_resident += 1ull;
-                    store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                    if ((skipped_resident & 255ull) == 0ull) {
+                        store_metric_sys(metrics, metrics_count, 3u, skipped_resident);
+                    }
                     continue;
                 }
 
@@ -1778,15 +1800,20 @@ __global__ void sm103_persistent_mover_kernel(
                 if (ep & 1u) {
                     rcu_waits += 1ull;
                     uint32_t cur = ep;
+                    uint32_t rcu_iters = 0u;
                     while (cur == ep) {
-                        uint32_t stop = 0u;
-                        asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                                     : "=r"(stop) : "l"(stop_flag) : "memory");
-                        if (stop != 0u) break;
+                        if ((rcu_iters & 1023u) == 0u) {
+                            uint32_t stop = 0u;
+                            asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                                         : "=r"(stop) : "l"(stop_flag) : "memory");
+                            if (stop != 0u) break;
+                        }
+                        rcu_iters += 1u;
                         asm volatile("nanosleep.u32 32;");
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                      : "=r"(cur) : "l"(epoch_ptr) : "memory");
                     }
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 }
 
                 // Victim slot is now guaranteed unused by any active MegaMoE invocation.

@@ -63,6 +63,10 @@ struct AttnParams {
     // ---- optional W7 L2 prefetch of the following GEMMs' weights (issued before griddepcontrol.wait)
     const int64_t* prefetch_table;  // [n, 2] (address, bytes)
     int prefetch_n;
+    const void* prefetch_ptr0;
+    int64_t prefetch_bytes0;
+    const void* prefetch_ptr1;
+    int64_t prefetch_bytes1;
 
     // ---- outputs, exactly what alloc_mega_attn_output hands the kernel
     uint8_t* out_fp8;          // [s_q, 8, 4096] e4m3, token stride 32768 B

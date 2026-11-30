@@ -424,10 +424,13 @@ def _normalize_fast(
     OutMax,
     OutTotal,
     Valid,
+    TileMass,
     V: tl.constexpr,
     DEPTH: tl.constexpr,
     ACTIVE_DEPTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    BLOCKS: tl.constexpr = 0,
+    HAS_MASSES: tl.constexpr = False,
 ):
     block, row, step = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     token = block * BLOCK + tl.arange(0, BLOCK)
@@ -435,13 +438,26 @@ def _normalize_fast(
     if ACTIVE_DEPTH < DEPTH:
         if step >= ACTIVE_DEPTH:
             tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), inside)
+            if HAS_MASSES:
+                tl.store(TileMass + (row * DEPTH + step) * BLOCKS + block, (block == 0).to(tl.float32))
             return
     valid = tl.load(Valid + row * DEPTH + step)
     maximum = tl.load(OutMax + row * DEPTH + step)
     total = tl.load(OutTotal + row * DEPTH + step)
     score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
     q = tl.exp(score - maximum) / total
-    tl.store(Scores + (row * DEPTH + step) * V + token, tl.where(valid, q, (token == 0).to(tl.float32)), inside)
+    final_q = tl.where(valid, q, (token == 0).to(tl.float32))
+    tl.store(Scores + (row * DEPTH + step) * V + token, final_q, inside)
+    if HAS_MASSES:
+        masked_q = tl.where(inside, final_q, 0.0)
+        bad_q = (
+            tl.sum(((masked_q < 0) | (masked_q != masked_q) | (masked_q == float("inf"))).to(tl.int32), 0)
+            != 0
+        )
+        tl.store(
+            TileMass + (row * DEPTH + step) * BLOCKS + block,
+            tl.where(bad_q, float("nan"), tl.sum(masked_q, 0)),
+        )
 
 
 @triton.jit
@@ -877,12 +893,15 @@ def _markov_step(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
+    PRE_RESOLVED: tl.constexpr = False,
 ):
     block, row = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     if STEP == 0:
         previous = tl.load(Pending + row)
+    elif PRE_RESOLVED:
+        previous = tl.load(Tokens + row * DEPTH + STEP - 1)
     else:
         previous = _previous(PreviousMax, PreviousArg, row, BLOCKS, PAD)
         prior_block = tl.arange(0, PAD)
@@ -1062,6 +1081,7 @@ class PreparedMarkovProposals:
         *,
         workspace=None,
         proposal_capacity=None,
+        tile_masses=None,
     ):
         if base.ndim != 3 or tokens.ndim != 2:
             raise ValueError("fused Markov logits require request, draft and vocabulary dimensions")
@@ -1112,6 +1132,10 @@ class PreparedMarkovProposals:
             record_numeric_tensor(values)
             record_numeric_tensor(scale)
         self.tokens, self.probabilities, self.valid = tokens, probabilities, valid
+        norm_blocks = triton.cdiv(vocab, 256)
+        if tile_masses is not None:
+            _tensor(tile_masses, (batch, depth, norm_blocks), torch.float32, base.device, "proposal tile masses")
+        self.tile_masses, self.has_masses = tile_masses, tile_masses is not None
         self.state, self.slots, self.generations, self.live_rows = (requests, slots, generations, live_rows)
         self.seeds, self.offsets = seeds, offsets
         self.batch, self.depth, self.vocab = batch, depth, vocab
@@ -1145,7 +1169,7 @@ class PreparedMarkovProposals:
         )
         kernels = []
         s = self.scratch
-        self.pre_resolve = b > 1 and b % 2 == 0
+        self.pre_resolve = b >= 1
         if use_b8:
             step_kernel = _markov_step_batched8
             step_grid = (n, b // 8, 1)
@@ -1194,6 +1218,7 @@ class PreparedMarkovProposals:
                 kernels.append(rop)
             else:
                 resolve_ops.append(None)
+            step_extra = dict(PRE_RESOLVED=self.pre_resolve) if step_kernel is _markov_step else {}
             sop = prepare_triton(
                 step_kernel,
                 (
@@ -1229,6 +1254,7 @@ class PreparedMarkovProposals:
                 ),
                 step_grid,
                 STEP=step,
+                **step_extra,
                 **common,
             )
             step_ops.append(sop)
@@ -1263,6 +1289,7 @@ class PreparedMarkovProposals:
                 num_warps=4,
                 enable_fp_fusion=False,
             )
+            norm_blocks = triton.cdiv(v, 256)
             self.norm_op = prepare_triton(
                 _normalize_fast,
                 (
@@ -1270,12 +1297,15 @@ class PreparedMarkovProposals:
                     s["out_max"],
                     s["out_total"],
                     self.valid,
+                    self.tile_masses,
                 ),
-                (triton.cdiv(v, 256), b, d),
+                (norm_blocks, b, d),
                 V=v,
                 DEPTH=d,
                 ACTIVE_DEPTH=self.active_depth,
                 BLOCK=256,
+                BLOCKS=norm_blocks,
+                HAS_MASSES=self.has_masses,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -1333,14 +1363,17 @@ class PreparedMarkovProposals:
             self.reduce_lse_op.args = tuple(
                 None if index < 9 else value for index, value in enumerate(self.reduce_lse_op.args)
             )
-            self.norm_op.args = (None, None, None, None)
+            self.norm_op.args = (None, None, None, None, None)
         else:
             self.norm_op.args = tuple(None if index < 8 else value for index, value in enumerate(self.norm_op.args))
-        self.base = self.pending = self.tokens = self.probabilities = self.valid = self.seeds = self.offsets = None
+        self.base = self.pending = self.tokens = self.probabilities = self.valid = None
+        self.seeds = self.offsets = self.tile_masses = None
         self.scratch = None
         return self
 
-    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets):
+    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets, *, tile_masses=None):
+        if (tile_masses is not None) != self.has_masses:
+            raise ValueError("proposal tile masses must match the prepared contract")
         scratch = {name: torch.empty(shape, dtype=dtype, device=base.device)
                    for name, (shape, dtype) in self.local_layout.items()}
         for step, (rop, operation) in enumerate(zip(self.resolve_ops, self.step_ops, strict=True)):
@@ -1365,8 +1398,13 @@ class PreparedMarkovProposals:
                 scratch["out_max"], scratch["out_total"])
             launch_triton(rl.kernel, rl.compiled, tuple(rl_args), rl.grid, **rl.options)
             no = self.norm_op
-            launch_triton(no.kernel, no.compiled, (probabilities, scratch["out_max"], scratch["out_total"], valid),
-                          no.grid, **no.options)
+            launch_triton(
+                no.kernel,
+                no.compiled,
+                (probabilities, scratch["out_max"], scratch["out_total"], valid, tile_masses),
+                no.grid,
+                **no.options,
+            )
         else:
             operation = self.norm_op
             args = list(operation.args)

@@ -35,6 +35,7 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 from ignition.preparation.tuning import declare
 
 from .native_operator import native_contract, native_plan
+from .sm103 import is_sm103
 
 MHC_SEAM_COMPONENT = "flare.sm103.mhc_seam"
 RMSNORM_F8_COMPONENT = "flare.sm103.rmsnorm_f8_128x4"
@@ -241,15 +242,30 @@ def compile_mhc_seam(payload, ordinal):
 
 
 class PreparedMHCSeam:
-    def __init__(self, query: MHCSeamQuery, num_warps: int, device):
+    def __init__(self, query: MHCSeamQuery, num_warps: int, device, kernel_cache=None):
         self.query = query
         self.g_pad = triton.next_power_of_2(query.hidden_size // 32)
         self.device = torch.device(device)
-        self.kernel, = load_programs(compile_mhc_seam(
-            dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
+        if is_sm103(self.device) and query.hidden_size == 5120:
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.kernel = None
+        else:
+            self.pdl_lib = None
+            self.kernel, = load_programs(compile_mhc_seam(
+                dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
 
     def run(self, x, res, prev_pre, post_mix, comb, w_norm, y_bf16, y_fp8, y_sf, y_shared_sf, eps, out_scale):
         q = self.query
+        if self.pdl_lib is not None:
+            shared_ptr = y_shared_sf if (q.mode == 1 and q.shared_block_m > 0) else None
+            self.pdl_lib.launch_mhc_seam_1pass_pdl(
+                x, res, prev_pre, post_mix, comb, w_norm,
+                y_bf16, y_fp8, y_sf, shared_ptr,
+                float(eps), float(out_scale), 1.0, q.mode, q.shared_block_m,
+            )
+            return
         r_stride = y_sf.stride(0) if q.mode == 1 else 0
         s_stride = y_shared_sf.stride(1) if (q.mode == 1 and q.shared_block_m > 0) else 0
         shared_ptr = y_shared_sf if (q.mode == 1 and q.shared_block_m > 0) else y_sf
@@ -261,17 +277,22 @@ class PreparedMHCSeam:
         )
 
 
-def mhc_seam_plan(query: MHCSeamQuery, device):
+def mhc_seam_plan(query: MHCSeamQuery, device, kernel_cache=None):
     resolved = torch.device(device)
+    use_pdl = is_sm103(resolved) and query.hidden_size == 5120
     return native_plan(
         contract=MHC_SEAM_CONTRACT,
         query=query,
         device=resolved,
         scratch_bytes=lambda tactic: 0,
-        compile_jobs=lambda tactic, detected: (CompileJob.create(
-            "hyperflare_recipes.components.sm103_mhc_overlap:compile_mhc_seam",
-            dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=tactic), detected.ordinal),),
-        materialize=lambda tactic: PreparedMHCSeam(query, tactic, resolved),
+        compile_jobs=(
+            (lambda tactic, detected: ())
+            if use_pdl
+            else (lambda tactic, detected: (CompileJob.create(
+                "hyperflare_recipes.components.sm103_mhc_overlap:compile_mhc_seam",
+                dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=tactic), detected.ordinal),))
+        ),
+        materialize=lambda tactic: PreparedMHCSeam(query, tactic, resolved, kernel_cache=kernel_cache),
     )
 
 
@@ -426,15 +447,27 @@ def compile_rmsnorm_f8_128x4(payload, ordinal):
 
 
 class PreparedRMSNormF8:
-    def __init__(self, query: RMSNormF8Query, num_warps: int, device):
+    def __init__(self, query: RMSNormF8Query, num_warps: int, device, kernel_cache=None):
         self.query = query
         self.g_pad = triton.next_power_of_2(query.hidden_size // 32)
         self.device = torch.device(device)
         self.write_bf16 = 1 if query.return_bf16 else 0
-        self.kernel, = load_programs(compile_rmsnorm_f8_128x4(
-            dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
+        if is_sm103(self.device):
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.kernel = None
+        else:
+            self.pdl_lib = None
+            self.kernel, = load_programs(compile_rmsnorm_f8_128x4(
+                dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
 
     def run(self, x, weight, y_fp8, y_sf, y_bf16, eps, out_scale):
+        if self.pdl_lib is not None:
+            self.pdl_lib.launch_rmsnorm_f8_128x4_pdl(
+                x, weight, y_fp8, y_sf, y_bf16, float(eps), float(out_scale), self.query.return_bf16,
+            )
+            return
         bf16_ptr = y_bf16 if y_bf16 is not None else x
         self.kernel[(self.query.rows, 1, 1)](
             x, weight, y_fp8, y_sf, bf16_ptr,
@@ -443,17 +476,22 @@ class PreparedRMSNormF8:
         )
 
 
-def rmsnorm_f8_plan(query: RMSNormF8Query, device):
+def rmsnorm_f8_plan(query: RMSNormF8Query, device, kernel_cache=None):
     resolved = torch.device(device)
+    use_pdl = is_sm103(resolved)
     return native_plan(
         contract=RMSNORM_F8_CONTRACT,
         query=query,
         device=resolved,
         scratch_bytes=lambda tactic: 0,
-        compile_jobs=lambda tactic, detected: (CompileJob.create(
-            "hyperflare_recipes.components.sm103_mhc_overlap:compile_rmsnorm_f8_128x4",
-            dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=tactic), detected.ordinal),),
-        materialize=lambda tactic: PreparedRMSNormF8(query, tactic, resolved),
+        compile_jobs=(
+            (lambda tactic, detected: ())
+            if use_pdl
+            else (lambda tactic, detected: (CompileJob.create(
+                "hyperflare_recipes.components.sm103_mhc_overlap:compile_rmsnorm_f8_128x4",
+                dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=tactic), detected.ordinal),))
+        ),
+        materialize=lambda tactic: PreparedRMSNormF8(query, tactic, resolved, kernel_cache=kernel_cache),
     )
 
 
@@ -488,7 +526,8 @@ def _run_rmsnorm_f8_bf16_fake(x, weight, y_fp8, y_sf, y_bf16, eps, out_scale, pl
 class FastRMSNormF8(nn.Module):
     """Wrap DeepInfer RMSNorm to emit F8_128x4 directly for small decode rows."""
 
-    def __init__(self, base, consumer, rows_list, *, session, name: str, return_bf16: bool = False):
+    def __init__(self, base, consumer, rows_list, *, session, name: str, return_bf16: bool = False,
+                 kernel_cache=None):
         super().__init__()
         self.base = base
         self.consumer = consumer
@@ -502,7 +541,7 @@ class FastRMSNormF8(nn.Module):
         requests = []
         for rows in sorted({r for r in rows_list if 1 <= r <= MHC_SEAM_MAX_ROWS}):
             query = RMSNormF8Query(rows, self.hidden_size, return_bf16=return_bf16)
-            op_plan = rmsnorm_f8_plan(query, device)
+            op_plan = rmsnorm_f8_plan(query, device, kernel_cache=kernel_cache)
             self._plans[rows] = op_plan
 
             def make_prepare(rows=rows, h=self.hidden_size, ret_bf16=return_bf16):
@@ -549,8 +588,8 @@ class FastRMSNormF8(nn.Module):
 
 
 def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, shared_block_m_by_rows: dict,
-                            session, name: str):
-    """Declare Triton seam plans and warm up deep_gemm.mega_mhc(..., y_fp8=None) outside capture."""
+                            session, name: str, kernel_cache=None):
+    """Declare mHC seam plans and warm up deep_gemm.mega_mhc(..., y_fp8=None) outside capture."""
     import deep_gemm
 
     device = layer.hc_attn.device
@@ -559,7 +598,7 @@ def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, sh
     for rows in sorted({r for r in rows_list if 1 <= r <= MHC_SEAM_MAX_ROWS}):
         sbm = int(shared_block_m_by_rows.get(rows, 0)) if mode == 1 else 0
         query = MHCSeamQuery(rows, hidden_size, mode, sbm)
-        op_plan = mhc_seam_plan(query, device)
+        op_plan = mhc_seam_plan(query, device, kernel_cache=kernel_cache)
         plans[rows] = (op_plan, sbm)
 
         def make_prepare(rows=rows, h=hidden_size, mode=mode, sbm=sbm, layer=layer):
@@ -821,6 +860,7 @@ def bind_mhc_overlap_layer(
     allow_ffn_overlap: bool,
     join_after_forward: bool = False,
     is_draft: bool = False,
+    kernel_cache=None,
 ):
     """Wrap shifted-mHC norm seams on one decoder layer to overlap mega_mhc on ``aux_stream``."""
     if not (getattr(layer, "hc_enabled", False) and getattr(layer, "hc_shifted", False)
@@ -840,6 +880,7 @@ def bind_mhc_overlap_layer(
         attn_plans = _declare_mhc_seam_plans(
             layer, rows_small, hidden_size=hidden_size, mode=0,
             shared_block_m_by_rows={}, session=session, name=f"{name}.attn_seam",
+            kernel_cache=kernel_cache,
         )
 
     ffn_plans = {}
@@ -856,6 +897,7 @@ def bind_mhc_overlap_layer(
             ffn_plans = _declare_mhc_seam_plans(
                 layer, eligible_ffn, hidden_size=hidden_size, mode=1,
                 shared_block_m_by_rows=shared_bms, session=session, name=f"{name}.ffn_seam",
+                kernel_cache=kernel_cache,
             )
 
     layer.attn_norm_forward = _OverlappedAttnNorm(layer, attn_plans, aux_handle)
@@ -1004,12 +1046,27 @@ class _OverlappedDFlashForwardDrafts:
         q = q.unflatten(-1, (attn.num_heads, attn.qk_head_dim))
         q = attn._q_b_norm_rope(q, draft_positions)
         _swa_kv_join(q, kv_a, kv_cache.swa_cache, self.aux_stream_handle)
+        mega_decoder = getattr(attn, "_mega_swa_decoder", None)
+        swa_view = kv_cache.swa_cache.squeeze(2) if kv_cache.swa_cache.ndim == 4 else kv_cache.swa_cache
+        kv_idx = input_metadata.dflash_kv_index
+        if (mega_decoder is not None
+                and kv_idx is not None
+                and mega_decoder.supports(rows, kv_idx.shape[1])
+                and q.ndim == 3 and q.stride(1) == 512 and q.stride(2) == 1
+                and q.stride(0) >= 64 * 512 and q.stride(0) % 8 == 0
+                and swa_view.shape[-1] == 528):
+            context = mega_decoder(
+                q, draft_positions, attn.rotary_emb.cos_sin_cache,
+                attn.attn_sink_params, swa_view, kv_idx,
+                prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
+            )
+            return attn._wv_and_o_proj(context, draft_positions)
         fused_kwargs = attn._fused_norm_rope_cast_kwargs(draft_positions)
         context, _ = decode_mla_mqa_sparse(
             q,
             kv_cache.swa_cache,
             attn.qk_head_dim,
-            input_metadata.dflash_kv_index,
+            kv_idx,
             input_metadata.flash_mla_sched_meta_dict["DFlash"],
             softmax_scale=attn.softmax_scale,
             attn_sink=attn.attn_sink_params,
@@ -1341,3 +1398,377 @@ def bind_indexer_kv_overlap(attn, rows_list, *, aux_kv_stream: torch.cuda.Stream
     if not rows:
         return
     attn.forward = _OverlappedIndexerForward(attn, rows, aux_kv_stream.cuda_stream, kv_dim, idx_dim)
+
+
+@torch.library.custom_op(
+    "flare::sm103_engram_mhc_seam_and_aux",
+    mutates_args=(
+        "gated_res", "y_bf16", "y_fp8", "y_sf",
+        "new_residual", "new_prev_mix", "new_post_mix", "new_comb_res_mix", "y_bf16_dummy",
+    ),
+)
+def _engram_mhc_seam_and_aux(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    prev_pre_mix: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    kv: torch.Tensor,
+    weight_fused: torch.Tensor,
+    image_mask: torch.Tensor | None,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    eng_eps: float,
+    eng_clamp: float,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    zero_x: torch.Tensor,
+    zero_post: torch.Tensor,
+    eye_comb: torch.Tensor,
+    gated_res: torch.Tensor,
+    y_bf16: torch.Tensor,
+    y_fp8: torch.Tensor,
+    y_sf: torch.Tensor,
+    new_residual: torch.Tensor,
+    new_prev_mix: torch.Tensor,
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_bf16_dummy: torch.Tensor,
+    aux_stream: int,
+    kernel_cache: str,
+) -> None:
+    from pathlib import Path
+    import deep_gemm
+    from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
+    lib.launch_engram_mhc_post_gate_seam_pdl(
+        x, residual, prev_pre_mix, post_mix, comb_res_mix,
+        kv, weight_fused, image_mask, rmsnorm_weight,
+        gated_res, y_bf16, y_fp8, y_sf,
+        eng_eps, eng_clamp, rmsnorm_eps, rmsnorm_scale, True,
+    )
+    main = torch.cuda.current_stream(x.device)
+    auxiliary = torch.cuda.ExternalStream(aux_stream, device=x.device)
+    auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        deep_gemm.mega_mhc(
+            zero_x, gated_res, prev_pre_mix, zero_post, eye_comb,
+            fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
+            hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
+            sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
+            new_residual=new_residual, new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
+            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+        )
+
+
+@_engram_mhc_seam_and_aux.register_fake
+def _engram_mhc_seam_and_aux_fake(
+    x, residual, prev_pre_mix, post_mix, comb_res_mix, kv, weight_fused, image_mask,
+    fn, mix_scales, mix_bases, hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale,
+    sinkhorn_eps, num_sinkhorn_iters, eng_eps, eng_clamp,
+    rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+    zero_x, zero_post, eye_comb, gated_res, y_bf16, y_fp8, y_sf,
+    new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+    aux_stream, kernel_cache,
+):
+    pass
+
+
+@torch.library.custom_op("flare::sm103_engram_mhc_post_gate", mutates_args=("gated_res",))
+def _engram_mhc_post_gate(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    kv: torch.Tensor,
+    weight_fused: torch.Tensor,
+    image_mask: torch.Tensor | None,
+    gated_res: torch.Tensor,
+    eng_eps: float,
+    eng_clamp: float,
+    kernel_cache: str,
+) -> None:
+    from pathlib import Path
+    from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
+    lib.launch_engram_mhc_post_gate_seam_pdl(
+        x, residual, None, post_mix, comb_res_mix,
+        kv, weight_fused, image_mask, None,
+        gated_res, None, None, None,
+        eng_eps, eng_clamp, 1e-6, 1.0, False,
+    )
+
+
+@_engram_mhc_post_gate.register_fake
+def _engram_mhc_post_gate_fake(
+    x, residual, post_mix, comb_res_mix, kv, weight_fused, image_mask,
+    gated_res, eng_eps, eng_clamp, kernel_cache,
+):
+    pass
+
+
+class _FusedEngramIdentityBuffers:
+    """Shared read-only zero/identity tensors allowing mega_mhc to consume pre-gated trunks."""
+
+    def __init__(self, max_small_rows: int, max_prefill_rows: int, hidden_size: int, device):
+        from ignition.preparation.persistent import persistent_copy, persistent_zeros
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        max_rows = max(max_small_rows, max_prefill_rows, 1)
+        self.zero_x_small = persistent_zeros((max(max_small_rows, 1), hidden_size), dtype=torch.bfloat16, device=device)
+        self.zero_post = persistent_zeros((max_rows, 4, 1), dtype=torch.float32, device=device)
+        eye = torch.eye(4, dtype=torch.float32, device=device).unsqueeze(0).expand(max_rows, 4, 4).contiguous()
+        self.eye_comb = persistent_copy(eye)
+        for tensor in (self.zero_x_small, self.zero_post, self.eye_comb):
+            record_numeric_tensor(tensor)
+
+
+class _FusedEngramDecoderForward:
+    """Picklable DeepseekDecoderLayer.forward fusing mhc_post + engram_gate (+ decode seam + aux mega_mhc)."""
+
+    def __init__(self, layer, small_rows: frozenset[int], aux_handle: int,
+                 identity_buffers: _FusedEngramIdentityBuffers, kernel_cache_str: str):
+        self.layer = layer
+        self.small_rows = small_rows
+        self.aux_handle = aux_handle
+        self.buffers = identity_buffers
+        self.kernel_cache_str = kernel_cache_str
+
+    def __call__(
+        self,
+        hidden_states,
+        kv_cache,
+        input_metadata,
+        residual,
+        embed_hook=None,
+        cross_layer_runtime=None,
+        dflash_input=None,
+        expert_stage=None,
+    ):
+        from deepinfer.model_executor.layers.linear import get_fp8_casting_granularity
+        from deepinfer.model_executor.models.v4_modules.cross_layer import CrossLayerRuntime
+        from deepinfer.model_executor.models.v4_modules.hc import _mega_mhc_into
+        from deepinfer.model_executor.models.v4_modules.hc_lazy import HCLazyPostData
+        from deepinfer.model_executor.utils import Movable
+
+        layer = self.layer
+        raw_x = hidden_states.move() if isinstance(hidden_states, Movable) else hidden_states
+        if not (embed_hook is not None
+                and raw_x.ndim == 2
+                and raw_x.shape[1] == 5120
+                and residual is not None
+                and getattr(residual, "residual", None) is not None
+                and getattr(residual, "post_layer_mix", None) is not None
+                and getattr(residual, "pre_layer_mix", None) is not None
+                and layer.attn_layernorm.use_fp8
+                and get_fp8_casting_granularity() == 32):
+            return type(layer).forward(
+                layer, raw_x, kv_cache, input_metadata, residual,
+                embed_hook=embed_hook, cross_layer_runtime=cross_layer_runtime,
+                dflash_input=dflash_input, expert_stage=expert_stage,
+            )
+
+        if cross_layer_runtime is None:
+            cross_layer_runtime = CrossLayerRuntime()
+
+        engram = layer.engram
+        # Run Engram readiness + FP8 projection BEFORE joining the preceding layer's aux mega_mhc.
+        kv = engram.fused_kv_projection(embed_hook()).unflatten(-1, (5, 5120))
+        join_pending_mhc(raw_x, residual)
+
+        rows = raw_x.shape[0]
+        device = raw_x.device
+        res = residual.residual.squeeze(0)
+        post_mix = residual.post_layer_mix.squeeze(0)
+        comb = residual.comb_res_mix.squeeze(0)
+        prev_pre = residual.pre_layer_mix.squeeze(0)
+        residual.clear()
+
+        hc_mod = layer._attn_hc_modules()
+        img_mask = getattr(input_metadata, "images_seq_mask", None)
+        consumer = getattr(layer.self_attn, "q_a_kv_swa_proj", None) or getattr(layer.self_attn, "q_a_kv_proj", None)
+        use_seam = (
+            rows in self.small_rows
+            and consumer is not None
+            and hasattr(consumer, "prefers_f8_128x4_scales")
+            and consumer.prefers_f8_128x4_scales(rows)
+        )
+
+        if use_seam:
+            gated_res = torch.empty((rows, 4, 5120), dtype=torch.bfloat16, device=device)
+            y_bf16 = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+            y_fp8 = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn, device=device)
+            y_sf = torch.empty((_f8_128x4_scale_int32_numel(rows, 5120),), dtype=torch.int32, device=device)
+            new_res = torch.empty_like(gated_res)
+            new_prev = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
+            new_post = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
+            new_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
+            y_dummy = torch.empty_like(y_bf16)
+            zero_x = self.buffers.zero_x_small[:rows]
+            zero_post = self.buffers.zero_post[:rows]
+            eye_comb = self.buffers.eye_comb[:rows]
+
+            _engram_mhc_seam_and_aux(
+                raw_x, res, prev_pre, post_mix, comb,
+                kv, engram.weight_fused, img_mask,
+                hc_mod.fn, hc_mod.scale, hc_mod.base,
+                layer.hc_mult, float(layer.hc_norm_eps), float(layer.hc_pre_eps),
+                float(layer.hc_post_mult_value), float(layer.hc_sinkhorn_eps), int(layer.hc_sinkhorn_repeat),
+                float(engram.eps), float(engram.clamp_value),
+                hc_mod.layer_norm.weight, float(hc_mod.layer_norm.variance_epsilon),
+                float(hc_mod.layer_norm.out_scale),
+                zero_x, zero_post, eye_comb,
+                gated_res, y_bf16, y_fp8, y_sf,
+                new_res, new_prev, new_post, new_comb, y_dummy,
+                self.aux_handle, self.kernel_cache_str,
+            )
+            lazy_data = HCLazyPostData(
+                new_res.unsqueeze(0), new_post.unsqueeze(0),
+                new_comb.unsqueeze(0), new_prev.unsqueeze(0),
+            )
+            lazy_data._aux_pending = (
+                zero_x, gated_res, prev_pre, zero_post, eye_comb,
+                new_res, new_prev, new_post, new_comb, y_dummy,
+                self.aux_handle,
+            )
+            normed = (y_fp8, y_sf.view(torch.uint8))
+        elif rows <= self.buffers.eye_comb.shape[0]:
+            gated_res = torch.empty((rows, 4, 5120), dtype=torch.bfloat16, device=device)
+            _engram_mhc_post_gate(
+                raw_x, res, post_mix, comb, kv, engram.weight_fused, img_mask,
+                gated_res, float(engram.eps), float(engram.clamp_value), self.kernel_cache_str,
+            )
+            zero_x = (self.buffers.zero_x_small[:rows]
+                      if rows <= self.buffers.zero_x_small.shape[0]
+                      else torch.zeros_like(raw_x))
+            zero_post = self.buffers.zero_post[:rows]
+            eye_comb = self.buffers.eye_comb[:rows]
+            new_res = torch.empty_like(gated_res)
+            new_prev = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
+            new_post = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
+            new_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
+            y_bf16 = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+            y_fp8 = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn, device=device)
+            m_pad = (rows + 3) // 4 * 4
+            y_gemm_sf = torch.empty((5120 // 128, m_pad), dtype=torch.int32, device=device).mT[:rows]
+            _mega_mhc_into(
+                zero_x, gated_res, prev_pre, zero_post, eye_comb,
+                fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
+                hc_mult=layer.hc_mult, hc_norm_eps=layer.hc_norm_eps,
+                hc_pre_eps=layer.hc_pre_eps, hc_post_scale=layer.hc_post_mult_value,
+                sinkhorn_eps=layer.hc_sinkhorn_eps, num_sinkhorn_iters=layer.hc_sinkhorn_repeat,
+                rmsnorm_weight=hc_mod.layer_norm.weight,
+                rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
+                rmsnorm_scale=hc_mod.layer_norm.out_scale,
+                new_residual=new_res, new_prev_mix=new_prev,
+                new_post_mix=new_post, new_comb_res_mix=new_comb,
+                y_bf16=y_bf16, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
+                y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+            )
+            lazy_data = HCLazyPostData(
+                new_res.unsqueeze(0), new_post.unsqueeze(0),
+                new_comb.unsqueeze(0), new_prev.unsqueeze(0),
+            )
+            normed = (y_fp8, y_gemm_sf)
+        else:
+            gated_res = torch.empty((rows, 4, 5120), dtype=torch.bfloat16, device=device)
+            _engram_mhc_post_gate(
+                raw_x, res, post_mix, comb, kv, engram.weight_fused, img_mask,
+                gated_res, float(engram.eps), float(engram.clamp_value), self.kernel_cache_str,
+            )
+            normed, y_bf16, lazy_data = layer._hc_pre(gated_res, hc_mod, prev_pre.unsqueeze(0), None)
+
+        attn_out = layer.self_attn(
+            hidden_states=Movable(normed),
+            kv_cache=kv_cache,
+            input_metadata=input_metadata,
+            hidden_states_bf16=Movable(y_bf16),
+            cross_layer_runtime=cross_layer_runtime,
+        )
+        ffn_in, ffn_in_bf16, lazy_data = layer.ffn_norm_forward(attn_out, lazy_data)
+        mlp_kwargs = {} if expert_stage is None else {"expert_stage": expert_stage}
+        out = layer.mlp(ffn_in, ffn_in_bf16, input_metadata, **mlp_kwargs)
+        return out, lazy_data
+
+
+def bind_engram_mhc_fusion(
+    model,
+    rows_list,
+    *,
+    aux_stream: torch.cuda.Stream,
+    kernel_cache=None,
+    max_prefill_rows: int = 8192,
+):
+    """Bind fused mhc_post + engram_gate (+ decode seam + aux mega_mhc) onto eligible Engram layers."""
+    from pathlib import Path
+    import deep_gemm
+    from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+    rows_small = frozenset(int(r) for r in rows_list if 1 <= int(r) <= MHC_SEAM_MAX_ROWS)
+    if not rows_small:
+        return ()
+    eligible = [
+        layer for layer in model.model.layers
+        if (layer.engram is not None
+            and getattr(layer, "dflash_input_index", None) is None
+            and not getattr(layer, "yoco_captures_shared_hidden", False)
+            and getattr(layer, "hc_enabled", False)
+            and getattr(layer, "hc_shifted", False)
+            and getattr(layer, "use_mega_mhc", False)
+            and layer.hc_mult == 4
+            and layer.attn_layernorm.weight.numel() == 5120)
+    ]
+    if not eligible:
+        return ()
+
+    cache_path = None if kernel_cache is None else Path(kernel_cache).resolve()
+    prepare_swizzle(cache_path)
+    cache_str = "" if cache_path is None else str(cache_path)
+    device = eligible[0].attn_layernorm.weight.device
+    buffers = _FusedEngramIdentityBuffers(max(rows_small), max_prefill_rows, 5120, device)
+
+    # Warm deep_gemm.mega_mhc(..., y_fp8=None) for small rows before CUDA graph capture.
+    sample_layer = eligible[0]
+    hc_mod = sample_layer._attn_hc_modules()
+    for r in sorted(rows_small):
+        g_res = torch.zeros((r, 4, 5120), dtype=torch.bfloat16, device=device)
+        p_pre = torch.zeros((r, 4, 1), dtype=torch.float32, device=device)
+        n_res = torch.empty_like(g_res)
+        n_prev = torch.empty_like(p_pre)
+        n_post = torch.empty_like(p_pre)
+        n_comb = torch.empty((r, 4, 4), dtype=torch.float32, device=device)
+        y_dum = torch.empty((r, 5120), dtype=torch.bfloat16, device=device)
+        deep_gemm.mega_mhc(
+            buffers.zero_x_small[:r], g_res, p_pre, buffers.zero_post[:r], buffers.eye_comb[:r],
+            fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
+            hc_mult=4, hc_norm_eps=sample_layer.hc_norm_eps,
+            hc_pre_eps=sample_layer.hc_pre_eps, hc_post_scale=sample_layer.hc_post_mult_value,
+            sinkhorn_eps=sample_layer.hc_sinkhorn_eps, num_sinkhorn_iters=sample_layer.hc_sinkhorn_repeat,
+            rmsnorm_weight=hc_mod.layer_norm.weight,
+            rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
+            rmsnorm_scale=hc_mod.layer_norm.out_scale,
+            new_residual=n_res, new_prev_mix=n_prev,
+            new_post_mix=n_post, new_comb_res_mix=n_comb,
+            y_bf16=y_dum, y_fp8=None, y_gemm_sf=None,
+            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+        )
+
+    aux_handle = aux_stream.cuda_stream
+    for layer in eligible:
+        layer.forward = _FusedEngramDecoderForward(
+            layer, rows_small, aux_handle, buffers, cache_str,
+        )
+    return (buffers,)

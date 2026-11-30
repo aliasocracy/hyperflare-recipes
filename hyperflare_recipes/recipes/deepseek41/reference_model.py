@@ -260,13 +260,82 @@ def _restore_reference_process_globals(compute_sm_count: int = 0) -> None:
         cpu_timer.active = cuda_graph_timer.active = cuda_timer.active = False
         if PG.world is None:
             PG.initialize_local()
-    if compute_sm_count > 0:
+    try:
+        from deepinfer.model_executor.layers import index_ops
+    except ImportError:
+        pass
+    else:
+        if not getattr(index_ops, "_sm103_dsa_patched", False):
+            def _sm103_metadata_size(candidates, dtype, block_size, paged, sms):
+                assert dtype in (torch.int8, torch.float8_e4m3fn)
+                rows, blocks = candidates.shape
+                assert 0 < blocks <= 4096 and blocks % 4 == 0 and block_size in (8, 16)
+                split_kv = 256 if rows <= 16 else (640 if dtype == torch.int8 else 512)
+                per_split = split_kv // block_size
+                splits = (
+                    rows * ((blocks + per_split - 1) // per_split)
+                    if paged
+                    else ((rows + 1) // 2) * ((2 * blocks + per_split - 1) // per_split)
+                )
+                return 16 + splits * (16 + per_split * 8) + index_ops._align(splits, sms) * 16
+
+            index_ops._metadata_size = _sm103_metadata_size
+            index_ops._sm103_dsa_patched = True
+    try:
+        from deepinfer.model_executor.models.v4_modules.index_attn import MQA
+    except ImportError:
+        pass
+    else:
+        if not getattr(MQA, "_sm103_dsa_patched", False):
+            def _short_ctx_iota_kv_index(self, klen, block_tables, compressed_block_size):
+                """Build paged physical KV slots [0..klen-1] padded with -1 without MQA scoring."""
+                rows = klen.shape[0]
+                device = klen.device
+                logical = torch.arange(
+                    self.topk_tokens, dtype=torch.int32, device=device
+                ).unsqueeze(0).expand(rows, -1)
+                valid = logical < klen.unsqueeze(1)
+                safe_logical = torch.where(valid, logical, 0)
+                logical_block = torch.div(safe_logical, compressed_block_size, rounding_mode="floor")
+                phys_block = block_tables.gather(1, logical_block.long()).to(torch.int32)
+                phys_slots = phys_block * compressed_block_size + (safe_logical % compressed_block_size)
+                return torch.where(valid, phys_slots, -1).to(torch.int32)
+
+            def _host_short_ctx_bound(self, input_metadata):
+                """Return True when host metadata guarantees klen <= topk_tokens without device sync."""
+                max_klen_map = getattr(input_metadata, "max_klen_by_ratio", None)
+                if max_klen_map is not None and self.ratio_key in max_klen_map:
+                    return int(max_klen_map[self.ratio_key]) <= self.topk_tokens
+                max_klen = getattr(input_metadata, "max_klen", None)
+                if max_klen is not None:
+                    return (int(max_klen) // self.kv_compress_ratio) <= self.topk_tokens
+                return False
+
+            _orig_topk_decode = MQA._topk_decode
+
+            def _sm103_topk_decode(self, q_fp8or4, q_sf, weights, kv_cache, input_metadata,
+                                   cross_layer_runtime=None):
+                klen = input_metadata.klen[self.ratio_key]
+                compressed_block_size = kv_cache.shape[1]
+                if self._host_short_ctx_bound(input_metadata):
+                    return self._short_ctx_iota_kv_index(klen, input_metadata.block_tables, compressed_block_size)
+                return _orig_topk_decode(
+                    self, q_fp8or4, q_sf, weights, kv_cache, input_metadata, cross_layer_runtime
+                )
+
+            MQA._short_ctx_iota_kv_index = _short_ctx_iota_kv_index
+            MQA._host_short_ctx_bound = _host_short_ctx_bound
+            MQA._topk_decode = _sm103_topk_decode
+            MQA._sm103_dsa_patched = True
+    if torch.cuda.is_available():
         try:
             import deep_gemm
         except ImportError:
             pass
         else:
-            deep_gemm.set_num_sms(compute_sm_count)
+            deep_gemm.set_pdl(True)
+            if compute_sm_count > 0:
+                deep_gemm.set_num_sms(compute_sm_count)
 
 
 class ReferenceModel(nn.Module):
@@ -373,9 +442,11 @@ class ReferenceModel(nn.Module):
         self.expert_stagers = dict(expert_stagers)
         self.stage_min_rows = min_rows
 
-    def bind_low_latency_fp8_projections(self, *, target_rows, draft_rows=(), session):
+    def bind_low_latency_fp8_projections(self, *, target_rows, draft_rows=(), session, kernel_cache=None):
         """Wrap eligible FP8 attention and draft projections with tuned SM103 GEMMs for M <= 192."""
         from deepinfer.model_executor.layers.linear import ReplicatedLinear
+        from ignition.preparation.persistent import persistent_copy
+        from hyperflare_recipes.components.sm103_batched_wv import bind_sm103_batched_wv
         from hyperflare_recipes.components.sm103_projection import (
             LOW_LATENCY_FP8_MAX_ROWS, LowLatencyFP8Linear, is_sm103,
         )
@@ -394,9 +465,26 @@ class ReferenceModel(nn.Module):
                 setattr(owner, attr, LowLatencyFP8Linear(
                     mod, rows, session=session, name=full_name,
                     pre_swizzled_input=pre_swizzled_input, bf16_input=bf16_input,
+                    kernel_cache=kernel_cache,
                 ))
 
-        def wrap_attention(attn, rows, prefix):
+        yoco_boundary = self.model.yoco_boundary_layer_idx
+        can_fuse_yoco_swa = (
+            bool(small_target)
+            and yoco_boundary is not None
+            and 0 < yoco_boundary < len(self.model.layers)
+            and all(
+                getattr(layer.self_attn, "yoco_swa_share_hidden", False)
+                and isinstance(getattr(layer.self_attn, "kv_swa_proj", None), ReplicatedLinear)
+                and layer.self_attn.kv_swa_proj.weight.dtype == torch.float8_e4m3fn
+                and layer.self_attn.kv_swa_proj.bias is None
+                and not layer.self_attn.kv_swa_proj.use_fp32_output
+                for layer in self.model.layers[yoco_boundary:]
+            )
+            and isinstance(getattr(self.model.layers[yoco_boundary].self_attn, "q_a_kv_swa_proj", None), ReplicatedLinear)
+        )
+
+        def wrap_attention(attn, rows, prefix, *, skip_kv_swa=False):
             if not rows:
                 return
             for attr, pre_swz, bf16_in in (
@@ -406,14 +494,59 @@ class ReferenceModel(nn.Module):
                 ("q_b_proj", True, False),
                 ("out_proj", False, False),
             ):
+                if skip_kv_swa and attr == "kv_swa_proj":
+                    continue
                 wrap_linear(attn, attr, rows, f"{prefix}.{attr}",
                             pre_swizzled_input=pre_swz, bf16_input=bf16_in)
 
+        if can_fuse_yoco_swa:
+            producer_attn = self.model.layers[yoco_boundary].self_attn
+            consumer_attns = [layer.self_attn for layer in self.model.layers[yoco_boundary:]]
+            q_base = producer_attn.q_a_kv_swa_proj
+            all_weights = [q_base.weight, *(attn.kv_swa_proj.weight for attn in consumer_attns)]
+            merged_data = persistent_copy(torch.cat([w.data for w in all_weights], dim=0))
+            merged_sf = persistent_copy(torch.cat([w.sf for w in all_weights], dim=0))
+            merged_w = nn.Parameter(merged_data, requires_grad=False)
+            merged_w.sf = merged_sf
+            record_numeric_tensor(merged_data)
+            record_numeric_tensor(merged_sf)
+            merged_base = ReplicatedLinear(
+                q_base.input_size,
+                merged_w.shape[0],
+                weight=merged_w,
+            )
+            fused_proj = LowLatencyFP8Linear(
+                merged_base, small_target, session=session,
+                name=f"layers.{yoco_boundary}.attn.fused_yoco_q_a_swa_proj",
+                pre_swizzled_input=True, bf16_input=False, kernel_cache=kernel_cache,
+            )
+            holder = _YocoSwaBankHolder()
+            target_row_set = frozenset(small_target)
+            producer_attn._project_q_and_swa = _FusedYocoProducerProjectQAndSwa(
+                producer_attn, fused_proj, int(producer_attn.q_lora_rank),
+                int(producer_attn.qk_head_dim), len(consumer_attns), target_row_set, holder,
+            )
+            last_idx = len(consumer_attns) - 1
+            for offset, c_attn in enumerate(consumer_attns[1:], start=1):
+                c_attn._project_q_and_swa = _FusedYocoConsumerProjectQAndSwa(
+                    c_attn, offset, offset == last_idx, holder,
+                )
+
         for index, layer in enumerate(self.model.layers):
-            wrap_attention(layer.self_attn, small_target, f"layers.{index}.attn")
+            wrap_attention(layer.self_attn, small_target, f"layers.{index}.attn",
+                           skip_kv_swa=(can_fuse_yoco_swa and index >= yoco_boundary))
+            bind_sm103_batched_wv(layer.self_attn, small_target, session=session, name=f"layers.{index}.attn.wv")
             if layer.engram is not None and small_target:
-                wrap_linear(layer.engram, "fused_kv_projection", small_target,
-                            f"layers.{index}.engram.fused_kv_projection", pre_swizzled_input=False)
+                proj = getattr(layer.engram, "fused_kv_projection", None)
+                if hasattr(proj, "bind_low_latency_fp8"):
+                    proj.bind_low_latency_fp8(
+                        small_target, session=session,
+                        name=f"layers.{index}.engram.fused_kv_projection",
+                        kernel_cache=kernel_cache,
+                    )
+                else:
+                    wrap_linear(layer.engram, "fused_kv_projection", small_target,
+                                f"layers.{index}.engram.fused_kv_projection", pre_swizzled_input=False)
         if self.draft is not None:
             if small_target:
                 wrap_linear(self.draft, "projection", small_target, "mtp.projection",
@@ -423,6 +556,7 @@ class ReferenceModel(nn.Module):
             if small_draft:
                 for index, layer in enumerate(self.draft.layers):
                     wrap_attention(layer.self_attn, small_draft, f"mtp.{index}.attn")
+                    bind_sm103_batched_wv(layer.self_attn, small_draft, session=session, name=f"mtp.{index}.attn.wv")
 
     def bind_sm103_decode_optimizations(self, *, target_rows, draft_rows=(), kernel_cache,
                                         session, stream_overlap: bool = True, compute_sm_count: int = 0):
@@ -436,8 +570,8 @@ class ReferenceModel(nn.Module):
             MEGA_ATTENTION_MAX_ROWS, MegaAttentionDecoder, MegaAttentionWorkspace,
         )
         from hyperflare_recipes.components.sm103_mhc_overlap import (
-            MHC_SEAM_MAX_ROWS, FastRMSNormF8, bind_indexer_kv_overlap,
-            bind_mhc_overlap_layer, bind_swa_kv_overlap,
+            MHC_SEAM_MAX_ROWS, FastRMSNormF8, bind_engram_mhc_fusion,
+            bind_indexer_kv_overlap, bind_mhc_overlap_layer, bind_swa_kv_overlap,
         )
         from hyperflare_recipes.components.sm103_projection import is_sm103
         from hyperflare_recipes.components.sm103_router import SM103RouterWorkspace, supports_sm103_router
@@ -446,10 +580,13 @@ class ReferenceModel(nn.Module):
         if not is_sm103(device):
             return ()
         self._compute_sm_count = int(compute_sm_count)
+        _restore_reference_process_globals(self._compute_sm_count)
         resources = []
         small_target = tuple(sorted({r for r in target_rows if 1 <= r <= MHC_SEAM_MAX_ROWS}))
         small_draft = tuple(sorted({r for r in draft_rows if 1 <= r <= MHC_SEAM_MAX_ROWS}))
         attn_rows = tuple(r for r in small_target if r <= MEGA_ATTENTION_MAX_ROWS)
+        swa_target_rows = tuple(r for r in small_target if r <= MEGA_ATTENTION_MAX_ROWS)
+        swa_draft_rows = tuple(r for r in small_draft if r <= MEGA_ATTENTION_MAX_ROWS)
         yoco_boundary = self.model.yoco_boundary_layer_idx
 
         def wrap_rmsnorm(owner, norm_attr, consumer, rows, full_name, *, return_bf16=False):
@@ -458,7 +595,8 @@ class ReferenceModel(nn.Module):
                     and norm.weight.dtype == torch.bfloat16 and norm.weight.numel() % 128 == 0
                     and consumer is not None and hasattr(consumer, "prefers_f8_128x4_scales")):
                 setattr(owner, norm_attr, FastRMSNormF8(
-                    norm, consumer, rows, session=session, name=full_name, return_bf16=return_bf16))
+                    norm, consumer, rows, session=session, name=full_name, return_bf16=return_bf16,
+                    kernel_cache=kernel_cache))
 
         for index, layer in enumerate(self.model.layers):
             wrap_rmsnorm(layer.self_attn, "q_a_norm", getattr(layer.self_attn, "q_b_proj", None),
@@ -480,14 +618,17 @@ class ReferenceModel(nn.Module):
                     wrap_rmsnorm(layer, "attn_layernorm", attn_consumer, small_draft,
                                  f"mtp.{index}.attn_layernorm", return_bf16=True)
 
-        if attn_rows and kernel_cache is not None:
+        all_attn_rows = (*attn_rows, *swa_target_rows, *swa_draft_rows)
+        if all_attn_rows and kernel_cache is not None:
             workspace = MegaAttentionWorkspace(
-                max(attn_rows), device=device, compute_sm_count=compute_sm_count)
+                max(all_attn_rows), device=device, compute_sm_count=compute_sm_count)
             resources.append(workspace)
             for index, layer in enumerate(self.model.layers):
                 attn = layer.self_attn
-                if not (getattr(attn, "use_swa", False) and getattr(attn, "has_packed_kv", False)
-                        and getattr(attn, "is_sparse", False)
+                has_comp = bool(getattr(attn, "has_packed_kv", False) and getattr(attn, "is_sparse", False))
+                is_pure_swa = bool(getattr(attn, "use_swa", False) and not getattr(attn, "has_packed_kv", False))
+                layer_rows = attn_rows if has_comp else (swa_target_rows if is_pure_swa else ())
+                if not (layer_rows and getattr(attn, "use_swa", False)
                         and getattr(attn, "use_fused_norm_rope_attn_rope_cast", False)
                         and not getattr(attn, "use_q_b_norm", True)
                         and attn.num_heads == 64 and attn.qk_head_dim == 512
@@ -498,14 +639,36 @@ class ReferenceModel(nn.Module):
                         and attn.attn_sink_params.dtype == torch.float32):
                     continue
                 decoder = MegaAttentionDecoder(
-                    attn_rows, scale=attn.softmax_scale, workspace=workspace,
+                    layer_rows, scale=attn.softmax_scale, workspace=workspace,
                     kernel_cache=kernel_cache, session=session,
-                    name=f"layers.{index}.mega_attn", compressed=True,
-                    swa_width=attn.window_size, comp_width=attn.layer_cfg.get("index_topk", 512),
+                    name=f"layers.{index}.mega_attn", compressed=has_comp,
+                    swa_width=attn.window_size,
+                    comp_width=attn.layer_cfg.get("index_topk", 512) if has_comp else 0,
                     token_interleaved=True, compute_sm_count=compute_sm_count,
                 )
                 resources.append(decoder)
                 attn._decode_attention = _BoundMegaDecodeAttention(attn, decoder)
+            if self.draft is not None and swa_draft_rows:
+                for index, layer in enumerate(self.draft.layers):
+                    attn = layer.self_attn
+                    if not (getattr(attn, "use_fused_norm_rope_attn_rope_cast", False)
+                            and not getattr(attn, "use_q_b_norm", True)
+                            and attn.num_heads == 64 and attn.qk_head_dim == 512
+                            and attn.qk_rope_head_dim == 64 and attn.n_wv_group == 8
+                            and not attn.rotary_emb.is_neox_style
+                            and attn.rotary_emb.cos_sin_cache.dtype == torch.float32
+                            and attn.attn_sink_params is not None
+                            and attn.attn_sink_params.dtype == torch.float32):
+                        continue
+                    decoder = MegaAttentionDecoder(
+                        swa_draft_rows, scale=attn.softmax_scale, workspace=workspace,
+                        kernel_cache=kernel_cache, session=session,
+                        name=f"mtp.{index}.mega_attn", compressed=False,
+                        swa_width=self.draft.window_size, comp_width=0,
+                        token_interleaved=True, compute_sm_count=compute_sm_count,
+                    )
+                    resources.append(decoder)
+                    attn._mega_swa_decoder = decoder
 
         router_target = tuple(r for r in small_target if r <= 64)
         router_draft = tuple(r for r in small_draft if r <= 64)
@@ -541,11 +704,13 @@ class ReferenceModel(nn.Module):
                     resources.extend(plans)
 
         if stream_overlap and (small_target or small_draft):
-            aux_stream = torch.cuda.Stream(device=device)
+            aux_stream = torch.cuda.Stream(device=device, priority=-1)
+            aux_swa_stream = torch.cuda.Stream(device=device, priority=-1)
             aux_kv_stream = torch.cuda.Stream(device=device)
             self._sm103_aux_stream = aux_stream
+            self._sm103_aux_swa_stream = aux_swa_stream
             self._sm103_aux_kv_stream = aux_kv_stream
-            resources.extend((aux_stream, aux_kv_stream))
+            resources.extend((aux_stream, aux_swa_stream, aux_kv_stream))
             num_layers = len(self.model.layers)
             for index, layer in enumerate(self.model.layers):
                 allow_attn = index > 0 and layer.engram is None
@@ -554,9 +719,15 @@ class ReferenceModel(nn.Module):
                     layer, small_target, aux_stream=aux_stream, session=session,
                     name=f"layers.{index}", allow_attn_overlap=allow_attn,
                     allow_ffn_overlap=True, join_after_forward=join_after, is_draft=False,
+                    kernel_cache=kernel_cache,
                 )
-                bind_swa_kv_overlap(layer.self_attn, small_target, aux_stream=aux_stream, is_draft=False)
+                bind_swa_kv_overlap(layer.self_attn, small_target, aux_stream=aux_swa_stream, is_draft=False)
                 bind_indexer_kv_overlap(layer.self_attn, small_target, aux_kv_stream=aux_kv_stream)
+            if small_target:
+                resources.extend(bind_engram_mhc_fusion(
+                    self, small_target, aux_stream=aux_stream, kernel_cache=kernel_cache,
+                    max_prefill_rows=int(getattr(self.cfg, "max_num_prefilling_tokens", 8192)),
+                ))
             if self.draft is not None and small_draft:
                 draft_count = len(self.draft.layers)
                 for index, layer in enumerate(self.draft.layers):
@@ -564,9 +735,9 @@ class ReferenceModel(nn.Module):
                         layer, small_draft, aux_stream=aux_stream, session=session,
                         name=f"mtp.{index}", allow_attn_overlap=(index > 0),
                         allow_ffn_overlap=True, join_after_forward=(index == draft_count - 1),
-                        is_draft=True,
+                        is_draft=True, kernel_cache=kernel_cache,
                     )
-                    bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_stream, is_draft=True)
+                    bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_swa_stream, is_draft=True)
         return tuple(resources)
 
     def __setstate__(self, state):
@@ -586,6 +757,78 @@ class ReferenceModel(nn.Module):
                           stage_min_rows=self.stage_min_rows)
 
 
+class _YocoSwaBankHolder:
+    """Transient per-forward container sharing Layer 20's fused SWA projections with Layers 21..39."""
+
+    def __init__(self):
+        self.bank = None
+        self.rows = 0
+
+    def __getstate__(self):
+        return {}
+
+    def __setstate__(self, state):
+        del state
+        self.bank = None
+        self.rows = 0
+
+
+class _FusedYocoProducerProjectQAndSwa:
+    """Picklable Layer-20 _project_q_and_swa fusing q_a_proj with all 20 consumer kv_swa_proj."""
+
+    def __init__(self, attn, fused_linear, q_dim: int, swa_dim: int,
+                 num_consumers: int, rows: frozenset[int], holder: _YocoSwaBankHolder):
+        self.attn = attn
+        self.fused_linear = fused_linear
+        self.q_dim = q_dim
+        self.swa_dim = swa_dim
+        self.num_consumers = num_consumers
+        self.rows = rows
+        self.holder = holder
+
+    def __call__(self, hidden_states, shared_hidden_bf16):
+        x0 = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        m = x0.shape[0]
+        if (shared_hidden_bf16 is not None and m in self.rows
+                and shared_hidden_bf16.shape[0] == m):
+            combined = self.fused_linear(hidden_states)
+            q_a = combined[:, :self.q_dim].contiguous()
+            swa_bank = (
+                combined[:, self.q_dim:]
+                .view(m, self.num_consumers, self.swa_dim)
+                .permute(1, 0, 2)
+                .contiguous()
+            )
+            self.holder.bank = swa_bank
+            self.holder.rows = m
+            return q_a, swa_bank[0]
+        self.holder.bank = None
+        self.holder.rows = 0
+        return type(self.attn)._project_q_and_swa(self.attn, hidden_states, shared_hidden_bf16)
+
+
+class _FusedYocoConsumerProjectQAndSwa:
+    """Picklable YOCO consumer _project_q_and_swa slicing precomputed kv_swa from Layer 20."""
+
+    def __init__(self, attn, consumer_index: int, is_last: bool, holder: _YocoSwaBankHolder):
+        self.attn = attn
+        self.consumer_index = consumer_index
+        self.is_last = is_last
+        self.holder = holder
+
+    def __call__(self, hidden_states, shared_hidden_bf16):
+        bank = self.holder.bank
+        if (bank is not None and shared_hidden_bf16 is not None
+                and self.holder.rows == shared_hidden_bf16.shape[0]):
+            q_a = self.attn.q_a_kv_swa_proj(hidden_states)
+            kv_swa = bank[self.consumer_index]
+            if self.is_last:
+                self.holder.bank = None
+                self.holder.rows = 0
+            return q_a, kv_swa
+        return type(self.attn)._project_q_and_swa(self.attn, hidden_states, shared_hidden_bf16)
+
+
 class _BoundMegaDecodeAttention:
     """Picklable decode-attention dispatcher for token-interleaved SM103 MegaAttention."""
 
@@ -597,26 +840,36 @@ class _BoundMegaDecodeAttention:
         attn = self.attn
         decoder = self.decoder
         rows = q_b.shape[0]
-        if (decoder.supports(rows) and q_b.ndim == 3
-                and q_b.stride(1) == 512 and q_b.stride(2) == 1
+        if (q_b.ndim == 3 and q_b.stride(1) == 512 and q_b.stride(2) == 1
                 and q_b.stride(0) >= 64 * 512 and q_b.stride(0) % 8 == 0
-                and kv_swa_index is not None and kv_ca_index is not None
-                and kv_cache.swa_cache is not None and kv_cache.ca_cache is not None
-                and kv_swa_index.shape[1] == decoder.swa_width
-                and kv_ca_index.shape[1] == decoder.comp_width
-                and kv_cache.swa_cache.shape[-1] == 528 and kv_cache.ca_cache.shape[-1] == 288):
-            cache_lens = getattr(input_metadata, "_mega_attn_comp_lens", None)
-            if cache_lens is None:
-                cache_lens = {}
-                input_metadata._mega_attn_comp_lens = cache_lens
-            comp_lens = cache_lens.get(attn.ratio_key)
-            if comp_lens is None:
-                klen = input_metadata.klen[attn.ratio_key]
-                comp_lens = torch.where(klen > 0, decoder.comp_width, 0).to(torch.int32)
-                cache_lens[attn.ratio_key] = comp_lens
-            return decoder(
-                q_b, input_metadata.positions, attn.rotary_emb.cos_sin_cache,
-                attn.attn_sink_params, kv_cache.swa_cache.squeeze(2), kv_swa_index,
-                kv_cache.ca_cache.squeeze(2), kv_ca_index, comp_lens,
-            )
+                and kv_swa_index is not None and kv_cache.swa_cache is not None
+                and kv_cache.swa_cache.shape[-1] == 528
+                and decoder.supports(rows, kv_swa_index.shape[1])):
+            swa_view = kv_cache.swa_cache.squeeze(2) if kv_cache.swa_cache.ndim == 4 else kv_cache.swa_cache
+            if not decoder.compressed:
+                return decoder(
+                    q_b, input_metadata.positions, attn.rotary_emb.cos_sin_cache,
+                    attn.attn_sink_params, swa_view, kv_swa_index,
+                    prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
+                )
+            if (kv_ca_index is not None and kv_cache.ca_cache is not None
+                    and kv_swa_index.shape[1] == decoder.swa_width
+                    and kv_ca_index.shape[1] == decoder.comp_width
+                    and kv_cache.ca_cache.shape[-1] == 288):
+                cache_lens = getattr(input_metadata, "_mega_attn_comp_lens", None)
+                if cache_lens is None:
+                    cache_lens = {}
+                    input_metadata._mega_attn_comp_lens = cache_lens
+                comp_lens = cache_lens.get(attn.ratio_key)
+                if comp_lens is None:
+                    klen = input_metadata.klen[attn.ratio_key]
+                    comp_lens = klen.clamp(0, decoder.comp_width).to(torch.int32)
+                    cache_lens[attn.ratio_key] = comp_lens
+                ca_view = kv_cache.ca_cache.squeeze(2) if kv_cache.ca_cache.ndim == 4 else kv_cache.ca_cache
+                return decoder(
+                    q_b, input_metadata.positions, attn.rotary_emb.cos_sin_cache,
+                    attn.attn_sink_params, swa_view, kv_swa_index,
+                    ca_view, kv_ca_index, comp_lens,
+                    prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
+                )
         return type(attn)._decode_attention(attn, q_b, kv_ca_index, kv_swa_index, kv_cache, input_metadata)

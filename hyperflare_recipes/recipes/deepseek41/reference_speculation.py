@@ -6,6 +6,7 @@
 from dataclasses import replace
 
 import torch
+import triton
 
 from ignition.components.flashinfer_sampling import sample_probabilities
 from hyperflare_recipes.components.causal_prefix import PreparedCausalPrefixAllocation
@@ -106,6 +107,13 @@ class ReferenceSpeculation:
         if depth and markov_head is not None and not use_fused_markov:
             raise ValueError("FP8 Markov head requires an enabled 64-aligned Markov head")
         probabilities = torch.zeros((rows, depth, vocab), device=device)
+        self.use_vocab_block_sampling = device.type == "cuda"
+        self.vocab_blocks = triton.cdiv(vocab, 256)
+        self.use_tile_masses = self.use_vocab_block_sampling and (use_fused_markov or depth == 0)
+        draft_tile_masses = (torch.zeros((rows, depth, self.vocab_blocks), dtype=torch.float32, device=device)
+                             if self.use_tile_masses else None)
+        target_tile_masses = (torch.zeros((rows, width, self.vocab_blocks), dtype=torch.float32, device=device)
+                              if self.use_tile_masses else None)
         if use_fused_markov:
             base_dtype = torch.bfloat16 if draft_head is not None else torch.float32
             base_example = torch.zeros((rows, depth, vocab), dtype=base_dtype, device=device)
@@ -117,7 +125,8 @@ class ReferenceSpeculation:
             self.markov_proposals = PreparedMarkovProposals(
                 base_example, model.draft.markov_w1.weight, resolved_markov, pending_example,
                 drafts, probabilities, valid_example, state, b.row_slot_ids[:rows],
-                b.row_generations[:rows], b.live_rows, seed_example, offset_example, workspace=None)
+                b.row_generations[:rows], b.live_rows, seed_example, offset_example,
+                workspace=None, tile_masses=draft_tile_masses)
             self.markov_proposals.prepare()
             self.markov_proposals.functional(session=session)
             self.proposals = ()
@@ -125,13 +134,39 @@ class ReferenceSpeculation:
             self.markov_proposals = None
             self.proposals = tuple(PreparedSpeculativeDistributions(logits[:, :1].contiguous(),
                 *args, drafts, prefix_offset=index) for index in range(depth))
-        self.target = PreparedSpeculativeDistributions(logits, *args, drafts)
-        for operation in (*self.proposals, self.target):
-            operation.prepare()
-        self.verification = PreparedStochasticVerification(probabilities, drafts,
-            self.target.probabilities, *args, rng=rng, target_valid=self.target.valid,
-            token_limits=b.query_lengths[:rows])
-        self.verification.prepare()
+        if self.use_vocab_block_sampling:
+            from hyperflare_recipes.components.vocabulary_sampling import (
+                PreparedVocabularyBlockVerification, PreparedVocabularySoftmax,
+            )
+
+            target_probs = torch.zeros((rows, width, vocab), dtype=torch.float32, device=device)
+            target_valid = torch.zeros((rows, width), dtype=torch.bool, device=device)
+            draft_valid = torch.ones((rows, depth), dtype=torch.bool, device=device)
+            self.target = PreparedVocabularySoftmax(
+                logits, target_probs, target_valid, *args, drafts,
+                start=0, runtime=None, session=session, coordinator=None,
+                name=f"reference.target.{rows}x{width}.t{self.target_tokens}",
+                workspace=None, tile_masses=target_tile_masses, token_limits=b.query_lengths[:rows],
+            )
+            self.verification = PreparedVocabularyBlockVerification(
+                probabilities, drafts, target_probs, *args,
+                start=0, runtime=None, session=session, coordinator=None,
+                name=f"reference.verify.{rows}x{width}.t{self.target_tokens}",
+                rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+                token_limits=b.query_lengths[:rows], workspace=None,
+                draft_tile_masses=draft_tile_masses,
+                target_tile_masses=target_tile_masses,
+            )
+            for operation in (*self.proposals, self.target, self.verification):
+                operation.prepare()
+        else:
+            self.target = PreparedSpeculativeDistributions(logits, *args, drafts)
+            for operation in (*self.proposals, self.target):
+                operation.prepare()
+            self.verification = PreparedStochasticVerification(probabilities, drafts,
+                self.target.probabilities, *args, rng=rng, target_valid=self.target.valid,
+                token_limits=b.query_lengths[:rows])
+            self.verification.prepare()
         self.commit = PreparedSpeculativeCommit(state, self.verification.output, candidates,
             *args[1:], completion, frame, sequence, logits=logits, rng=rng,
             draft_context_lag=0, token_limits=b.query_lengths[:rows])
@@ -194,8 +229,12 @@ class ReferenceSpeculation:
             confidences = []
             seed = state.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
             prior = torch.where(active, pending, 0)
+            draft_tile_masses = (torch.empty((self.rows, depth, self.vocab_blocks), dtype=torch.float32,
+                                             device=pending.device)
+                                 if self.use_tile_masses else None)
             if self.markov_proposals is not None:
-                self.markov_proposals.run(base_logits, prior, drafts, probabilities, valid, seed, offset)
+                self.markov_proposals.run(base_logits, prior, drafts, probabilities, valid, seed, offset,
+                                          tile_masses=draft_tile_masses)
                 valid = valid & active[:, None] & (first.starts > 0)[:, None]
                 if self.allocator is not None:
                     priors = torch.cat((prior[:, None], drafts[:, :-1]), dim=1) if depth > 1 else prior[:, None]
@@ -264,6 +303,9 @@ class ReferenceSpeculation:
             base_logits = torch.zeros((self.rows, 0, state.vocab_size), dtype=torch.float32, device=pending.device)
             probabilities = torch.zeros((self.rows, 0, state.vocab_size), dtype=torch.float32, device=pending.device)
             valid = torch.ones((self.rows, 0), dtype=torch.bool, device=pending.device)
+            draft_tile_masses = (torch.empty((self.rows, 0, self.vocab_blocks), dtype=torch.float32,
+                                             device=pending.device)
+                                 if self.use_tile_masses else None)
         packed = Metadata.pack(first.starts, limits, first.state_rows, first.page_table,
             candidates, b.live_rows, token_capacity=self.target_tokens,
             sample_count=self.rows * width, max_query_tokens=width)
@@ -275,19 +317,38 @@ class ReferenceSpeculation:
             logits = target_logits[packed.sample_indices].view(self.rows, width, -1)
         else:
             logits = get_logits(sampled_hidden.flatten(0, 1), self.model.lm_head.weight, self.model.cfg.vocab_size).view(self.rows, width, -1)
-        target = self._scratch(self.target, logits.device)
-        self.target.run(target, logits, candidates=drafts)
-        consume_inputs = not observe
-        verify_scratch = {
-            name: torch.empty(shape, dtype=dtype, device=logits.device)
-            for name, (shape, dtype) in self.verification.scratch_layout(
-                self.rows, width, state.vocab_size, consume_inputs=consume_inputs
-            ).items()
-        }
-        acceptance = self.verification.run(
-            verify_scratch, probabilities, target["probabilities"], target["valid"],
-            drafts=drafts, draft_valid=valid, disjoint=True, consume_inputs=consume_inputs,
-        )
+        if self.use_vocab_block_sampling:
+            obs_probs = (
+                torch.zeros((self.rows, width, state.vocab_size), dtype=torch.float32, device=logits.device)
+                if observe else None
+            )
+            target_tile_masses = (torch.empty((self.rows, width, self.vocab_blocks), dtype=torch.float32,
+                                              device=logits.device)
+                                  if self.use_tile_masses else None)
+            target_probs, target_valid, _ = self.target.run(
+                logits, drafts, probabilities=obs_probs, token_limits=b.query_lengths[:self.rows],
+                tile_masses=target_tile_masses,
+            )
+            acceptance = self.verification.run(
+                probabilities, drafts, target_probs, valid, target_valid,
+                token_limits=b.query_lengths[:self.rows],
+                draft_tile_masses=draft_tile_masses, target_tile_masses=target_tile_masses,
+            )
+        else:
+            target = self._scratch(self.target, logits.device)
+            self.target.run(target, logits, candidates=drafts)
+            target_probs = target["probabilities"]
+            consume_inputs = not observe
+            verify_scratch = {
+                name: torch.empty(shape, dtype=dtype, device=logits.device)
+                for name, (shape, dtype) in self.verification.scratch_layout(
+                    self.rows, width, state.vocab_size, consume_inputs=consume_inputs
+                ).items()
+            }
+            acceptance = self.verification.run(
+                verify_scratch, probabilities, target_probs, target["valid"],
+                drafts=drafts, draft_valid=valid, disjoint=True, consume_inputs=consume_inputs,
+            )
         committed = self.commit(logits, acceptance=acceptance, inputs=candidates)
         counts = committed.emitted_count
         if self.transaction is not None:
@@ -305,4 +366,4 @@ class ReferenceSpeculation:
             self.proposal_offset.copy_(torch.where(selected.any(1), next_offset, self.proposal_offset))
             self.proposal_generation.copy_(torch.where(selected.any(1), state.generation, self.proposal_generation))
         if observe:
-            return candidates, logits, committed, base_logits, probabilities, target["probabilities"]
+            return candidates, logits, committed, base_logits, probabilities, target_probs

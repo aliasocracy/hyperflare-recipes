@@ -19,7 +19,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 from .mega_attention_kernel import prepare
 from .native_operator import native_contract, native_plan
 
-MEGA_ATTENTION_MAX_ROWS = 8
+MEGA_ATTENTION_MAX_ROWS = 64
 
 
 class MegaAttentionWorkspace:
@@ -126,12 +126,13 @@ class _State:
         self.query = query
         self.library = prepare(kernel_cache, num_sms=query.max_ctas)
 
-    def run(self, operands, output, scales, state):
+    def run(self, operands, output, scales, state, prefetch_t0=None, prefetch_t1=None):
         query, positions, cos_sin, sink, window, indices, lengths, compressed, ci, cl = operands
         q = self.query
         self.library.w1_attn_decode(query, positions, cos_sin, sink, q.scale_log2,
             window, indices, lengths, compressed, ci, cl, output, scales, *state,
-            None, q.mode, q.nsub, True, q.max_ctas, None, q.token_interleaved)
+            None, q.mode, q.nsub, True, q.max_ctas, None, q.token_interleaved,
+            prefetch_t0, prefetch_t1)
 
 
 @torch.library.custom_op("flare::mega_attention", mutates_args=("output", "scales", "state"))
@@ -139,16 +140,20 @@ def _run(query: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor,
          sink: torch.Tensor, window: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
          compressed: torch.Tensor | None, compressed_indices: torch.Tensor | None,
          compressed_lengths: torch.Tensor | None, output: torch.Tensor, scales: torch.Tensor,
-         state: list[torch.Tensor], handle: int) -> None:
+         state: list[torch.Tensor], handle: int,
+         prefetch_t0: torch.Tensor | None = None,
+         prefetch_t1: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
     require_prepared(plan, plan.component_id, query.device).run(
         (query, positions, cos_sin, sink, window, indices, lengths,
-         compressed, compressed_indices, compressed_lengths), output, scales, state)
+         compressed, compressed_indices, compressed_lengths), output, scales, state,
+        prefetch_t0, prefetch_t1)
 
 
 @_run.register_fake
 def _run_fake(query, positions, cos_sin, sink, window, indices, lengths, compressed,
-              compressed_indices, compressed_lengths, output, scales, state, handle):
+              compressed_indices, compressed_lengths, output, scales, state, handle,
+              prefetch_t0=None, prefetch_t1=None):
     pass
 
 
@@ -237,14 +242,33 @@ class MegaAttentionDecoder:
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
         max_ctas = sms if effective_sms > 0 else 0
         self.compute_sm_count = max_ctas
-        mode = -1 if compressed else -2
-        max_rows = min(workspace.capacity, MEGA_ATTENTION_MAX_ROWS if compressed else 16)
+        max_rows = min(workspace.capacity, MEGA_ATTENTION_MAX_ROWS)
         self._plans = {}
-        self._full_swa_lens = {}
+        self._swa_lens_by_width = {}
         self._full_comp_lens = {}
+        eligible_rows = sorted({r for r in rows_list if 1 <= r <= max_rows})
+        if eligible_rows:
+            top_rows = max(eligible_rows)
+            max_swa_width = ((swa_width + 64) // 64) * 64
+            widths = (swa_width,) if compressed else tuple(range(swa_width, max_swa_width + 1))
+            for w in widths:
+                t = persistent_copy(torch.full((top_rows,), w, dtype=torch.int32, device=device))
+                record_numeric_tensor(t)
+                self._swa_lens_by_width[w] = t
         requests = []
-        for rows in sorted({r for r in rows_list if 1 <= r <= max_rows}):
-            nsub = (1 if 8 * rows <= sms else (2 if 4 * rows <= sms else 4)) if mode == -2 else 0
+        for rows in eligible_rows:
+            mode = (-1 if rows <= 16 else -3) if compressed else -2
+            if mode == -2:
+                if 16 * rows <= sms:
+                    nsub = -2
+                elif 8 * rows <= sms:
+                    nsub = 1
+                elif 4 * rows <= sms:
+                    nsub = 2
+                else:
+                    nsub = 4
+            else:
+                nsub = 0
             q = MegaAttentionQuery(rows, mode, nsub, scale_log2, token_interleaved=token_interleaved,
                                    max_ctas=max_ctas)
             op_plan = native_plan(
@@ -255,9 +279,6 @@ class MegaAttentionDecoder:
                 materialize=lambda tactic, q=q: _State(q, kernel_cache),
             )
             self._plans[rows] = op_plan
-            swa_lens = persistent_copy(torch.full((rows,), swa_width, dtype=torch.int32, device=device))
-            record_numeric_tensor(swa_lens)
-            self._full_swa_lens[rows] = swa_lens
             if compressed:
                 comp_lens = persistent_copy(torch.full((rows,), comp_width, dtype=torch.int32, device=device))
                 record_numeric_tensor(comp_lens)
@@ -288,17 +309,20 @@ class MegaAttentionDecoder:
         if requests:
             declare(session, tuple(requests))
 
-    def supports(self, rows: int) -> bool:
-        return rows in self._plans
+    def supports(self, rows: int, swa_slots: int | None = None) -> bool:
+        if rows not in self._plans:
+            return False
+        return swa_slots is None or swa_slots in self._swa_lens_by_width
 
     def __call__(self, query, positions, cos_sin, sink, window, indices,
-                 compressed=None, compressed_indices=None, compressed_lengths=None):
+                 compressed=None, compressed_indices=None, compressed_lengths=None,
+                 *, prefetch_t0=None, prefetch_t1=None):
         rows = query.shape[0]
         op_plan = self._plans[rows]
-        swa_lens = self._full_swa_lens[rows]
+        swa_lens = self._swa_lens_by_width[indices.shape[1]][:rows]
         comp_lens = compressed_lengths if compressed_lengths is not None else self._full_comp_lens.get(rows)
         output, scales = _outputs(rows, query.device)
         _run(query, positions, cos_sin, sink, window, indices, swa_lens,
              compressed, compressed_indices, comp_lens, output, scales,
-             self.workspace.tensors, op_plan.handle)
+             self.workspace.tensors, op_plan.handle, prefetch_t0, prefetch_t1)
         return output, scales

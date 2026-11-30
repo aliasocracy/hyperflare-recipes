@@ -781,9 +781,10 @@ def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
     inps = [a, b, sf, sf, torch.bfloat16, out, sf]
     cute_valid = tuple(_mxfp8_runner("cute-dsl", target).get_valid_tactics(inps, None))
     if rows <= 64:
+        # Allow DSMEM split-K tactics (t[4] in (2, 4)) for M <= 32 alongside split_k == 1.
         cute_curated = [
             t for t in cute_valid
-            if t[4] == 1 and t[2] and t[0][0] == 128 and t[0][1] in (8, 16, 32, 64) and t[1] in ((1, 1), (2, 1))
+            if t[2] and t[0][0] == 128 and t[0][1] in (8, 16, 32, 64) and t[1] in ((1, 1), (2, 1))
             and not t[3]
         ]
     else:
@@ -806,7 +807,7 @@ LOW_LATENCY_FP8_CONTRACT = native_contract(
     component_id=LOW_LATENCY_FP8_COMPONENT,
     query_type=LowLatencyFP8Query,
     tactics=_low_latency_fp8_tactics,
-    semantic_version=4,
+    semantic_version=5,
 )
 
 
@@ -838,24 +839,20 @@ def compile_low_latency_fp8_bf16_quant(payload, ordinal):
 
 
 class PreparedLowLatencyFP8:
-    def __init__(self, query: LowLatencyFP8Query, tactic, device):
+    def __init__(self, query: LowLatencyFP8Query, tactic, device, kernel_cache=None):
         self.query = query
         self.backend, self.tactic = tactic
         self.device = torch.device(device)
         self.k_tiles = query.in_features // 128
         self.m_pad = ((query.rows + 127) // 128) * 128
-        self.block_k = min(64, triton.next_power_of_2(self.k_tiles))
-        self.grid = (triton.cdiv(self.k_tiles, self.block_k), 1, 1)
         self.needs_workspace = self.backend in ("cute-dsl", "cutlass")
         if self.backend == "deep_gemm":
-            self.swizzle = None
-            self.bf16_quant = None
+            self.pdl_lib = None
             self.runner = None
         else:
-            encoded = dict(query=LOW_LATENCY_FP8_CONTRACT.encode_query(query))
-            self.swizzle, = load_programs(compile_low_latency_fp8_swizzle(encoded, self.device.index))
-            self.bf16_quant = (load_programs(compile_low_latency_fp8_bf16_quant(encoded, self.device.index))[0]
-                               if query.bf16_input else None)
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            self.pdl_lib = prepare_swizzle(kernel_cache)
             self.runner = _mxfp8_runner(self.backend, self.device)
 
     def run(self, x_fp8, x_sf, weight, weight_sf_f8, weight_sf_dg, out, sf_scratch, workspace):
@@ -867,9 +864,8 @@ class PreparedLowLatencyFP8:
         if x_sf.dtype == torch.uint8 and x_sf.ndim == 1:
             sf_f8 = x_sf
         else:
-            self.swizzle[self.grid](
-                x_sf, sf_scratch, x_sf.stride(1),
-                self.query.rows, self.k_tiles, self.m_pad, self.block_k,
+            self.pdl_lib.launch_swizzle_f8_128x4_pdl(
+                x_sf, sf_scratch, self.query.rows, self.k_tiles,
             )
             sf_f8 = sf_scratch.view(torch.uint8)
         ws = workspace if self.needs_workspace else None
@@ -879,8 +875,8 @@ class PreparedLowLatencyFP8:
         )
 
     def run_bf16(self, x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, out, workspace):
-        self.bf16_quant[(self.query.rows, self.k_tiles, 1)](
-            x_bf16, x_fp8, sf_scratch, x_bf16.stride(0), self.query.rows, self.query.in_features,
+        self.pdl_lib.launch_quantize_bf16_f8_128x4_pdl(
+            x_bf16, x_fp8, sf_scratch, self.query.rows, self.query.in_features,
         )
         ws = workspace if self.needs_workspace else None
         self.runner(
@@ -889,29 +885,15 @@ class PreparedLowLatencyFP8:
         )
 
 
-def low_latency_fp8_plan(query: LowLatencyFP8Query, device) -> Plan:
+def low_latency_fp8_plan(query: LowLatencyFP8Query, device, *, kernel_cache=None) -> Plan:
     resolved = torch.device(device)
-
-    def jobs(tactic, detected):
-        if tactic[0] == "deep_gemm":
-            return ()
-        encoded = dict(query=LOW_LATENCY_FP8_CONTRACT.encode_query(query))
-        out = [CompileJob.create(
-            "hyperflare_recipes.components.sm103_projection:compile_low_latency_fp8_swizzle",
-            encoded, detected.ordinal)]
-        if query.bf16_input:
-            out.append(CompileJob.create(
-                "hyperflare_recipes.components.sm103_projection:compile_low_latency_fp8_bf16_quant",
-                encoded, detected.ordinal))
-        return tuple(out)
-
     return native_plan(
         contract=LOW_LATENCY_FP8_CONTRACT,
         query=query,
         device=resolved,
         scratch_bytes=lambda tactic: 0,
-        compile_jobs=jobs,
-        materialize=lambda tactic: PreparedLowLatencyFP8(query, tactic, resolved),
+        compile_jobs=lambda tactic, detected: (),
+        materialize=lambda tactic: PreparedLowLatencyFP8(query, tactic, resolved, kernel_cache=kernel_cache),
     )
 
 
@@ -950,7 +932,8 @@ class LowLatencyFP8Linear(nn.Module):
     """Wrap a DeepInfer FP8 ReplicatedLinear to run tuned SM103 FlashInfer GEMMs for M <= 192."""
 
     def __init__(self, base, rows_list, *, session, name: str,
-                 pre_swizzled_input: bool = False, bf16_input: bool = False):
+                 pre_swizzled_input: bool = False, bf16_input: bool = False,
+                 kernel_cache=None):
         super().__init__()
         self.base = base
         self.input_size = base.input_size
@@ -970,7 +953,7 @@ class LowLatencyFP8Linear(nn.Module):
                 rows, self.input_size, self.output_size,
                 pre_swizzled_input=pre_swizzled_input, bf16_input=bf16_input,
             )
-            op_plan = low_latency_fp8_plan(query, device)
+            op_plan = low_latency_fp8_plan(query, device, kernel_cache=kernel_cache)
             self._plans[rows] = op_plan
 
             def make_prepare(rows=rows, k=self.input_size, n=self.output_size):
