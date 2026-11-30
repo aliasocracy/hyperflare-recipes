@@ -405,6 +405,12 @@ class PreparedParallelDraftRound:
             and getattr(self.context, "can_overlap_with", None) is not None
             and self.context.can_overlap_with(o.sampling_runtime, o.logprob_runtime, o.result_runtime)
         )
+        self.overlap_context_main = bool(
+            not self.overlap_context
+            and self.context is not None
+            and getattr(self.context, "can_overlap_main", None) is not None
+            and self.context.can_overlap_main()
+        )
         logits = self.decoder.local_logits if compact_target else self.decoder.local_logits.view(b, w, -1)
         from ignition.preparation.scratch import bind_scratch
 
@@ -642,6 +648,8 @@ class PreparedParallelDraftRound:
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
         if getattr(self, "overlap_context", False):
             pending_context = self.context.start_prepare(auxiliary, metadata)
+        elif getattr(self, "overlap_context_main", False):
+            pending_context = self.context.start_prepare_main(auxiliary)
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
@@ -694,7 +702,11 @@ class PreparedParallelDraftRound:
             hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
         save_hidden(hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
         if pending_context is not None:
-            self.context.commit_prepared(pending_context, counts, metadata)
+            if getattr(self, "overlap_context_main", False):
+                deps = (o.pool.last_hidden,) if o.completion is None else (o.completion.logprobs, o.pool.last_hidden)
+                self.context.commit_prepared_main(pending_context, counts, metadata, dependencies=deps)
+            else:
+                self.context.commit_prepared(pending_context, counts, metadata)
         elif self.context is not None:
             self.context(auxiliary, counts, metadata)
         return metadata, acceptance, committed

@@ -62,11 +62,16 @@ class PreparedPackedSpeculativeRound:
         self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,
             prefix_limits[:b], query_lengths, admitted, token_capacity=t.target_token_capacity,
             request_capacity=o.requests.capacity).functional()
-        runtime = getattr(o, "result_runtime", None)
-        if runtime is None:
-            runtime = o.collectives["vocabulary_runtime"]
-        self.broadcast = PreparedBroadcast((confidence,), runtime=runtime, session=o.session,
-            coordinator=o.collectives["coordinator"], name=name + ".confidence").functional(session=o.session)
+        if self.confidence_head is not None:
+            runtime = getattr(o, "result_runtime", None)
+            if runtime is None:
+                runtime = o.collectives["vocabulary_runtime"]
+            self.broadcast = PreparedBroadcast((confidence,), runtime=runtime, session=o.session,
+                coordinator=o.collectives["coordinator"], name=name + ".confidence").functional(session=o.session)
+        else:
+            # Vocabulary-parallel distribution confidence is reduced identically on every rank
+            # from the gathered softmax summary records, so no rank-0 broadcast is needed.
+            self.broadcast = None
 
     def __call__(self):
         s, t = self.source, self.target
@@ -83,7 +88,8 @@ class PreparedPackedSpeculativeRound:
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
         source_valid = (proposal.active & torch.isfinite(confidence).all(1)
                         & (confidence >= 0).all(1) & (confidence <= 1).all(1))
-        self.broadcast((confidence,))
+        if self.broadcast is not None:
+            self.broadcast((confidence,))
         confidence = confidence.masked_fill(~submitted[:, None], 0.)
         self.confidence_output.index_copy_(0, o.frame.to(torch.int64),
             torch.nn.functional.pad(confidence, (0, self.confidence_output.shape[2] - confidence.shape[1],

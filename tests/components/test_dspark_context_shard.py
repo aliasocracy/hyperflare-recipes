@@ -852,3 +852,214 @@ def test_prepared_context_make_fx_tracing(monkeypatch):
     )
     assert _bit_equal(out_sharded, out_unsharded)
     assert torch.equal(sharded_pools[0].backing, ref_pool.backing)
+
+
+def test_prepared_context_roce_main_proj_overlap_and_fx_ordering(monkeypatch):
+    from b12x.gemm.blockscaled import _a16
+    from ignition.preparation.scratch import ScratchArena
+
+    _patch_cpu_context_ops(monkeypatch)
+    torch.manual_seed(9001)
+
+    hidden = 512
+    aux_width = 3 * hidden
+    tokens = 16
+    world = 4
+    config = _deepseek41_config(hidden_size=hidden)
+    full_main = (torch.randn((hidden, aux_width), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    context_kv = (torch.randn((3 * 512, hidden), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    main_norm = torch.ones(hidden, dtype=torch.bfloat16)
+    kv_norms = tuple(torch.ones(512, dtype=torch.bfloat16) for _ in range(3))
+    auxiliary = torch.randn((tokens, aux_width), dtype=torch.float32).to(torch.bfloat16)
+
+    metadata = Metadata.allocate(tokens, 1, 2, "cpu")
+    metadata.starts.fill_(4)
+    metadata.state_rows.fill_(0)
+    metadata.requests.fill_(0)
+    metadata.positions.copy_(torch.arange(4, 4 + tokens, dtype=torch.int64))
+    counts = torch.tensor([tokens], dtype=torch.int32)
+
+    class _FakeQuantizedProjection(_CpuLinearProjection):
+        def __init__(self, source, weight, output, *, session, name, workspace, activation_mode="auto"):
+            super().__init__(source, weight, output, session=session, name=name,
+                             workspace=workspace, activation_mode=activation_mode)
+            self.sm103 = False
+            self.encoded = None
+            self.encoded_layout = None
+            self.bias = None
+            self.activation_scale = None
+            self.workspace_nbytes = 512
+            self.plan = SimpleNamespace(
+                handle=777,
+                memory_requirements=lambda: SimpleNamespace(scratch_nbytes=512),
+            )
+
+    class _FakeScratchArena(ScratchArena):
+        def __init__(self):
+            self.overlap = True
+            self._aux = SimpleNamespace(cuda_stream=123456)
+
+        @property
+        def auxiliary_stream(self):
+            return self._aux
+
+    finalizers = []
+    monkeypatch.setattr(dspark, "QuantizedProjection", _FakeQuantizedProjection)
+    monkeypatch.setattr(dspark, "register_finalizer", lambda session, fn: finalizers.append(fn))
+    monkeypatch.setattr(_a16, "_weight_parts", lambda w: (w, torch.ones((1,), dtype=torch.uint8), None, False))
+
+    roce_runtime = _SimulatedGatherRuntime(world, max_batch_size=1, max_gather_bytes=1 << 20, roce=True)
+    arena = _FakeScratchArena()
+    pool = ContinuationPool.allocate(config, 2, 2, "cpu", dspark=True)
+    weights = _make_synthetic_weights(
+        config, hidden=hidden, world_size=world, rank=0,
+        full_main=full_main, context_kv=context_kv, main_norm=main_norm, kv_norms=kv_norms, sharded=True,
+    )
+    ctx = dspark.PreparedContext(
+        weights, auxiliary, metadata, pool,
+        session=object(), name="roce_ovlp", workspace=arena, runtime=roce_runtime, coordinator=None,
+    )
+    for fn in finalizers:
+        fn()
+
+    # Full overlap remains disabled on RoCE (shared single-channel collective),
+    # while local-only main_proj overlap is enabled and exposes plans[0] for AOT rebinding.
+    assert ctx.can_overlap_with(roce_runtime, roce_runtime, roce_runtime) is False
+    assert ctx.can_overlap_main() is True
+    assert ctx.plans == [777]
+    assert ctx._main_workspace_nbytes == 512
+
+    # Verify FX graph ordering: start_dspark_main_proj precedes main-stream collective;
+    # join_dspark_main_proj follows counts + logprobs/last_hidden and precedes context's gather.
+    @torch.library.custom_op("flare_test::sim_main_roce_ag", mutates_args=("logprobs",))
+    def _sim_main_roce_ag(logprobs: torch.Tensor) -> None:
+        logprobs.add_(1)
+
+    @_sim_main_roce_ag.register_fake
+    def _fake_sim_main_roce_ag(logprobs):
+        pass
+
+    logprobs = torch.zeros((4,), dtype=torch.int32)
+    last_hidden = torch.zeros((4,), dtype=torch.bfloat16)
+
+    class _FxWriter:
+        def __init__(self, values, window, slots, **kwargs):
+            del values, slots, kwargs
+            self.window = window
+
+        def functional(self, *, session):
+            del session
+            return self
+
+        def __call__(self, values, slots):
+            del values, slots
+
+    monkeypatch.setattr(dspark, "PreparedCompressedCacheWriter", _FxWriter)
+    ctx_fx = dspark.PreparedContext(
+        weights, auxiliary, metadata, pool,
+        session=object(), name="roce_ovlp_fx", workspace=arena, runtime=roce_runtime, coordinator=None,
+    )
+    ctx_fx._finalize_overlap()
+
+    def verify_step(aux, cnt, lp, lh, positions, starts, requests, state_rows):
+        m = SimpleNamespace(
+            positions=positions, starts=starts, requests=requests, state_rows=state_rows,
+            query_start_loc=metadata.query_start_loc,
+        )
+        pending = ctx_fx.start_prepare_main(aux)
+        _sim_main_roce_ag(lp)
+        ctx_fx.commit_prepared_main(pending, cnt, m, dependencies=(lp, lh))
+        return lp
+
+    traced = make_fx(verify_step, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        auxiliary, counts, logprobs, last_hidden,
+        metadata.positions, metadata.starts, metadata.requests, metadata.state_rows,
+    )
+    targets = [str(node.target) for node in traced.graph.nodes if node.op == "call_function"]
+    start_idx = next(i for i, t in enumerate(targets) if "start_dspark_main_proj" in t)
+    main_ag_idx = next(i for i, t in enumerate(targets) if "sim_main_roce_ag" in t)
+    join_idx = next(i for i, t in enumerate(targets) if "join_dspark_main_proj" in t)
+    ctx_ag_idx = next(i for i, t in enumerate(targets) if "sim_all_gather" in t)
+    assert start_idx < main_ag_idx < join_idx < ctx_ag_idx
+
+    # Verify dependency edges in the traced FX graph: join_dspark_main_proj receives both
+    # logprobs (mutated by the main-stream collective) and last_hidden, and feeds sim_all_gather.
+    join_node = next(n for n in traced.graph.nodes if n.op == "call_function" and "join_dspark_main_proj" in str(n.target))
+    gather_node = next(n for n in traced.graph.nodes if n.op == "call_function" and "sim_all_gather" in str(n.target))
+    assert len(join_node.args[1]) == 2  # dependencies=(lp, lh)
+    gather_src = gather_node.args[0]
+    assert gather_src is join_node.args[3] or gather_src.args[0] is join_node.args[3]
+
+    # Verify numerical bit-exact parity of start_prepare_main + commit_prepared_main vs synchronous __call__.
+    from hyperflare_recipes.components import sm103_projection
+
+    class _DummyStream:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wait_stream(self, other):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _DummyStream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _DummyStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: _DummyStream())
+    monkeypatch.setattr(
+        sm103_projection,
+        "packed_out_workspace",
+        lambda src, w, _s, _g, _a, out, _ws, _k, _st, _p, _m: out.copy_(
+            torch.nn.functional.linear(src.float(), w.float()).to(torch.bfloat16)
+        ),
+    )
+    monkeypatch.setattr(dspark, "PreparedCompressedCacheWriter", _CpuSwaWriter)
+
+    sync_pools, ovlp_pools = [], []
+    sync_ctxs, ovlp_ctxs = [], []
+    for rank in range(world):
+        w = _make_synthetic_weights(
+            config, hidden=hidden, world_size=world, rank=rank,
+            full_main=full_main, context_kv=context_kv, main_norm=main_norm, kv_norms=kv_norms, sharded=True,
+        )
+        p_sync = ContinuationPool.allocate(config, 2, 2, "cpu", dspark=True)
+        p_ovlp = ContinuationPool.allocate(config, 2, 2, "cpu", dspark=True)
+        p_sync.backing.fill_(0x44)
+        p_ovlp.backing.fill_(0x44)
+        c_sync = dspark.PreparedContext(
+            w, auxiliary, metadata, p_sync, session=object(), name=f"sync.r{rank}",
+            workspace=arena, runtime=roce_runtime, coordinator=None,
+        )
+        c_ovlp = dspark.PreparedContext(
+            w, auxiliary, metadata, p_ovlp, session=object(), name=f"ovlp.r{rank}",
+            workspace=arena, runtime=roce_runtime, coordinator=None,
+        )
+        c_sync._finalize_overlap()
+        c_ovlp._finalize_overlap()
+        sync_pools.append(p_sync)
+        ovlp_pools.append(p_ovlp)
+        sync_ctxs.append(c_sync)
+        ovlp_ctxs.append(c_ovlp)
+
+    roce_runtime.set_rank_inputs({r: sync_ctxs[r].project.local(auxiliary) for r in range(world)})
+    for rank in range(world):
+        roce_runtime.set_active_rank(rank)
+        sync_ctxs[rank](auxiliary, counts, metadata)
+        pending = ovlp_ctxs[rank].start_prepare_main(auxiliary)
+        ovlp_ctxs[rank].commit_prepared_main(pending, counts, metadata, dependencies=(logprobs, last_hidden))
+        assert torch.equal(ovlp_pools[rank].backing, sync_pools[rank].backing)
+
+    # Unsharded or no-overlap configurations must not enable main-only overlap.
+    unsharded_ctx = dspark.PreparedContext(
+        _make_synthetic_weights(
+            config, hidden=hidden, world_size=1, rank=0,
+            full_main=full_main, context_kv=context_kv, main_norm=main_norm, kv_norms=kv_norms, sharded=False,
+        ),
+        auxiliary, metadata, pool, session=object(), name="unsharded_ovlp", workspace=arena,
+    )
+    assert unsharded_ctx.can_overlap_main() is False
+    with pytest.raises(RuntimeError, match="overlapped DSpark main projection"):
+        unsharded_ctx.start_prepare_main(auxiliary)

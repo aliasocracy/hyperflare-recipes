@@ -267,6 +267,66 @@ def _fake_join_dspark_context(
     pass
 
 
+@torch.library.custom_op(
+    "flare::start_dspark_main_proj",
+    mutates_args=("local_projected", "workspace"),
+)
+def _start_dspark_main_proj(
+    auxiliary: torch.Tensor,
+    main_w: torch.Tensor,
+    main_s: torch.Tensor,
+    main_gain: torch.Tensor | None,
+    main_act_scale: torch.Tensor | None,
+    main_scale_kind: int,
+    main_plan: int,
+    local_projected: torch.Tensor,
+    workspace: torch.Tensor,
+    stream: int,
+) -> None:
+    from hyperflare_recipes.components.sm103_projection import packed_out_workspace
+
+    kinds = ("none", "multiplier", "reciprocal")
+    aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
+    aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
+    with torch.cuda.stream(aux):
+        packed_out_workspace(
+            auxiliary, main_w, main_s, main_gain, main_act_scale, local_projected, workspace,
+            kinds[main_scale_kind], None, main_plan, "any",
+        )
+
+
+@_start_dspark_main_proj.register_fake
+def _fake_start_dspark_main_proj(
+    auxiliary, main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+    local_projected, workspace, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_dspark_main_proj",
+    mutates_args=("local_projected", "workspace"),
+)
+def _join_dspark_main_proj(
+    dependency: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    auxiliary: torch.Tensor,
+    local_projected: torch.Tensor,
+    workspace: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(local_projected.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=local_projected.device)
+    )
+
+
+@_join_dspark_main_proj.register_fake
+def _fake_join_dspark_main_proj(
+    dependency, dependencies, auxiliary, local_projected, workspace, stream
+):
+    pass
+
+
 class PreparedContext:
     """Project accepted target feedback into persistent draft context rings."""
 
@@ -339,6 +399,20 @@ class PreparedContext:
         self.stream_handle = None if self.stream is None else self.stream.cuda_stream
         self._overlap_buffer_layouts = tuple((tuple(t.shape), t.dtype) for t in overlap_buffers)
         self._overlap_workspace_nbytes = 256
+        self._main_output_layout = (
+            (tuple(local_projected.shape), local_projected.dtype) if self.gather is not None else None
+        )
+        self._main_workspace_nbytes = 256
+        self._main_overlap_supported = (
+            not self.compact
+            and self.stream_handle is not None
+            and self.gather is not None
+            and isinstance(self._main_proj_op, QuantizedProjection)
+            and not getattr(self._main_proj_op, "sm103", True)
+            and getattr(self._main_proj_op, "encoded", None) is None
+            and getattr(self._main_proj_op, "encoded_layout", None) is None
+            and getattr(self._main_proj_op, "bias", None) is None
+        )
         self._overlap_supported = (
             not self.compact
             and self.fused_stage_norm_rope
@@ -372,7 +446,7 @@ class PreparedContext:
         self._gather_parts = ()
         self._gather_starts = []
         self._gather_ends = []
-        if self._overlap_supported:
+        if self._overlap_supported or self._main_overlap_supported:
             from b12x.gemm.blockscaled._a16 import _weight_parts
 
             kinds = ("none", "multiplier", "reciprocal")
@@ -385,46 +459,54 @@ class PreparedContext:
             self._main_scale_kind = kinds.index(
                 self._main_proj_op.weight.global_scale_kind if m_fp4 else "none"
             )
-
-            k_vals, k_scales, k_gain, k_fp4 = _weight_parts(self.context_projection.weight)
-            if k_scales.dtype == torch.float8_e8m0fnu:
-                k_scales = k_scales.view(torch.uint8)
-            self._kv_weights = (k_vals, k_scales)
-            self._kv_gain = k_gain
-            self._kv_act_scale = self.context_projection.activation_scale
-            self._kv_scale_kind = kinds.index(
-                self.context_projection.weight.global_scale_kind if k_fp4 else "none"
-            )
-
-            self.plans = [
-                self._main_proj_op.plan.handle,
-                self.norm.plan.handle,
-                self.context_projection.plan.handle,
-            ]
-            if self.gather is not None:
-                self._gather_parts = tuple(self.gather.parts)
-                self._gather_starts = [begin for begin, _ in self.gather.bounds]
-                self._gather_ends = [end for _, end in self.gather.bounds]
+            self.plans = [self._main_proj_op.plan.handle]
+            if self._overlap_supported:
+                k_vals, k_scales, k_gain, k_fp4 = _weight_parts(self.context_projection.weight)
+                if k_scales.dtype == torch.float8_e8m0fnu:
+                    k_scales = k_scales.view(torch.uint8)
+                self._kv_weights = (k_vals, k_scales)
+                self._kv_gain = k_gain
+                self._kv_act_scale = self.context_projection.activation_scale
+                self._kv_scale_kind = kinds.index(
+                    self.context_projection.weight.global_scale_kind if k_fp4 else "none"
+                )
+                self.plans = [
+                    self._main_proj_op.plan.handle,
+                    self.norm.plan.handle,
+                    self.context_projection.plan.handle,
+                ]
+                if self.gather is not None:
+                    self._gather_parts = tuple(self.gather.parts)
+                    self._gather_starts = [begin for begin, _ in self.gather.bounds]
+                    self._gather_ends = [end for _, end in self.gather.bounds]
             register_finalizer(session, self._finalize_overlap)
 
     def _finalize_overlap(self):
         main_bytes = getattr(self._main_proj_op, "workspace_nbytes", None)
         if main_bytes is None:
             main_bytes = self._main_proj_op.plan.memory_requirements().scratch_nbytes
-        kv_bytes = getattr(self.context_projection, "workspace_nbytes", None)
-        if kv_bytes is None:
-            kv_bytes = self.context_projection.plan.memory_requirements().scratch_nbytes
-        self._overlap_workspace_nbytes = max(256, ((max(int(main_bytes), int(kv_bytes)) + 255) // 256) * 256)
-        self.plans = [
-            self._main_proj_op.plan.handle,
-            self.norm.plan.handle,
-            self.context_projection.plan.handle,
-        ]
+        self._main_workspace_nbytes = max(256, ((int(main_bytes) + 255) // 256) * 256)
+        if self._overlap_supported:
+            kv_bytes = getattr(self.context_projection, "workspace_nbytes", None)
+            if kv_bytes is None:
+                kv_bytes = self.context_projection.plan.memory_requirements().scratch_nbytes
+            self._overlap_workspace_nbytes = max(256, ((max(int(main_bytes), int(kv_bytes)) + 255) // 256) * 256)
+            self.plans = [
+                self._main_proj_op.plan.handle,
+                self.norm.plan.handle,
+                self.context_projection.plan.handle,
+            ]
+        else:
+            self.plans = [self._main_proj_op.plan.handle]
 
     def can_overlap_with(self, *other_runtimes) -> bool:
         return self._overlap_supported and (
             self._gather_runtime is None or all(rt is not self._gather_runtime for rt in other_runtimes)
         )
+
+    def can_overlap_main(self) -> bool:
+        """True when the local sharded ``main_proj`` GEMM can overlap without touching any collective."""
+        return self._main_overlap_supported
 
     def start_prepare(self, auxiliary, metadata):
         """Launch context projection, gather, RMSNorm, and RoPE on the auxiliary stream."""
@@ -449,6 +531,58 @@ class PreparedContext:
             buffers, workspace_buf, normalized_all, self.stream_handle,
         )
         return auxiliary, metadata.positions, buffers, workspace_buf, normalized_all
+
+    def start_prepare_main(self, auxiliary):
+        """Launch only the local sharded ``main_proj`` GEMM on the auxiliary stream.
+
+        Because no collective runs on the auxiliary stream, single-channel RoCE
+        collectives on the main stream remain strictly serialized across ranks.
+        """
+        if not self._main_overlap_supported:
+            raise RuntimeError("overlapped DSpark main projection is not enabled for this configuration")
+        device = auxiliary.device
+        shape, dtype = self._main_output_layout
+        local_projected = torch.empty(shape, dtype=dtype, device=device)
+        workspace_buf = torch.empty((self._main_workspace_nbytes,), dtype=torch.uint8, device=device)
+        _start_dspark_main_proj(
+            auxiliary,
+            self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
+            self._main_scale_kind, self.plans[0],
+            local_projected, workspace_buf, self.stream_handle,
+        )
+        return auxiliary, local_projected, workspace_buf
+
+    def _commit_kv(self, kv, positions, slots):
+        if self.fused_stage_norm_rope:
+            normalized_all = torch.empty((len(self.stages), kv.shape[0], 512), dtype=torch.bfloat16, device=kv.device)
+            torch.library.wrap_triton(_context_kv_norm_rope_kernel)[(kv.shape[0], len(self.stages))](
+                kv, self.kv_norm_weights, positions, self.rotary.frequencies[False], normalized_all,
+                kv.stride(0), normalized_all.stride(0), normalized_all.stride(1), self.eps, num_warps=4)
+            for index, (_, writer) in enumerate(self.stages):
+                writer(normalized_all[index], slots)
+            return
+        for index, (norm, writer) in enumerate(self.stages):
+            normalized = norm(kv[:, index * 512:(index + 1) * 512])
+            self.rotary.apply(normalized, positions.clamp_min(0), compressed=False)
+            writer(normalized, slots)
+
+    def commit_prepared_main(self, state, counts, metadata, *, dependencies=()):
+        """Join the auxiliary ``main_proj`` stream, then run gather, context KV, and cache writes on the main stream."""
+        if not self._main_overlap_supported:
+            raise RuntimeError("overlapped DSpark main projection is not enabled for this configuration")
+        auxiliary, local_projected, workspace_buf = state
+        _join_dspark_main_proj(
+            counts, list(dependencies), auxiliary, local_projected, workspace_buf, self.stream_handle
+        )
+        m = metadata
+        positions = m.positions
+        offset = positions - m.starts[m.requests]
+        count = counts[m.requests]
+        live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+        slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        projected = self.gather(local_projected)
+        kv = self.context_projection(self.norm(projected))
+        self._commit_kv(kv, positions, slots)
 
     def commit_prepared(self, state, counts, metadata):
         """Join the auxiliary context preparation stream and commit accepted KV rows."""
@@ -488,18 +622,7 @@ class PreparedContext:
             live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
             slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
         kv = self.context_projection(self.norm(self.project(auxiliary)))
-        if self.fused_stage_norm_rope:
-            normalized_all = torch.empty((len(self.stages), kv.shape[0], 512), dtype=torch.bfloat16, device=kv.device)
-            torch.library.wrap_triton(_context_kv_norm_rope_kernel)[(kv.shape[0], len(self.stages))](
-                kv, self.kv_norm_weights, positions, self.rotary.frequencies[False], normalized_all,
-                kv.stride(0), normalized_all.stride(0), normalized_all.stride(1), self.eps, num_warps=4)
-            for index, (_, writer) in enumerate(self.stages):
-                writer(normalized_all[index], slots)
-            return
-        for index, (norm, writer) in enumerate(self.stages):
-            normalized = norm(kv[:, index * 512:(index + 1) * 512])
-            self.rotary.apply(normalized, positions.clamp_min(0), compressed=False)
-            writer(normalized, slots)
+        self._commit_kv(kv, positions, slots)
 
 
 class PreparedMarkovEmbedding:

@@ -1356,7 +1356,7 @@ class PreparedLayer:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,
-                    defer_launch=s.ffn_hc.normalized.shape[0] > 4)
+                    defer_launch=True)
             self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
             self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
