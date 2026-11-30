@@ -11,6 +11,7 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+import inspect
 import itertools
 from math import prod
 import weakref
@@ -115,6 +116,42 @@ def _roce(runtime):
     from b12x.comm import roce
 
     return isinstance(runtime, roce.AllReduce)
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """True when ``fn`` declares an explicit parameter named ``name``."""
+    if not callable(fn):
+        return False
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _roce_supports_addend(runtime, source) -> bool:
+    """True when this RoCE runtime fuses ``addend`` in-kernel for ``source``."""
+    if not _accepts_keyword(getattr(runtime, "all_reduce", None), "addend"):
+        return False
+    if getattr(runtime, "supports_all_peer_auxiliary", False):
+        return True
+    predicate = getattr(runtime, "should_allreduce_addend", None)
+    if callable(predicate):
+        return bool(predicate(source))
+    uses_ring2 = getattr(runtime, "_uses_ring2", None)
+    if callable(uses_ring2):
+        return bool(uses_ring2(source.dtype, source.numel() * source.element_size()))
+    uses_pipe = getattr(runtime, "_uses_pipe", None)
+    if callable(uses_pipe):
+        if uses_pipe(source.numel() * source.element_size()):
+            launch_twoshot = getattr(runtime, "_launch_twoshot", None)
+            if callable(launch_twoshot) and not _accepts_keyword(launch_twoshot, "addend"):
+                return False
+        return True
+    return False
 
 
 def _roce_plan(runtime, coordinator, surface):
@@ -359,10 +396,18 @@ class PreparedAllReduce:
                     or not 0 < source.numel() * 2 <= max(runtime.max_size, runtime.pipe_bytes)
                     or source.numel() * 2 % 16):
                 raise ValueError("RoCE reductions require contiguous BF16 16-byte packs within the runtime's capacity")
+            self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime._group
+            zero_addend = torch.zeros_like(source) if self.fused_addend else None
 
             def prepare(state):
+                if zero_addend is not None and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                    return PreparedCall(
+                        run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
+                        output=output,
+                        owners=(runtime, zero_addend),
+                    )
                 return PreparedCall(run=lambda: state.all_reduce(source, out=output), output=output,
                                     owners=(runtime,))
         elif isinstance(runtime, pcie.DmaAllReduce):
@@ -1652,10 +1697,10 @@ def _gather_columns(source, output, handle, gate=None):
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
-    if owner.roce:
-        runtime.all_gather(source, dim=-1, out=output, plan=owner.plan)
-        return
     kwargs = {} if gate is None else {"gate": gate}
+    if owner.roce:
+        runtime.all_gather(source, dim=-1, out=output, plan=owner.plan, **kwargs)
+        return
     runtime.all_gather_heads(
         source.view(source.shape[0], runtime.heads_per_rank, runtime.query_head_dim),
         out=output.view(output.shape[0], runtime.total_heads, runtime.query_head_dim),
@@ -1972,13 +2017,35 @@ class PreparedAllGather:
                     or transport_source.shape[1] * 2 % 16
                     or not 0 < transport_source.numel() * 2 <= runtime.max_gather_bytes):
                 raise ValueError("RoCE gathers require BF16 or FP32 column partitions within the byte capacity")
+            supports_gated = getattr(runtime, "supports_gated_all_gather", None)
+            self.gated = bool(
+                has_gate
+                and (supports_gated is None or bool(supports_gated))
+                and _accepts_keyword(getattr(runtime, "all_gather", None), "gate")
+            )
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_gather")
             ranks = tuple(dist.get_process_group_ranks(runtime._group))
+            one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
             # Priming runs before the plan is published, so it launches the materialized gather directly.
+            def prepare_gather(state):
+                if one_gate is not None and _accepts_keyword(getattr(runtime, "_run_prepared_all_gather", None), "gate"):
+                    return PreparedCall(
+                        run=lambda: runtime._run_prepared_all_gather(
+                            transport_source, prepared=state, dim=-1, out=transport_output, gate=one_gate,
+                        ),
+                        output=output,
+                        owners=(runtime, one_gate),
+                    )
+                return PreparedCall(
+                    run=lambda: runtime._run_prepared_all_gather(
+                        transport_source, prepared=state, dim=-1, out=transport_output,
+                    ),
+                    output=output,
+                    owners=(runtime,),
+                )
+
             declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: PreparedCall(
-                    run=lambda: runtime._run_prepared_all_gather(transport_source, prepared=state, dim=-1, out=transport_output),
-                    output=output, owners=(runtime,)),
+                prepare_call=prepare_gather,
                 collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self

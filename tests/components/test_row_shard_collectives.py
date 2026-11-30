@@ -954,3 +954,187 @@ def test_concurrent_all_to_all_torch_compile_fullgraph():
         assert len(captured_ops) == 1
         for op_name in expected_ops:
             assert any(op_name in name for name in captured_ops[0]), captured_ops[0]
+
+
+@pytest.mark.parametrize("supports_auxiliary", [None, False, True])
+def test_roce_prepared_all_reduce_fused_addend_depends_on_runtime_capability(monkeypatch, supports_auxiliary):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+    monkeypatch.setattr(collectives, "_roce", lambda rt: True)
+    declared = []
+    monkeypatch.setattr(collectives, "declare", lambda session, reqs, coordinator=None: declared.extend(reqs))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1, 2, 3])
+    monkeypatch.setattr(
+        collectives,
+        "_roce_plan",
+        lambda runtime, coordinator, surface: SimpleNamespace(
+            request=lambda **kwargs: SimpleNamespace(**kwargs),
+        ),
+    )
+
+    runtime_calls = []
+
+    def fake_all_reduce(inp, *, out, plan, addend=None):
+        runtime_calls.append(("exec", tuple(inp.shape), None if addend is None else addend.clone()))
+        out.copy_(inp if addend is None else inp + addend)
+
+    rt_kwargs = dict(
+        max_size=1 << 20,
+        pipe_bytes=1 << 20,
+        _group=object(),
+        all_reduce=fake_all_reduce,
+    )
+    if supports_auxiliary is not None:
+        rt_kwargs["supports_all_peer_auxiliary"] = supports_auxiliary
+    runtime = SimpleNamespace(**rt_kwargs)
+    expected_fused = bool(supports_auxiliary)
+
+    source = torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+    output = torch.empty_like(source)
+    addend = torch.full((4, 16), 3.0, dtype=torch.bfloat16)
+    op = PreparedAllReduce(
+        source, output, runtime=runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="layer.mlp_reduce", has_addend=True,
+    )
+    assert op.fused_addend is expected_fused
+    assert len(declared) == 1
+
+    primed_calls = []
+    fake_state = SimpleNamespace(
+        all_reduce=lambda src, *, out, addend=None: primed_calls.append((src is source, out is output, addend)),
+    )
+    prepared_call = declared[0].prepare_call(fake_state)
+    prepared_call.run()
+    assert len(primed_calls) == 1
+    assert primed_calls[0][0] and primed_calls[0][1]
+    if expected_fused:
+        zero_addend = primed_calls[0][2]
+        assert zero_addend is not None and torch.all(zero_addend == 0) and zero_addend.shape == source.shape
+        assert zero_addend in prepared_call.owners
+    else:
+        assert primed_calls[0][2] is None
+        assert prepared_call.owners == (runtime,)
+
+    res = op(source, addend=addend)
+    assert torch.all(res == 5.0)
+    assert len(runtime_calls) == 1
+    if expected_fused:
+        assert runtime_calls[0][2] is not None and torch.equal(runtime_calls[0][2], addend)
+    else:
+        assert runtime_calls[0][2] is None
+
+
+@pytest.mark.parametrize("supports_gated", [None, False, True])
+def test_roce_prepared_all_gather_gated_depends_on_runtime_capability(monkeypatch, supports_gated):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import PreparedAllGather
+
+    monkeypatch.setattr(collectives, "_roce", lambda rt: True)
+    declared = []
+    monkeypatch.setattr(collectives, "declare", lambda session, reqs, coordinator=None: declared.extend(reqs))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1, 2, 3])
+    monkeypatch.setattr(
+        collectives,
+        "_roce_plan",
+        lambda runtime, coordinator, surface: SimpleNamespace(
+            request=lambda **kwargs: SimpleNamespace(**kwargs),
+        ),
+    )
+
+    prime_calls = []
+    exec_calls = []
+
+    def fake_prime_legacy(src, *, prepared, dim, out):
+        prime_calls.append((tuple(src.shape), dim, tuple(out.shape), None))
+
+    def fake_all_gather_legacy(src, *, dim, out, plan):
+        exec_calls.append((tuple(src.shape), dim, tuple(out.shape), None))
+        out.view(src.shape[0], 4, src.shape[1]).copy_(src[:, None, :].expand(-1, 4, -1))
+
+    def fake_prime(src, *, prepared, dim, out, gate=None):
+        prime_calls.append((tuple(src.shape), dim, tuple(out.shape), gate))
+
+    def fake_all_gather(src, *, dim, out, plan, gate=None):
+        exec_calls.append((tuple(src.shape), dim, tuple(out.shape), None if gate is None else gate.clone()))
+        out.view(src.shape[0], 4, src.shape[1]).copy_(src[:, None, :].expand(-1, 4, -1))
+
+    rt_kwargs = dict(
+        world_size=4,
+        max_gather_bytes=1 << 20,
+        _group=object(),
+        _run_prepared_all_gather=fake_prime_legacy if supports_gated is None else fake_prime,
+        all_gather=fake_all_gather_legacy if supports_gated is None else fake_all_gather,
+    )
+    if supports_gated is not None:
+        rt_kwargs["supports_gated_all_gather"] = supports_gated
+    runtime = SimpleNamespace(**rt_kwargs)
+    expected_gated = bool(supports_gated)
+
+    source = torch.ones((4, 8), dtype=torch.bfloat16)
+    output = torch.zeros((4, 32), dtype=torch.bfloat16)
+    gate = torch.tensor([1], dtype=torch.int32)
+    op = PreparedAllGather(
+        source, output, runtime=runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="vocab.gather", has_gate=True,
+    )
+    assert op.roce is True
+    assert op.gated is expected_gated
+    assert len(declared) == 1
+
+    prepared_call = declared[0].prepare_call("state")
+    prepared_call.run()
+    assert len(prime_calls) == 1
+    if expected_gated:
+        one_gate = prime_calls[0][3]
+        assert one_gate is not None and one_gate.dtype == torch.int32 and one_gate.tolist() == [1]
+        assert one_gate in prepared_call.owners
+    else:
+        assert prime_calls[0][3] is None
+        assert prepared_call.owners == (runtime,)
+
+    op(source, gate=gate)
+    op(source)
+    assert len(exec_calls) == 2
+    if expected_gated:
+        assert exec_calls[0][3] is not None and torch.equal(exec_calls[0][3], gate)
+        assert exec_calls[1][3] is None
+    else:
+        assert exec_calls[0][3] is None and exec_calls[1][3] is None
+
+
+@pytest.mark.parametrize(
+    "supports_auxiliary,ring2_result,expected",
+    [
+        (True, False, True),
+        (True, True, True),
+        (False, True, True),
+        (False, False, False),
+        (None, True, True),
+        (None, False, False),
+    ],
+)
+def test_roce_supports_addend_prefers_all_peer_auxiliary_over_ring2_fallback(
+    supports_auxiliary, ring2_result, expected
+):
+    from hyperflare_recipes.components import collectives
+
+    ring2_calls = []
+
+    def all_reduce(inp, *, out=None, addend=None, plan=None):
+        return out
+
+    def uses_ring2(dtype, nbytes):
+        ring2_calls.append((dtype, nbytes))
+        return ring2_result
+
+    rt_kwargs = dict(all_reduce=all_reduce, _uses_ring2=uses_ring2)
+    if supports_auxiliary is not None:
+        rt_kwargs["supports_all_peer_auxiliary"] = supports_auxiliary
+    runtime = SimpleNamespace(**rt_kwargs)
+    source = torch.empty((1, 8), dtype=torch.bfloat16)
+    assert collectives._roce_supports_addend(runtime, source) is expected
+    if supports_auxiliary is True:
+        assert ring2_calls == []
+    else:
+        assert ring2_calls == [(torch.bfloat16, 16)]
