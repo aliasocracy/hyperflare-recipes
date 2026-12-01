@@ -9,6 +9,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -4053,6 +4055,711 @@ void launch_glm_route_split_hybrid(
     TORCH_CHECK(err == cudaSuccess, "launch_glm_route_split_hybrid failed: ", cudaGetErrorString(err));
 }
 
+// ============================================================================
+// Low/Mid-M (M <= 128) 2-stage 1D-TMA (cp.async.bulk) fused GraceCold SiTU
+// NVFP4 MoE for H=4608, I=2304. Packs active (expert, token) pairs tightly
+// into [max_pairs, 2304], reads pre-expanded Grace HOST_NUMA weights and
+// F8_128x4 scales with L2::evict_first, exits in < 1.5 us when nc == 0, and
+// saturates Grace C2C bandwidth concurrently behind HBM MoE.
+// ============================================================================
+
+namespace {
+
+constexpr int kGraceColdMaxM = 128;
+constexpr int kGraceColdMaxExperts = 384;
+constexpr int kGraceColdH = 4608;
+constexpr int kGraceColdI = 2304;
+constexpr int kGraceColdTiles128 = 36;  // 4608 / 128
+constexpr size_t kGraceColdFc1Smem = 147456;
+constexpr size_t kGraceColdFc2Smem = 73728;
+
+__device__ __forceinline__ uint32_t gc_smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void gc_mbar_init(uint64_t* mbar, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(gc_smem_u32(mbar)), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void gc_mbar_wait(uint64_t* mbar, uint32_t phase) {
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "GC_WAIT_%=:\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+        "@!p bra GC_WAIT_%=;\n"
+        "}\n"
+        :: "r"(gc_smem_u32(mbar)), "r"(phase) : "memory"
+    );
+}
+
+__device__ __forceinline__ void gc_tma_copy_1d_ef(
+    void* dst_smem, const void* src_gmem, uint32_t nbytes, uint64_t* mbar, uint64_t policy
+) {
+    asm volatile(
+        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%2], [%3], %1, [%0], %4;\n"
+        :: "r"(gc_smem_u32(mbar)), "r"(nbytes), "r"(gc_smem_u32(dst_smem)), "l"(src_gmem), "l"(policy) : "memory"
+    );
+}
+
+__device__ __forceinline__ float2 gc_e4m3x2_to_f32x2(uint16_t raw2) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw2, __NV_E4M3);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+
+struct GcUnpacked16H2 {
+    __half2 w[8];
+};
+
+__device__ __forceinline__ GcUnpacked16H2 gc_unpack16_e2m1(uint32_t p0, uint32_t p1) {
+    GcUnpacked16H2 u;
+    const __half2_raw r0 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p0 & 0xFFu), __NV_E2M1);
+    const __half2_raw r1 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p0 >> 8) & 0xFFu), __NV_E2M1);
+    const __half2_raw r2 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p0 >> 16) & 0xFFu), __NV_E2M1);
+    const __half2_raw r3 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p0 >> 24) & 0xFFu), __NV_E2M1);
+    const __half2_raw r4 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p1 & 0xFFu), __NV_E2M1);
+    const __half2_raw r5 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 8) & 0xFFu), __NV_E2M1);
+    const __half2_raw r6 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 16) & 0xFFu), __NV_E2M1);
+    const __half2_raw r7 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 24) & 0xFFu), __NV_E2M1);
+    u.w[0] = *reinterpret_cast<const __half2*>(&r0);
+    u.w[1] = *reinterpret_cast<const __half2*>(&r1);
+    u.w[2] = *reinterpret_cast<const __half2*>(&r2);
+    u.w[3] = *reinterpret_cast<const __half2*>(&r3);
+    u.w[4] = *reinterpret_cast<const __half2*>(&r4);
+    u.w[5] = *reinterpret_cast<const __half2*>(&r5);
+    u.w[6] = *reinterpret_cast<const __half2*>(&r6);
+    u.w[7] = *reinterpret_cast<const __half2*>(&r7);
+    return u;
+}
+
+__device__ __forceinline__ float gc_dot16_h2(const GcUnpacked16H2& u, const __half2* a8, float scale) {
+    __half2 acc = __hmul2(u.w[0], a8[0]);
+    acc = __hfma2(u.w[1], a8[1], acc);
+    acc = __hfma2(u.w[2], a8[2], acc);
+    acc = __hfma2(u.w[3], a8[3], acc);
+    acc = __hfma2(u.w[4], a8[4], acc);
+    acc = __hfma2(u.w[5], a8[5], acc);
+    acc = __hfma2(u.w[6], a8[6], acc);
+    acc = __hfma2(u.w[7], a8[7], acc);
+    const float2 f = __half22float2(acc);
+    return (f.x + f.y) * scale;
+}
+
+__device__ __forceinline__ float gc_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float gc_situ_act(float u, float g, float gate_beta, float linear_beta) {
+    const float u_cap = linear_beta * tanhf(u * (1.0f / linear_beta));
+    const float g_cap = gate_beta * tanhf(g * (1.0f / gate_beta)) * (1.0f / (1.0f + __expf(-g)));
+    return u_cap * g_cap;
+}
+
+__device__ __forceinline__ void gc_bf16_to_h2_vec8(const uint4* src, __half2* dst) {
+    const uint4 v = *src;
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(b[i]);
+        f.x = fminf(fmaxf(f.x, -65000.0f), 65000.0f);
+        f.y = fminf(fmaxf(f.y, -65000.0f), 65000.0f);
+        dst[i] = __float22half2_rn(f);
+    }
+}
+
+} // namespace
+
+__global__ void __launch_bounds__(256, 1)
+sm103_grace_cold_route_pack_kernel(
+    const int32_t* __restrict__ cold_ids,
+    const float* __restrict__ cold_weights,
+    const int32_t* __restrict__ cold_active_count,
+    const int32_t* __restrict__ cold_src_experts,
+    int32_t* __restrict__ route_tok_idx,
+    float* __restrict__ route_tok_wt,
+    int32_t* __restrict__ route_tok_off,
+    int M,
+    int top_k,
+    int max_pairs
+) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    int nc = *cold_active_count;
+    if (nc <= 0) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        return;
+    }
+    if (nc > kGraceColdMaxExperts) nc = kGraceColdMaxExperts;
+
+    __shared__ int32_t s_e2ci[kGraceColdMaxExperts];
+    __shared__ int32_t s_cnt[kGraceColdMaxExperts];
+    __shared__ int32_t s_off[kGraceColdMaxExperts + 1];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < kGraceColdMaxExperts; i += 256) {
+        s_e2ci[i] = -1;
+        s_cnt[i] = 0;
+    }
+    __syncthreads();
+
+    for (int ci = tid; ci < nc; ci += 256) {
+        const int e = cold_src_experts[ci];
+        if (e >= 0 && e < kGraceColdMaxExperts) {
+            s_e2ci[e] = ci;
+        }
+    }
+    __syncthreads();
+
+    const int total_mk = M * top_k;
+    for (int idx = tid; idx < total_mk; idx += 256) {
+        const int e = cold_ids[idx];
+        if (e >= 0 && e < kGraceColdMaxExperts) {
+            const int ci = s_e2ci[e];
+            if (ci >= 0) {
+                atomicAdd(&s_cnt[ci], 1);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int sum = 0;
+        for (int ci = 0; ci < nc; ++ci) {
+            s_off[ci] = sum;
+            route_tok_off[ci] = sum;
+            int c = s_cnt[ci];
+            if (c > kGraceColdMaxM) c = kGraceColdMaxM;
+            if (sum + c > max_pairs) c = (max_pairs > sum) ? (max_pairs - sum) : 0;
+            sum += c;
+            s_cnt[ci] = 0;
+        }
+        s_off[nc] = sum;
+        route_tok_off[nc] = sum;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < total_mk; idx += 256) {
+        const int e = cold_ids[idx];
+        if (e >= 0 && e < kGraceColdMaxExperts) {
+            const int ci = s_e2ci[e];
+            if (ci >= 0) {
+                const int cap = s_off[ci + 1] - s_off[ci];
+                const int pos = atomicAdd(&s_cnt[ci], 1);
+                if (pos < cap) {
+                    const int out_idx = s_off[ci] + pos;
+                    route_tok_idx[out_idx] = idx / top_k;
+                    route_tok_wt[out_idx] = cold_weights[idx];
+                }
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+__global__ void __launch_bounds__(256, 1)
+sm103_grace_cold_fc1_situ_tma_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const int32_t* __restrict__ cold_active_count,
+    const int32_t* __restrict__ cold_src_experts,
+    const uint8_t* __restrict__ w13_host,
+    const uint8_t* __restrict__ w13_scale_host,
+    const float* __restrict__ cold_o1g,
+    const float* __restrict__ input_global_scale,
+    __nv_bfloat16* __restrict__ mid_buf,
+    const int32_t* __restrict__ route_tok_idx,
+    const int32_t* __restrict__ route_tok_off,
+    float gate_beta,
+    float linear_beta
+) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    int nc = *cold_active_count;
+    if (nc <= 0) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        return;
+    }
+    if (nc > kGraceColdMaxExperts) nc = kGraceColdMaxExperts;
+
+    extern __shared__ __align__(128) uint8_t dyn_smem[];
+    __half2 (*s_x)[kGraceColdH / 2] = reinterpret_cast<__half2 (*)[kGraceColdH / 2]>(dyn_smem);
+    uint8_t* s_sf = dyn_smem + 36864;
+    uint8_t* s_w[2] = { dyn_smem + 73728, dyn_smem + 110592 };
+
+    __shared__ __align__(8) uint64_t mbar_sf;
+    __shared__ __align__(8) uint64_t mbar_w[2];
+    __shared__ int32_t s_tok_m[kGraceColdMaxM];
+    __shared__ int32_t s_tcnt;
+    __shared__ int32_t s_toff;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        gc_mbar_init(&mbar_sf, 1);
+        gc_mbar_init(&mbar_w[0], 1);
+        gc_mbar_init(&mbar_w[1], 1);
+    }
+    __syncthreads();
+
+    uint64_t ef_policy = 0ull;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_policy));
+    const float a1_gs = *input_global_scale;
+
+    uint32_t phase_sf = 0u;
+    uint32_t phase_w[2] = {0u, 0u};
+
+    constexpr uint64_t kW13ExpertBytes = static_cast<uint64_t>(2 * kGraceColdI) * (kGraceColdH / 2);
+    constexpr uint64_t kS13ExpertBytes = static_cast<uint64_t>(2 * kGraceColdI) * (kGraceColdH / 16);
+    constexpr uint32_t kSfTileBytes = 72u * 512u;
+    constexpr uint32_t kSlabBytes = 16u * (kGraceColdH / 2);
+
+    const bool split_half = (nc == 1 && gridDim.x >= 72);
+    const int total_items = split_half ? 72 : (nc * kGraceColdTiles128);
+    int loaded_ci = -1;
+
+    for (int item = blockIdx.x; item < total_items; item += gridDim.x) {
+        const int ci = split_half ? 0 : (item / kGraceColdTiles128);
+        const int tile_r = split_half ? (item >> 1) : (item - ci * kGraceColdTiles128);
+        const int slab_begin = split_half ? ((item & 1) * 4) : 0;
+        const int slab_end = split_half ? (slab_begin + 4) : 8;
+
+        const int e = cold_src_experts[ci];
+        if (ci != loaded_ci) {
+            if (tid == 0) {
+                const int off = route_tok_off[ci];
+                s_toff = off;
+                s_tcnt = route_tok_off[ci + 1] - off;
+            }
+            __syncthreads();
+            const int off = s_toff;
+            const int cnt = s_tcnt;
+            for (int t = tid; t < cnt; t += 256) {
+                s_tok_m[t] = route_tok_idx[off + t];
+            }
+            __syncthreads();
+            loaded_ci = ci;
+        }
+        const int tcnt = s_tcnt;
+        if (tcnt <= 0) continue;
+
+        const uint8_t* w13_e = w13_host + static_cast<uint64_t>(e) * kW13ExpertBytes;
+        const uint8_t* s13_e = w13_scale_host + static_cast<uint64_t>(e) * kS13ExpertBytes;
+        const float w13_gs = cold_o1g[e] * a1_gs;
+        __nv_bfloat16* mid_e = mid_buf + static_cast<int64_t>(s_toff) * kGraceColdI;
+        const uint8_t* tile_w_base = w13_e + static_cast<uint64_t>(tile_r) * (128ull * (kGraceColdH / 2));
+
+        if (tid == 0) {
+            gc_tma_copy_1d_ef(s_sf, s13_e + static_cast<uint64_t>(tile_r) * kSfTileBytes, kSfTileBytes, &mbar_sf, ef_policy);
+            gc_tma_copy_1d_ef(s_w[0], tile_w_base + static_cast<uint64_t>(slab_begin) * kSlabBytes, kSlabBytes, &mbar_w[0], ef_policy);
+        }
+
+        for (int tb = 0; tb < tcnt; tb += 4) {
+            const int bsz = (tcnt - tb) < 4 ? (tcnt - tb) : 4;
+            for (int t = 0; t < bsz; ++t) {
+                const uint4* src = reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(s_tok_m[tb + t]) * kGraceColdH);
+                __half2* dst = s_x[t];
+                for (int i = tid; i < kGraceColdH / 8; i += 256) {
+                    gc_bf16_to_h2_vec8(src + i, dst + i * 4);
+                }
+            }
+            __syncthreads();
+
+            if (tb == 0) {
+                gc_mbar_wait(&mbar_sf, phase_sf);
+                phase_sf ^= 1u;
+            } else if (tid == 0) {
+                gc_tma_copy_1d_ef(s_w[0], tile_w_base + static_cast<uint64_t>(slab_begin) * kSlabBytes, kSlabBytes, &mbar_w[0], ef_policy);
+            }
+
+            #pragma unroll 1
+            for (int s_idx = 0; s_idx < (slab_end - slab_begin); ++s_idx) {
+                const int slab = slab_begin + s_idx;
+                const int cur = s_idx & 1;
+                const int nxt = cur ^ 1;
+                if (s_idx + 1 < (slab_end - slab_begin) && tid == 0) {
+                    gc_tma_copy_1d_ef(
+                        s_w[nxt],
+                        tile_w_base + static_cast<uint64_t>(slab + 1) * kSlabBytes,
+                        kSlabBytes,
+                        &mbar_w[nxt],
+                        ef_policy
+                    );
+                }
+                gc_mbar_wait(&mbar_w[cur], phase_w[cur]);
+                phase_w[cur] ^= 1u;
+
+                const int r128_up = (slab << 4) + warp;
+                const int r128_gt = r128_up + 8;
+                const uint8_t* up_smem = s_w[cur] + warp * (kGraceColdH / 2);
+                const uint8_t* gt_smem = s_w[cur] + (warp + 8) * (kGraceColdH / 2);
+
+                const uint32_t sf_up_base = ((r128_up & 31u) << 4) | ((r128_up >> 5) << 2);
+                const uint32_t sf_gt_base = ((r128_gt & 31u) << 4) | ((r128_gt >> 5) << 2);
+
+                float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+                float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+
+                #pragma unroll
+                for (int k32 = lane; k32 < (kGraceColdH / 32); k32 += 32) {
+                    const uint4 wu = *reinterpret_cast<const uint4*>(up_smem + (k32 << 4));
+                    const uint4 wg = *reinterpret_cast<const uint4*>(gt_smem + (k32 << 4));
+                    const uint32_t sf_col = static_cast<uint32_t>(k32 << 1);
+                    const uint32_t grp_off = (sf_col >> 2) << 9;
+                    const uint32_t c4 = sf_col & 3u;
+                    const float2 su = gc_e4m3x2_to_f32x2(*reinterpret_cast<const uint16_t*>(s_sf + grp_off + sf_up_base + c4));
+                    const float2 sg = gc_e4m3x2_to_f32x2(*reinterpret_cast<const uint16_t*>(s_sf + grp_off + sf_gt_base + c4));
+
+                    const GcUnpacked16H2 wu_a = gc_unpack16_e2m1(wu.x, wu.y);
+                    const GcUnpacked16H2 wu_b = gc_unpack16_e2m1(wu.z, wu.w);
+                    const GcUnpacked16H2 wg_a = gc_unpack16_e2m1(wg.x, wg.y);
+                    const GcUnpacked16H2 wg_b = gc_unpack16_e2m1(wg.z, wg.w);
+
+                    const int x_off = k32 << 4;
+                    u0 += gc_dot16_h2(wu_a, &s_x[0][x_off], su.x) + gc_dot16_h2(wu_b, &s_x[0][x_off + 8], su.y);
+                    g0 += gc_dot16_h2(wg_a, &s_x[0][x_off], sg.x) + gc_dot16_h2(wg_b, &s_x[0][x_off + 8], sg.y);
+                    if (bsz > 1) {
+                        u1 += gc_dot16_h2(wu_a, &s_x[1][x_off], su.x) + gc_dot16_h2(wu_b, &s_x[1][x_off + 8], su.y);
+                        g1 += gc_dot16_h2(wg_a, &s_x[1][x_off], sg.x) + gc_dot16_h2(wg_b, &s_x[1][x_off + 8], sg.y);
+                    }
+                    if (bsz > 2) {
+                        u2 += gc_dot16_h2(wu_a, &s_x[2][x_off], su.x) + gc_dot16_h2(wu_b, &s_x[2][x_off + 8], su.y);
+                        g2 += gc_dot16_h2(wg_a, &s_x[2][x_off], sg.x) + gc_dot16_h2(wg_b, &s_x[2][x_off + 8], sg.y);
+                    }
+                    if (bsz > 3) {
+                        u3 += gc_dot16_h2(wu_a, &s_x[3][x_off], su.x) + gc_dot16_h2(wu_b, &s_x[3][x_off + 8], su.y);
+                        g3 += gc_dot16_h2(wg_a, &s_x[3][x_off], sg.x) + gc_dot16_h2(wg_b, &s_x[3][x_off + 8], sg.y);
+                    }
+                }
+                u0 = gc_warp_sum(u0); g0 = gc_warp_sum(g0);
+                if (bsz > 1) { u1 = gc_warp_sum(u1); g1 = gc_warp_sum(g1); }
+                if (bsz > 2) { u2 = gc_warp_sum(u2); g2 = gc_warp_sum(g2); }
+                if (bsz > 3) { u3 = gc_warp_sum(u3); g3 = gc_warp_sum(g3); }
+
+                if (lane == 0) {
+                    const int b32 = (tile_r << 2) + (slab >> 1);
+                    const int odd = slab & 1;
+                    const int logical_j = (b32 << 4) + (warp << 1) + odd;
+                    mid_e[(tb + 0) * kGraceColdI + logical_j] = __float2bfloat16_rn(gc_situ_act(u0 * w13_gs, g0 * w13_gs, gate_beta, linear_beta));
+                    if (bsz > 1) mid_e[(tb + 1) * kGraceColdI + logical_j] = __float2bfloat16_rn(gc_situ_act(u1 * w13_gs, g1 * w13_gs, gate_beta, linear_beta));
+                    if (bsz > 2) mid_e[(tb + 2) * kGraceColdI + logical_j] = __float2bfloat16_rn(gc_situ_act(u2 * w13_gs, g2 * w13_gs, gate_beta, linear_beta));
+                    if (bsz > 3) mid_e[(tb + 3) * kGraceColdI + logical_j] = __float2bfloat16_rn(gc_situ_act(u3 * w13_gs, g3 * w13_gs, gate_beta, linear_beta));
+                }
+                __syncthreads();
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+__global__ void __launch_bounds__(256, 2)
+sm103_grace_cold_fc2_tma_kernel(
+    const __nv_bfloat16* __restrict__ mid_buf,
+    const int32_t* __restrict__ route_tok_idx,
+    const float* __restrict__ route_tok_wt,
+    const int32_t* __restrict__ route_tok_off,
+    const int32_t* __restrict__ cold_active_count,
+    const int32_t* __restrict__ cold_src_experts,
+    const uint8_t* __restrict__ w2_host,
+    const uint8_t* __restrict__ w2_scale_host,
+    const float* __restrict__ cold_o1,
+    const float* __restrict__ cold_o2,
+    __nv_bfloat16* __restrict__ cold_out,
+    int M
+) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    int nc = *cold_active_count;
+    if (nc <= 0) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        return;
+    }
+    if (nc > kGraceColdMaxExperts) nc = kGraceColdMaxExperts;
+
+    extern __shared__ __align__(128) uint8_t dyn_smem[];
+    __half2 (*s_mid)[kGraceColdI / 2] = reinterpret_cast<__half2 (*)[kGraceColdI / 2]>(dyn_smem);
+    uint8_t* s_sf = dyn_smem + 18432;
+    uint8_t* s_w[2] = { dyn_smem + 36864, dyn_smem + 55296 };
+
+    __shared__ __align__(8) uint64_t mbar_sf;
+    __shared__ __align__(8) uint64_t mbar_w[2];
+    __shared__ int32_t s_tok_m[kGraceColdMaxM];
+    __shared__ float s_tok_w[kGraceColdMaxM];
+    __shared__ int32_t s_tcnt;
+    __shared__ int32_t s_toff;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        gc_mbar_init(&mbar_sf, 1);
+        gc_mbar_init(&mbar_w[0], 1);
+        gc_mbar_init(&mbar_w[1], 1);
+    }
+    __syncthreads();
+
+    uint64_t ef_policy = 0ull;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_policy));
+
+    uint32_t phase_sf = 0u;
+    uint32_t phase_w[2] = {0u, 0u};
+
+    constexpr uint64_t kW2ExpertBytes = static_cast<uint64_t>(kGraceColdH) * (kGraceColdI / 2);
+    constexpr uint64_t kS2ExpertBytes = static_cast<uint64_t>(kGraceColdH) * (kGraceColdI / 16);
+    constexpr uint32_t kSfTileBytes = 36u * 512u;
+    constexpr uint32_t kSlabBytes = 16u * (kGraceColdI / 2);
+
+    const bool split_half = (gridDim.x >= 72);
+    const int total_ht = split_half ? 72 : 36;
+
+    for (int ht = blockIdx.x; ht < total_ht; ht += gridDim.x) {
+        const int tile_r = split_half ? (ht >> 1) : ht;
+        const int h_base = (tile_r << 7) + (split_half ? ((ht & 1) << 6) : 0);
+        const int h_cnt = split_half ? 64 : 128;
+        for (int idx = tid; idx < M * h_cnt; idx += 256) {
+            const int m = idx / h_cnt;
+            const int h_off = idx - m * h_cnt;
+            cold_out[m * kGraceColdH + h_base + h_off] = __float2bfloat16_rn(0.0f);
+        }
+    }
+    __syncthreads();
+
+    for (int ci = 0; ci < nc; ++ci) {
+        const int e = cold_src_experts[ci];
+        if (tid == 0) {
+            const int off = route_tok_off[ci];
+            s_toff = off;
+            s_tcnt = route_tok_off[ci + 1] - off;
+        }
+        __syncthreads();
+        const int off = s_toff;
+        const int tcnt = s_tcnt;
+        if (tcnt <= 0) continue;
+        for (int t = tid; t < tcnt; t += 256) {
+            s_tok_m[t] = route_tok_idx[off + t];
+            s_tok_w[t] = route_tok_wt[off + t];
+        }
+        __syncthreads();
+
+        const uint8_t* w2_e = w2_host + static_cast<uint64_t>(e) * kW2ExpertBytes;
+        const uint8_t* s2_e = w2_scale_host + static_cast<uint64_t>(e) * kS2ExpertBytes;
+        const float w2_gs = cold_o2[e] * cold_o1[e];
+        const __nv_bfloat16* mid_e = mid_buf + static_cast<int64_t>(off) * kGraceColdI;
+
+        for (int tb = 0; tb < tcnt; tb += 4) {
+            const int bsz = (tcnt - tb) < 4 ? (tcnt - tb) : 4;
+            for (int t = 0; t < bsz; ++t) {
+                const uint4* src = reinterpret_cast<const uint4*>(mid_e + static_cast<int64_t>(tb + t) * kGraceColdI);
+                __half2* dst = s_mid[t];
+                for (int i = tid; i < kGraceColdI / 8; i += 256) {
+                    gc_bf16_to_h2_vec8(src + i, dst + i * 4);
+                }
+            }
+            __syncthreads();
+
+            for (int ht = blockIdx.x; ht < total_ht; ht += gridDim.x) {
+                const int tile_r = split_half ? (ht >> 1) : ht;
+                const int slab_begin = split_half ? ((ht & 1) * 4) : 0;
+                const int slab_end = split_half ? (slab_begin + 4) : 8;
+                const uint8_t* tile_w_base = w2_e + static_cast<uint64_t>(tile_r) * (128ull * (kGraceColdI / 2));
+
+                if (tid == 0) {
+                    gc_tma_copy_1d_ef(s_sf, s2_e + static_cast<uint64_t>(tile_r) * kSfTileBytes, kSfTileBytes, &mbar_sf, ef_policy);
+                    gc_tma_copy_1d_ef(s_w[0], tile_w_base + static_cast<uint64_t>(slab_begin) * kSlabBytes, kSlabBytes, &mbar_w[0], ef_policy);
+                }
+                gc_mbar_wait(&mbar_sf, phase_sf);
+                phase_sf ^= 1u;
+
+                #pragma unroll 1
+                for (int s_idx = 0; s_idx < (slab_end - slab_begin); ++s_idx) {
+                    const int slab = slab_begin + s_idx;
+                    const int cur = s_idx & 1;
+                    const int nxt = cur ^ 1;
+                    if (s_idx + 1 < (slab_end - slab_begin) && tid == 0) {
+                        gc_tma_copy_1d_ef(
+                            s_w[nxt],
+                            tile_w_base + static_cast<uint64_t>(slab + 1) * kSlabBytes,
+                            kSlabBytes,
+                            &mbar_w[nxt],
+                            ef_policy
+                        );
+                    }
+                    gc_mbar_wait(&mbar_w[cur], phase_w[cur]);
+                    phase_w[cur] ^= 1u;
+
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int local_r = sub * 8 + warp;
+                        const int r128 = (slab << 4) + local_r;
+                        const uint8_t* r_smem = s_w[cur] + local_r * (kGraceColdI / 2);
+                        const uint32_t sf_base = ((r128 & 31u) << 4) | ((r128 >> 5) << 2);
+
+                        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                        #pragma unroll
+                        for (int k32 = lane; k32 < (kGraceColdI / 32); k32 += 32) {
+                            const uint4 w = *reinterpret_cast<const uint4*>(r_smem + (k32 << 4));
+                            const uint32_t sf_col = static_cast<uint32_t>(k32 << 1);
+                            const uint32_t grp_off = (sf_col >> 2) << 9;
+                            const uint32_t c4 = sf_col & 3u;
+                            const float2 sf = gc_e4m3x2_to_f32x2(*reinterpret_cast<const uint16_t*>(s_sf + grp_off + sf_base + c4));
+                            const GcUnpacked16H2 wa = gc_unpack16_e2m1(w.x, w.y);
+                            const GcUnpacked16H2 wb = gc_unpack16_e2m1(w.z, w.w);
+                            const int m_off = k32 << 4;
+                            a0 += gc_dot16_h2(wa, &s_mid[0][m_off], sf.x) + gc_dot16_h2(wb, &s_mid[0][m_off + 8], sf.y);
+                            if (bsz > 1) a1 += gc_dot16_h2(wa, &s_mid[1][m_off], sf.x) + gc_dot16_h2(wb, &s_mid[1][m_off + 8], sf.y);
+                            if (bsz > 2) a2 += gc_dot16_h2(wa, &s_mid[2][m_off], sf.x) + gc_dot16_h2(wb, &s_mid[2][m_off + 8], sf.y);
+                            if (bsz > 3) a3 += gc_dot16_h2(wa, &s_mid[3][m_off], sf.x) + gc_dot16_h2(wb, &s_mid[3][m_off + 8], sf.y);
+                        }
+                        a0 = gc_warp_sum(a0);
+                        if (bsz > 1) a1 = gc_warp_sum(a1);
+                        if (bsz > 2) a2 = gc_warp_sum(a2);
+                        if (bsz > 3) a3 = gc_warp_sum(a3);
+                        if (lane == 0) {
+                            const int row = (tile_r << 7) + r128;
+                            const int b32 = row >> 5;
+                            const int in32 = row & 31;
+                            const int logical_h = (b32 << 5) | ((in32 & 7) << 2) | (in32 >> 3);
+                            auto add_to = [&](int t_off, float val) {
+                                const int m = s_tok_m[tb + t_off];
+                                const float wt = s_tok_w[tb + t_off] * w2_gs;
+                                const float cur_v = __bfloat162float(cold_out[m * kGraceColdH + logical_h]);
+                                cold_out[m * kGraceColdH + logical_h] = __float2bfloat16_rn(cur_v + val * wt);
+                            };
+                            add_to(0, a0);
+                            if (bsz > 1) add_to(1, a1);
+                            if (bsz > 2) add_to(2, a2);
+                            if (bsz > 3) add_to(3, a3);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+void configure_grace_cold_situ_tma() {
+    cudaError_t err1 = cudaFuncSetAttribute(
+        sm103_grace_cold_fc1_situ_tma_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kGraceColdFc1Smem
+    );
+    TORCH_CHECK(err1 == cudaSuccess, "configure_grace_cold_situ_tma fc1 failed: ", cudaGetErrorString(err1));
+    cudaError_t err2 = cudaFuncSetAttribute(
+        sm103_grace_cold_fc2_tma_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kGraceColdFc2Smem
+    );
+    TORCH_CHECK(err2 == cudaSuccess, "configure_grace_cold_situ_tma fc2 failed: ", cudaGetErrorString(err2));
+}
+
+void launch_grace_cold_situ_tma(
+    torch::Tensor x_bf16,
+    torch::Tensor cold_ids,
+    torch::Tensor cold_weights,
+    torch::Tensor cold_active_count,
+    torch::Tensor cold_src_experts,
+    torch::Tensor w13_host,
+    torch::Tensor w13_scale_host,
+    torch::Tensor w2_host,
+    torch::Tensor w2_scale_host,
+    torch::Tensor cold_o1,
+    torch::Tensor cold_o1g,
+    torch::Tensor cold_o2,
+    torch::Tensor input_global_scale,
+    torch::Tensor mid_buf,
+    torch::Tensor route_tok_idx,
+    torch::Tensor route_tok_wt,
+    torch::Tensor route_tok_off,
+    torch::Tensor cold_out,
+    int num_ctas
+) {
+    const int M = static_cast<int>(x_bf16.size(0));
+    const int top_k = static_cast<int>(cold_ids.size(1));
+    const int max_pairs = static_cast<int>(mid_buf.size(0));
+    TORCH_CHECK(M >= 1 && M <= kGraceColdMaxM, "launch_grace_cold_situ_tma requires 1 <= M <= 128");
+    TORCH_CHECK(x_bf16.size(1) == kGraceColdH && mid_buf.dim() == 2 && mid_buf.size(1) == kGraceColdI,
+                "launch_grace_cold_situ_tma requires H=4608, mid_buf=[max_pairs, 2304]");
+    TORCH_CHECK(route_tok_idx.numel() >= max_pairs && route_tok_wt.numel() >= max_pairs &&
+                route_tok_off.numel() >= kGraceColdMaxExperts + 1,
+                "launch_grace_cold_situ_tma route buffers too small");
+
+    c10::cuda::CUDAGuard guard(x_bf16.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg0{};
+    cfg0.gridDim = dim3(1u, 1u, 1u);
+    cfg0.blockDim = dim3(256u, 1u, 1u);
+    cfg0.dynamicSmemBytes = 0u;
+    cfg0.stream = stream;
+    cfg0.attrs = &attr;
+    cfg0.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg0, sm103_grace_cold_route_pack_kernel,
+        cold_ids.data_ptr<int32_t>(),
+        cold_weights.data_ptr<float>(),
+        cold_active_count.data_ptr<int32_t>(),
+        cold_src_experts.data_ptr<int32_t>(),
+        route_tok_idx.data_ptr<int32_t>(),
+        route_tok_wt.data_ptr<float>(),
+        route_tok_off.data_ptr<int32_t>(),
+        M, top_k, max_pairs
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_grace_cold_route_pack_kernel failed: ", cudaGetErrorString(err));
+
+    cudaLaunchConfig_t cfg1{};
+    cfg1.gridDim = dim3(static_cast<unsigned int>(num_ctas), 1u, 1u);
+    cfg1.blockDim = dim3(256u, 1u, 1u);
+    cfg1.dynamicSmemBytes = kGraceColdFc1Smem;
+    cfg1.stream = stream;
+    cfg1.attrs = &attr;
+    cfg1.numAttrs = 1;
+
+    err = cudaLaunchKernelEx(
+        &cfg1, sm103_grace_cold_fc1_situ_tma_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()),
+        cold_active_count.data_ptr<int32_t>(),
+        cold_src_experts.data_ptr<int32_t>(),
+        w13_host.data_ptr<uint8_t>(),
+        reinterpret_cast<const uint8_t*>(w13_scale_host.data_ptr()),
+        cold_o1g.data_ptr<float>(),
+        input_global_scale.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(mid_buf.data_ptr()),
+        route_tok_idx.data_ptr<int32_t>(),
+        route_tok_off.data_ptr<int32_t>(),
+        4.0f, 25.0f
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_grace_cold_fc1_situ_tma_kernel failed: ", cudaGetErrorString(err));
+
+    cudaLaunchConfig_t cfg2 = cfg1;
+    cfg2.dynamicSmemBytes = kGraceColdFc2Smem;
+    err = cudaLaunchKernelEx(
+        &cfg2, sm103_grace_cold_fc2_tma_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(mid_buf.data_ptr()),
+        route_tok_idx.data_ptr<int32_t>(),
+        route_tok_wt.data_ptr<float>(),
+        route_tok_off.data_ptr<int32_t>(),
+        cold_active_count.data_ptr<int32_t>(),
+        cold_src_experts.data_ptr<int32_t>(),
+        w2_host.data_ptr<uint8_t>(),
+        reinterpret_cast<const uint8_t*>(w2_scale_host.data_ptr()),
+        cold_o1.data_ptr<float>(),
+        cold_o2.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(cold_out.data_ptr()),
+        M
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_grace_cold_fc2_tma_kernel failed: ", cudaGetErrorString(err));
+}
+
 } // namespace flare::sm103_nvfp4_csf
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -4150,4 +4857,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("scalars_cold") = pybind11::none(), pybind11::arg("cold_o1") = pybind11::none(),
           pybind11::arg("cold_o1g") = pybind11::none(), pybind11::arg("cold_o2") = pybind11::none(),
           pybind11::arg("num_cold_local_experts") = -1, pybind11::arg("selective_stage") = false);
+    m.def("configure_grace_cold_situ_tma", &flare::sm103_nvfp4_csf::configure_grace_cold_situ_tma);
+    m.def("launch_grace_cold_situ_tma", &flare::sm103_nvfp4_csf::launch_grace_cold_situ_tma,
+          pybind11::arg("x_bf16"), pybind11::arg("cold_ids"), pybind11::arg("cold_weights"),
+          pybind11::arg("cold_active_count"), pybind11::arg("cold_src_experts"),
+          pybind11::arg("w13_host"), pybind11::arg("w13_scale_host"),
+          pybind11::arg("w2_host"), pybind11::arg("w2_scale_host"),
+          pybind11::arg("cold_o1"), pybind11::arg("cold_o1g"), pybind11::arg("cold_o2"),
+          pybind11::arg("input_global_scale"), pybind11::arg("mid_buf"),
+          pybind11::arg("route_tok_idx"), pybind11::arg("route_tok_wt"),
+          pybind11::arg("route_tok_off"), pybind11::arg("cold_out"),
+          pybind11::arg("num_ctas") = 72);
 }

@@ -340,6 +340,46 @@ def qr_clip_and_shear(
     return q_out, rel_out
 
 
+@triton.jit
+def _prepare_prefill_subchunk_meta_kernel(
+    CuQ,
+    SeqLens,
+    SubCuQ,
+    SubSeqLens,
+    start: tl.constexpr,
+    sub_cap: tl.constexpr,
+):
+    """Derive single-request prefill sub-chunk ``cu_seqlens_q`` and ``cache_seqlens`` on-device."""
+    q_len = tl.load(CuQ + 1) - tl.load(CuQ)
+    s_len = tl.load(SeqLens)
+    sub_len = tl.minimum(tl.maximum(q_len - start, 0), sub_cap)
+    tl.store(SubCuQ, 0)
+    tl.store(SubCuQ + 1, sub_len)
+    tl.store(SubSeqLens, s_len - q_len + start + sub_len)
+
+
+def prepare_prefill_subchunk_meta(
+    cu_seqlens_q: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    sub_cu_q: torch.Tensor,
+    sub_seq_lens: torch.Tensor,
+    *,
+    start: int,
+    sub_cap: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Populate single-request prefill sub-chunk metadata for ``[start, start + sub_cap)``."""
+    _prepare_prefill_subchunk_meta_kernel[(1,)](
+        cu_seqlens_q,
+        cache_seqlens,
+        sub_cu_q,
+        sub_seq_lens,
+        start=int(start),
+        sub_cap=int(sub_cap),
+        num_warps=1,
+    )
+    return sub_cu_q, sub_seq_lens
+
+
 # ---------------------------------------------------------------------------
 # 2. Unified BF16/FP8 Interleaved (K|V) Paged & Ring Clip+Norm+Write / Stage / Retain
 # ---------------------------------------------------------------------------

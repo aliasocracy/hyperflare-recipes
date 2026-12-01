@@ -60,10 +60,11 @@ class Sm103AttentionWeights:
 class Inkling2ParallaxConfig:
     """Dynamic HBM + Grace LPDDR5X Parallax parameters for 384-expert Inkling-2-Small."""
 
-    hbm_active_slots: int = 228
+    hbm_active_slots: int = 230
     spare_slots: int = 2
     full_hbm_layers: tuple[int, ...] = ()
     pre_expanded_hbm_scales: bool = True
+    pre_expanded_host_scales: bool = True
     mxfp8_attention: bool = True
     mxfp8_lm_head: bool = True
     host_embed_tokens: bool = True
@@ -362,13 +363,37 @@ def load_inkling2_parallax_layer_experts(
         assert tier.csf_host is not None
         tier.csf_host.copy_(csf_rows_cpu)
 
+        if parallax.pre_expanded_host_scales:
+            from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
+
+            tier.attach_expanded_scale_planes(storage)
+            kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
+            csf_ext = prepare_csf_kernels(kcache)
+            all_idx = torch.arange(E, dtype=torch.int32, device=device)
+            all_cnt = torch.tensor([E], dtype=torch.int32, device=device)
+            assert tier.csf_device is not None and tier.w13_scale_device is not None and tier.w2_scale_device is not None
+            csf_ext.launch_expand_nvfp4_csf_rows(
+                tier.csf_device,
+                csf_row_bytes,
+                tier.w13_scale_device,
+                2 * I,
+                H // 16,
+                tier.w2_scale_device,
+                H,
+                I // 16,
+                all_cnt,
+                all_idx,
+                all_idx,
+                E,
+                False,
+            )
+            torch.cuda.synchronize(device)
+
         hot_indices = torch.tensor(list(initial_hbm), dtype=torch.long)
         w13_hbm[: len(initial_hbm)].copy_(tier.w13_host[hot_indices], non_blocking=True)
         w2_hbm[: len(initial_hbm)].copy_(tier.w2_host[hot_indices], non_blocking=True)
         scalars_hbm[: len(initial_hbm)].copy_(tier.scalars_host[hot_indices], non_blocking=True)
         if parallax.pre_expanded_hbm_scales:
-            from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
-
             csf_hbm = None
             w13_scale_hbm = persistent_zeros(
                 (layer_hbm_slots, 2 * I, H // 16), dtype=torch.float8_e4m3fn, device=device
@@ -378,27 +403,33 @@ def load_inkling2_parallax_layer_experts(
             )
             for t in (w13_scale_hbm, w2_scale_hbm):
                 record_numeric_tensor(t)
-            kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
-            csf_ext = prepare_csf_kernels(kcache)
-            hot_src = torch.tensor(list(initial_hbm), dtype=torch.int32, device=device)
-            hot_dst = torch.arange(len(initial_hbm), dtype=torch.int32, device=device)
-            hot_cnt = torch.tensor([len(initial_hbm)], dtype=torch.int32, device=device)
-            assert tier.csf_device is not None
-            csf_ext.launch_expand_nvfp4_csf_rows(
-                tier.csf_device,
-                csf_row_bytes,
-                w13_scale_hbm,
-                2 * I,
-                H // 16,
-                w2_scale_hbm,
-                H,
-                I // 16,
-                hot_cnt,
-                hot_src,
-                hot_dst,
-                len(initial_hbm),
-                False,
-            )
+            if tier.w13_scale_host is not None and tier.w2_scale_host is not None:
+                w13_scale_hbm[: len(initial_hbm)].copy_(tier.w13_scale_host[hot_indices], non_blocking=True)
+                w2_scale_hbm[: len(initial_hbm)].copy_(tier.w2_scale_host[hot_indices], non_blocking=True)
+            else:
+                from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
+
+                kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
+                csf_ext = prepare_csf_kernels(kcache)
+                hot_src = torch.tensor(list(initial_hbm), dtype=torch.int32, device=device)
+                hot_dst = torch.arange(len(initial_hbm), dtype=torch.int32, device=device)
+                hot_cnt = torch.tensor([len(initial_hbm)], dtype=torch.int32, device=device)
+                assert tier.csf_device is not None
+                csf_ext.launch_expand_nvfp4_csf_rows(
+                    tier.csf_device,
+                    csf_row_bytes,
+                    w13_scale_hbm,
+                    2 * I,
+                    H // 16,
+                    w2_scale_hbm,
+                    H,
+                    I // 16,
+                    hot_cnt,
+                    hot_src,
+                    hot_dst,
+                    len(initial_hbm),
+                    False,
+                )
         else:
             w13_scale_hbm = None
             w2_scale_hbm = None
@@ -512,7 +543,7 @@ def load_inkling2_parallax_weights(
     vision: bool = True,
     decoder_layers: int | None = None,
     draft_head_quantization: str | None = "mxfp8",
-    markov_head_quantization: str | None = "mxfp8",
+    markov_head_quantization: str | None = "nvfp4",
     kernel_cache: Path | None = None,
     progress=None,
 ) -> ParallaxModelWeights:

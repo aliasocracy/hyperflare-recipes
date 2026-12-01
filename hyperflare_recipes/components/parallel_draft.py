@@ -44,6 +44,7 @@ class DraftProposalState:
     # Each row's rotary offset from its token index, for a pool that declares the region.
     rotary_offsets: torch.Tensor | None = None
     tile_masses: torch.Tensor | None = None
+    confidence: torch.Tensor | None = None
 
 
 class PreparedParallelDraftRound:
@@ -169,6 +170,10 @@ class PreparedParallelDraftRound:
         self.probabilities = torch.zeros(self.probability_shape, dtype=torch.float32, device=device)
         self.draft_tile_masses = (torch.zeros(self.draft_mass_shape, dtype=torch.float32, device=device)
                                   if self.vocabulary_parallel else None)
+        self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
+                                        and getattr(o.weights.draft, "confidence_head", None) is None)
+        self.draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+                                 if self.distribution_confidence else None)
         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         self.seed, self.offset, self.base_offset, self.sampled = (
             torch.zeros_like(self.before) for _ in range(4)
@@ -341,7 +346,7 @@ class PreparedParallelDraftRound:
         self.rows = self.draft_positions = None
         for name in ("draft_inputs", "markov_token", "before", "active", "candidates", "drafts",
                      "valid", "seed", "offset", "base_offset", "sampled", "logits", "probabilities",
-                     "draft_tile_masses"):
+                     "draft_tile_masses", "draft_confidence"):
             setattr(self, name, None)
 
     def _prepare_vocabulary_parallel(self):
@@ -362,7 +367,8 @@ class PreparedParallelDraftRound:
                 self.drafts, **options, name=self.name + ".proposal", workspace=None,
                 **transition,
                 pending=self.markov_token, seeds=self.seed, offsets=self.base_offset, tokens=self.drafts,
-                tile_masses=self.draft_tile_masses, token_limits=o.inputs.query_lengths[:b])
+                tile_masses=self.draft_tile_masses, token_limits=o.inputs.query_lengths[:b],
+                confidence=self.draft_confidence)
             self.full_proposal.prepare()
         if self.proposal_only:
             self.operations = None, (), None, None
@@ -517,6 +523,8 @@ class PreparedParallelDraftRound:
         draft_metadata = features = None
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
                              if self.vocabulary_parallel else None)
+        draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+                            if getattr(self, "distribution_confidence", False) else None)
         if self.draft is not None:
             block = o.block_size
             if fused_draft_inputs is not None:
@@ -542,6 +550,7 @@ class PreparedParallelDraftRound:
             markov_token = fused_markov_token if fused_markov_token is not None else torch.where(active, candidates[:, 0], 0)
             block_state = None
             if self.full_proposal is not None:
+                conf_kw = {"confidence": draft_confidence} if getattr(self, "distribution_confidence", False) else {}
                 base = draft_logits[:, o.logit_offset:o.logit_offset + w - 1]
                 if self.vocabulary_parallel and self.recurrent is not None:
                     hidden = features["hidden"].view(b, block, -1)
@@ -572,12 +581,12 @@ class PreparedParallelDraftRound:
                             target_scores.copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
-                            tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits)
+                            tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits, **conf_kw)
                         markov_token = drafts[:, index].clone()
                 elif self.vocabulary_parallel:
                     self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,
                         probabilities=probabilities, valid=valid, tokens=drafts,
-                        tile_masses=draft_tile_masses, token_limits=limits)
+                        tile_masses=draft_tile_masses, token_limits=limits, **conf_kw)
                 else:
                     self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset)
                 positions = torch.arange(w - 1, device=device)
@@ -643,11 +652,11 @@ class PreparedParallelDraftRound:
                 int(w - 1),
             )
             proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-                offsets, draft_tile_masses)
+                offsets, draft_tile_masses, confidence=draft_confidence)
             return proposal
         candidates[:, 1:].copy_(drafts)
         proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-            offsets, draft_tile_masses)
+            offsets, draft_tile_masses, confidence=draft_confidence)
         if advance_rng and self.draft is not None:
             self.commit_draft_rng(proposal=proposal)
         return proposal

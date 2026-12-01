@@ -20,7 +20,7 @@ from hyperflare_recipes.components.causal_convolution import (
     PreparedCausalConvolution,
 )
 from hyperflare_recipes.components.inkling2_sm103_attention import rotated_ring_table
-from ignition.preparation.persistent import persistent_zeros
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from hyperflare_recipes.components.sm103_nvfp4_csf_moe import (
     Nvfp4CsfPrefillStager,
     Nvfp4CsfSharedScaleScratch,
@@ -37,9 +37,11 @@ from .sm103_blocks import (
     PreparedSm103DraftContext,
     Sm103LayerCache,
     Sm103SpeculativePreparation,
+    SplitPrefillAuxiliary,
     _softcap_mask_logits_cast_kernel,
     _softcap_mask_logits_inplace_kernel,
     _softcap_slice_logits_kernel,
+    accumulate_split_prefill_tap,
     allocate_sm103_decoder_scratch,
 )
 from .weights import ParallaxLayerWeights, ParallaxModelWeights
@@ -133,6 +135,11 @@ class PreparedParallaxLayer(torch.nn.Module):
             addend=layer % text.residual_block != 0, examples=examples,
         )
         self.mlp_out_buf = shared_attn_scratch["mlp_out"][:tokens]
+        self.urgent_x_buf = (
+            shared_attn_scratch["urgent_x_buf"][:tokens]
+            if ("urgent_x_buf" in shared_attn_scratch and tokens <= shared_attn_scratch["urgent_x_buf"].shape[0])
+            else self.mlp_out_buf
+        )
         self.router_logits_buf = shared_attn_scratch["router_logits"][:tokens]
         self.attn_conv_out_buf = (
             shared_attn_scratch["attn_conv_out"][:tokens]
@@ -207,9 +214,8 @@ class PreparedParallaxLayer(torch.nn.Module):
             and self.pred_router_logits_buf is not None
         )
 
-        # Pre-attention predictive selective prefill staging: run the ~45us subsampled router and
-        # enqueue TMA directly on main_stream BEFORE input_mix/attention so the hardware-partitioned
-        # 8-SM persistent mover begins transferring cold experts immediately without cold_stream starvation.
+        # Pre-attention predictive selective prefill staging (M >= 1024, up to 2048 sampled rows):
+        # run the subsampled router and enqueue TMA for routed cold experts BEFORE input_mix/attention.
         if run_pre_attn_pred:
             s_pred = min(self.tokens, int(self.pred_x_buf.shape[0]))
             row_stride = max(1, self.tokens // s_pred)
@@ -242,13 +248,13 @@ class PreparedParallaxLayer(torch.nn.Module):
         # Pre-attention urgent cold-expert prefetch (decode/verify M <= 8) overlapped with attention.
         # Dedicated cold_mm_ws keeps cold_stream GEMM workspace disjoint from main_stream mm_ws.
         if run_urgent:
-            main_stream = torch.cuda.current_stream(self.mlp_out_buf.device)
+            main_stream = torch.cuda.current_stream(self.urgent_x_buf.device)
             self.moe_runner.cold_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.moe_runner.cold_stream):
-                fi_rmsnorm(state.partial, self.weights.mlp_norm, eps=t.eps, out=self.mlp_out_buf)
+                fi_rmsnorm(state.partial, self.weights.mlp_norm, eps=t.eps, out=self.urgent_x_buf)
                 if self.weights.router.dtype == torch.bfloat16:
                     mm_bf16(
-                        self.mlp_out_buf,
+                        self.urgent_x_buf,
                         self.weights.router.T,
                         out=self.router_logits_buf,
                         out_dtype=torch.float32,
@@ -256,7 +262,7 @@ class PreparedParallaxLayer(torch.nn.Module):
                         workspace_buffer=self.cold_mm_ws,
                     )
                 else:
-                    self.pref_in_f32.copy_(self.mlp_out_buf)
+                    self.pref_in_f32.copy_(self.urgent_x_buf)
                     torch.mm(self.pref_in_f32, self.weights.router.T, out=self.router_logits_buf)
                 self.moe_runner.prefetch_pre_attn(
                     self.router_logits_buf, self.weights.correction, self.weights.experts,
@@ -517,20 +523,38 @@ class PreparedParallaxDecoder(torch.nn.Module):
             if weights.draft is not None
             else ()
         )
+        aux_backing_full = shared_scratch.get("auxiliary_backing")
+        aux_backing_cap = int(aux_backing_full.shape[1]) if aux_backing_full is not None else 0
+        use_aux_split = (
+            mode == "prefill"
+            and weights.draft is not None
+            and "auxiliary_global_mix" in shared_scratch
+            and aux_backing_full is not None
+            and tokens > aux_backing_cap
+            and aux_backing_full.shape[0] >= len(draft_tap_order)
+        )
         has_aux_backing = (
             mode == "prefill"
             and weights.draft is not None
-            and "auxiliary_backing" in shared_scratch
-            and shared_scratch["auxiliary_backing"].shape[0] >= len(draft_tap_order)
+            and aux_backing_full is not None
+            and tokens <= aux_backing_cap
+            and aux_backing_full.shape[0] >= len(draft_tap_order)
         )
         # In prefill mode, write draft taps directly into auxiliary_backing[tap_slot, :tokens]
-        # so prefill_retained_partials only holds residual block boundaries (7 vs 14 slots, -1 GiB)
-        # and the final auxiliary tensor skips stacking all 7 intermediate taps.
+        # (for tokens <= draft.window) or fold them on the fly into auxiliary_global_mix +
+        # window-sized auxiliary_backing tail (for tokens > draft.window), so
+        # prefill_retained_partials only holds residual block boundaries (7 slots).
         aux_tap_map = (
             {tap_idx - 1: slot for slot, tap_idx in enumerate(draft_tap_order) if 1 <= tap_idx < n_layers}
             if has_aux_backing
             else {}
         )
+        self._aux_split_tap_slot = (
+            {tap_idx: slot for slot, tap_idx in enumerate(draft_tap_order) if 0 <= tap_idx < n_layers}
+            if use_aux_split
+            else {}
+        )
+        self._aux_split_final_slot = len(draft_tap_order) - 1 if use_aux_split else -1
         draft_taps_set = set(draft_tap_order)
         retained_indices = [
             idx
@@ -539,7 +563,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
                 (idx + 1) < n_layers
                 and (
                     (idx + 1) % text.residual_block == 0
-                    or ((not has_aux_backing) and (idx + 1) in draft_taps_set)
+                    or ((not has_aux_backing) and (not use_aux_split) and (idx + 1) in draft_taps_set)
                 )
             )
         ]
@@ -591,25 +615,53 @@ class PreparedParallaxDecoder(torch.nn.Module):
             )
         else:
             self.ring_decode_pages = self.ring_decode_lengths = None
-        self.auxiliary_backing = (
-            shared_scratch["auxiliary_backing"][:, :tokens]
-            if (weights.draft is not None and "auxiliary_backing" in shared_scratch)
-            else None
-        )
-        self._aux_direct = bool(
-            has_aux_backing
-            and self.auxiliary_backing is not None
-            and len(draft_tap_order) > 0
-            and all((1 <= t_idx < n_layers) for t_idx in draft_tap_order[:-1])
-            and draft_tap_order[-1] == n_layers
-        )
-        self.auxiliary = (
-            (shared_scratch["auxiliary"][:tokens]
-             if "auxiliary" in shared_scratch
-             else torch.empty((tokens, len(weights.config.draft.taps), text.hidden), dtype=torch.bfloat16, device=device))
-            if weights.draft is not None
-            else None
-        )
+        self._aux_split = bool(use_aux_split)
+        if self._aux_split:
+            d_cfg = weights.config.draft
+            global_stages = tuple(i for i in range(int(d_cfg.layers)) if i not in d_cfg.local_layers)
+            alpha_cache = shared_scratch.setdefault("_split_aux_alpha_global", {})
+            alpha_key = (weights.draft.alpha.data_ptr(), global_stages)
+            if alpha_key not in alpha_cache:
+                alpha_cache[alpha_key] = persistent_copy(weights.draft.alpha[list(global_stages)].contiguous())
+            self._alpha_global = alpha_cache[alpha_key]
+            self._aux_global_mix = shared_scratch["auxiliary_global_mix"][:, :tokens]
+            self._aux_tail_window = int(d_cfg.window)
+            self._aux_tail_backing = shared_scratch["auxiliary_backing"][:, : self._aux_tail_window]
+            self.auxiliary_backing = None
+            self._aux_direct = False
+            self.auxiliary = SplitPrefillAuxiliary(
+                global_mix=self._aux_global_mix,
+                local_tail=self._aux_tail_backing.transpose(0, 1),
+                tokens=tokens,
+                num_taps=len(draft_tap_order),
+                window=self._aux_tail_window,
+                tail_slots=shared_scratch["auxiliary_tail_slots"],
+                tail_pos=shared_scratch["auxiliary_tail_pos"],
+                tail_qstart=shared_scratch["auxiliary_tail_qstart"],
+                tail_counts=shared_scratch["auxiliary_tail_counts"],
+            )
+        else:
+            self._alpha_global = self._aux_global_mix = self._aux_tail_backing = None
+            self._aux_tail_window = 0
+            self.auxiliary_backing = (
+                shared_scratch["auxiliary_backing"][:, :tokens]
+                if (weights.draft is not None and "auxiliary_backing" in shared_scratch and tokens <= aux_backing_cap)
+                else None
+            )
+            self._aux_direct = bool(
+                has_aux_backing
+                and self.auxiliary_backing is not None
+                and len(draft_tap_order) > 0
+                and all((1 <= t_idx < n_layers) for t_idx in draft_tap_order[:-1])
+                and draft_tap_order[-1] == n_layers
+            )
+            self.auxiliary = (
+                (shared_scratch["auxiliary"][:tokens]
+                 if ("auxiliary" in shared_scratch and tokens <= aux_backing_cap)
+                 else torch.empty((tokens, len(weights.config.draft.taps), text.hidden), dtype=torch.bfloat16, device=device))
+                if weights.draft is not None
+                else None
+            )
         self.output_mix = (
             None
             if (self.skip_head and weights.draft is None)
@@ -626,7 +678,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
         )
 
     def release_outputs(self):
-        self.scratch = self.local_logits = self.auxiliary = self.auxiliary_backing = None
+        self.scratch = self.local_logits = None
 
     def __call__(self, metadata):
         w, t, m = self.weights, self.weights.config.text, metadata
@@ -660,7 +712,19 @@ class PreparedParallaxDecoder(torch.nn.Module):
         num_layers = len(self.layers)
         for idx, layer in enumerate(self.layers):
             if w.draft is not None and idx in w.config.draft.taps:
-                taps.append(state.partial)
+                if self._aux_split:
+                    accumulate_split_prefill_tap(
+                        state.partial,
+                        self._aux_global_mix,
+                        self._alpha_global,
+                        self._aux_tail_backing,
+                        m.query_start_loc,
+                        tap_idx=self._aux_split_tap_slot[idx],
+                        window=self._aux_tail_window,
+                        copy_tail=not self.skip_head,
+                    )
+                else:
+                    taps.append(state.partial)
             state, record = layer(
                 state, m,
                 global_lengths=global_lengths,
@@ -678,7 +742,19 @@ class PreparedParallaxDecoder(torch.nn.Module):
         if self.skip_head:
             if w.draft is not None:
                 normalized = self.output_mix((*state.blocks, state.partial))[0]
-                if self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
+                if self._aux_split:
+                    accumulate_split_prefill_tap(
+                        normalized,
+                        self._aux_global_mix,
+                        self._alpha_global,
+                        self._aux_tail_backing,
+                        m.query_start_loc,
+                        tap_idx=self._aux_split_final_slot,
+                        window=self._aux_tail_window,
+                        copy_tail=False,
+                    )
+                    auxiliary = self.auxiliary
+                elif self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
                     self.auxiliary_backing[-1].copy_(normalized)
                     auxiliary = self.auxiliary
                 else:
@@ -693,7 +769,19 @@ class PreparedParallaxDecoder(torch.nn.Module):
             return None, None, auxiliary, tuple(records)
         normalized = self.output_mix((*state.blocks, state.partial))[0]
         if w.draft is not None:
-            taps.append(normalized)
+            if self._aux_split:
+                accumulate_split_prefill_tap(
+                    normalized,
+                    self._aux_global_mix,
+                    self._alpha_global,
+                    self._aux_tail_backing,
+                    m.query_start_loc,
+                    tap_idx=self._aux_split_final_slot,
+                    window=self._aux_tail_window,
+                    copy_tail=True,
+                )
+            else:
+                taps.append(normalized)
         head_hidden = normalized if self.compact_head else normalized[m.sample_indices]
         rows = head_hidden.shape[0]
         is_mxfp8_head = not isinstance(w.head, torch.Tensor)
@@ -809,7 +897,9 @@ class PreparedParallaxDecoder(torch.nn.Module):
             if self.compact_head:
                 logits = logits[m.sample_indices]
         sampled_hidden = normalized[m.sample_indices] if self.compact_head else head_hidden
-        if self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
+        if self._aux_split:
+            auxiliary = self.auxiliary
+        elif self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
             self.auxiliary_backing[-1].copy_(normalized)
             auxiliary = self.auxiliary
         elif taps:
@@ -867,19 +957,21 @@ def allocate_parallax_scratch(
     M, H, E, K = int(max_tokens), int(text.hidden), int(text.experts), int(text.experts_per_token)
     max_hbm_slots = max(int(parallax.hbm_slots), E if getattr(parallax, "full_hbm_layers", ()) else 0)
     sf_rows = (M + 15) // 16 * 16
-    pred_rows = min(M, 512)
+    pred_rows = min(M, 2048)
     num_retained = sum(
         1
         for idx in range(int(text.layers))
         if ((idx + 1) < int(text.layers) and ((idx + 1) % int(text.residual_block) == 0))
     )
+    attn_proj = bufs["attn_proj_buf"]
+    mh = M * H
     bufs.update({
         "router_logits": torch.empty((M, E), dtype=torch.float32, device=device),
         "cold_mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
         "attn_conv_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
         "prefill_partial_pingpong": torch.empty((2, M, H), dtype=torch.bfloat16, device=device),
-        "pred_x_buf": torch.empty((pred_rows, H), dtype=torch.bfloat16, device=device),
-        "pred_x_norm_buf": torch.empty((pred_rows, H), dtype=torch.bfloat16, device=device),
+        "pred_x_buf": attn_proj[: pred_rows * H].view(pred_rows, H),
+        "pred_x_norm_buf": attn_proj[pred_rows * H : 2 * pred_rows * H].view(pred_rows, H),
         "pred_router_logits": torch.empty((pred_rows, E), dtype=torch.float32, device=device),
         "moe_x_fp4": torch.empty((M, H // 2), dtype=torch.uint8, device=device),
         "moe_x_sf_raw": torch.empty((sf_rows, H // 16), dtype=torch.uint8, device=device),
@@ -900,8 +992,7 @@ def allocate_parallax_scratch(
         "moe_pred_scratch": torch.zeros((32,), dtype=torch.int32, device=device),
         "moe_delta_count": torch.zeros((1,), dtype=torch.int32, device=device),
         "moe_delta_src_experts": torch.empty((E,), dtype=torch.int32, device=device),
-        "moe_hbm_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
-        "moe_cold_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
+        "moe_cold_out": attn_proj[mh : 2 * mh].view(M, H),
         "moe_hbm_o1": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
         "moe_hbm_o1g": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
         "moe_hbm_o2": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
@@ -909,8 +1000,13 @@ def allocate_parallax_scratch(
         "moe_cold_o1g": torch.empty((E,), dtype=torch.float32, device=device),
         "moe_cold_o2": torch.empty((E,), dtype=torch.float32, device=device),
         "moe_hbm_body_arena": torch.empty((128 << 20,), dtype=torch.uint8, device=device),
-        "moe_cold_body_arena": torch.empty((128 << 20,), dtype=torch.uint8, device=device),
+        "moe_cold_body_arena": torch.empty((64 << 20,), dtype=torch.uint8, device=device),
         "moe_router_part_buf": torch.empty((9 * min(M, 32) * E,), dtype=torch.float32, device=device),
+        "moe_grace_cold_mid": torch.empty((1024, int(text.intermediate)), dtype=torch.bfloat16, device=device),
+        "moe_grace_cold_rt_idx": torch.empty((1024,), dtype=torch.int32, device=device),
+        "moe_grace_cold_rt_wt": torch.empty((1024,), dtype=torch.float32, device=device),
+        "moe_grace_cold_rt_off": torch.zeros((E + 1,), dtype=torch.int32, device=device),
+        "urgent_x_buf": torch.empty((min(M, 16), H), dtype=torch.bfloat16, device=device),
     })
     if num_retained > 0:
         bufs["prefill_retained_partials"] = torch.empty((num_retained, M, H), dtype=torch.bfloat16, device=device)

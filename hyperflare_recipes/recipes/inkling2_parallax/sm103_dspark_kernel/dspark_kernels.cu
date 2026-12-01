@@ -139,6 +139,114 @@ __global__ void dspark_recurrent_gate_sum3_kernel(
     cudaTriggerProgrammaticLaunchCompletion();
 }
 
+__global__ void dspark_fused_recurrent_step_r256_kernel(
+    const __nv_bfloat16* __restrict__ state,
+    const int64_t* __restrict__ previous,
+    const __nv_bfloat16* __restrict__ embed_w,
+    const __nv_bfloat16* __restrict__ state_w,
+    const float* __restrict__ hid_proj,
+    const float* __restrict__ ctx_proj,
+    __nv_bfloat16* __restrict__ state_next,
+    __nv_bfloat16* __restrict__ latent,
+    int64_t state_stride,
+    int64_t prev_stride,
+    int64_t embed_stride,
+    int64_t hid_stride,
+    int64_t ctx_stride,
+    int64_t state_next_stride,
+    int64_t latent_stride,
+    int64_t vocab) {
+    // Specialized for rank == 256 (2*rank == 512, 3*rank == 768).
+    // Grid: (32, B, 1), Block: (256, 1, 1) -> 8 warps/CTA, 1 warp per output col in [0..255].
+    constexpr int kRank = 256;
+    constexpr int kDynK = 512;
+
+    __shared__ float s_dyn[kDynK];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.y);
+
+    cudaGridDependencySynchronize();
+
+    int64_t tok_id = previous[row * prev_stride];
+    if (tok_id < 0) {
+        tok_id = 0;
+    } else if (tok_id >= vocab) {
+        tok_id = vocab - 1;
+    }
+
+    s_dyn[tid] = __bfloat162float(state[row * state_stride + tid]);
+    s_dyn[kRank + tid] = __bfloat162float(embed_w[tok_id * embed_stride + tid]);
+    __syncthreads();
+
+    const int col = static_cast<int>(blockIdx.x) * 8 + warp;
+    const int k0 = lane * 8;
+    const int k1 = kRank + k0;
+
+    float x0[8];
+    float x1[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x0[i] = s_dyn[k0 + i];
+        x1[i] = s_dyn[k1 + i];
+    }
+
+    auto dot512 = [&](const __nv_bfloat16* w_row) -> float {
+        const uint4 u0 = *reinterpret_cast<const uint4*>(w_row + k0);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(w_row + k1);
+        const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
+        const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f0 = __bfloat1622float2(p0[i]);
+            acc = fmaf(f0.x, x0[i * 2], acc);
+            acc = fmaf(f0.y, x0[i * 2 + 1], acc);
+            const float2 f1 = __bfloat1622float2(p1[i]);
+            acc = fmaf(f1.x, x1[i * 2], acc);
+            acc = fmaf(f1.y, x1[i * 2 + 1], acc);
+        }
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, mask);
+        }
+        return acc;
+    };
+
+    const float dg = dot512(state_w + static_cast<int64_t>(col) * kDynK);
+    const float dc = dot512(state_w + static_cast<int64_t>(col + kRank) * kDynK);
+    const float do_ = dot512(state_w + static_cast<int64_t>(col + 2 * kRank) * kDynK);
+
+    if (lane == 0) {
+        const int64_t h0 = row * hid_stride + col;
+        const int64_t c0 = row * ctx_stride + col;
+
+        const float fg = hid_proj[h0] + ctx_proj[c0];
+        const float fc = hid_proj[h0 + kRank] + ctx_proj[c0 + kRank];
+        const float fo = hid_proj[h0 + 2 * kRank] + ctx_proj[c0 + 2 * kRank];
+
+        const __nv_bfloat16 g_bf16 = __float2bfloat16(dg + fg);
+        const __nv_bfloat16 c_bf16 = __float2bfloat16(dc + fc);
+        const __nv_bfloat16 o_bf16 = __float2bfloat16(do_ + fo);
+
+        const __nv_bfloat16 gate = __float2bfloat16(fast_sigmoid(__bfloat162float(g_bf16)));
+        const __nv_bfloat16 cand = __float2bfloat16(tanhf(__bfloat162float(c_bf16)));
+        const float gate_f = __bfloat162float(gate);
+        const float state_f = s_dyn[col];
+        const __nv_bfloat16 keep = __float2bfloat16(gate_f * state_f);
+        const __nv_bfloat16 complement = __float2bfloat16(1.0f - gate_f);
+        const __nv_bfloat16 update = __float2bfloat16(__bfloat162float(complement) * __bfloat162float(cand));
+        const __nv_bfloat16 state_out = __float2bfloat16(__bfloat162float(keep) + __bfloat162float(update));
+        const __nv_bfloat16 lat_out = __float2bfloat16(tanhf(__bfloat162float(o_bf16)));
+
+        state_next[row * state_next_stride + col] = state_out;
+        latent[row * latent_stride + col] = lat_out;
+    }
+    cudaTriggerProgrammaticLaunchCompletion();
+}
+
 __global__ void dspark_block8_merge_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -493,11 +601,66 @@ void launch_bias_corrected_logits(
         vocab);
 }
 
+void launch_fused_recurrent_step(
+    torch::Tensor state,
+    torch::Tensor previous,
+    torch::Tensor embed_w,
+    torch::Tensor state_w,
+    torch::Tensor hid_proj,
+    torch::Tensor ctx_proj,
+    torch::Tensor state_next,
+    torch::Tensor latent,
+    int64_t vocab) {
+    TORCH_CHECK(state.is_cuda() && previous.is_cuda() && embed_w.is_cuda() && state_w.is_cuda()
+                    && hid_proj.is_cuda() && ctx_proj.is_cuda() && state_next.is_cuda() && latent.is_cuda(),
+                "launch_fused_recurrent_step requires CUDA tensors");
+    const int64_t rows = state.size(0);
+    const int64_t rank = state.size(1);
+    if (rows == 0 || rank == 0) {
+        return;
+    }
+    TORCH_CHECK(rank == 256, "launch_fused_recurrent_step requires rank == 256");
+    TORCH_CHECK(state_w.is_contiguous() && state_w.size(0) == 768 && state_w.size(1) == 512,
+                "launch_fused_recurrent_step requires contiguous [768, 512] state_w");
+    TORCH_CHECK(state.stride(-1) == 1 && embed_w.stride(-1) == 1 && hid_proj.stride(-1) == 1
+                    && ctx_proj.stride(-1) == 1 && state_next.stride(-1) == 1 && latent.stride(-1) == 1,
+                "launch_fused_recurrent_step tensors must be contiguous in last dim");
+    c10::cuda::CUDAGuard guard(latent.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor prev_i64 = (previous.scalar_type() == torch::kLong) ? previous : previous.to(torch::kLong);
+    const dim3 block(256u, 1u, 1u);
+    const dim3 grid(32u, static_cast<uint32_t>(rows), 1u);
+    launch_pdl_kernel(
+        grid,
+        block,
+        0,
+        stream,
+        "dspark_fused_recurrent_step_r256_kernel",
+        dspark_fused_recurrent_step_r256_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(state.data_ptr()),
+        prev_i64.data_ptr<int64_t>(),
+        reinterpret_cast<const __nv_bfloat16*>(embed_w.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(state_w.data_ptr()),
+        hid_proj.data_ptr<float>(),
+        ctx_proj.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(state_next.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(latent.data_ptr()),
+        state.stride(0),
+        prev_i64.stride(0),
+        embed_w.stride(0),
+        hid_proj.stride(0),
+        ctx_proj.stride(0),
+        state_next.stride(0),
+        latent.stride(0),
+        vocab);
+}
+
 }  // namespace flare::sm103_dspark
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_pack_state_and_embed", &flare::sm103_dspark::launch_pack_state_and_embed);
     m.def("launch_recurrent_gate_sum3", &flare::sm103_dspark::launch_recurrent_gate_sum3);
+    m.def("launch_fused_recurrent_step", &flare::sm103_dspark::launch_fused_recurrent_step);
     m.def("launch_dspark_block8_merge", &flare::sm103_dspark::launch_dspark_block8_merge);
     m.def("launch_bias_corrected_logits", &flare::sm103_dspark::launch_bias_corrected_logits);
 }

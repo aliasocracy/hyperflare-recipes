@@ -63,7 +63,7 @@ def prepare(
     markov_head_quant = getattr(
         plan,
         "markov_head_quantization",
-        getattr(draft_quant, "markov_head_quantization", "mxfp8"),
+        getattr(draft_quant, "markov_head_quantization", "nvfp4"),
     )
     config = ParallaxPreparationConfig(
         **common_preparation_kwargs(
@@ -148,7 +148,7 @@ if _HAS_RECIPE_PARAMETERS:
             vision=VisionParameters(separable_encoder=True),
             draft_quantization=DraftQuantizationParameters(
                 draft_head_quantization="mxfp8",
-                markov_head_quantization="mxfp8",
+                markov_head_quantization="nvfp4",
                 draft_head_choices=("nvfp4", "mxfp8"),
                 markov_head_choices=("nvfp4", "mxfp8"),
             ),

@@ -113,28 +113,29 @@ def _cpu_pool_stub(model: ModelConfig, *, drafting: bool = True):
 
 def test_parallax_config_defaults_and_export_cli():
     parallax_cfg = Inkling2ParallaxConfig()
-    assert parallax_cfg.hbm_active_slots == 228
+    assert parallax_cfg.hbm_active_slots == 230
     assert parallax_cfg.spare_slots == 2
-    assert parallax_cfg.hbm_slots == 230
+    assert parallax_cfg.hbm_slots == 232
     assert parallax_cfg.full_hbm_layers == ()
     assert parallax_cfg.pre_expanded_hbm_scales is True
+    assert parallax_cfg.pre_expanded_host_scales is True
 
     cfg = ParallaxPreparationConfig()
-    assert cfg.prefill_chunk_size == 16384
+    assert cfg.prefill_chunk_size == 24576
     assert cfg.prefill_stage_mode == "selective"
     assert cfg.prefill_stage_min_tokens == 128
     assert cfg.prefill_stage_min_cold == 8
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 228
+    assert cfg.hbm_active_slots == 230
     assert cfg.spare_slots == 2
     assert cfg.full_hbm_layers == ()
     assert cfg.pre_expanded_hbm_scales is True
-    assert cfg.parallax.hbm_slots == 230
+    assert cfg.parallax.hbm_slots == 232
     assert cfg.max_active == 16
     assert cfg.speculative_token_capacity == 128
     assert cfg.speculative_graph_budget == 32
     assert cfg.draft_head_quantization == "mxfp8"
-    assert cfg.markov_head_quantization == "mxfp8"
+    assert cfg.markov_head_quantization == "nvfp4"
     assert cfg.worker_sm_count == 8
     assert cfg.drafting is True
 
@@ -143,17 +144,17 @@ def test_parallax_config_defaults_and_export_cli():
 
     parser = build_export_parser()
     defaults = parser.parse_args([])
-    assert defaults.hbm_active_slots == 228
+    assert defaults.hbm_active_slots == 230
     assert defaults.spare_slots == 2
     assert defaults.full_hbm_layers == ""
     assert defaults.pre_expanded_hbm_scales is True
     assert defaults.graph_budget == 32
     assert defaults.token_capacity == 128
     assert defaults.draft_head_quant == "mxfp8"
-    assert defaults.markov_head_quant == "mxfp8"
+    assert defaults.markov_head_quant == "nvfp4"
     assert defaults.selective_stage_min_tokens == 128
     assert defaults.prefill_stage_mode == "selective"
-    assert defaults.prefill_chunk == 16384
+    assert defaults.prefill_chunk == 24576
     assert defaults.max_active == 16
 
     for mode in ("selective", "pingpong", "off"):
@@ -304,14 +305,14 @@ def test_prefill_stage_modes_selective_pingpong_and_off(monkeypatch):
     )
     assert stager_sel is not None
     assert stager_sel.num_buffers == 1
-    assert stager_sel.max_staged_rows == 384 - 228 + 4  # 160
+    assert stager_sel.max_staged_rows == 384 - 230 + 4  # 158
 
     cfg_pp = ParallaxPreparationConfig(prefill_stage_mode="pingpong")
     stager_pp = create_parallax_prefill_stager(
         cfg_pp, num_experts=384, hidden_size=4608, intermediate_size=1536,
         max_csf_row_bytes=2048, device=torch.device("cpu"), stager_cls=_FakeStager,
     )
-    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 160
+    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 158
 
     cfg_off = ParallaxPreparationConfig(prefill_stage_mode="off")
     assert (
@@ -1943,7 +1944,7 @@ def test_sm103_vision_contract_and_selective_stage_defaults():
     cfg = ParallaxPreparationConfig()
     assert cfg.vision is True
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 228
+    assert cfg.hbm_active_slots == 230
     assert cfg.spare_slots == 2
 
     vis_in = VisionInputs.allocate(torch.device("cpu"))
@@ -1985,7 +1986,7 @@ def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
         assert recipe_mod.RECIPE.parameters.max_concurrency == 32
         assert recipe_mod.RECIPE.parameters.speculation.token_capacity == 256
         assert recipe_mod.RECIPE.parameters.draft_quantization.draft_head_quantization == "mxfp8"
-        assert recipe_mod.RECIPE.parameters.draft_quantization.markov_head_quantization == "mxfp8"
+        assert recipe_mod.RECIPE.parameters.draft_quantization.markov_head_quantization == "nvfp4"
         assert "mxfp8" in recipe_mod.RECIPE.parameters.draft_quantization.markov_head_choices
     else:
         assert recipe_mod.RECIPE.concurrency == 32
@@ -2544,4 +2545,68 @@ def test_decoder_fused_bf16_router_and_batched_verify_conv_commit(monkeypatch):
     dec.commit(torch.tensor([4], dtype=torch.int32), records, meta)
     assert len(batched_commit_calls) == 1
     assert batched_commit_calls[0][:2] == (8, 8)
+
+
+def test_prefill_scratch_subchunk_aliasing_and_split_auxiliary_sizing():
+    from hyperflare_recipes.recipes.inkling2_parallax.decoder import allocate_parallax_scratch
+    from hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks import PREFILL_ATTN_SUBCHUNK
+
+    text = SimpleNamespace(
+        hidden=256,
+        intermediate=128,
+        heads=8,
+        kv_heads=2,
+        head_dim=128,
+        experts=16,
+        experts_per_token=4,
+        layers=8,
+        residual_block=4,
+        window=512,
+        window_size=512,
+        convolution_width=3,
+        relative_buckets=64,
+        global_layers=(7,),
+    )
+    draft = SimpleNamespace(
+        layers=5,
+        local_layers=(0, 1, 2, 4),
+        taps=(1, 3, 5, 7, 8),
+        window=1024,
+        heads=8,
+        kv_heads=2,
+        head_dim=128,
+        block_size=8,
+    )
+    parallax = SimpleNamespace(hbm_slots=12, full_hbm_layers=())
+    bufs = allocate_parallax_scratch(
+        max_tokens=12288,
+        max_requests=4,
+        max_query_tokens=8,
+        text=text,
+        parallax=parallax,
+        device=torch.device("cpu"),
+        draft=draft,
+        decode_tokens=32,
+        decode_width=8,
+        compute_sms=144,
+    )
+    # Prefill attention scratch is capped at PREFILL_ATTN_SUBCHUNK (+128 FA4 tile pad) rather than max_tokens.
+    assert PREFILL_ATTN_SUBCHUNK == 4096
+    assert bufs["rel_buf"].shape[0] == PREFILL_ATTN_SUBCHUNK + 128
+    assert bufs["q_buf"].shape[0] == PREFILL_ATTN_SUBCHUNK
+    # Split prefill auxiliary caps backing to draft.window and tracks only global stages in FP32.
+    assert bufs["auxiliary_backing"].shape == (5, 1024, 256)
+    assert bufs["auxiliary_global_mix"].shape == (1, 12288, 256)
+    assert bufs["auxiliary_global_mix"].dtype == torch.float32
+    # Dead/disjoint 24K scratch buffers are aliased onto attn_proj_buf and moe_hbm_out is omitted.
+    assert "moe_hbm_out" not in bufs
+    assert bufs["mlp_out"].data_ptr() == bufs["attn_proj_buf"].data_ptr()
+    assert bufs["moe_cold_out"].data_ptr() != bufs["mlp_out"].data_ptr()
+    assert bufs["moe_cold_body_arena"].numel() == 64 << 20
+    # Fused GraceCold TMA M<=128 packed scratch buffers are preallocated.
+    assert bufs["moe_grace_cold_mid"].shape == (1024, 128)
+    assert bufs["moe_grace_cold_rt_idx"].shape == (1024,)
+    assert bufs["moe_grace_cold_rt_wt"].shape == (1024,)
+    assert bufs["moe_grace_cold_rt_off"].shape == (17,)
+
 

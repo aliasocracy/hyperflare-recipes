@@ -34,6 +34,7 @@ from hyperflare_recipes.components.sm103_nvfp4_csf_moe import (
     Nvfp4CsfSharedScaleScratch,
     PreparedTrtllmTierRunner,
     _tuning_l2_flush_buffer,
+    grace_cold_tma_ctas,
 )
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.recipes.inkling2.config import ModelConfig
@@ -166,13 +167,14 @@ class ParallaxPreparationConfig(BasePreparationConfig):
     devices: tuple[int, ...] = (0,)
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
-    prefill_chunk_size: int = 16384
+    prefill_chunk_size: int = 24576
     max_active: int = 16
     decoder_layers: int | None = None
-    hbm_active_slots: int = 228
+    hbm_active_slots: int = 230
     spare_slots: int = 2
     full_hbm_layers: tuple[int, ...] = ()
     pre_expanded_hbm_scales: bool = True
+    pre_expanded_host_scales: bool = True
     mxfp8_attention: bool = True
     mxfp8_lm_head: bool = True
     host_embed_tokens: bool = True
@@ -186,7 +188,7 @@ class ParallaxPreparationConfig(BasePreparationConfig):
     image_concurrency: int = 4
     drafting: bool = True
     draft_head_quantization: str | None = "mxfp8"
-    markov_head_quantization: str | None = "mxfp8"
+    markov_head_quantization: str | None = "nvfp4"
     speculative_widths: tuple[int, ...] = (1, 2, 4, 8)
     speculative_token_capacity: int | None = 128
     speculative_graph_budget: int = 32
@@ -220,6 +222,7 @@ class ParallaxPreparationConfig(BasePreparationConfig):
             spare_slots=self.spare_slots,
             full_hbm_layers=tuple(int(i) for i in self.full_hbm_layers),
             pre_expanded_hbm_scales=self.pre_expanded_hbm_scales,
+            pre_expanded_host_scales=self.pre_expanded_host_scales,
             mxfp8_attention=self.mxfp8_attention,
             mxfp8_lm_head=self.mxfp8_lm_head,
             host_embed_tokens=self.host_embed_tokens,
@@ -425,11 +428,12 @@ def _autotune_parallax_moe_tactics(
             hbm_w13_scale_tune = scale_scratch.hbm_w13_scale
             hbm_w2_scale_tune = scale_scratch.hbm_w2_scale
         assert dyn_layer.host_tier is not None and dyn_layer.host_tier.csf_device is not None
+        cold_expand_rows = min(int(text.experts), int(scale_scratch.cold_w13_scale.shape[0]))
         ext.launch_expand_nvfp4_csf_rows(
             dyn_layer.host_tier.csf_device, dyn_layer.csf_row_bytes,
             scale_scratch.cold_w13_scale, rows13, cols13,
             scale_scratch.cold_w2_scale, rows2, cols2,
-            dummy_cnt, dummy_idx, dummy_idx, text.experts, True,
+            dummy_cnt, dummy_idx, dummy_idx, cold_expand_rows, True,
         )
         hbm_o1 = dyn_layer.scalars_hbm[:, 0].contiguous()
         hbm_o1g = dyn_layer.scalars_hbm[:, 1].contiguous()
@@ -471,6 +475,7 @@ def _autotune_parallax_moe_tactics(
             if progress is not None and full_layer is not None:
                 progress(f"  M={m:4d}: FullHBM384={fus:6.1f}us {ft}")
             continue
+        hbm_top_k: list[tuple[float, tuple[int, int]]] = []
         tactic, us = PreparedTrtllmTierRunner.autotune_tactic(
             num_tokens=m, num_local_experts=dyn_layer.hbm_slots,
             hidden_size=text.hidden, intermediate_size=text.intermediate,
@@ -480,7 +485,8 @@ def _autotune_parallax_moe_tactics(
             output1_scale=hbm_o1, output1_gate_scale=hbm_o1g, output2_scale=hbm_o2,
             gate_alpha=dyn_layer.gate_alpha_hbm, gate_beta=dyn_layer.gate_beta_hbm,
             device=device, activation="situ",
-            finalists=10 if m <= 16 else 6, iters=6, warmup=2, l2_flush_buf=l2_flush, tactic_cache=hbm_cache,
+            finalists=10 if m <= 128 else 6, iters=6, warmup=2, l2_flush_buf=l2_flush, tactic_cache=hbm_cache,
+            top_k_out=hbm_top_k if m <= 128 else None,
         )
         hbm_tactics[m] = tactic
         if config.prefill_stage_mode == "selective":
@@ -501,18 +507,30 @@ def _autotune_parallax_moe_tactics(
             else:
                 miss_frac = max(0.03, min(0.25, (1.0 - config.hbm_active_slots / max(1, text.experts)) * 0.12))
                 active_cold = max(1, min(text.experts, int(round(m * text.experts_per_token * miss_frac))))
-            # Time Grace C2C cold finalists concurrently with HBM runner on priority=-1 stream so cluster
-            # tactics that starve HBM MoE are rejected in favor of non-cluster c1x1x1 tactics.
-            conc_hbm_runner = None
-            conc_hbm_args = None
-            if m <= 64:
-                conc_hbm_runner = PreparedTrtllmTierRunner(
-                    num_tokens=m, num_local_experts=dyn_layer.hbm_slots,
-                    hidden_size=text.hidden, intermediate_size=text.intermediate,
-                    top_k=text.experts_per_token, device=device, tactic=tactic,
-                    template_weights=(dyn_layer.w13_hbm, hbm_w13_scale_tune, dyn_layer.w2_hbm, hbm_w2_scale_tune, dyn_layer.gate_alpha_hbm),
-                    activation="situ",
-                )
+            cold_s13_tune = (
+                dyn_layer.host_tier.w13_scale_device
+                if getattr(dyn_layer.host_tier, "w13_scale_device", None) is not None
+                else scale_scratch.cold_w13_scale
+            )
+            cold_s2_tune = (
+                dyn_layer.host_tier.w2_scale_device
+                if getattr(dyn_layer.host_tier, "w2_scale_device", None) is not None
+                else scale_scratch.cold_w2_scale
+            )
+            use_fused_grace_tma = (
+                m <= 128
+                and getattr(dyn_layer.host_tier, "w13_scale_device", None) is not None
+                and getattr(dyn_layer.host_tier, "w2_scale_device", None) is not None
+                and text.hidden == 4608
+                and text.intermediate == 2304
+                and text.experts_per_token == 8
+                and hasattr(ext, "launch_grace_cold_situ_tma")
+            )
+            if use_fused_grace_tma:
+                ext.configure_grace_cold_situ_tma()
+                hbm_candidates = [t_cand for _, t_cand in hbm_top_k[:6]] if hbm_top_k else [tactic]
+                if tactic not in hbm_candidates:
+                    hbm_candidates.insert(0, tactic)
                 h_xfp4 = torch.zeros((m, text.hidden // 2), dtype=torch.uint8, device=device)
                 h_xsf = torch.full((m, text.hidden // 16), 0x38, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
                 gen_h = torch.Generator(device="cpu").manual_seed(0)
@@ -522,31 +540,163 @@ def _autotune_parallax_moe_tactics(
                 h_ids = (lp_h + g_h).topk(text.experts_per_token, dim=1).indices.to(device=device, dtype=torch.int32)
                 h_wts = torch.full((m, text.experts_per_token), 1.0 / text.experts_per_token, dtype=torch.float32, device=device)
                 h_out = torch.empty((m, text.hidden), dtype=torch.bfloat16, device=device)
-                conc_hbm_args = (
-                    (h_xfp4, h_xsf, h_ids, h_wts, dyn_layer.w13_hbm, hbm_w13_scale_tune,
-                     dyn_layer.w2_hbm, hbm_w2_scale_tune, hbm_o1, hbm_o1g, hbm_o2,
-                     dyn_layer.gate_alpha_hbm, h_out),
-                    {"gate_beta": dyn_layer.gate_beta_hbm},
+
+                c_xbf16 = torch.zeros((m, text.hidden), dtype=torch.bfloat16, device=device)
+                c_ids_cpu = torch.full((m, text.experts_per_token), text.experts, dtype=torch.int32)
+                c_wts_cpu = torch.zeros((m, text.experts_per_token), dtype=torch.float32)
+                for idx_c in range(active_cold):
+                    c_ids_cpu[idx_c % m, (idx_c // m) % text.experts_per_token] = idx_c
+                    c_wts_cpu[idx_c % m, (idx_c // m) % text.experts_per_token] = 1.0 / text.experts_per_token
+                c_ids = c_ids_cpu.to(device=device)
+                c_wts = c_wts_cpu.to(device=device)
+                c_cnt = torch.tensor([active_cold], dtype=torch.int32, device=device)
+                c_src = torch.arange(active_cold, dtype=torch.int32, device=device)
+                c_mid = torch.empty((1024, text.intermediate), dtype=torch.bfloat16, device=device)
+                c_ridx = torch.empty((1024,), dtype=torch.int32, device=device)
+                c_rwt = torch.empty((1024,), dtype=torch.float32, device=device)
+                c_roff = torch.zeros((text.experts + 1,), dtype=torch.int32, device=device)
+                c_out = torch.empty((m, text.hidden), dtype=torch.bfloat16, device=device)
+                c_ctas = grace_cold_tma_ctas(m)
+
+                conc_stream = torch.cuda.Stream(device=device, priority=-1)
+                ev_s = torch.cuda.Event(enable_timing=True)
+                ev_e = torch.cuda.Event(enable_timing=True)
+                best_pair_hbm = tactic
+                best_pair_us = float("inf")
+                for h_cand in hbm_candidates:
+                    conc_hbm_runner = None
+                    graph = None
+                    try:
+                        conc_hbm_runner = PreparedTrtllmTierRunner(
+                            num_tokens=m, num_local_experts=dyn_layer.hbm_slots,
+                            hidden_size=text.hidden, intermediate_size=text.intermediate,
+                            top_k=text.experts_per_token, device=device, tactic=h_cand,
+                            template_weights=(dyn_layer.w13_hbm, hbm_w13_scale_tune, dyn_layer.w2_hbm, hbm_w2_scale_tune, dyn_layer.gate_alpha_hbm),
+                            activation="situ",
+                        )
+                        conc_hbm_runner.run(
+                            h_xfp4, h_xsf, h_ids, h_wts, dyn_layer.w13_hbm, hbm_w13_scale_tune,
+                            dyn_layer.w2_hbm, hbm_w2_scale_tune, hbm_o1, hbm_o1g, hbm_o2,
+                            dyn_layer.gate_alpha_hbm, h_out, gate_beta=dyn_layer.gate_beta_hbm,
+                        )
+                        ext.launch_grace_cold_situ_tma(
+                            c_xbf16, c_ids, c_wts, c_cnt, c_src,
+                            dyn_layer.host_tier.w13_device, cold_s13_tune,
+                            dyn_layer.host_tier.w2_device, cold_s2_tune,
+                            dyn_layer.cold_o1, dyn_layer.cold_o1g, dyn_layer.cold_o2,
+                            dyn_layer.input_global_scale, c_mid, c_ridx, c_rwt, c_roff, c_out, c_ctas,
+                        )
+                        torch.cuda.synchronize(device)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            main_s = torch.cuda.current_stream(device)
+                            conc_stream.wait_stream(main_s)
+                            with torch.cuda.stream(conc_stream):
+                                ext.launch_grace_cold_situ_tma(
+                                    c_xbf16, c_ids, c_wts, c_cnt, c_src,
+                                    dyn_layer.host_tier.w13_device, cold_s13_tune,
+                                    dyn_layer.host_tier.w2_device, cold_s2_tune,
+                                    dyn_layer.cold_o1, dyn_layer.cold_o1g, dyn_layer.cold_o2,
+                                    dyn_layer.input_global_scale, c_mid, c_ridx, c_rwt, c_roff, c_out, c_ctas,
+                                )
+                            conc_hbm_runner.run(
+                                h_xfp4, h_xsf, h_ids, h_wts, dyn_layer.w13_hbm, hbm_w13_scale_tune,
+                                dyn_layer.w2_hbm, hbm_w2_scale_tune, hbm_o1, hbm_o1g, hbm_o2,
+                                dyn_layer.gate_alpha_hbm, h_out, gate_beta=dyn_layer.gate_beta_hbm,
+                            )
+                            main_s.wait_stream(conc_stream)
+                        times = []
+                        for it in range(8):
+                            l2_flush.zero_()
+                            ev_s.record()
+                            graph.replay()
+                            ev_e.record()
+                            ev_e.synchronize()
+                            if it >= 2:
+                                times.append(ev_s.elapsed_time(ev_e) * 1000.0)
+                        times.sort()
+                        cand_us = times[len(times) // 2]
+                        if cand_us < best_pair_us:
+                            best_pair_us = cand_us
+                            best_pair_hbm = h_cand
+                    except RuntimeError:
+                        pass
+                    finally:
+                        if graph is not None:
+                            graph.reset()
+                        del conc_hbm_runner
+                hbm_tactics[m] = best_pair_hbm
+                tactic = best_pair_hbm
+                if progress is not None:
+                    f_str = f" | Full384={fus:6.1f}us {ft}" if full_layer is not None else ""
+                    progress(f"  M={m:4d}: HBM={us:6.1f}us {tactic} | GraceColdTMA({active_cold}e,conc)={best_pair_us:6.1f}us ({c_ctas}cta){f_str}")
+            else:
+                # For M > 16 (or fallback without fused TMA), evaluate concurrent trtllm-gen GraceCold.
+                hbm_candidates = (
+                    [t_cand for _, t_cand in hbm_top_k[:4]]
+                    if (m <= 16 and hbm_top_k)
+                    else [tactic]
                 )
-            ct, cus = PreparedTrtllmTierRunner.autotune_tactic(
-                num_tokens=m, num_local_experts=text.experts,
-                hidden_size=text.hidden, intermediate_size=text.intermediate,
-                top_k=text.experts_per_token,
-                w13=dyn_layer.host_tier.w13_device, w13_scale=scale_scratch.cold_w13_scale,
-                w2=dyn_layer.host_tier.w2_device, w2_scale=scale_scratch.cold_w2_scale,
-                output1_scale=dyn_layer.cold_o1, output1_gate_scale=dyn_layer.cold_o1g, output2_scale=dyn_layer.cold_o2,
-                gate_alpha=dyn_layer.gate_alpha_cold, gate_beta=dyn_layer.gate_beta_cold,
-                device=device, activation="situ",
-                finalists=16 if m <= 16 else 8, iters=5, warmup=2, l2_flush_buf=l2_flush, tactic_cache=cold_cache,
-                active_cold_experts=active_cold,
-                concurrent_hbm_runner=conc_hbm_runner,
-                concurrent_hbm_args=conc_hbm_args,
-            )
-            del conc_hbm_runner, conc_hbm_args
-            cold_host_tactics[m] = ct
-            if progress is not None:
-                f_str = f" | Full384={fus:6.1f}us {ft}" if full_layer is not None else ""
-                progress(f"  M={m:4d}: HBM={us:6.1f}us {tactic} | GraceCold({active_cold}e,conc)={cus:6.1f}us {ct}{f_str}")
+                if tactic not in hbm_candidates:
+                    hbm_candidates.insert(0, tactic)
+                best_pair_hbm = tactic
+                best_pair_cold = None
+                best_pair_us = float("inf")
+                if m <= 64:
+                    h_xfp4 = torch.zeros((m, text.hidden // 2), dtype=torch.uint8, device=device)
+                    h_xsf = torch.full((m, text.hidden // 16), 0x38, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+                    gen_h = torch.Generator(device="cpu").manual_seed(0)
+                    lp_h = -1.1 * torch.arange(1, dyn_layer.hbm_slots + 1, dtype=torch.float64).log()
+                    u_h = torch.rand((m, dyn_layer.hbm_slots), dtype=torch.float64, generator=gen_h)
+                    g_h = -(-u_h.clamp_min(torch.finfo(torch.float64).tiny).log()).log()
+                    h_ids = (lp_h + g_h).topk(text.experts_per_token, dim=1).indices.to(device=device, dtype=torch.int32)
+                    h_wts = torch.full((m, text.experts_per_token), 1.0 / text.experts_per_token, dtype=torch.float32, device=device)
+                    h_out = torch.empty((m, text.hidden), dtype=torch.bfloat16, device=device)
+                    conc_hbm_args = (
+                        (h_xfp4, h_xsf, h_ids, h_wts, dyn_layer.w13_hbm, hbm_w13_scale_tune,
+                         dyn_layer.w2_hbm, hbm_w2_scale_tune, hbm_o1, hbm_o1g, hbm_o2,
+                         dyn_layer.gate_alpha_hbm, h_out),
+                        {"gate_beta": dyn_layer.gate_beta_hbm},
+                    )
+                else:
+                    conc_hbm_args = None
+                for h_cand in hbm_candidates:
+                    conc_hbm_runner = None
+                    if m <= 64:
+                        conc_hbm_runner = PreparedTrtllmTierRunner(
+                            num_tokens=m, num_local_experts=dyn_layer.hbm_slots,
+                            hidden_size=text.hidden, intermediate_size=text.intermediate,
+                            top_k=text.experts_per_token, device=device, tactic=h_cand,
+                            template_weights=(dyn_layer.w13_hbm, hbm_w13_scale_tune, dyn_layer.w2_hbm, hbm_w2_scale_tune, dyn_layer.gate_alpha_hbm),
+                            activation="situ",
+                        )
+                    ct_cand, cus_cand = PreparedTrtllmTierRunner.autotune_tactic(
+                        num_tokens=m, num_local_experts=text.experts,
+                        hidden_size=text.hidden, intermediate_size=text.intermediate,
+                        top_k=text.experts_per_token,
+                        w13=dyn_layer.host_tier.w13_device, w13_scale=cold_s13_tune,
+                        w2=dyn_layer.host_tier.w2_device, w2_scale=cold_s2_tune,
+                        output1_scale=dyn_layer.cold_o1, output1_gate_scale=dyn_layer.cold_o1g, output2_scale=dyn_layer.cold_o2,
+                        gate_alpha=dyn_layer.gate_alpha_cold, gate_beta=dyn_layer.gate_beta_cold,
+                        device=device, activation="situ",
+                        finalists=16 if m <= 16 else 8, iters=5, warmup=2, l2_flush_buf=l2_flush, tactic_cache=cold_cache,
+                        active_cold_experts=active_cold,
+                        concurrent_hbm_runner=conc_hbm_runner,
+                        concurrent_hbm_args=conc_hbm_args,
+                    )
+                    del conc_hbm_runner
+                    if cus_cand < best_pair_us:
+                        best_pair_us = cus_cand
+                        best_pair_hbm = h_cand
+                        best_pair_cold = ct_cand
+                del conc_hbm_args
+                hbm_tactics[m] = best_pair_hbm
+                tactic = best_pair_hbm
+                ct, cus = best_pair_cold, best_pair_us
+                cold_host_tactics[m] = ct
+                if progress is not None:
+                    f_str = f" | Full384={fus:6.1f}us {ft}" if full_layer is not None else ""
+                    progress(f"  M={m:4d}: HBM={us:6.1f}us {tactic} | GraceCold({active_cold}e,conc)={cus:6.1f}us {ct}{f_str}")
         else:
             sc_n = prefill_stager.max_staged_rows
             prefill_stager.w13[0].copy_(dyn_layer.host_tier.w13_device[:sc_n])
@@ -898,13 +1048,24 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         )
 
     pre_expanded_hbm = any(layer.experts.w13_scale_hbm is not None for layer in weights.layers)
+    pre_expanded_host = all(
+        (layer.experts.is_full_hbm or getattr(layer.experts.host_tier, "w13_scale_device", None) is not None)
+        for layer in weights.layers
+    )
+    if pre_expanded_host and config.prefill_stage_mode != "off":
+        cold_scratch_rows = min(
+            text.experts,
+            text.experts - parallax.hbm_active_slots + max(4, parallax.spare_slots + 2),
+        )
+    else:
+        cold_scratch_rows = text.experts
     scale_scratch = Nvfp4CsfSharedScaleScratch.allocate(
         text.experts,
         parallax.hbm_slots,
         text.hidden,
         text.intermediate,
         device,
-        num_host_experts=text.experts,
+        num_host_experts=cold_scratch_rows,
         pre_expanded_hbm=pre_expanded_hbm,
     )
     with phase(progress, "Calibrate multi-domain HBM expert residency"), core_storage.transient():
@@ -1198,7 +1359,9 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                         add(name, forward, kind, rows, cap if mode == "prefill" else 1, fields, enabled)
 
         if speculation is not None:
-            for batch, w, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
+            for batch, w, packed in sorted(
+                config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
+            ):
                 name = f"speculative{batch}x{w}-tokens{packed}"
                 forward = PreparedParallelDraftRound(speculation, batch, w, name, target_token_capacity=packed)
                 forward.prepare()

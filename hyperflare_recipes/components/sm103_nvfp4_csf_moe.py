@@ -179,6 +179,12 @@ class Nvfp4CsfDynamicHostTier:
         self.host_views.append(None)
         self.device_views.append(None)
         self.plane_row_bytes.append(0)
+        # Optional pre-expanded F8_128x4 scales in mapped Grace HOST_NUMA (used by M <= 64 GraceCold
+        # to eliminate per-layer sm103_expand_nvfp4_csf_rows_kernel launches over C2C).
+        self.w13_scale_host: torch.Tensor | None = None
+        self.w13_scale_device: torch.Tensor | None = None
+        self.w2_scale_host: torch.Tensor | None = None
+        self.w2_scale_device: torch.Tensor | None = None
         if csf_row_bytes > 0:
             self.attach_csf_plane(csf_row_bytes, storage)
 
@@ -213,6 +219,22 @@ class Nvfp4CsfDynamicHostTier:
         self.device_views[3] = dv
         self.plane_row_bytes[3] = int(csf_row_bytes)
         record_numeric_tensor(dv)
+
+    def attach_expanded_scale_planes(self, storage) -> None:
+        """Allocate pre-expanded F8_128x4 scale tensors in mapped Grace HOST_NUMA storage (0 B HBM)."""
+        if self.w13_scale_device is not None or self.w2_scale_device is not None:
+            raise RuntimeError("expanded scale planes already attached to this dynamic host tier")
+        s13_shape = (self.rows, 2 * self.intermediate_size, self.hidden_size // 16)
+        s2_shape = (self.rows, self.hidden_size, self.intermediate_size // 16)
+        r13 = storage.host_allocate(f"{self._name}.w13_scale", (math.prod(s13_shape),), torch.uint8)
+        r2 = storage.host_allocate(f"{self._name}.w2_scale", (math.prod(s2_shape),), torch.uint8)
+        self.regions.extend((r13, r2))
+        self.w13_scale_host = r13.host_view.view(torch.float8_e4m3fn).view(s13_shape)
+        self.w13_scale_device = r13.device_view.view(torch.float8_e4m3fn).view(s13_shape)
+        self.w2_scale_host = r2.host_view.view(torch.float8_e4m3fn).view(s2_shape)
+        self.w2_scale_device = r2.device_view.view(torch.float8_e4m3fn).view(s2_shape)
+        record_numeric_tensor(self.w13_scale_device)
+        record_numeric_tensor(self.w2_scale_device)
 
     @property
     def w13_host(self) -> torch.Tensor:
@@ -874,6 +896,7 @@ class PreparedTrtllmTierRunner:
         sparse_token_frac: float | None = None,
         concurrent_hbm_runner: "PreparedTrtllmTierRunner | None" = None,
         concurrent_hbm_args: tuple | None = None,
+        top_k_out: list[tuple[float, tuple[int, int]]] | None = None,
     ) -> tuple[tuple[int, int], float]:
         """Screen tactics with Zipf routes, then return the fastest cold-L2 graph median in us.
 
@@ -907,13 +930,17 @@ class PreparedTrtllmTierRunner:
         if not isinstance(cached, dict):
             raise ValueError("tactic_cache must contain a JSON object or be a dictionary")
         flush_bytes = 256 * 1024 * 1024 if l2_flush_buf is None else l2_flush_buf.numel() * l2_flush_buf.element_size()
-        conc_tag = "-conc-p1" if (concurrent_hbm_runner is not None and concurrent_hbm_args is not None) else ""
-        if active_cold_experts is not None:
-            route_tag = f"sparse-cold-{int(active_cold_experts)}{conc_tag}-seed0-cold-l2-v2"
-        elif sparse_token_frac is not None:
-            route_tag = f"sparse-frac-{float(sparse_token_frac):.3f}{conc_tag}-seed0-cold-l2-v2"
+        if concurrent_hbm_runner is not None and concurrent_hbm_args is not None:
+            ht = getattr(concurrent_hbm_runner, "tactic", None)
+            conc_tag = f"-conc-p1-h{ht[0]}_{ht[1]}" if ht is not None else "-conc-p1"
         else:
-            route_tag = f"zipf-without-replacement{conc_tag}-seed0-cold-l2-v2"
+            conc_tag = ""
+        if active_cold_experts is not None:
+            route_tag = f"sparse-cold-{int(active_cold_experts)}{conc_tag}-seed0-cold-l2-v3"
+        elif sparse_token_frac is not None:
+            route_tag = f"sparse-frac-{float(sparse_token_frac):.3f}{conc_tag}-seed0-cold-l2-v3"
+        else:
+            route_tag = f"zipf-without-replacement{conc_tag}-seed0-cold-l2-v3"
         key = json.dumps((
             num_tokens, num_local_experts, hidden_size, intermediate_size, top_k,
             str(activation).lower(), route_tag, zipf_alpha,
@@ -924,8 +951,14 @@ class PreparedTrtllmTierRunner:
             entry = cached[key]
             tactic = tuple(entry["tactic"])
             latency = float(entry["median_us"])
+            cached_top = entry.get("top_k")
             if tactic in candidates and math.isfinite(latency) and latency > 0:
-                return tactic, latency
+                if top_k_out is not None and isinstance(cached_top, list) and cached_top:
+                    top_k_out.extend((float(u), tuple(t)) for u, t in cached_top if tuple(t) in candidates)
+                    if top_k_out:
+                        return tactic, latency
+                elif top_k_out is None:
+                    return tactic, latency
 
         l2_flush_buf = _tuning_l2_flush_buffer(device, l2_flush_buf)
         generator = torch.Generator(device="cpu").manual_seed(0)
@@ -1032,6 +1065,7 @@ class PreparedTrtllmTierRunner:
 
             best_tactic = None
             best_us = float("inf")
+            finalist_results: list[tuple[float, tuple[int, int]]] = []
             use_concurrent = concurrent_hbm_runner is not None and concurrent_hbm_args is not None
             conc_stream = torch.cuda.Stream(device=device, priority=-1) if use_concurrent else None
             for _, tactic in sorted(screened)[:finalists]:
@@ -1068,6 +1102,7 @@ class PreparedTrtllmTierRunner:
                         if iteration >= warmup:
                             times.append(start.elapsed_time(end) * 1000.0)
                     median_us = median(times)
+                    finalist_results.append((median_us, tactic))
                     if median_us < best_us:
                         best_tactic, best_us = tactic, median_us
                 except RuntimeError as exc:
@@ -1078,8 +1113,15 @@ class PreparedTrtllmTierRunner:
                     del runner
             if best_tactic is None:
                 raise RuntimeError("all trtllm-gen FP4 MoE finalists failed CUDA graph replay") from last_error
+            finalist_results.sort(key=lambda item: item[0])
+            if top_k_out is not None:
+                top_k_out.extend(finalist_results)
         if tactic_cache is not None:
-            cached[key] = {"tactic": list(best_tactic), "median_us": best_us}
+            cached[key] = {
+                "tactic": list(best_tactic),
+                "median_us": best_us,
+                "top_k": [[u, list(t)] for u, t in finalist_results[:6]],
+            }
             if cache_path is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_text(json.dumps(cached, indent=2) + "\n")
@@ -1326,6 +1368,11 @@ class Nvfp4CsfPrefillStager:
             self.pred_req_seq[b].zero_()
 
 
+def grace_cold_tma_ctas(num_tokens: int) -> int:
+    """Return optimal CTA count for concurrent GraceCold-TMA alongside HBM MoE."""
+    return 36 if num_tokens <= 1 else 72
+
+
 class PreparedSm103Nvfp4CsfMoE:
     """Dual-tier Parallax NVFP4-CSF MoE execution engine for one token capacity ``M``."""
 
@@ -1397,17 +1444,26 @@ class PreparedSm103Nvfp4CsfMoE:
             else None
         )
         self.full_hbm_only = (hbm_slots >= num_experts)
-        cold_tpl = (
-            (
+        if not self.full_hbm_only and sample_layer is not None and sample_layer.host_tier is not None:
+            host_s13 = getattr(sample_layer.host_tier, "w13_scale_device", None)
+            host_s2 = getattr(sample_layer.host_tier, "w2_scale_device", None)
+            use_host_scale_tpl = (
+                host_s13 is not None
+                and host_s2 is not None
+                and int(host_s13.shape[0]) >= cold_local
+                and int(host_s2.shape[0]) >= cold_local
+            )
+            cold_tpl_s13 = host_s13[:cold_local] if use_host_scale_tpl else scale_scratch.cold_w13_scale[:cold_local]
+            cold_tpl_s2 = host_s2[:cold_local] if use_host_scale_tpl else scale_scratch.cold_w2_scale[:cold_local]
+            cold_tpl = (
                 sample_layer.host_tier.w13_device[:cold_local],
-                scale_scratch.cold_w13_scale[:cold_local],
+                cold_tpl_s13,
                 sample_layer.host_tier.w2_device[:cold_local],
-                scale_scratch.cold_w2_scale[:cold_local],
+                cold_tpl_s2,
                 sample_layer.gate_alpha_cold[:cold_local],
             )
-            if (not self.full_hbm_only and sample_layer is not None and sample_layer.host_tier is not None)
-            else None
-        )
+        else:
+            cold_tpl = None
 
         self.hbm_runner = PreparedTrtllmTierRunner(
             num_tokens=num_tokens,
@@ -1454,6 +1510,34 @@ class PreparedSm103Nvfp4CsfMoE:
             if device.type == "cuda":
                 self.ext.configure_inkling2_fused_router()
 
+        self._fused_grace_cold_supported = (
+            (not self.full_hbm_only)
+            and num_tokens <= 128
+            and hidden_size == 4608
+            and intermediate_size == 2304
+            and top_k == 8
+            and str(activation).lower() == "situ"
+            and hasattr(self.ext, "launch_grace_cold_situ_tma")
+        )
+        self.grace_cold_mid = None
+        self.grace_cold_rt_idx = None
+        self.grace_cold_rt_wt = None
+        self.grace_cold_rt_off = None
+        if self._fused_grace_cold_supported:
+            if shared_scratch is not None and "moe_grace_cold_mid" in shared_scratch:
+                self.grace_cold_mid = shared_scratch["moe_grace_cold_mid"]
+                self.grace_cold_rt_idx = shared_scratch["moe_grace_cold_rt_idx"]
+                self.grace_cold_rt_wt = shared_scratch["moe_grace_cold_rt_wt"]
+                self.grace_cold_rt_off = shared_scratch["moe_grace_cold_rt_off"]
+            else:
+                max_pairs = max(1024, num_tokens * top_k)
+                self.grace_cold_mid = torch.empty((max_pairs, intermediate_size), dtype=torch.bfloat16, device=device)
+                self.grace_cold_rt_idx = torch.empty((max_pairs,), dtype=torch.int32, device=device)
+                self.grace_cold_rt_wt = torch.empty((max_pairs,), dtype=torch.float32, device=device)
+                self.grace_cold_rt_off = torch.zeros((num_experts + 1,), dtype=torch.int32, device=device)
+            if device.type == "cuda":
+                self.ext.configure_grace_cold_situ_tma()
+
         # Preallocated graph-safe intermediate buffers (reused across serialized capacities when shared_scratch is given)
         self.max_active_hbm = min(num_tokens * top_k, hbm_slots)
         self.max_active_cold = min(num_tokens * top_k, self.cold_local_experts)
@@ -1472,7 +1556,11 @@ class PreparedSm103Nvfp4CsfMoE:
             self.cold_active_count = shared_scratch["moe_cold_active_count"]
             self.cold_src_experts = shared_scratch["moe_cold_src_experts"][: self.max_active_cold]
             self.cold_dst_slots = shared_scratch["moe_cold_dst_slots"][: self.max_active_cold]
-            self.hbm_out = shared_scratch["moe_hbm_out"][:num_tokens]
+            self.hbm_out = (
+                shared_scratch["moe_hbm_out"][:num_tokens]
+                if "moe_hbm_out" in shared_scratch
+                else None
+            )
             self.cold_out = shared_scratch["moe_cold_out"][:num_tokens]
             self.hbm_o1 = shared_scratch["moe_hbm_o1"][:hbm_slots]
             self.hbm_o1g = shared_scratch["moe_hbm_o1g"][:hbm_slots]
@@ -1748,6 +1836,8 @@ class PreparedSm103Nvfp4CsfMoE:
                     False,
                 )
             assert layer.w13_scale_hbm is not None and layer.w2_scale_hbm is not None
+            if shared_fn is not None and self.hbm_out is None:
+                self.hbm_out = torch.empty((self.num_tokens, self.hidden_size), dtype=torch.bfloat16, device=self.device)
             hbm_dst = out if shared_fn is None else self.hbm_out
             self.hbm_runner.run(
                 self.x_fp4,
@@ -1792,21 +1882,37 @@ class PreparedSm103Nvfp4CsfMoE:
         if use_pingpong_staged and wait_stage:
             prefill_stager.wait(self.queue_header, buf_idx=s_buf)
 
-        # 1. Quantize shared FP4 activations once for both HBM and Cold tiers.
-        self.quantize_fp4(
-            x_bf16,
-            layer.input_global_scale,
-            self.x_fp4,
-            self.x_sf_raw,
-            16,
-            False,
-            False,
-            False,
-            False,
-            True,
-            0,
+        use_pre_expanded_cold = (
+            (not use_staged)
+            and getattr(tier, "w13_scale_device", None) is not None
+            and getattr(tier, "w2_scale_device", None) is not None
         )
-        x_sf = self.x_sf_raw[: self.num_tokens].view(torch.float8_e4m3fn)
+        use_fused_grace_cold = (
+            use_pre_expanded_cold
+            and shared_fn is None
+            and self._fused_grace_cold_supported
+        )
+
+        # 1. Quantize shared FP4 activations once for both HBM and Cold tiers.
+        # When fused BF16-input GraceCold-TMA runs on cold_stream, defer quantize_fp4 until
+        # after cold_stream forks so FP4 quantization overlaps with C2C cold-expert TMA.
+        if not use_fused_grace_cold:
+            self.quantize_fp4(
+                x_bf16,
+                layer.input_global_scale,
+                self.x_fp4,
+                self.x_sf_raw,
+                16,
+                False,
+                False,
+                False,
+                False,
+                True,
+                0,
+            )
+            x_sf = self.x_sf_raw[: self.num_tokens].view(torch.float8_e4m3fn)
+        else:
+            x_sf = None
 
         # 2. Fused GLM sigmoid-bias router + Dekker enter + HBM/staged scalar unpack + dual-tier split + compaction.
         if router_weight is not None and self.supports_fused_bf16_router(router_weight):
@@ -1963,9 +2069,13 @@ class PreparedSm103Nvfp4CsfMoE:
         cold_w13 = prefill_stager.w13[s_buf][: self.cold_local_experts] if use_staged else tier.w13_device
         cold_w2 = prefill_stager.w2[s_buf][: self.cold_local_experts] if use_staged else tier.w2_device
         cold_csf = prefill_stager.csf[s_buf] if use_staged else tier.csf_device
-        assert cold_csf is not None
-        cold_w13_scale = self.scale_scratch.cold_w13_scale[: self.cold_local_experts]
-        cold_w2_scale = self.scale_scratch.cold_w2_scale[: self.cold_local_experts]
+        if use_pre_expanded_cold:
+            cold_w13_scale = tier.w13_scale_device
+            cold_w2_scale = tier.w2_scale_device
+        else:
+            assert cold_csf is not None
+            cold_w13_scale = self.scale_scratch.cold_w13_scale[: self.cold_local_experts]
+            cold_w2_scale = self.scale_scratch.cold_w2_scale[: self.cold_local_experts]
         cold_o1 = self.cold_o1 if use_staged else layer.cold_o1
         cold_o1g = self.cold_o1g if use_staged else layer.cold_o1g
         cold_o2 = self.cold_o2 if use_staged else layer.cold_o2
@@ -2071,40 +2181,79 @@ class PreparedSm103Nvfp4CsfMoE:
                             self.num_host_experts,
                             self.max_active_cold,
                         )
-                self.ext.launch_expand_nvfp4_csf_rows(
-                    cold_csf,
-                    layer.csf_row_bytes,
-                    cold_w13_scale,
-                    rows13,
-                    cols13,
-                    cold_w2_scale,
-                    rows2,
-                    cols2,
-                    self.cold_active_count,
-                    self.cold_dst_slots,
-                    self.cold_dst_slots,
-                    self.max_active_cold,
-                    False,
-                )
+                if not use_pre_expanded_cold:
+                    self.ext.launch_expand_nvfp4_csf_rows(
+                        cold_csf,
+                        layer.csf_row_bytes,
+                        cold_w13_scale,
+                        rows13,
+                        cols13,
+                        cold_w2_scale,
+                        rows2,
+                        cols2,
+                        self.cold_active_count,
+                        self.cold_dst_slots,
+                        self.cold_dst_slots,
+                        self.max_active_cold,
+                        False,
+                    )
             if not cold_on_main:
-                self.cold_runner.run(
-                    self.x_fp4,
-                    x_sf,
-                    self.cold_ids,
-                    self.cold_weights,
-                    cold_w13,
-                    cold_w13_scale,
-                    cold_w2,
-                    cold_w2_scale,
-                    cold_o1,
-                    cold_o1g,
-                    cold_o2,
-                    cold_gate_alpha,
-                    self.cold_out,
-                    gate_beta=cold_gate_beta,
-                )
+                if use_fused_grace_cold:
+                    self.ext.launch_grace_cold_situ_tma(
+                        x_bf16,
+                        self.cold_ids,
+                        self.cold_weights,
+                        self.cold_active_count,
+                        self.cold_src_experts,
+                        cold_w13,
+                        cold_w13_scale,
+                        cold_w2,
+                        cold_w2_scale,
+                        cold_o1,
+                        cold_o1g,
+                        cold_o2,
+                        layer.input_global_scale,
+                        self.grace_cold_mid,
+                        self.grace_cold_rt_idx,
+                        self.grace_cold_rt_wt,
+                        self.grace_cold_rt_off,
+                        self.cold_out,
+                        grace_cold_tma_ctas(self.num_tokens),
+                    )
+                else:
+                    self.cold_runner.run(
+                        self.x_fp4,
+                        x_sf,
+                        self.cold_ids,
+                        self.cold_weights,
+                        cold_w13,
+                        cold_w13_scale,
+                        cold_w2,
+                        cold_w2_scale,
+                        cold_o1,
+                        cold_o1g,
+                        cold_o2,
+                        cold_gate_alpha,
+                        self.cold_out,
+                        gate_beta=cold_gate_beta,
+                    )
 
         # 3c. Hot HBM tier on main stream (zero-cost pre-expanded HBM scales or Tier-Split CSF expand + trtllm_w4a4)
+        if use_fused_grace_cold:
+            self.quantize_fp4(
+                x_bf16,
+                layer.input_global_scale,
+                self.x_fp4,
+                self.x_sf_raw,
+                16,
+                False,
+                False,
+                False,
+                False,
+                True,
+                0,
+            )
+            x_sf = self.x_sf_raw[: self.num_tokens].view(torch.float8_e4m3fn)
         if layer.w13_scale_hbm is not None and layer.w2_scale_hbm is not None:
             hbm_w13_scale = layer.w13_scale_hbm
             hbm_w2_scale = layer.w2_scale_hbm
@@ -2127,6 +2276,8 @@ class PreparedSm103Nvfp4CsfMoE:
             )
             hbm_w13_scale = self.scale_scratch.hbm_w13_scale
             hbm_w2_scale = self.scale_scratch.hbm_w2_scale
+        if shared_fn is not None and self.hbm_out is None:
+            self.hbm_out = torch.empty((self.num_tokens, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         hbm_dst = out if shared_fn is None else self.hbm_out
         self.hbm_runner.run(
             self.x_fp4,

@@ -30,6 +30,7 @@ from hyperflare_recipes.components.causal_convolution import PreparedCausalConvo
 from hyperflare_recipes.components.inkling2_sm103_attention import (
     fused_kv_conv_clip_write,
     plan_decode_splits,
+    prepare_prefill_subchunk_meta,
     qr_clip_and_shear,
     retain_local_kv_bf16,
     rotated_ring_table,
@@ -54,6 +55,7 @@ from .weights import Sm103AttentionWeights
 
 _MXFP8_QMOD = None
 _MXFP8_RUNNERS: dict[tuple[str, int, int], object] = {}
+PREFILL_ATTN_SUBCHUNK = 4096
 
 
 def _get_mxfp8_exec(backend: str, device: torch.device):
@@ -234,10 +236,31 @@ class PreparedSm103Attention(torch.nn.Module):
         )
 
         # Shared scratch views across all 48 layers for this graph
-        self.q_buf = shared_attn_scratch["q_buf"][:tokens]
-        self.rel_buf = shared_attn_scratch["rel_buf"][: tokens + 128]
+        self.attn_subchunk = (
+            PREFILL_ATTN_SUBCHUNK
+            if (mode == "prefill" and self.requests == 1 and tokens > PREFILL_ATTN_SUBCHUNK)
+            else 0
+        )
+        q_cap = self.attn_subchunk if self.attn_subchunk > 0 else tokens
+        self.q_buf = shared_attn_scratch["q_buf"][:q_cap]
+        self.rel_buf = shared_attn_scratch["rel_buf"][: q_cap + 128]
         self.attn_out = shared_attn_scratch["attn_out"][:tokens]
         self.tau_buf = shared_attn_scratch["tau_buf"][:tokens]
+        self.sub_seq_idx = (
+            shared_attn_scratch["sub_seq_idx"][:q_cap]
+            if (self.attn_subchunk > 0 and "sub_seq_idx" in shared_attn_scratch)
+            else (persistent_zeros((q_cap,), torch.int32, device) if self.attn_subchunk > 0 else None)
+        )
+        self.sub_cu_q = (
+            shared_attn_scratch["sub_cu_q"]
+            if (self.attn_subchunk > 0 and "sub_cu_q" in shared_attn_scratch)
+            else (torch.zeros((2,), dtype=torch.int32, device=device) if self.attn_subchunk > 0 else None)
+        )
+        self.sub_seq_len = (
+            shared_attn_scratch["sub_seq_len"]
+            if (self.attn_subchunk > 0 and "sub_seq_len" in shared_attn_scratch)
+            else (torch.zeros((1,), dtype=torch.int32, device=device) if self.attn_subchunk > 0 else None)
+        )
         self.mxfp8_aq = shared_attn_scratch.get("mxfp8_aq")
         self.mxfp8_asf = shared_attn_scratch.get("mxfp8_asf")
         self.attn_proj_buf = shared_attn_scratch.get("attn_proj_buf") if mode == "prefill" else None
@@ -289,8 +312,8 @@ class PreparedSm103Attention(torch.nn.Module):
                 self.prefill_splits = 1
             else:
                 self.prefill_splits = 1 if tokens > 1024 else (4 if tokens >= 512 else 8)
-            self.fa4_f32 = shared_attn_scratch["fa4_f32"][:tokens] if self.prefill_splits > 1 else None
-            self.fa4_lse = shared_attn_scratch["fa4_lse"][:, :tokens]
+            self.fa4_f32 = shared_attn_scratch["fa4_f32"][:q_cap] if self.prefill_splits > 1 else None
+            self.fa4_lse = shared_attn_scratch["fa4_lse"][:, :q_cap]
             self.decode_splits = 0
             self.o_part = self.lse_part = None
         else:
@@ -409,35 +432,61 @@ class PreparedSm103Attention(torch.nn.Module):
             )
             pages = self.staged_table
 
-        # L2-clip Q & R + compute pre-sheared relative bias in one fused Triton launch
-        qr_clip_and_shear(
-            parts["query"], parts["relative"],
-            self.weights.query_clip_scale, self.weights.relative_clip_scale,
-            self.weights.shifted_rel_proj,
-            m.requests, m.query_start_loc, lengths,
-            q_out=self.q_buf, rel_out=self.rel_buf, tau=tau,
-            q_threshold=t.qk_clip, r_threshold=t.relative_clip, eps=t.eps, rel_extent=self.window,
-        )
-
         gate = parts["gate"]
         sink = parts["sink"]
         assert gate.stride(-1) == 1 and sink.stride(-1) == 1
 
-        if self.mode == "prefill":
-            attended = sm103_tml_fa4_prefill_attention(
-                self.q_buf, kv_pool, self.rel_buf, gate, sink, pages, lengths, m.query_start_loc,
-                max_seqlen_q=self.max_query_tokens, softmax_scale=self.scale,
-                is_local=self.local, window=self.window, num_splits=self.prefill_splits,
-                fa4_out_f32=self.fa4_f32, fa4_lse=self.fa4_lse, out_bf16=self.attn_out,
-            )
+        if self.mode == "prefill" and self.attn_subchunk > 0:
+            sub = self.attn_subchunk
+            for start in range(0, tokens, sub):
+                end = min(tokens, start + sub)
+                n = end - start
+                prepare_prefill_subchunk_meta(
+                    m.query_start_loc, lengths, self.sub_cu_q, self.sub_seq_len, start=start, sub_cap=n
+                )
+                qr_clip_and_shear(
+                    parts["query"][start:end], parts["relative"][start:end],
+                    self.weights.query_clip_scale, self.weights.relative_clip_scale,
+                    self.weights.shifted_rel_proj,
+                    self.sub_seq_idx[:n], self.sub_cu_q, self.sub_seq_len,
+                    q_out=self.q_buf[:n], rel_out=self.rel_buf[: n + 128],
+                    tau=None if tau is None else tau[start:end],
+                    q_threshold=t.qk_clip, r_threshold=t.relative_clip, eps=t.eps, rel_extent=self.window,
+                )
+                sm103_tml_fa4_prefill_attention(
+                    self.q_buf[:n], kv_pool, self.rel_buf[: n + 128],
+                    gate[start:end], sink[start:end], pages, self.sub_seq_len, self.sub_cu_q,
+                    max_seqlen_q=n, softmax_scale=self.scale,
+                    is_local=self.local, window=self.window, num_splits=self.prefill_splits,
+                    fa4_out_f32=None if self.fa4_f32 is None else self.fa4_f32[:n],
+                    fa4_lse=self.fa4_lse[:, :n], out_bf16=self.attn_out[start:end],
+                )
+            attended = self.attn_out
         else:
-            attended = sm103_gluon_decode_attention(
-                self.q_buf, kv_pool, pages, lengths, m.query_start_loc, self.attn_out,
-                rel_logits=self.rel_buf, gate=gate, sinks=sink,
-                o_part=self.o_part, lse_part=self.lse_part,
-                softmax_scale=self.scale, window=self.window if self.local else 0,
-                num_splits=self.decode_splits, draft=False,
+            # L2-clip Q & R + compute pre-sheared relative bias in one fused Triton launch
+            qr_clip_and_shear(
+                parts["query"], parts["relative"],
+                self.weights.query_clip_scale, self.weights.relative_clip_scale,
+                self.weights.shifted_rel_proj,
+                m.requests, m.query_start_loc, lengths,
+                q_out=self.q_buf, rel_out=self.rel_buf, tau=tau,
+                q_threshold=t.qk_clip, r_threshold=t.relative_clip, eps=t.eps, rel_extent=self.window,
             )
+            if self.mode == "prefill":
+                attended = sm103_tml_fa4_prefill_attention(
+                    self.q_buf, kv_pool, self.rel_buf, gate, sink, pages, lengths, m.query_start_loc,
+                    max_seqlen_q=self.max_query_tokens, softmax_scale=self.scale,
+                    is_local=self.local, window=self.window, num_splits=self.prefill_splits,
+                    fa4_out_f32=self.fa4_f32, fa4_lse=self.fa4_lse, out_bf16=self.attn_out,
+                )
+            else:
+                attended = sm103_gluon_decode_attention(
+                    self.q_buf, kv_pool, pages, lengths, m.query_start_loc, self.attn_out,
+                    rel_logits=self.rel_buf, gate=gate, sinks=sink,
+                    o_part=self.o_part, lse_part=self.lse_part,
+                    softmax_scale=self.scale, window=self.window if self.local else 0,
+                    num_splits=self.decode_splits, draft=False,
+                )
 
         out = _bf16_linear(
             attended,
@@ -484,8 +533,9 @@ def allocate_sm103_decoder_scratch(
         plan_decode_splits(True, 1, 1, H, HKV, text.window, num_sms, max_context=effective_ctx),
     )
     dec_tok = max_tokens if decode_tokens is None else int(decode_tokens)
+    q_rel_tokens = min(max_tokens, PREFILL_ATTN_SUBCHUNK)
     staged_total = -(-(text.window - 1 + max_query_tokens) // PAGE_TOKENS)
-    fa4_f32_tokens = min(max_tokens, 1024 if max_query_tokens >= 2048 else max_query_tokens)
+    fa4_f32_tokens = min(q_rel_tokens, 1024 if max_query_tokens >= 2048 else max_query_tokens)
     ring_pages_count = (text.window + 2 * PAGE_TOKENS) // PAGE_TOKENS
     max_k_mxfp8 = max(int(text.hidden), H * D)
     max_sf_bytes = triton.cdiv(max_tokens, 128) * triton.cdiv(max_k_mxfp8 // 32, 4) * 512
@@ -493,10 +543,15 @@ def allocate_sm103_decoder_scratch(
         sum(Columns.of(True, H, HKV, D, text.convolution_width).widths()),
         sum(Columns.of(False, H, HKV, D, text.convolution_width).widths()),
     ) + 512
+    attn_proj_elems = max(max_tokens * max_proj_cols, 2 * max_tokens * int(text.hidden))
+    attn_proj_buf = torch.empty((attn_proj_elems,), dtype=torch.bfloat16, device=device)
     bufs = {
         "ones_gain": persistent_empty((D,), torch.bfloat16, device).fill_(1.0),
-        "q_buf": torch.empty((max_tokens, H, D), dtype=KV_DTYPE, device=device),
-        "rel_buf": torch.empty((max_tokens + 128, H, text.window + 256), dtype=torch.bfloat16, device=device),
+        "q_buf": torch.empty((q_rel_tokens, H, D), dtype=KV_DTYPE, device=device),
+        "rel_buf": torch.empty((q_rel_tokens + 128, H, text.window + 256), dtype=torch.bfloat16, device=device),
+        "sub_seq_idx": persistent_zeros((q_rel_tokens,), torch.int32, device),
+        "sub_cu_q": torch.zeros((2,), dtype=torch.int32, device=device),
+        "sub_seq_len": torch.zeros((1,), dtype=torch.int32, device=device),
         "attn_out": torch.empty((max_tokens, H * D), dtype=torch.bfloat16, device=device),
         "tau_buf": torch.empty((max_tokens,), dtype=torch.float32, device=device),
         "staged_kv": torch.empty((staged_total, PAGE_TOKENS, HKV, 2, D), dtype=KV_DTYPE, device=device),
@@ -504,16 +559,17 @@ def allocate_sm103_decoder_scratch(
         "ring_decode_pages": torch.empty((max_requests, ring_pages_count), dtype=torch.int32, device=device),
         "ring_decode_lengths": torch.empty((max_requests,), dtype=torch.int32, device=device),
         "fa4_f32": torch.empty((fa4_f32_tokens, H, D), dtype=torch.float32, device=device),
-        "fa4_lse": torch.empty((H, max_tokens), dtype=torch.float32, device=device),
+        "fa4_lse": torch.empty((H, q_rel_tokens), dtype=torch.float32, device=device),
         "o_part": torch.empty((max_splits, dec_tok, H, D), dtype=torch.float32, device=device),
         "lse_part": torch.empty((max_splits, dec_tok, H), dtype=torch.float32, device=device),
-        "mlp_out": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
-        "res_source_ex": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
+        # Disjoint lifetimes: attn_proj_buf is dead after FA4, so o_proj/mlp_out/example views reuse it.
+        "mlp_out": attn_proj_buf[: max_tokens * int(text.hidden)].view(max_tokens, int(text.hidden)),
+        "res_source_ex": attn_proj_buf[: max_tokens * int(text.hidden)].view(max_tokens, int(text.hidden)),
         "mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
         "mxfp8_aq": torch.empty((max_tokens * max_k_mxfp8,), dtype=torch.uint8, device=device),
         "mxfp8_asf": torch.empty((max_sf_bytes,), dtype=torch.uint8, device=device),
-        "attn_proj_buf": torch.empty((max_tokens * max_proj_cols,), dtype=torch.bfloat16, device=device),
-        "mxfp8_o_out": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
+        "attn_proj_buf": attn_proj_buf,
+        "mxfp8_o_out": attn_proj_buf[: max_tokens * int(text.hidden)].view(max_tokens, int(text.hidden)),
         "local_k_buf": torch.empty((max_tokens, HKV * D), dtype=torch.bfloat16, device=device),
         "local_v_buf": torch.empty((max_tokens, HKV * D), dtype=torch.bfloat16, device=device),
     }
@@ -523,9 +579,19 @@ def allocate_sm103_decoder_scratch(
             plan_decode_splits(False, 1, draft.block_size, draft.heads, draft.kv_heads, draft.window, num_sms),
             plan_decode_splits(True, 1, draft.block_size, draft.heads, draft.kv_heads, draft.window + draft.block_size, num_sms),
         )
-        aux_backing = torch.empty((len(draft.taps), max_tokens, text.hidden), dtype=torch.bfloat16, device=device)
+        global_stages = tuple(i for i in range(int(draft.layers)) if i not in draft.local_layers)
+        aux_tail_tokens = min(max_tokens, max(int(draft.window), dec_tok))
+        aux_backing = torch.empty((len(draft.taps), aux_tail_tokens, text.hidden), dtype=torch.bfloat16, device=device)
         bufs["auxiliary_backing"] = aux_backing
         bufs["auxiliary"] = aux_backing.transpose(0, 1)
+        if max_tokens > aux_tail_tokens and global_stages:
+            bufs["auxiliary_global_mix"] = torch.empty(
+                (len(global_stages), max_tokens, text.hidden), dtype=torch.float32, device=device
+            )
+            bufs["auxiliary_tail_slots"] = torch.empty((aux_tail_tokens,), dtype=torch.int64, device=device)
+            bufs["auxiliary_tail_pos"] = torch.empty((aux_tail_tokens,), dtype=torch.int32, device=device)
+            bufs["auxiliary_tail_qstart"] = persistent_zeros((2,), torch.int32, device)
+            bufs["auxiliary_tail_counts"] = torch.empty((1,), dtype=torch.int32, device=device)
         bufs["draft_o_part"] = torch.empty((d_splits, d_tok, draft.heads, draft.head_dim), dtype=torch.float32, device=device)
         bufs["draft_lse_part"] = torch.empty((d_splits, d_tok, draft.heads), dtype=torch.float32, device=device)
         bufs["draft_out_buf"] = torch.empty((d_tok, draft.heads * draft.head_dim), dtype=torch.bfloat16, device=device)
@@ -957,6 +1023,179 @@ def _use_triton_dspark(tensor: torch.Tensor) -> bool:
     return tensor.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
 
 
+@dataclass(frozen=True)
+class SplitPrefillAuxiliary:
+    """Compact prefill DSpark tap container: full-length FP32 global mix + window-sized BF16 local tail."""
+
+    global_mix: torch.Tensor      # [num_global_stages, tokens, H] float32
+    local_tail: torch.Tensor      # [window, num_taps, H] bfloat16 (transposed view of [num_taps, window, H])
+    tokens: int
+    num_taps: int
+    window: int
+    tail_slots: torch.Tensor
+    tail_pos: torch.Tensor
+    tail_qstart: torch.Tensor
+    tail_counts: torch.Tensor
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.tokens, self.num_taps, int(self.global_mix.shape[-1]))
+
+    @property
+    def device(self) -> torch.device:
+        return self.global_mix.device
+
+
+@triton.jit
+def _accumulate_split_prefill_tap_kernel(
+    Src,
+    GlobalMix,
+    AlphaGlobal,
+    LocalTail,
+    QueryStartLoc,
+    src_stride_m,
+    gmix_stride_g,
+    gmix_stride_m,
+    alpha_stride_g,
+    tail_stride_m,
+    M,
+    TAP_IDX: tl.constexpr,
+    NUM_GLOBAL: tl.constexpr,
+    WINDOW: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    COPY_TAIL: tl.constexpr,
+):
+    """Accumulate one target tap into FP32 global DSpark mix and optionally copy the trailing window rows."""
+    tok = tl.program_id(0).to(tl.int64)
+    if tok >= M:
+        return
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    x = tl.load(Src + tok * src_stride_m + cols, mask=mask, other=0.0)
+    x_f32 = x.to(tl.float32)
+    for g in tl.static_range(NUM_GLOBAL):
+        a = tl.load(AlphaGlobal + g * alpha_stride_g + TAP_IDX).to(tl.float32)
+        dst = GlobalMix + g * gmix_stride_g + tok * gmix_stride_m + cols
+        if TAP_IDX == 0:
+            acc = x_f32 * a
+        else:
+            acc = tl.load(dst, mask=mask, other=0.0) + x_f32 * a
+        tl.store(dst, acc, mask=mask)
+    if COPY_TAIL:
+        q_len = tl.load(QueryStartLoc + 1).to(tl.int64) - tl.load(QueryStartLoc).to(tl.int64)
+        tail_start = tl.maximum(q_len - WINDOW, 0)
+        tail_idx = tok - tail_start
+        if tail_idx >= 0 and tail_idx < WINDOW:
+            tl.store(LocalTail + tail_idx * tail_stride_m + cols, x, mask=mask)
+
+
+def accumulate_split_prefill_tap(
+    src: torch.Tensor,
+    global_mix: torch.Tensor,
+    alpha_global: torch.Tensor,
+    local_tail_backing: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    *,
+    tap_idx: int,
+    window: int,
+    copy_tail: bool,
+) -> None:
+    """Fold one target tap ``[M, H]`` into ``global_mix`` and (for terminal prefill) ``local_tail_backing[tap_idx]``."""
+    M, H = src.shape
+    num_global = int(global_mix.shape[0])
+    block_h = triton.next_power_of_2(H)
+    if src.is_cuda and _use_triton_dspark(src):
+        _accumulate_split_prefill_tap_kernel[(M,)](
+            src,
+            global_mix,
+            alpha_global,
+            local_tail_backing[tap_idx],
+            query_start_loc,
+            src.stride(0),
+            global_mix.stride(0),
+            global_mix.stride(1),
+            alpha_global.stride(0),
+            local_tail_backing.stride(1),
+            M,
+            TAP_IDX=int(tap_idx),
+            NUM_GLOBAL=num_global,
+            WINDOW=int(window),
+            H=H,
+            BLOCK_H=block_h,
+            COPY_TAIL=bool(copy_tail),
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        return
+    src_f32 = src.float()
+    for g in range(num_global):
+        term = src_f32 * alpha_global[g, tap_idx].float()
+        if tap_idx == 0:
+            global_mix[g].copy_(term)
+        else:
+            global_mix[g].add_(term)
+    if copy_tail:
+        q_len = int((query_start_loc[1] - query_start_loc[0]).item())
+        tail_start = max(0, q_len - int(window))
+        take = min(int(window), M - tail_start)
+        if take > 0:
+            local_tail_backing[tap_idx, :take].copy_(src[tail_start : tail_start + take])
+
+
+@triton.jit
+def _rmsnorm_f32_to_bf16_kernel(
+    InF32,
+    Weight,
+    Out,
+    in_stride_m,
+    out_stride_m,
+    eps,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Apply RMSNorm to an FP32 pre-mixed DSpark global context tensor and cast to BF16."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    mixed = tl.load(InF32 + row * in_stride_m + cols, mask=mask, other=0.0)
+    rrms = tl.rsqrt(tl.sum(mixed * mixed, axis=0) * (1.0 / H) + eps)
+    w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Out + row * out_stride_m + cols, (mixed * rrms * w).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _gather_tail_slots_pos_kernel(
+    LocalSlots,
+    Positions,
+    QueryStartLoc,
+    Counts,
+    TailSlots,
+    TailPos,
+    TailCounts,
+    M: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Extract trailing ``WINDOW`` local slots, positions, and remapped tail count for single-request prefill."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < WINDOW
+    q_start = tl.load(QueryStartLoc).to(tl.int64)
+    q_len = tl.load(QueryStartLoc + 1).to(tl.int64) - q_start
+    cnt = tl.load(Counts).to(tl.int64)
+    tail_start = tl.maximum(q_len - WINDOW, 0)
+    orig = q_start + tail_start + offs.to(tl.int64)
+    valid = mask & (orig < q_start + q_len) & (orig < M)
+    slot = tl.load(LocalSlots + orig, mask=valid, other=-1)
+    pos = tl.load(Positions + orig, mask=valid, other=0)
+    tl.store(TailSlots + offs, tl.where(valid, slot, -1), mask=mask)
+    tl.store(TailPos + offs, tl.where(valid, pos, 0), mask=mask)
+    if pid == 0:
+        tail_cnt = tl.minimum(tl.maximum(cnt - tail_start, 0), WINDOW)
+        tl.store(TailCounts, tail_cnt.to(tl.int32))
+
+
 class PreparedSm103DraftContext:
     """Overwrite accepted proposal positions with target-tap projected context (interleaved BF16/FP8 KV)."""
 
@@ -990,16 +1229,176 @@ class PreparedSm103DraftContext:
             else torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=auxiliary.device)
         )
         self.stages = []
+        self.global_stage_slot: dict[int, int] = {}
+        g_slot = 0
         for idx, layer in enumerate(draft.layers):
             local = idx in d.local_layers
             kv_cache = pool.kv_cache(idx, draft=True)
             self.stages.append((layer.context_kv, layer.context_key_norm, layer.context_norm, kv_cache, local))
+            if not local:
+                self.global_stage_slot[idx] = g_slot
+                g_slot += 1
 
     def functional(self):
         return self
 
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
+        if isinstance(auxiliary, SplitPrefillAuxiliary):
+            M, taps, H = auxiliary.shape
+            block_h = triton.next_power_of_2(H)
+            compute_local = not self.global_only
+            full_slots = torch.empty((M,), dtype=torch.int64, device=auxiliary.device)
+            local_slots = (
+                torch.empty((M,), dtype=torch.int64, device=auxiliary.device)
+                if compute_local
+                else full_slots
+            )
+            _dspark_context_slots_kernel[(triton.cdiv(M, 256),)](
+                m.positions,
+                m.requests,
+                m.starts,
+                counts,
+                m.state_rows,
+                m.token_page_table,
+                full_slots,
+                local_slots,
+                m.token_page_table.stride(0),
+                M,
+                NUM_BLOCKS=m.token_page_table.shape[1],
+                PAGE_TOKENS=PAGE_TOKENS,
+                WINDOW=self.window,
+                COMPUTE_LOCAL=compute_local,
+                BLOCK=256,
+                num_warps=4,
+            )
+            hkv = self.key_shape[1]
+            global_ctx = torch.empty((M, H), dtype=torch.bfloat16, device=auxiliary.device)
+            tail_T = int(auxiliary.window)
+            tail_ctx = (
+                torch.empty((tail_T, H), dtype=torch.bfloat16, device=auxiliary.device)
+                if compute_local
+                else None
+            )
+            if compute_local:
+                _gather_tail_slots_pos_kernel[(triton.cdiv(tail_T, 256),)](
+                    local_slots,
+                    m.positions,
+                    m.query_start_loc,
+                    counts,
+                    auxiliary.tail_slots[:tail_T],
+                    auxiliary.tail_pos[:tail_T],
+                    auxiliary.tail_counts,
+                    M=M,
+                    WINDOW=tail_T,
+                    BLOCK=256,
+                    num_warps=4,
+                )
+            for idx, (context_kv_w, key_norm_w, context_norm_w, kv_cache, local) in enumerate(self.stages):
+                if self.global_only and local:
+                    continue
+                if not local:
+                    g_slot = self.global_stage_slot[idx]
+                    g_in = auxiliary.global_mix[g_slot, :M]
+                    _rmsnorm_f32_to_bf16_kernel[(M,)](
+                        g_in,
+                        context_norm_w,
+                        global_ctx,
+                        g_in.stride(0),
+                        global_ctx.stride(0),
+                        float(self.eps),
+                        H=H,
+                        BLOCK_H=block_h,
+                        num_warps=8,
+                        enable_fp_fusion=False,
+                    )
+                    kv = _bf16_linear(global_ctx, context_kv_w, self.mm_ws)
+                    _dspark_ctx_kv_norm_rope_write_kernel[(M, hkv)](
+                        kv,
+                        key_norm_w,
+                        m.positions,
+                        self.inverse,
+                        kv_cache,
+                        full_slots,
+                        kv.stride(0),
+                        kv_cache.stride(0),
+                        kv_cache.stride(1),
+                        float(self.eps),
+                        ROW_LEN=kv_cache.shape[1],
+                        HKV=hkv,
+                        D=128,
+                        HALF=64,
+                        IS_FP8=(kv_cache.dtype == torch.float8_e4m3fn),
+                        num_warps=2,
+                        enable_fp_fusion=False,
+                    )
+                else:
+                    assert tail_ctx is not None
+                    tail_aux = auxiliary.local_tail[:tail_T]
+                    _dspark_mix_features_rmsnorm_kernel[(tail_T,)](
+                        tail_aux,
+                        self.alpha[idx],
+                        context_norm_w,
+                        tail_ctx,
+                        auxiliary.tail_qstart,
+                        auxiliary.tail_counts,
+                        m.state_rows,
+                        tail_aux.stride(0),
+                        tail_aux.stride(1),
+                        tail_ctx.stride(0),
+                        float(self.eps),
+                        MAX_ROWS=tail_T,
+                        TAPS=taps,
+                        H=H,
+                        BLOCK_H=block_h,
+                        GATHER_LAST=False,
+                        num_warps=8,
+                        enable_fp_fusion=False,
+                    )
+                    kv = _bf16_linear(tail_ctx, context_kv_w, self.mm_ws)
+                    _dspark_ctx_kv_norm_rope_write_kernel[(tail_T, hkv)](
+                        kv,
+                        key_norm_w,
+                        auxiliary.tail_pos[:tail_T],
+                        self.inverse,
+                        kv_cache,
+                        auxiliary.tail_slots[:tail_T],
+                        kv.stride(0),
+                        kv_cache.stride(0),
+                        kv_cache.stride(1),
+                        float(self.eps),
+                        ROW_LEN=kv_cache.shape[1],
+                        HKV=hkv,
+                        D=128,
+                        HALF=64,
+                        IS_FP8=(kv_cache.dtype == torch.float8_e4m3fn),
+                        num_warps=2,
+                        enable_fp_fusion=False,
+                    )
+            if compute_local:
+                rnn_region = self.pool.reserved_region("draft.rnn_context")
+                tail_aux = auxiliary.local_tail[:tail_T]
+                _dspark_mix_features_rmsnorm_kernel[(1,)](
+                    tail_aux,
+                    self.alpha[-1],
+                    self.recurrent_norm,
+                    rnn_region,
+                    auxiliary.tail_qstart,
+                    auxiliary.tail_counts,
+                    m.state_rows,
+                    tail_aux.stride(0),
+                    tail_aux.stride(1),
+                    rnn_region.stride(0),
+                    float(self.eps),
+                    MAX_ROWS=tail_T,
+                    TAPS=taps,
+                    H=H,
+                    BLOCK_H=block_h,
+                    GATHER_LAST=True,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+            return
         if _use_triton_dspark(auxiliary) and self.key_shape[-1] == 128:
             M, taps, H = auxiliary.shape
             block_h = triton.next_power_of_2(H)
@@ -1771,40 +2170,61 @@ class PreparedSm103RecurrentProposalHead:
 
         assert state.stride(-1) == 1 and self.embedding_w.stride(-1) == 1
         use_cuda_dspark = self.dspark_ext is not None and latent.is_cuda
-        if use_cuda_dspark:
-            self.dspark_ext.launch_pack_state_and_embed(
-                state, previous, self.embedding_w, dyn_in, self.embedding_w.shape[0],
-            )
-        else:
-            block_r = 256
-            _pack_state_and_embed_kernel[(B, triton.cdiv(self.rank, block_r))](
-                state, previous, self.embedding_w, dyn_in,
-                state.stride(0), previous.stride(0), self.embedding_w.stride(0),
-                VOCAB=self.embedding_w.shape[0], RANK=self.rank, BLOCK=block_r,
-                num_warps=4,
-            )
-
-        mm_bf16(
-            dyn_in,
-            self.state_w.T,
-            out=dyn_proj,
-            out_dtype=torch.float32,
-            backend="cublaslt",
-            workspace_buffer=self.mm_ws,
+        use_fused_step = (
+            use_cuda_dspark
+            and self.rank == 256
+            and self.state_w.is_contiguous()
+            and self.state_w.dtype == torch.bfloat16
+            and self.state_w.shape == (768, 512)
+            and hasattr(self.dspark_ext, "launch_fused_recurrent_step")
         )
-
-        if use_cuda_dspark:
-            self.dspark_ext.launch_recurrent_gate_sum3(
-                dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
+        if use_fused_step:
+            self.dspark_ext.launch_fused_recurrent_step(
+                state,
+                previous,
+                self.embedding_w,
+                self.state_w,
+                hid_proj,
+                ctx_proj,
+                state_next,
+                latent,
+                self.embedding_w.shape[0],
             )
         else:
-            gate_block = 128
-            _recurrent_gate_sum3_kernel[(B, triton.cdiv(self.rank, gate_block))](
-                dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
-                state.stride(0),
-                RANK=self.rank, BLOCK=gate_block,
-                num_warps=4, enable_fp_fusion=False,
+            if use_cuda_dspark:
+                self.dspark_ext.launch_pack_state_and_embed(
+                    state, previous, self.embedding_w, dyn_in, self.embedding_w.shape[0],
+                )
+            else:
+                block_r = 256
+                _pack_state_and_embed_kernel[(B, triton.cdiv(self.rank, block_r))](
+                    state, previous, self.embedding_w, dyn_in,
+                    state.stride(0), previous.stride(0), self.embedding_w.stride(0),
+                    VOCAB=self.embedding_w.shape[0], RANK=self.rank, BLOCK=block_r,
+                    num_warps=4,
+                )
+
+            mm_bf16(
+                dyn_in,
+                self.state_w.T,
+                out=dyn_proj,
+                out_dtype=torch.float32,
+                backend="cublaslt",
+                workspace_buffer=self.mm_ws,
             )
+
+            if use_cuda_dspark:
+                self.dspark_ext.launch_recurrent_gate_sum3(
+                    dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
+                )
+            else:
+                gate_block = 128
+                _recurrent_gate_sum3_kernel[(B, triton.cdiv(self.rank, gate_block))](
+                    dyn_proj, hid_proj, ctx_proj, state, state_next, latent,
+                    state.stride(0),
+                    RANK=self.rank, BLOCK=gate_block,
+                    num_warps=4, enable_fp_fusion=False,
+                )
 
         corr = self.output(latent)
         assert corr.stride(-1) == 1 and base.stride(-1) == 1 and self.head_bias.stride(0) == 1
