@@ -300,3 +300,25 @@ class PreparedResidualMix:
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
         launch_triton(fused_kernel, self.fused_compiled, arguments, fused_grid, **self.options)
         return outputs
+
+    def call_mxfp8_stream0(self, sources, aq0, asf0, *, addend=None):
+        """Run fused ResidualMix+RMSNorm emitting stream 0 directly as MXFP8 ``(aq0, asf0)`` and remaining streams as BF16."""
+        if (
+            self.tokens > 64
+            or (self.hidden % 256) != 0
+            or not self._can_use_sm103_cuda(sources, addend)
+            or not hasattr(self._sm103_ext, "launch_residual_mix_mxfp8_pdl")
+        ):
+            return None
+        if len(sources) != self.sources:
+            raise ValueError("attention-residual source count differs from the prepared layer")
+        if (addend is not None) != self.addend:
+            raise ValueError("attention-residual addend differs from the prepared layer")
+        rest = tuple(
+            torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=sources[0].device)
+            for _ in range(self.streams - 1)
+        )
+        self._sm103_ext.launch_residual_mix_mxfp8_pdl(
+            list(sources), self.queries, list(self.norms), list(rest), aq0, asf0, addend, float(self.eps)
+        )
+        return ((aq0, asf0), *rest)

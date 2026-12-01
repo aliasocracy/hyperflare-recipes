@@ -12,6 +12,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -125,9 +126,50 @@ struct ResidualStreamPtrs {
     void* outputs[3];
 };
 
+__device__ __forceinline__ uint8_t float_to_ue8m0_device(float value) {
+    if (value == 0.0f) return 0u;
+    const uint32_t bits = __float_as_uint(value);
+    uint32_t exponent = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+    if ((mantissa > 0u && exponent != 0xFEu) && !(exponent == 0u && mantissa <= 0x400000u)) {
+        ++exponent;
+    }
+    return static_cast<uint8_t>(exponent);
+}
+
+__device__ __forceinline__ float ue8m0_inv_scale_f32(uint8_t ue8m0) {
+    if (ue8m0 == 0u) return 0.0f;
+    if (ue8m0 < 254u) {
+        return __uint_as_float(static_cast<uint32_t>(254u - ue8m0) << 23);
+    }
+    return 1.0f / __uint_as_float(static_cast<uint32_t>(ue8m0) << 23);
+}
+
+__device__ __forceinline__ int64_t get_sf_out_offset_128x4_device(int m_idx, int k_idx, int num_col_vecs) {
+    const int inner_k = k_idx & 3;
+    const int inner_m = (m_idx & 127) >> 5;
+    const int outer_m = m_idx & 31;
+    const int k_tile = k_idx >> 2;
+    const int num_k_tiles = (num_col_vecs + 3) >> 2;
+    const int m_tile = m_idx >> 7;
+    return (static_cast<int64_t>(m_tile) * num_k_tiles + k_tile) * 512
+         + outer_m * 16 + inner_m * 4 + inner_k;
+}
+
+__device__ __forceinline__ uint2 pack_f32_to_u2_fp8_e4m3(const float (&in)[8], float inv_scale) {
+    uint2 out;
+    __nv_fp8x4_e4m3 lo(make_float4(
+        in[0] * inv_scale, in[1] * inv_scale, in[2] * inv_scale, in[3] * inv_scale));
+    __nv_fp8x4_e4m3 hi(make_float4(
+        in[4] * inv_scale, in[5] * inv_scale, in[6] * inv_scale, in[7] * inv_scale));
+    out.x = lo.__x;
+    out.y = hi.__x;
+    return out;
+}
+
 // 8-CTA portable cluster DSMEM kernel for M <= 64 and H % 64 == 0 (H <= 4608).
 // Each CTA processes H / 8 columns (576 cols = 72 uint4s for H = 4608) in 1 HBM pass.
-template <int STREAMS, bool MIX_ONLY>
+template <int STREAMS, bool MIX_ONLY, bool STREAM0_MXFP8 = false>
 __global__ void __cluster_dims__(1, 8, 1) __launch_bounds__(96, 4)
 sm103_residual_mix_cluster8_pdl_kernel(
     ResidualSourcePtrs srcs,
@@ -137,7 +179,9 @@ sm103_residual_mix_cluster8_pdl_kernel(
     int num_sources,
     bool has_addend,
     int hidden,
-    float eps
+    float eps,
+    uint8_t* __restrict__ aq0 = nullptr,
+    uint8_t* __restrict__ asf0 = nullptr
 ) {
     constexpr int kWarps = 3;
     constexpr int kMaxColsPerCta = kMaxResidualHidden / 8;  // 576
@@ -335,7 +379,48 @@ sm103_residual_mix_cluster8_pdl_kernel(
         }
         __syncthreads();
 
-        if (active) {
+        if constexpr (STREAM0_MXFP8) {
+            float out_bf[8];
+            float amax = 0.0f;
+            if (active) {
+                const float rstd0 = s_out_rstd[0];
+                const uint4 g0_u4 = *reinterpret_cast<const uint4*>(strms.norms[0] + col);
+                float g0[8];
+                unpack_u4_bf16_to_f32(g0_u4, g0);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float v = __bfloat162float(__float2bfloat16_rn(mix_reg[0][i] * rstd0 * g0[i]));
+                    out_bf[i] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            if (active) {
+                const uint8_t ue8m0 = float_to_ue8m0_device(amax * (1.0f / 448.0f));
+                const float inv_scale = ue8m0_inv_scale_f32(ue8m0);
+                *reinterpret_cast<uint2*>(aq0 + static_cast<int64_t>(m) * hidden + col) =
+                    pack_f32_to_u2_fp8_e4m3(out_bf, inv_scale);
+                if ((lane & 3) == 0) {
+                    asf0[get_sf_out_offset_128x4_device(m, col >> 5, hidden >> 5)] = ue8m0;
+                }
+                #pragma unroll
+                for (int k = 1; k < STREAMS; ++k) {
+                    const float rstd = s_out_rstd[k];
+                    const uint4 g_u4 = *reinterpret_cast<const uint4*>(strms.norms[k] + col);
+                    float g[8];
+                    unpack_u4_bf16_to_f32(g_u4, g);
+                    float out_f[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        out_f[i] = mix_reg[k][i] * rstd * g[i];
+                    }
+                    __nv_bfloat16* out_k = static_cast<__nv_bfloat16*>(strms.outputs[k])
+                                           + static_cast<int64_t>(m) * hidden + col;
+                    *reinterpret_cast<uint4*>(out_k) = pack_f32_to_u4_bf16(out_f);
+                }
+            }
+        } else if (active) {
             #pragma unroll
             for (int k = 0; k < STREAMS; ++k) {
                 const float rstd = s_out_rstd[k];
@@ -1521,7 +1606,7 @@ inline IdxPtr make_idx_ptr(const torch::Tensor& t) {
     return IdxPtr{t.data_ptr(), t.scalar_type() == torch::kInt64};
 }
 
-template <int STREAMS, bool MIX_ONLY>
+template <int STREAMS, bool MIX_ONLY, bool STREAM0_MXFP8 = false>
 void dispatch_residual_cluster8(
     cudaStream_t stream,
     const ResidualSourcePtrs& srcs,
@@ -1532,7 +1617,9 @@ void dispatch_residual_cluster8(
     int num_sources,
     bool has_addend,
     int H,
-    float eps
+    float eps,
+    uint8_t* aq0 = nullptr,
+    uint8_t* asf0 = nullptr
 ) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned int>(M), 8u, 1u);
@@ -1549,8 +1636,8 @@ void dispatch_residual_cluster8(
 
     cudaError_t err = cudaLaunchKernelEx(
         &cfg,
-        sm103_residual_mix_cluster8_pdl_kernel<STREAMS, MIX_ONLY>,
-        srcs, strms, add_ptr, add_stride, num_sources, has_addend, H, eps
+        sm103_residual_mix_cluster8_pdl_kernel<STREAMS, MIX_ONLY, STREAM0_MXFP8>,
+        srcs, strms, add_ptr, add_stride, num_sources, has_addend, H, eps, aq0, asf0
     );
     TORCH_CHECK(err == cudaSuccess, "sm103_residual_mix_cluster8_pdl failed: ", cudaGetErrorString(err));
 }
@@ -1744,6 +1831,113 @@ void launch_residual_mix_pdl(
         if (num_streams == 1) launch_residual_by_shape<1, false>(stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f);
         else if (num_streams == 2) launch_residual_by_shape<2, false>(stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f);
         else launch_residual_by_shape<3, false>(stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f);
+    }
+}
+
+void launch_residual_mix_mxfp8_pdl(
+    std::vector<torch::Tensor> sources,
+    torch::Tensor queries,
+    std::vector<torch::Tensor> norms,
+    std::vector<torch::Tensor> bf16_rest_outputs,
+    torch::Tensor aq0,
+    torch::Tensor asf0,
+    c10::optional<torch::Tensor> addend,
+    double eps
+) {
+    const int num_sources = static_cast<int>(sources.size());
+    const int num_streams = static_cast<int>(norms.size());
+    TORCH_CHECK(num_sources >= 1 && num_sources <= kMaxResidualSources,
+                "residual mix mxfp8 requires 1..9 sources");
+    TORCH_CHECK(num_streams >= 1 && num_streams <= 3,
+                "residual mix mxfp8 requires 1..3 streams");
+    TORCH_CHECK(static_cast<int>(bf16_rest_outputs.size()) == num_streams - 1,
+                "bf16_rest_outputs must hold num_streams - 1 tensors");
+
+    const torch::Tensor& ref = sources[0];
+    TORCH_CHECK(ref.is_cuda() && ref.dim() == 2 && ref.scalar_type() == torch::kBFloat16 && ref.stride(1) == 1,
+                "sources must be 2D CUDA BF16 tensors with contiguous columns");
+    const int M = static_cast<int>(ref.size(0));
+    const int H = static_cast<int>(ref.size(1));
+    TORCH_CHECK(M <= 64 && H > 0 && H <= kMaxResidualHidden && (H % 256) == 0,
+                "residual mix mxfp8 requires M <= 64 and H % 256 == 0 <= 4608");
+    if (M == 0) return;
+
+    const c10::cuda::OptionalCUDAGuard device_guard(ref.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    ResidualSourcePtrs srcs = {};
+    for (int s = 0; s < num_sources; ++s) {
+        const torch::Tensor& t = sources[s];
+        TORCH_CHECK(t.is_cuda() && t.device() == ref.device() && t.dim() == 2 &&
+                    t.size(0) == M && t.size(1) == H && t.scalar_type() == torch::kBFloat16 &&
+                    t.stride(1) == 1 && (t.stride(0) % 8) == 0 &&
+                    (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16) == 0,
+                    "all residual sources must be 16B-aligned BF16 [M, H]");
+        srcs.ptr[s] = reinterpret_cast<const __nv_bfloat16*>(t.data_ptr());
+        srcs.stride[s] = t.stride(0);
+    }
+
+    TORCH_CHECK(queries.is_cuda() && queries.device() == ref.device() && queries.is_contiguous() &&
+                queries.scalar_type() == torch::kFloat32 && queries.dim() == 2 &&
+                queries.size(0) == num_streams && queries.size(1) == H &&
+                (reinterpret_cast<uintptr_t>(queries.data_ptr()) % 16) == 0,
+                "queries must be 16B-aligned contiguous FP32 [STREAMS, H]");
+
+    ResidualStreamPtrs strms = {};
+    strms.queries = queries.data_ptr<float>();
+    for (int k = 0; k < num_streams; ++k) {
+        const torch::Tensor& n = norms[k];
+        TORCH_CHECK(n.is_cuda() && n.device() == ref.device() && n.is_contiguous() &&
+                    n.scalar_type() == torch::kBFloat16 && n.dim() == 1 && n.size(0) == H &&
+                    (reinterpret_cast<uintptr_t>(n.data_ptr()) % 16) == 0,
+                    "norm weight must be 16B-aligned contiguous BF16 [H]");
+        strms.norms[k] = reinterpret_cast<const __nv_bfloat16*>(n.data_ptr());
+        if (k >= 1) {
+            const torch::Tensor& out = bf16_rest_outputs[k - 1];
+            TORCH_CHECK(out.is_cuda() && out.device() == ref.device() && out.is_contiguous() &&
+                        out.scalar_type() == torch::kBFloat16 && out.dim() == 2 &&
+                        out.size(0) == M && out.size(1) == H &&
+                        (reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) == 0,
+                        "rest output stream shape/dtype/alignment mismatch");
+            strms.outputs[k] = out.data_ptr();
+        }
+    }
+
+    TORCH_CHECK(aq0.is_cuda() && aq0.device() == ref.device() && aq0.is_contiguous() &&
+                aq0.dim() == 2 && aq0.size(0) == M && aq0.size(1) == H &&
+                aq0.element_size() == 1 && (reinterpret_cast<uintptr_t>(aq0.data_ptr()) % 8) == 0,
+                "aq0 must be 8B-aligned contiguous 1-byte [M, H]");
+    const int64_t need_sf = static_cast<int64_t>((M + 127) / 128) * (((H / 32) + 3) / 4) * 512;
+    TORCH_CHECK(asf0.is_cuda() && asf0.device() == ref.device() && asf0.is_contiguous() &&
+                asf0.scalar_type() == torch::kUInt8 && asf0.numel() >= need_sf,
+                "asf0 must be contiguous uint8 covering SfLayout.layout_128x4");
+
+    const __nv_bfloat16* add_ptr = nullptr;
+    int64_t add_stride = 0;
+    const bool has_addend = addend.has_value();
+    if (has_addend) {
+        const torch::Tensor& a = *addend;
+        TORCH_CHECK(a.is_cuda() && a.device() == ref.device() && a.dim() == 2 &&
+                    a.size(0) == M && a.size(1) == H && a.scalar_type() == torch::kBFloat16 &&
+                    a.stride(1) == 1 && (a.stride(0) % 8) == 0 &&
+                    (reinterpret_cast<uintptr_t>(a.data_ptr()) % 16) == 0,
+                    "addend must be 16B-aligned BF16 [M, H]");
+        add_ptr = reinterpret_cast<const __nv_bfloat16*>(a.data_ptr());
+        add_stride = a.stride(0);
+    }
+
+    uint8_t* aq0_ptr = reinterpret_cast<uint8_t*>(aq0.data_ptr());
+    uint8_t* asf0_ptr = asf0.data_ptr<uint8_t>();
+    const float eps_f = static_cast<float>(eps);
+    if (num_streams == 1) {
+        dispatch_residual_cluster8<1, false, true>(
+            stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f, aq0_ptr, asf0_ptr);
+    } else if (num_streams == 2) {
+        dispatch_residual_cluster8<2, false, true>(
+            stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f, aq0_ptr, asf0_ptr);
+    } else {
+        dispatch_residual_cluster8<3, false, true>(
+            stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps_f, aq0_ptr, asf0_ptr);
     }
 }
 
@@ -3405,6 +3599,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_residual_mix_pdl", &flare::sm103_inkling2_seams::launch_residual_mix_pdl,
           py::arg("sources"), py::arg("queries"), py::arg("norms"), py::arg("outputs"),
           py::arg("addend") = c10::nullopt, py::arg("eps"), py::arg("mix_only"));
+    m.def("launch_residual_mix_mxfp8_pdl", &flare::sm103_inkling2_seams::launch_residual_mix_mxfp8_pdl,
+          py::arg("sources"), py::arg("queries"), py::arg("norms"), py::arg("bf16_rest_outputs"),
+          py::arg("aq0"), py::arg("asf0"), py::arg("addend") = c10::nullopt, py::arg("eps"));
     m.def("launch_causal_conv_forward_pdl", &flare::sm103_inkling2_seams::launch_causal_conv_forward_pdl,
           py::arg("x"), py::arg("weight"), py::arg("dynamic") = c10::nullopt, py::arg("history"),
           py::arg("requests"), py::arg("positions"), py::arg("query_start_loc"), py::arg("state_rows"),

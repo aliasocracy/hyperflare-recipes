@@ -79,6 +79,38 @@ def _get_mxfp8_exec(backend: str, device: torch.device):
     return _MXFP8_QMOD, runner
 
 
+_MXFP8_OPROJ_TACTIC_M16 = ((128, 8), (1, 1), True, False, 2)
+
+
+def _mxfp8_linear_prequant(
+    aq: torch.Tensor,
+    asf: torch.Tensor,
+    weight,
+    ws: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native SM103 MXFP8 GEMM from pre-quantized ``(aq, asf)`` (zero separate quantize launch)."""
+    from b12x.gemm.blockscaled._a16 import scale_storage
+
+    m, k = aq.shape
+    backend = "cute-dsl" if m <= 64 else "cutlass"
+    _, runner = _get_mxfp8_exec(backend, aq.device)
+    w_q = weight.weight.values
+    w_sf = scale_storage(weight.weight.scale_mma, weight.out_features, weight.padded_in_features, 32)
+    if out is None:
+        out = torch.empty((m, weight.out_features), dtype=torch.bfloat16, device=aq.device)
+    tactic = _MXFP8_OPROJ_TACTIC_M16 if (backend == "cute-dsl" and m <= 16 and k == 6144 and weight.out_features == 4608) else -1
+    if tactic != -1:
+        try:
+            runner(inputs=[aq, w_q.T, asf, w_sf, torch.bfloat16, out, ws], tactic=tactic)
+            return out
+        except Exception:
+            pass
+    runner(inputs=[aq, w_q.T, asf, w_sf, torch.bfloat16, out, ws], tactic=-1)
+    return out
+
+
 def _mxfp8_linear(
     x: torch.Tensor,
     weight,
@@ -89,15 +121,12 @@ def _mxfp8_linear(
     asf_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Native SM103 MXFP8 GEMM using caller-owned workspace (zero unowned CUDA graph pools)."""
-    from b12x.gemm.blockscaled._a16 import scale_storage
     from flashinfer import SfLayout
 
     x_2d = x.contiguous()
     m, k = x_2d.shape
     backend = "cute-dsl" if m <= 64 else "cutlass"
-    qmod, runner = _get_mxfp8_exec(backend, x_2d.device)
-    w_q = weight.weight.values
-    w_sf = scale_storage(weight.weight.scale_mma, weight.out_features, weight.padded_in_features, 32)
+    qmod, _ = _get_mxfp8_exec(backend, x_2d.device)
     aq_elems = m * k
     aq = (
         aq_buf[:aq_elems].view(torch.float8_e4m3fn).view(m, k)
@@ -111,10 +140,7 @@ def _mxfp8_linear(
         else torch.empty((sf_size,), dtype=torch.uint8, device=x_2d.device)
     )
     qmod.mxfp8_quantize(x_2d, aq, asf, SfLayout.layout_128x4.value, 32, True)
-    if out is None:
-        out = torch.empty((m, weight.out_features), dtype=torch.bfloat16, device=x_2d.device)
-    runner(inputs=[aq, w_q.T, asf, w_sf, torch.bfloat16, out, ws], tactic=-1)
-    return out
+    return _mxfp8_linear_prequant(aq, asf, weight, ws, out=out)
 
 
 def _bf16_linear(
@@ -341,9 +367,13 @@ class PreparedSm103Attention(torch.nn.Module):
             if self.attn_proj_buf is not None and proj_off + need <= self.attn_proj_buf.numel():
                 p_out = self.attn_proj_buf[proj_off : proj_off + need].view(tokens, out_cols)
                 proj_off += need
-            proj_outs.append(
-                _bf16_linear(src, w, self.mm_ws, out=p_out, aq_buf=self.mxfp8_aq, asf_buf=self.mxfp8_asf)
-            )
+            if isinstance(src, tuple):
+                aq_src, asf_src = src
+                proj_outs.append(_mxfp8_linear_prequant(aq_src, asf_src, w, self.mm_ws, out=p_out))
+            else:
+                proj_outs.append(
+                    _bf16_linear(src, w, self.mm_ws, out=p_out, aq_buf=self.mxfp8_aq, asf_buf=self.mxfp8_asf)
+                )
         parts = self.columns.split(proj_outs)
         key_raw, value_raw = parts["key"], parts["value"]
         dyn_shape = (tokens, self.kv_heads, t.convolution_width)
@@ -480,13 +510,38 @@ class PreparedSm103Attention(torch.nn.Module):
                     fa4_out_f32=self.fa4_f32, fa4_lse=self.fa4_lse, out_bf16=self.attn_out,
                 )
             else:
+                fuse_o_mxfp8 = (
+                    self.decode_splits > 1
+                    and not isinstance(self.weights.output, torch.Tensor)
+                    and self.dim == 128
+                    and self.mxfp8_aq is not None
+                    and self.mxfp8_asf is not None
+                )
+                o_aq = o_asf = None
+                if fuse_o_mxfp8:
+                    k_o = self.heads * self.dim
+                    aq_elems = tokens * k_o
+                    sf_size = triton.cdiv(tokens, 128) * triton.cdiv(k_o // 32, 4) * 512
+                    if self.mxfp8_aq.numel() >= aq_elems and self.mxfp8_asf.numel() >= sf_size:
+                        o_aq = self.mxfp8_aq[:aq_elems].view(torch.float8_e4m3fn).view(tokens, k_o)
+                        o_asf = self.mxfp8_asf[:sf_size]
+                    else:
+                        fuse_o_mxfp8 = False
                 attended = sm103_gluon_decode_attention(
                     self.q_buf, kv_pool, pages, lengths, m.query_start_loc, self.attn_out,
                     rel_logits=self.rel_buf, gate=gate, sinks=sink,
                     o_part=self.o_part, lse_part=self.lse_part,
                     softmax_scale=self.scale, window=self.window if self.local else 0,
                     num_splits=self.decode_splits, draft=False,
+                    mxfp8_aq=o_aq, mxfp8_asf=o_asf,
                 )
+                if fuse_o_mxfp8:
+                    out = _mxfp8_linear_prequant(o_aq, o_asf, self.weights.output, self.mm_ws, out=self.mxfp8_o_out)
+                    records = dict(
+                        key_raw=key_raw, value_raw=value_raw,
+                        key_previous=key_prev, value_previous=val_prev,
+                    )
+                    return out, records
 
         out = _bf16_linear(
             attended,
@@ -567,7 +622,7 @@ def allocate_sm103_decoder_scratch(
         "res_source_ex": attn_proj_buf[: max_tokens * int(text.hidden)].view(max_tokens, int(text.hidden)),
         "mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
         "mxfp8_aq": torch.empty((max_tokens * max_k_mxfp8,), dtype=torch.uint8, device=device),
-        "mxfp8_asf": torch.empty((max_sf_bytes,), dtype=torch.uint8, device=device),
+        "mxfp8_asf": torch.zeros((max_sf_bytes,), dtype=torch.uint8, device=device),
         "attn_proj_buf": attn_proj_buf,
         "mxfp8_o_out": attn_proj_buf[: max_tokens * int(text.hidden)].view(max_tokens, int(text.hidden)),
         "local_k_buf": torch.empty((max_tokens, HKV * D), dtype=torch.bfloat16, device=device),

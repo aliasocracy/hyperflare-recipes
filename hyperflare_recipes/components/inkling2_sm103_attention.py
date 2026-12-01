@@ -1389,12 +1389,37 @@ def _lg2(x):
 
 
 @triton.jit
+def _store_mxfp8_128(o_f32, Aq, Asf, row, head, offs_d, H: tl.constexpr, NUM_K_TILES: tl.constexpr):
+    """Quantize 128 FP32 values (one head) into 4 MXFP8 (E4M3 + UE8M0) 32-element blocks in layout_128x4."""
+    o_bf = o_f32.to(tl.bfloat16).to(tl.float32)
+    o_g = tl.reshape(o_bf, (4, 32))
+    amax = tl.max(tl.abs(o_g), axis=1)
+    sf_val = amax * (1.0 / 448.0)
+    val_u32 = sf_val.to(tl.uint32, bitcast=True)
+    exp = (val_u32 >> 23) & 0xFF
+    mant = val_u32 & 0x7FFFFF
+    round_up = (mant > 0) & (exp != 0xFE) & ~((exp == 0) & (mant <= 0x400000))
+    ue8m0 = tl.where(sf_val == 0.0, 0, exp + round_up.to(tl.uint32))
+    inv_pow2 = ((254 - tl.minimum(ue8m0, 253)) << 23).to(tl.float32, bitcast=True)
+    full_pow2 = (ue8m0 << 23).to(tl.float32, bitcast=True)
+    inv_scale = tl.where(ue8m0 == 0, 0.0, tl.where(ue8m0 < 254, inv_pow2, 1.0 / full_pow2))
+    q_fp8 = tl.reshape(o_g * inv_scale[:, None], (128,)).to(tl.float8e4nv)
+    tl.store(Aq + row * (H * 128) + head * 128 + offs_d, q_fp8)
+    m_tile = row // 128
+    outer_m = row % 32
+    inner_m = (row % 128) // 32
+    sf_base = (m_tile * NUM_K_TILES + head) * 512 + outer_m * 16 + inner_m * 4
+    tl.store(Asf + sf_base + tl.arange(0, 4), ue8m0.to(tl.uint8))
+
+
+@triton.jit
 def _rel_decode_combine_kernel(
-    OPart, LsePart, Gate, Sink, Y, LseOut, SeqLens, CuSeqlensQ,
+    OPart, LsePart, Gate, Sink, Y, LseOut, SeqLens, CuSeqlensQ, Aq, Asf,
     num_tokens, stride_gate, stride_sink,
     H: tl.constexpr, D: tl.constexpr, NUM_SPLITS: tl.constexpr,
     BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr, GATED: tl.constexpr,
-    WRITE_LSE: tl.constexpr, B: tl.constexpr, BLOCK_B: tl.constexpr,
+    WRITE_LSE: tl.constexpr, WRITE_MXFP8: tl.constexpr, NUM_K_TILES: tl.constexpr,
+    B: tl.constexpr, BLOCK_B: tl.constexpr,
     BLOCK_N: tl.constexpr, IS_LOCAL: tl.constexpr, DRAFT: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
@@ -1409,7 +1434,15 @@ def _rel_decode_combine_kernel(
         tl.extra.cuda.gdc_wait()
         if WRITE_LSE and pid_d == 0:
             tl.store(LseOut + row * H + head, float("-inf"))
-        tl.store(y_ptrs, tl.zeros((BLOCK_D,), dtype=Y.dtype.element_ty))
+        if WRITE_MXFP8:
+            tl.store(Aq + row * (H * 128) + head * 128 + offs_d, tl.zeros((BLOCK_D,), dtype=tl.float8e4nv))
+            m_tile = row // 128
+            outer_m = row % 32
+            inner_m = (row % 128) // 32
+            sf_base = (m_tile * NUM_K_TILES + head) * 512 + outer_m * 16 + inner_m * 4
+            tl.store(Asf + sf_base + tl.arange(0, 4), tl.zeros((4,), dtype=tl.uint8))
+        else:
+            tl.store(y_ptrs, tl.zeros((BLOCK_D,), dtype=Y.dtype.element_ty))
         tl.extra.cuda.gdc_launch_dependents()
         return
 
@@ -1437,7 +1470,10 @@ def _rel_decode_combine_kernel(
                 tl.store(LseOut + row * H + head, lse_nat)
             if GATED:
                 o_0 = o_0 * _sigmoid_fast(gate) * _sigmoid_fast(lse_nat - sink)
-        tl.store(y_ptrs, o_0.to(Y.dtype.element_ty))
+        if WRITE_MXFP8:
+            _store_mxfp8_128(o_0, Aq, Asf, row, head, offs_d, H=H, NUM_K_TILES=NUM_K_TILES)
+        else:
+            tl.store(y_ptrs, o_0.to(Y.dtype.element_ty))
         tl.extra.cuda.gdc_launch_dependents()
         return
 
@@ -1456,7 +1492,10 @@ def _rel_decode_combine_kernel(
             tl.store(LseOut + row * H + head, lse)
         if GATED:
             o = o * _sigmoid_fast(gate) * _sigmoid_fast(lse - sink)
-    tl.store(y_ptrs, o.to(Y.dtype.element_ty))
+    if WRITE_MXFP8:
+        _store_mxfp8_128(o, Aq, Asf, row, head, offs_d, H=H, NUM_K_TILES=NUM_K_TILES)
+    else:
+        tl.store(y_ptrs, o.to(Y.dtype.element_ty))
     tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1831,6 +1870,8 @@ def sm103_gluon_decode_attention(
     window: int = 0,
     num_splits: int = 1,
     draft: bool = False,
+    mxfp8_aq: torch.Tensor | None = None,
+    mxfp8_asf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run SM103 Blackwell Gluon TMA split-KV decode, verify, or DSpark block attention."""
     num_tokens, num_heads, head_dim = q.shape
@@ -1886,13 +1927,26 @@ def sm103_gluon_decode_attention(
     )
     if not fuse_gate:
         block_d = min(128, head_dim)
+        write_mxfp8 = (
+            mxfp8_aq is not None
+            and mxfp8_asf is not None
+            and (not draft)
+            and head_dim == 128
+            and block_d == 128
+        )
+        aq_dst = mxfp8_aq if write_mxfp8 else out
+        asf_dst = mxfp8_asf if write_mxfp8 else out
+        num_k_tiles = triton.cdiv((num_heads * head_dim) // 32, 4)
         num_warps = 4 if num_splits > 32 else (2 if num_splits > 16 else 1)
         _rel_decode_combine_kernel[(num_tokens, num_heads, head_dim // block_d)](
             o_part, lse_part, gate_buf, sink_buf, out, lse_dst, cache_seqlens, cu_seqlens_q,
+            aq_dst, asf_dst,
             num_tokens, gate_buf.stride(0), sink_buf.stride(0),
             H=num_heads, D=head_dim, NUM_SPLITS=num_splits,
             BLOCK_S=triton.next_power_of_2(num_splits), BLOCK_D=block_d,
-            GATED=not draft, WRITE_LSE=write_lse, B=num_reqs,
+            GATED=not draft, WRITE_LSE=write_lse,
+            WRITE_MXFP8=write_mxfp8, NUM_K_TILES=num_k_tiles,
+            B=num_reqs,
             BLOCK_B=max(1, triton.next_power_of_2(num_reqs)),
             BLOCK_N=_FA4_BLOCK_N, IS_LOCAL=window > 0, DRAFT=draft, WINDOW=window,
             num_warps=num_warps, launch_pdl=True,

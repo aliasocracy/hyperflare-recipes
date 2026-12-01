@@ -162,18 +162,27 @@ def test_parallax_config_defaults_and_export_cli():
         assert parsed.prefill_stage_mode == mode
 
     sigs = build_parallax_graph_signatures(cfg, draft_window=1024, has_terminal_op=True)
+    for b in (1, 2, 4, 8, 16):
+        assert f"speculative{b}x1" in sigs
+        assert sigs[f"speculative{b}x1"].draft_tokens == 0
+        assert sigs[f"speculative{b}x1"].confidence_width == 0
     for p in range(2, 9):
-        assert f"speculative1x8-tokens{p}" in sigs
-    assert "speculative1x4-tokens4" not in sigs
-    assert "speculative2x4-tokens8" not in sigs
-    assert "speculative4x4-tokens16" not in sigs
-    assert "speculative8x4-tokens24" in sigs
-    assert "speculative8x4-tokens32" in sigs
-    assert "speculative16x4-tokens32" in sigs
-    assert "speculative16x4-tokens64" in sigs
-    assert "speculative16x8-tokens128" in sigs
-    assert sigs["speculative16x8-tokens128"].packed_token_capacity == 128
-    assert sigs["speculative16x4-tokens64"].packed_token_capacity == 64
+        name = f"packed-speculative1x{p}-drafts{p - 1}-tokens{p}"
+        assert name in sigs
+        assert sigs[name].packed_token_capacity == p
+        assert sigs[name].draft_tokens == p - 1
+        assert sigs[name].confidence_width == p - 1
+        assert "speculative_prefix_limits" in sigs[name].inputs
+        assert "query_lengths" not in sigs[name].inputs
+    assert "packed-speculative4x8-drafts7-tokens12" in sigs
+    assert "packed-speculative8x4-drafts3-tokens12" in sigs
+    assert "packed-speculative8x4-drafts3-tokens20" in sigs
+    assert "packed-speculative16x2-drafts1-tokens20" in sigs
+    assert "packed-speculative16x2-drafts1-tokens24" in sigs
+    assert "packed-speculative16x4-tokens64" not in sigs
+    assert "speculative16x8-tokens128" not in sigs
+    assert cfg.decode_tokens == 24
+    assert cfg.decode_samples == 32
 
 
 def test_select_initial_hbm_experts_and_checkpoint_correction_bias(monkeypatch):
@@ -740,14 +749,30 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
         _rel_decode_combine_kernel,
         {
             "OPart": "*fp32", "LsePart": "*fp32", "Gate": "*bf16", "Sink": "*bf16", "Y": "*bf16", "LseOut": "*fp32",
-            "SeqLens": "*i32", "CuSeqlensQ": "*i32",
+            "SeqLens": "*i32", "CuSeqlensQ": "*i32", "Aq": "*bf16", "Asf": "*bf16",
             "num_tokens": "i32", "stride_gate": "i32", "stride_sink": "i32",
         },
         dict(
             H=48, D=128, NUM_SPLITS=36, BLOCK_S=64, BLOCK_D=128, GATED=True, WRITE_LSE=False,
+            WRITE_MXFP8=False, NUM_K_TILES=48,
             B=1, BLOCK_B=1, BLOCK_N=64, IS_LOCAL=False, DRAFT=False, WINDOW=1024,
         ),
         dict(num_warps=4, launch_pdl=True),
+    ))
+    cases.append((
+        "rel_decode_combine_mxfp8",
+        _rel_decode_combine_kernel,
+        {
+            "OPart": "*fp32", "LsePart": "*fp32", "Gate": "*bf16", "Sink": "*bf16", "Y": "*bf16", "LseOut": "*fp32",
+            "SeqLens": "*i32", "CuSeqlensQ": "*i32", "Aq": "*fp8e4nv", "Asf": "*u8",
+            "num_tokens": "i32", "stride_gate": "i32", "stride_sink": "i32",
+        },
+        dict(
+            H=48, D=128, NUM_SPLITS=9, BLOCK_S=16, BLOCK_D=128, GATED=True, WRITE_LSE=False,
+            WRITE_MXFP8=True, NUM_K_TILES=48,
+            B=1, BLOCK_B=1, BLOCK_N=128, IS_LOCAL=True, DRAFT=False, WINDOW=1024,
+        ),
+        dict(num_warps=1, launch_pdl=True),
     ))
 
     sig_fused_kv = {
@@ -1369,9 +1394,10 @@ lse_out = torch.empty(T_g, H_g, dtype=torch.float32)
 seq_lens_dc = torch.tensor([256, 256], dtype=torch.int32)
 cu_q_dc = torch.tensor([0, 2, 4], dtype=torch.int32)
 _rel_decode_combine_kernel[(T_g, H_g, 1)](
-    o_part, lse_part, gate_nc, sink_nc, y_dc, lse_out, seq_lens_dc, cu_q_dc,
+    o_part, lse_part, gate_nc, sink_nc, y_dc, lse_out, seq_lens_dc, cu_q_dc, y_dc, y_dc,
     T_g, gate_nc.stride(0), sink_nc.stride(0),
     H=H_g, D=D_g, NUM_SPLITS=4, BLOCK_S=4, BLOCK_D=128, GATED=True, WRITE_LSE=True,
+    WRITE_MXFP8=False, NUM_K_TILES=H_g,
     B=2, BLOCK_B=2, BLOCK_N=64, IS_LOCAL=False, DRAFT=False, WINDOW=1024,
 )
 w_dc = torch.exp2(lse_part - lse_part.max(0, keepdim=True).values)

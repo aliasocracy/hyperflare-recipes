@@ -231,47 +231,60 @@ class ParallaxPreparationConfig(BasePreparationConfig):
         )
 
     @property
+    def packed_speculative_round_shapes(self) -> tuple[tuple[int, int, int, int], ...]:
+        """Return ``(batch, width, drafts, packed_tokens)`` speculative shapes.
+
+        Uses depth-matched GPU-allocated Simpson rounds (``drafts = min(w - 1, packed - batch)``)
+        with complete ``B=1`` granularity (``2..w_max``) and C2C-bounded high-concurrency shapes
+        (``M <= 24`` at ``max_active=16``) so ``C=8..16`` stay below the Grace C2C cliff.
+        """
+        if not self.drafting:
+            return ()
+        batches = batch_capacities(self.max_active)
+        if self.speculative_fixed_width is not None or self.benchmark_selection is not None:
+            return tuple((b, w, max(0, w - 1), p) for b, w, p in self.speculative_round_shapes)
+        w_max = max(self.speculative_widths)
+        shapes: list[tuple[int, int, int, int]] = [(b, 1, 0, b) for b in batches]
+        if w_max <= 1:
+            return tuple(shapes)
+        cap = self.speculative_token_capacity or max(request_capacity(self.max_active), w_max)
+        # Per-batch packed token budgets bounded to stay under the Grace C2C bandwidth cliff.
+        packed_by_batch: dict[int, tuple[tuple[int, int], ...]] = {
+            1: tuple((p, p) for p in range(2, min(cap, w_max) + 1)),
+            2: tuple((min(w_max, p - 1), p) for p in (4, 6, 8, 12, 16) if 2 < p <= min(cap, 2 * w_max)),
+            4: tuple((min(w_max, p - 3), p) for p in (8, 12, 16, 24) if 4 < p <= min(cap, 4 * w_max)),
+            8: tuple((min(w_max, 4), p) for p in (12, 16, 20) if 8 < p <= min(cap, 8 * min(w_max, 4))),
+            16: tuple((min(w_max, 2), p) for p in (20, 24) if 16 < p <= min(cap, 16 * min(w_max, 2))),
+            32: tuple((min(w_max, 2), p) for p in (36, 40) if 32 < p <= min(cap, 32 * min(w_max, 2))),
+        }
+        seen = set(shapes)
+        for b in batches:
+            for w, p in packed_by_batch.get(b, ()):
+                drafts = min(w - 1, p - b)
+                if drafts >= 1 and w >= drafts + 1:
+                    entry = (b, w, drafts, p)
+                    if entry not in seen:
+                        shapes.append(entry)
+                        seen.add(entry)
+        return tuple(shapes)
+
+    @property
     def speculative_round_shapes(self):
         if self.benchmark_selection is not None:
             return self.benchmark_selection.speculative_round_shapes
         if not self.drafting:
             return ()
-        base = list(
-            parallel_speculative_shapes(
-                self.max_active,
-                self.speculative_widths,
-                self.speculative_token_capacity,
-                self.speculative_graph_budget or 32,
-                fixed_width=self.speculative_fixed_width,
+        if self.speculative_fixed_width is not None:
+            return tuple(
+                parallel_speculative_shapes(
+                    self.max_active,
+                    self.speculative_widths,
+                    self.speculative_token_capacity,
+                    self.speculative_graph_budget or 32,
+                    fixed_width=self.speculative_fixed_width,
+                )
             )
-        )
-        if self.speculative_fixed_width is None and max(self.speculative_widths) > 1:
-            w_max = max(self.speculative_widths)
-            cap = self.speculative_token_capacity or max(request_capacity(self.max_active), w_max)
-            existing = set(base)
-            # Ensure complete 1-token granularity (2..w_max) at B=1 so single-stream generation
-            # never spills into B=2/4 graphs for intermediate draft budgets.
-            for p in range(2, min(cap, w_max) + 1):
-                if (1, w_max, p) not in existing:
-                    base.append((1, w_max, p))
-                    existing.add((1, w_max, p))
-            if 4 in self.speculative_widths and w_max > 4:
-                # Add W=4 packed shapes only for high-concurrency batches (b >= 8) so low-concurrency
-                # requests (B=1..4) stay on W=8 up to 7 drafts while C=8..16 gain compact 3-draft rounds.
-                w4_candidates = {
-                    8: (16, 24, 32),
-                    16: (24, 32, 48, 64),
-                    32: (48, 64, 96, 128),
-                }
-                for b in batch_capacities(self.max_active):
-                    if b < 8:
-                        continue
-                    packed_opts = w4_candidates.get(b, (b * 4,))
-                    for p in packed_opts:
-                        if b <= p <= min(cap, b * 4) and (b, 4, p) not in existing:
-                            base.append((b, 4, p))
-                            existing.add((b, 4, p))
-        return tuple(base)
+        return tuple((b, w, p) for b, w, _, p in self.packed_speculative_round_shapes)
 
     @property
     def draft_tokens(self) -> int:
@@ -354,16 +367,34 @@ def build_parallax_graph_signatures(
                         packed_token_capacity=0,
                     )
     if config.drafting:
-        for batch, w, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
-            name = f"speculative{batch}x{w}-tokens{packed}"
-            signatures[name] = GraphSignature(
-                "speculative",
-                batch,
-                w,
-                FORWARD_INPUT_FIELDS,
-                speculation_enabled=True,
-                packed_token_capacity=packed,
-            )
+        use_gpu_packed = config.speculative_fixed_width is None and config.benchmark_selection is None and config.draft_tokens > 0
+        packed_inputs = tuple(f for f in FORWARD_INPUT_FIELDS if f != "query_lengths") + ("speculative_prefix_limits",)
+        for batch, w, drafts, packed in sorted(
+            config.packed_speculative_round_shapes, key=lambda x: (x[3], x[0], x[2]), reverse=True
+        ):
+            if use_gpu_packed and drafts > 0:
+                name = f"packed-speculative{batch}x{w}-drafts{drafts}-tokens{packed}"
+                signatures[name] = GraphSignature(
+                    "speculative",
+                    batch,
+                    w,
+                    packed_inputs,
+                    speculation_enabled=True,
+                    packed_token_capacity=packed,
+                    draft_tokens=drafts,
+                    confidence_width=drafts,
+                )
+            else:
+                name = f"speculative{batch}x{w}" if (use_gpu_packed and w == 1) else f"speculative{batch}x{w}-tokens{packed}"
+                signatures[name] = GraphSignature(
+                    "speculative",
+                    batch,
+                    w,
+                    FORWARD_INPUT_FIELDS,
+                    speculation_enabled=True,
+                    packed_token_capacity=packed,
+                    draft_tokens=0 if w == 1 else drafts,
+                )
     for enabled in serving_modes(config.drafting, config.mtp_only):
         suffix = "-no-mtp" if config.drafting and not enabled else ""
         for cap in reversed(batches):
@@ -1294,10 +1325,11 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         )
 
     with phase(progress, "Construct SM103 Parallax graph catalog"):
-        def add(name, forward, kind, rows, toks, fields, enabled=None, packed=0):
+        def add(name, forward, kind, rows, toks, fields, enabled=None, packed=0, draft_tokens=None, confidence_width=0):
             forwards[name] = forward
             signatures[name] = GraphSignature(
-                kind, rows, toks, tuple(fields), speculation_enabled=enabled, packed_token_capacity=packed
+                kind, rows, toks, tuple(fields), speculation_enabled=enabled,
+                packed_token_capacity=packed, draft_tokens=draft_tokens, confidence_width=confidence_width,
             )
 
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
@@ -1358,14 +1390,66 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                         )
                         add(name, forward, kind, rows, cap if mode == "prefill" else 1, fields, enabled)
 
+        proposal_confidence = None
         if speculation is not None:
-            for batch, w, packed in sorted(
-                config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
-            ):
-                name = f"speculative{batch}x{w}-tokens{packed}"
-                forward = PreparedParallelDraftRound(speculation, batch, w, name, target_token_capacity=packed)
-                forward.prepare()
-                add(name, forward, "speculative", batch, w, forward_inputs, True, packed)
+            use_gpu_packed = (
+                config.speculative_fixed_width is None
+                and config.benchmark_selection is None
+                and config.draft_tokens > 0
+            )
+            if use_gpu_packed:
+                from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+
+                proposal_confidence = core_storage.host_allocate(
+                    "proposal_confidence", (2, slots, config.draft_tokens), torch.float32
+                )
+                buffers["proposal_confidence"] = proposal_confidence.device_view
+                prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
+                buffers["speculative_prefix_limits"] = prefix_limits
+                packed_inputs = tuple(f for f in forward_inputs if f != "query_lengths") + (
+                    "speculative_prefix_limits",
+                )
+                proposals: dict[tuple[int, int], PreparedParallelDraftRound] = {}
+                for batch, w, drafts, packed in sorted(
+                    config.packed_speculative_round_shapes, key=lambda x: (x[3], x[0], x[2]), reverse=True
+                ):
+                    if drafts == 0:
+                        name = f"speculative{batch}x1"
+                        forward = PreparedParallelDraftRound(
+                            speculation, batch, 1, name, target_token_capacity=packed
+                        )
+                        forward.prepare()
+                        add(name, forward, "speculative", batch, 1, forward_inputs, True, packed, draft_tokens=0)
+                        continue
+                    prop_key = (batch, drafts)
+                    if prop_key not in proposals:
+                        prop_name = f"proposal{batch}x{drafts + 1}"
+                        source = PreparedParallelDraftRound(
+                            speculation, batch, drafts + 1, prop_name, proposal_only=True
+                        )
+                        source.prepare()
+                        proposals[prop_key] = source
+                    target_name = f"verification{batch}x{w}-tokens{packed}"
+                    target = PreparedParallelDraftRound(
+                        speculation, batch, w, target_name, generate_proposals=False, target_token_capacity=packed
+                    )
+                    target.prepare()
+                    name = f"packed-speculative{batch}x{w}-drafts{drafts}-tokens{packed}"
+                    forward = PreparedPackedSpeculativeRound(
+                        proposals[prop_key], target, prefix_limits, proposal_confidence.device_view, name=name
+                    )
+                    add(
+                        name, forward, "speculative", batch, w, packed_inputs, True, packed,
+                        draft_tokens=drafts, confidence_width=drafts,
+                    )
+            else:
+                for batch, w, packed in sorted(
+                    config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
+                ):
+                    name = f"speculative{batch}x{w}-tokens{packed}"
+                    forward = PreparedParallelDraftRound(speculation, batch, w, name, target_token_capacity=packed)
+                    forward.prepare()
+                    add(name, forward, "speculative", batch, w, forward_inputs, True, packed)
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in serving_modes(config.drafting, config.mtp_only):
@@ -1545,10 +1629,12 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             weights, mover, scale_scratch, prefill_stager, shared_moe_cold_stream,
             pool, requests, inputs, admission, commands, completion,
             forwards, arena, session, compiled, stream, graph_pool, speculation,
-            vision_state, shared_scratch,
+            vision_state, shared_scratch, proposal_confidence,
         ),
         close_resources=(),
     )
+    if proposal_confidence is not None:
+        prepared.proposal_confidence = proposal_confidence.host_view
     wired = attach_worker_metrics_to_export_manifest(
         prepared,
         core_storage,

@@ -272,7 +272,24 @@ class PreparedParallaxLayer(torch.nn.Module):
         if self.input_mix is None:
             streams = tuple(fi_rmsnorm(state.partial, norm, eps=t.eps) for norm in self.weights.input_norms)
         else:
-            streams = self.input_mix((*state.blocks, state.partial))
+            fused_streams = None
+            projs = getattr(self.weights.attention, "projections", ())
+            if (
+                self.mode in ("decode", "verify")
+                and self.tokens <= 64
+                and len(projs) > 0
+                and not isinstance(projs[0], torch.Tensor)
+                and getattr(self.attention, "mxfp8_aq", None) is not None
+                and getattr(self.attention, "mxfp8_asf", None) is not None
+            ):
+                k_in = t.hidden
+                aq_elems = self.tokens * k_in
+                sf_size = triton.cdiv(self.tokens, 128) * triton.cdiv(k_in // 32, 4) * 512
+                if self.attention.mxfp8_aq.numel() >= aq_elems and self.attention.mxfp8_asf.numel() >= sf_size:
+                    aq0 = self.attention.mxfp8_aq[:aq_elems].view(torch.float8_e4m3fn).view(self.tokens, k_in)
+                    asf0 = self.attention.mxfp8_asf[:sf_size]
+                    fused_streams = self.input_mix.call_mxfp8_stream0((*state.blocks, state.partial), aq0, asf0)
+            streams = fused_streams if fused_streams is not None else self.input_mix((*state.blocks, state.partial))
 
         attention_raw, attention_values = self.attention.attend(
             streams, m, global_lengths=global_lengths, local_decode_ring=local_decode_ring
