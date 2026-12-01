@@ -174,14 +174,16 @@ def test_parallax_config_defaults_and_export_cli():
         assert sigs[name].confidence_width == p - 1
         assert "speculative_prefix_limits" in sigs[name].inputs
         assert "query_lengths" not in sigs[name].inputs
-    assert "packed-speculative4x8-drafts7-tokens12" in sigs
+    assert "packed-speculative4x4-drafts3-tokens8" in sigs
+    assert "packed-speculative4x4-drafts3-tokens12" in sigs
+    assert "packed-speculative4x4-drafts3-tokens16" in sigs
     assert "packed-speculative8x4-drafts3-tokens12" in sigs
-    assert "packed-speculative8x4-drafts3-tokens20" in sigs
-    assert "packed-speculative16x2-drafts1-tokens20" in sigs
-    assert "packed-speculative16x2-drafts1-tokens24" in sigs
-    assert "packed-speculative16x4-tokens64" not in sigs
+    assert "packed-speculative8x4-drafts3-tokens16" in sigs
+    assert "packed-speculative8x4-drafts3-tokens20" not in sigs
+    assert "packed-speculative16x2-drafts1-tokens20" not in sigs
+    assert "packed-speculative16x2-drafts1-tokens24" not in sigs
     assert "speculative16x8-tokens128" not in sigs
-    assert cfg.decode_tokens == 24
+    assert cfg.decode_tokens == 16
     assert cfg.decode_samples == 32
 
 

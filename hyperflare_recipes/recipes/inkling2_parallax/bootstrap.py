@@ -235,8 +235,9 @@ class ParallaxPreparationConfig(BasePreparationConfig):
         """Return ``(batch, width, drafts, packed_tokens)`` speculative shapes.
 
         Uses depth-matched GPU-allocated Simpson rounds (``drafts = min(w - 1, packed - batch)``)
-        with complete ``B=1`` granularity (``2..w_max``) and C2C-bounded high-concurrency shapes
-        (``M <= 24`` at ``max_active=16``) so ``C=8..16`` stay below the Grace C2C cliff.
+        with single-token ``B=1`` granularity (``2..w_max``) and ``M <= 16`` packed budgets
+        (at ``max_active=16``) so every decode/verify round fits in a single ``tile_m=16`` HBM
+        MoE tile and ``B >= 16`` uses width-1 decode without speculative overhead.
         """
         if not self.drafting:
             return ()
@@ -248,14 +249,14 @@ class ParallaxPreparationConfig(BasePreparationConfig):
         if w_max <= 1:
             return tuple(shapes)
         cap = self.speculative_token_capacity or max(request_capacity(self.max_active), w_max)
-        # Per-batch packed token budgets bounded to stay under the Grace C2C bandwidth cliff.
+        # Keep speculative packed rounds within M <= 16 (one tile_m=16 HBM MoE tile);
+        # B >= 16 stays on width-1 decode where crossing M=16 adds more latency than drafts yield.
+        w4 = min(w_max, 4)
         packed_by_batch: dict[int, tuple[tuple[int, int], ...]] = {
             1: tuple((p, p) for p in range(2, min(cap, w_max) + 1)),
             2: tuple((min(w_max, p - 1), p) for p in (4, 6, 8, 12, 16) if 2 < p <= min(cap, 2 * w_max)),
-            4: tuple((min(w_max, p - 3), p) for p in (8, 12, 16, 24) if 4 < p <= min(cap, 4 * w_max)),
-            8: tuple((min(w_max, 4), p) for p in (12, 16, 20) if 8 < p <= min(cap, 8 * min(w_max, 4))),
-            16: tuple((min(w_max, 2), p) for p in (20, 24) if 16 < p <= min(cap, 16 * min(w_max, 2))),
-            32: tuple((min(w_max, 2), p) for p in (36, 40) if 32 < p <= min(cap, 32 * min(w_max, 2))),
+            4: tuple((w4, p) for p in (8, 12, 16) if 4 < p <= min(cap, 4 * w4)),
+            8: tuple((w4, p) for p in (12, 16) if 8 < p <= min(cap, 8 * w4)),
         }
         seen = set(shapes)
         for b in batches:
@@ -1561,7 +1562,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
     if config.drafting:
         server_config.update(
             speculative_widths=tuple(sorted({w for _, w, _ in config.speculative_round_shapes})),
-            speculative_token_capacity=config.speculative_token_capacity,
+            speculative_token_capacity=config.decode_tokens,
             speculative_fixed_width=config.speculative_fixed_width,
         )
 
