@@ -194,12 +194,13 @@ def _qr_clip_shear_loop_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_E: tl.constexpr,
 ):
-    """Per-token prefill CTA (T >= 256): clip Q and R once, then sweep relative bias chunks."""
+    """Per-(token, head_group) prefill CTA (T >= 256): clip Q and R once, then sweep relative bias chunks."""
     tok = tl.program_id(0).to(tl.int64)
+    head_group = tl.program_id(1)
     if tok >= T:
         return
     E_PAD: tl.constexpr = E + 256
-    heads = tl.arange(0, BLOCK_H)[:, None]
+    heads = head_group * BLOCK_H + tl.arange(0, BLOCK_H)[:, None]
     h_mask = heads < H
     tl.extra.cuda.gdc_wait()
     tau = tl.load(Tau + tok) if HAS_TAU else 1.0
@@ -266,8 +267,9 @@ def qr_clip_and_shear(
     r_2d = r_raw.reshape(T, -1)
     tau_buf = tau if tau is not None else q_scale
     if T >= 256:
-        block_h = max(16, triton.next_power_of_2(H))
-        _qr_clip_shear_loop_kernel[(T,)](
+        block_h = 16 if (H >= 32 and H % 16 == 0 and H != triton.next_power_of_2(H)) else max(16, triton.next_power_of_2(H))
+        h_groups = triton.cdiv(H, block_h)
+        _qr_clip_shear_loop_kernel[(T, h_groups)](
             q_2d,
             r_2d,
             q_scale,
@@ -294,7 +296,7 @@ def qr_clip_and_shear(
             HAS_TAU=tau is not None,
             BLOCK_H=block_h,
             BLOCK_E=BLOCK_E,
-            num_warps=4,
+            num_warps=8,
             enable_fp_fusion=False,
             launch_pdl=True,
         )

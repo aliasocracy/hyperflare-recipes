@@ -37,6 +37,7 @@ from .sm103_blocks import (
     PreparedSm103DraftContext,
     Sm103LayerCache,
     Sm103SpeculativePreparation,
+    _softcap_mask_logits_cast_kernel,
     _softcap_mask_logits_inplace_kernel,
     _softcap_slice_logits_kernel,
     allocate_sm103_decoder_scratch,
@@ -79,6 +80,7 @@ class PreparedParallaxLayer(torch.nn.Module):
         name: str,
         examples: dict,
         compute_sms: int | None = None,
+        retain_slot: int | None = None,
     ):
         super().__init__()
         self.layer = layer
@@ -92,6 +94,13 @@ class PreparedParallaxLayer(torch.nn.Module):
         self._moe_supports_selective = any(
             param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "selective_stage"
             for param in inspect.signature(moe_runner.forward_layer).parameters.values()
+        )
+        self._moe_supports_pre_attn_pred = (
+            hasattr(moe_runner, "prefetch_prefill_selective")
+            and any(
+                param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "pre_attn_predicted"
+                for param in inspect.signature(moe_runner.forward_layer).parameters.values()
+            )
         )
 
         self.attention = PreparedSm103Attention(
@@ -124,6 +133,28 @@ class PreparedParallaxLayer(torch.nn.Module):
         )
         self.mlp_out_buf = shared_attn_scratch["mlp_out"][:tokens]
         self.router_logits_buf = shared_attn_scratch["router_logits"][:tokens]
+        self.attn_conv_out_buf = (
+            shared_attn_scratch["attn_conv_out"][:tokens]
+            if (mode == "prefill" and "attn_conv_out" in shared_attn_scratch)
+            else None
+        )
+        if mode == "prefill":
+            if (
+                retain_slot is not None
+                and "prefill_retained_partials" in shared_attn_scratch
+                and retain_slot < shared_attn_scratch["prefill_retained_partials"].shape[0]
+            ):
+                self.next_partial_buf = shared_attn_scratch["prefill_retained_partials"][retain_slot, :tokens]
+            elif retain_slot is None and "prefill_partial_pingpong" in shared_attn_scratch:
+                self.next_partial_buf = shared_attn_scratch["prefill_partial_pingpong"][layer & 1, :tokens]
+            else:
+                self.next_partial_buf = None
+            self.pred_x_buf = shared_attn_scratch.get("pred_x_buf")
+            self.pred_x_norm_buf = shared_attn_scratch.get("pred_x_norm_buf")
+            self.pred_router_logits_buf = shared_attn_scratch.get("pred_router_logits")
+        else:
+            self.next_partial_buf = None
+            self.pred_x_buf = self.pred_x_norm_buf = self.pred_router_logits_buf = None
         if weights.router.dtype == torch.float32:
             self.router_in_f32 = (
                 shared_attn_scratch["router_in_f32"][:tokens]
@@ -153,13 +184,57 @@ class PreparedParallaxLayer(torch.nn.Module):
         use_urgent_prefetch: bool,
     ):
         t = self.text
-        stage_layer = prefill_stager is not None and self.moe_runner.queue_header is not None
+        is_full_hbm = bool(getattr(self.weights.experts, "is_full_hbm", False))
+        stage_layer = (not is_full_hbm) and prefill_stager is not None and self.moe_runner.queue_header is not None
         is_selective = stage_layer and bool(selective_stage)
         cur_stage_buf = 0 if is_selective else ((self.layer & 1) if stage_layer else 0)
+        run_urgent = (not is_full_hbm) and use_urgent_prefetch
+        run_pre_attn_pred = (
+            self.mode == "prefill"
+            and is_selective
+            and not is_full_hbm
+            and self.tokens >= 1024
+            and self._moe_supports_pre_attn_pred
+            and self.pred_x_buf is not None
+            and self.pred_x_norm_buf is not None
+            and self.pred_router_logits_buf is not None
+        )
+
+        # Pre-attention predictive selective prefill staging: run the ~45us subsampled router and
+        # enqueue TMA directly on main_stream BEFORE input_mix/attention so the hardware-partitioned
+        # 8-SM persistent mover begins transferring cold experts immediately without cold_stream starvation.
+        if run_pre_attn_pred:
+            s_pred = min(self.tokens, int(self.pred_x_buf.shape[0]))
+            row_stride = max(1, self.tokens // s_pred)
+            pred_x = self.pred_x_buf[:s_pred]
+            pred_x_norm = self.pred_x_norm_buf[:s_pred]
+            pred_logits = self.pred_router_logits_buf[:s_pred]
+            pred_x.copy_(state.partial[::row_stride][:s_pred])
+            fi_rmsnorm(pred_x, self.weights.mlp_norm, eps=t.eps, out=pred_x_norm)
+            if self.weights.router.dtype == torch.bfloat16:
+                mm_bf16(
+                    pred_x_norm,
+                    self.weights.router.T,
+                    out=pred_logits,
+                    out_dtype=torch.float32,
+                    backend="cublaslt",
+                    workspace_buffer=self.mm_ws,
+                )
+            else:
+                torch.mm(pred_x_norm.float(), self.weights.router.T, out=pred_logits)
+            self.moe_runner.prefetch_prefill_selective(
+                pred_logits,
+                self.weights.correction,
+                self.weights.experts,
+                prefill_stager,
+                stage_buf_idx=cur_stage_buf,
+                positions=m.positions,
+                row_stride=row_stride,
+            )
 
         # Pre-attention urgent cold-expert prefetch (decode/verify M <= 8) overlapped with attention.
         # Dedicated cold_mm_ws keeps cold_stream GEMM workspace disjoint from main_stream mm_ws.
-        if use_urgent_prefetch:
+        if run_urgent:
             main_stream = torch.cuda.current_stream(self.mlp_out_buf.device)
             self.moe_runner.cold_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.moe_runner.cold_stream):
@@ -190,14 +265,16 @@ class PreparedParallaxLayer(torch.nn.Module):
             streams, m, global_lengths=global_lengths, local_decode_ring=local_decode_ring
         )
 
-        if use_urgent_prefetch:
+        if run_urgent:
             torch.cuda.current_stream(self.mlp_out_buf.device).wait_stream(self.moe_runner.cold_stream)
 
         if self.mode == "decode":
             attention = self.attention_convolution.forward_and_commit(attention_raw, m)
             attention_previous = None
         else:
-            attention, attention_previous = self.attention_convolution(attention_raw, m)
+            attention, attention_previous = self.attention_convolution(
+                attention_raw, m, out=self.attn_conv_out_buf
+            )
             if self.mode == "prefill":
                 self.attention_convolution.commit(attention_previous, attention_raw, m)
 
@@ -241,7 +318,7 @@ class PreparedParallaxLayer(torch.nn.Module):
         # Verify commit() reads each layer's mlp_raw after all 48 layers finish -> disjoint buffer.
         mlp_out_dst = torch.empty_like(self.mlp_out_buf) if self.mode == "verify" else self.mlp_out_buf
         selective_kw = (
-            {"selective_stage": True}
+            {"selective_stage": True, **({"pre_attn_predicted": True} if run_pre_attn_pred else {})}
             if is_selective
             else ({"selective_stage": False} if self._moe_supports_selective else {})
         )
@@ -262,9 +339,10 @@ class PreparedParallaxLayer(torch.nn.Module):
             **router_kw,
         )
 
-        # Allocate a disjoint output buffer per layer so tensors retained in state.blocks
-        # (layers 5, 11, ..., 41) or draft taps (layers 4, 10, ..., 40) are never overwritten.
-        next_partial = torch.empty_like(attention)
+        # Prefill reuses ping-pong/retained shared scratch slots; decode/verify allocate disjoint outputs.
+        next_partial = (
+            self.next_partial_buf if self.next_partial_buf is not None else torch.empty_like(attention)
+        )
         reset_block = self.layer % t.residual_block == 0
         addend0 = attention if reset_block else state.partial
         addend1 = None if reset_block else attention
@@ -315,6 +393,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
         prefill_stage_min_tokens: int = 128,
         selective_stage_min_tokens: int = 128,
         hbm_tactics: dict[int, tuple[int, int]] | None = None,
+        full_hbm_tactics: dict[int, tuple[int, int]] | None = None,
         cold_host_tactics: dict[int, tuple[int, int]] | None = None,
         cold_staged_tactics: dict[int, tuple[int, int]] | None = None,
         shared_scratch: dict[str, torch.Tensor] | None = None,
@@ -370,9 +449,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
             )
             self.selective_stage = False
         self.use_dekker = queue_header is not None
-        self.use_urgent_prefetch = (
-            mode in ("decode", "verify") and tokens <= 8 and self.use_dekker and queue_header is not None
-        )
+        self.use_urgent_prefetch = False
         text = weights.config.text
         device = weights.embedding.device
         self.first_token = persistent_zeros((1,), torch.int64, device)
@@ -389,46 +466,65 @@ class PreparedParallaxDecoder(torch.nn.Module):
         use_staged = self.prefill_stager is not None and queue_header is not None
         cold_local = self.prefill_stager.max_staged_rows if use_staged else text.experts
         hbm_tactic = (hbm_tactics or {}).get(tokens)
+        full_hbm_tactic = (full_hbm_tactics or {}).get(tokens)
         cold_tactic = ((cold_staged_tactics if use_staged else cold_host_tactics) or {}).get(tokens)
 
         runner_cache = shared_scratch.setdefault("_moe_runner_cache", {})
-        runner_key = (tokens, bool(use_staged), int(cold_local))
-        if runner_key not in runner_cache:
-            runner_cache[runner_key] = PreparedSm103Nvfp4CsfMoE(
-                num_tokens=tokens,
-                num_experts=text.experts,
-                hbm_slots=weights.parallax.hbm_slots,
-                hidden_size=text.hidden,
-                intermediate_size=text.intermediate,
-                top_k=text.experts_per_token,
-                scaling_factor=text.route_scale,
-                scale_scratch=scale_scratch,
-                kernel_cache=kernel_cache,
-                device=device,
-                hbm_tactic=hbm_tactic,
-                cold_tactic=cold_tactic,
-                queue_header=queue_header,
-                rank0_experts=text.experts,
-                num_host_experts=text.experts,
-                cold_local_experts=cold_local,
-                sample_layer=weights.layers[0].experts,
-                shared_scratch=shared_scratch,
-                cold_stream=moe_cold_stream,
-                activation="situ",
-            )
-        self.moe_runner = runner_cache[runner_key]
+
+        def _get_runner(layer_w: ParallaxLayerWeights) -> PreparedSm103Nvfp4CsfMoE:
+            exp = layer_w.experts
+            is_full = bool(getattr(exp, "is_full_hbm", False))
+            exp_hbm_slots = int(getattr(exp, "hbm_slots", weights.parallax.hbm_slots))
+            r_staged = False if is_full else bool(use_staged)
+            r_cold_local = 0 if is_full else int(cold_local)
+            r_key = (tokens, exp_hbm_slots, r_staged, r_cold_local)
+            if r_key not in runner_cache:
+                runner_cache[r_key] = PreparedSm103Nvfp4CsfMoE(
+                    num_tokens=tokens,
+                    num_experts=text.experts,
+                    hbm_slots=exp_hbm_slots,
+                    hidden_size=text.hidden,
+                    intermediate_size=text.intermediate,
+                    top_k=text.experts_per_token,
+                    scaling_factor=text.route_scale,
+                    scale_scratch=scale_scratch,
+                    kernel_cache=kernel_cache,
+                    device=device,
+                    hbm_tactic=full_hbm_tactic if is_full else hbm_tactic,
+                    cold_tactic=None if is_full else cold_tactic,
+                    queue_header=None if is_full else queue_header,
+                    rank0_experts=text.experts,
+                    num_host_experts=text.experts,
+                    cold_local_experts=text.experts if is_full else r_cold_local,
+                    sample_layer=exp,
+                    shared_scratch=shared_scratch,
+                    cold_stream=moe_cold_stream,
+                    activation="situ",
+                )
+            return runner_cache[r_key]
+
         ex = {} if examples is None else examples
+        n_layers = len(weights.layers)
+        draft_taps = set(weights.config.draft.taps) if weights.draft is not None else set()
+        retained_indices = [
+            idx
+            for idx in range(n_layers)
+            if ((idx + 1) < n_layers and ((idx + 1) % text.residual_block == 0 or (idx + 1) in draft_taps))
+        ]
+        retain_map = {idx: slot for slot, idx in enumerate(retained_indices)}
         self.layers = torch.nn.ModuleList([
             PreparedParallaxLayer(
                 idx, layer_w, text, pool, metadata,
-                mode=mode, tokens=tokens, moe_runner=self.moe_runner,
+                mode=mode, tokens=tokens, moe_runner=_get_runner(layer_w),
                 mm_workspace=self.mm_ws, cold_mm_workspace=self.cold_mm_ws,
                 shared_attn_scratch=shared_scratch,
                 session=session, name=f"{name}.layer{idx}", examples=ex,
                 compute_sms=compute_sms,
+                retain_slot=retain_map.get(idx),
             )
             for idx, layer_w in enumerate(weights.layers)
         ])
+        self.moe_runner = getattr(self.layers[0], "moe_runner", None) if self.layers else None
         self.has_local = any(layer.attention.local for layer in self.layers)
         self.batched_conv_commit = None
         if mode == "verify" and self.layers:
@@ -538,7 +634,11 @@ class PreparedParallaxDecoder(torch.nn.Module):
             if w.draft is not None:
                 normalized = self.output_mix((*state.blocks, state.partial))[0]
                 taps.append(normalized)
-                auxiliary = torch.stack(taps, dim=1)
+                auxiliary = (
+                    torch.stack(taps, dim=1, out=self.auxiliary)
+                    if (self.auxiliary is not None and len(taps) == self.auxiliary.shape[1])
+                    else torch.stack(taps, dim=1)
+                )
             else:
                 auxiliary = None
             return None, None, auxiliary, tuple(records)
@@ -547,61 +647,98 @@ class PreparedParallaxDecoder(torch.nn.Module):
             taps.append(normalized)
         head_hidden = normalized if self.compact_head else normalized[m.sample_indices]
         rows = head_hidden.shape[0]
-        total_vocab = w.head.shape[0]
+        is_mxfp8_head = not isinstance(w.head, torch.Tensor)
+        total_vocab = int(w.head.out_features) if is_mxfp8_head else int(w.head.shape[0])
         if head_hidden.is_cuda:
-            raw_logits = torch.empty((rows, total_vocab), dtype=torch.float32, device=head_hidden.device)
-            # Keep w.head at its 64-aligned padded shape (201024 x 4608) so SM100 tcgen05 BF16 GEMM
-            # runs instead of Ampere SM80 align2 fallback triggered by slicing [:200058].
-            if _DEEP_GEMM is not None and total_vocab % 64 == 0 and head_hidden.shape[1] % 64 == 0:
-                prev_sms = _DEEP_GEMM.get_num_sms()
-                prev_pdl = _DEEP_GEMM.get_pdl()
-                try:
-                    if self.compute_sms is not None:
-                        _DEEP_GEMM.set_num_sms(int(self.compute_sms))
-                    _DEEP_GEMM.set_pdl(True)
-                    _DEEP_GEMM.use_deterministic_algorithms(True)
-                    _DEEP_GEMM.bf16_gemm_nt(head_hidden, w.head, raw_logits)
-                finally:
-                    _DEEP_GEMM.set_pdl(prev_pdl)
-                    _DEEP_GEMM.set_num_sms(prev_sms)
-            else:
-                lm_backend = "cutlass" if (total_vocab % 4 == 0 and head_hidden.shape[1] % 8 == 0) else "cublaslt"
-                mm_bf16(
-                    head_hidden,
-                    w.head.T,
-                    out=raw_logits,
-                    out_dtype=torch.float32,
-                    backend=lm_backend,
-                    workspace_buffer=self.mm_ws,
-                )
             block_v = 1024
-            if self.vocabulary_parallel:
-                _softcap_mask_logits_inplace_kernel[(rows, triton.cdiv(total_vocab, block_v))](
-                    raw_logits,
-                    raw_logits.stride(0),
-                    float(t.softcap),
-                    int(t.valid_vocabulary),
-                    TOTAL_V=total_vocab,
-                    BLOCK=block_v,
-                    num_warps=4,
-                    enable_fp_fusion=False,
-                )
-                logits = raw_logits[m.sample_indices] if self.compact_head else raw_logits
+            if is_mxfp8_head:
+                from .sm103_blocks import _mxfp8_linear
+
+                raw_bf16 = _mxfp8_linear(head_hidden, w.head, self.mm_ws)
+                if self.vocabulary_parallel:
+                    logits = torch.empty((rows, total_vocab), dtype=torch.float32, device=head_hidden.device)
+                    _softcap_mask_logits_cast_kernel[(rows, triton.cdiv(total_vocab, block_v))](
+                        raw_bf16,
+                        raw_bf16.stride(0),
+                        logits,
+                        logits.stride(0),
+                        float(t.softcap),
+                        int(t.valid_vocabulary),
+                        TOTAL_V=total_vocab,
+                        BLOCK=block_v,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                    if self.compact_head:
+                        logits = logits[m.sample_indices]
+                else:
+                    logits = torch.empty((rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device)
+                    _softcap_slice_logits_kernel[(rows, triton.cdiv(t.valid_vocabulary, block_v))](
+                        raw_bf16,
+                        raw_bf16.stride(0),
+                        logits,
+                        logits.stride(0),
+                        float(t.softcap),
+                        VALID_V=int(t.valid_vocabulary),
+                        BLOCK=block_v,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                    if self.compact_head:
+                        logits = logits[m.sample_indices]
             else:
-                logits = torch.empty((rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device)
-                _softcap_slice_logits_kernel[(rows, triton.cdiv(t.valid_vocabulary, block_v))](
-                    raw_logits,
-                    raw_logits.stride(0),
-                    logits,
-                    logits.stride(0),
-                    float(t.softcap),
-                    VALID_V=int(t.valid_vocabulary),
-                    BLOCK=block_v,
-                    num_warps=4,
-                    enable_fp_fusion=False,
-                )
-                if self.compact_head:
-                    logits = logits[m.sample_indices]
+                raw_logits = torch.empty((rows, total_vocab), dtype=torch.float32, device=head_hidden.device)
+                # Keep w.head at its 64-aligned padded shape (201024 x 4608) so SM100 tcgen05 BF16 GEMM
+                # runs instead of Ampere SM80 align2 fallback triggered by slicing [:200058].
+                if _DEEP_GEMM is not None and total_vocab % 64 == 0 and head_hidden.shape[1] % 64 == 0:
+                    prev_sms = _DEEP_GEMM.get_num_sms()
+                    prev_pdl = _DEEP_GEMM.get_pdl()
+                    try:
+                        if self.compute_sms is not None:
+                            _DEEP_GEMM.set_num_sms(int(self.compute_sms))
+                        _DEEP_GEMM.set_pdl(True)
+                        _DEEP_GEMM.use_deterministic_algorithms(True)
+                        _DEEP_GEMM.bf16_gemm_nt(head_hidden, w.head, raw_logits)
+                    finally:
+                        _DEEP_GEMM.set_pdl(prev_pdl)
+                        _DEEP_GEMM.set_num_sms(prev_sms)
+                else:
+                    lm_backend = "cutlass" if (total_vocab % 4 == 0 and head_hidden.shape[1] % 8 == 0) else "cublaslt"
+                    mm_bf16(
+                        head_hidden,
+                        w.head.T,
+                        out=raw_logits,
+                        out_dtype=torch.float32,
+                        backend=lm_backend,
+                        workspace_buffer=self.mm_ws,
+                    )
+                if self.vocabulary_parallel:
+                    _softcap_mask_logits_inplace_kernel[(rows, triton.cdiv(total_vocab, block_v))](
+                        raw_logits,
+                        raw_logits.stride(0),
+                        float(t.softcap),
+                        int(t.valid_vocabulary),
+                        TOTAL_V=total_vocab,
+                        BLOCK=block_v,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                    logits = raw_logits[m.sample_indices] if self.compact_head else raw_logits
+                else:
+                    logits = torch.empty((rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device)
+                    _softcap_slice_logits_kernel[(rows, triton.cdiv(t.valid_vocabulary, block_v))](
+                        raw_logits,
+                        raw_logits.stride(0),
+                        logits,
+                        logits.stride(0),
+                        float(t.softcap),
+                        VALID_V=int(t.valid_vocabulary),
+                        BLOCK=block_v,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                    if self.compact_head:
+                        logits = logits[m.sample_indices]
         else:
             raw_logits = torch.empty(
                 (rows, t.valid_vocabulary), dtype=torch.float32, device=head_hidden.device
@@ -623,7 +760,14 @@ class PreparedParallaxDecoder(torch.nn.Module):
             if self.compact_head:
                 logits = logits[m.sample_indices]
         sampled_hidden = normalized[m.sample_indices] if self.compact_head else head_hidden
-        auxiliary = torch.stack(taps, dim=1) if taps else None
+        if taps:
+            auxiliary = (
+                torch.stack(taps, dim=1, out=self.auxiliary)
+                if (self.auxiliary is not None and len(taps) == self.auxiliary.shape[1])
+                else torch.stack(taps, dim=1)
+            )
+        else:
+            auxiliary = None
         return sampled_hidden, logits, auxiliary, tuple(records)
 
     def commit(self, counts, records, metadata):
@@ -669,11 +813,23 @@ def allocate_parallax_scratch(
         compute_sms=compute_sms,
     )
     M, H, E, K = int(max_tokens), int(text.hidden), int(text.experts), int(text.experts_per_token)
-    hbm_slots = int(parallax.hbm_slots)
+    max_hbm_slots = max(int(parallax.hbm_slots), E if getattr(parallax, "full_hbm_layers", ()) else 0)
     sf_rows = (M + 15) // 16 * 16
+    pred_rows = min(M, 512)
+    draft_taps = set(draft.taps) if draft is not None else set()
+    num_retained = sum(
+        1
+        for idx in range(int(text.layers))
+        if ((idx + 1) < int(text.layers) and ((idx + 1) % int(text.residual_block) == 0 or (idx + 1) in draft_taps))
+    )
     bufs.update({
         "router_logits": torch.empty((M, E), dtype=torch.float32, device=device),
         "cold_mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
+        "attn_conv_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
+        "prefill_partial_pingpong": torch.empty((2, M, H), dtype=torch.bfloat16, device=device),
+        "pred_x_buf": torch.empty((pred_rows, H), dtype=torch.bfloat16, device=device),
+        "pred_x_norm_buf": torch.empty((pred_rows, H), dtype=torch.bfloat16, device=device),
+        "pred_router_logits": torch.empty((pred_rows, E), dtype=torch.float32, device=device),
         "moe_x_fp4": torch.empty((M, H // 2), dtype=torch.uint8, device=device),
         "moe_x_sf_raw": torch.empty((sf_rows, H // 16), dtype=torch.uint8, device=device),
         "moe_route_scratch": torch.zeros((1060,), dtype=torch.int32, device=device),
@@ -682,23 +838,30 @@ def allocate_parallax_scratch(
         "moe_cold_ids": torch.empty((M, K), dtype=torch.int32, device=device),
         "moe_cold_weights": torch.empty((M, K), dtype=torch.float32, device=device),
         "moe_hbm_active_count": torch.zeros((1,), dtype=torch.int32, device=device),
-        "moe_hbm_src_experts": torch.empty((min(M * K, hbm_slots),), dtype=torch.int32, device=device),
-        "moe_hbm_dst_slots": torch.empty((min(M * K, hbm_slots),), dtype=torch.int32, device=device),
+        "moe_hbm_src_experts": torch.empty((min(M * K, max_hbm_slots),), dtype=torch.int32, device=device),
+        "moe_hbm_dst_slots": torch.empty((min(M * K, max_hbm_slots),), dtype=torch.int32, device=device),
         "moe_cold_active_count": torch.zeros((1,), dtype=torch.int32, device=device),
         "moe_cold_src_experts": torch.empty((min(M * K, E),), dtype=torch.int32, device=device),
         "moe_cold_dst_slots": torch.empty((min(M * K, E),), dtype=torch.int32, device=device),
+        "moe_pred_count": torch.zeros((1,), dtype=torch.int32, device=device),
+        "moe_pred_src_experts": torch.empty((E,), dtype=torch.int32, device=device),
+        "moe_pred_slot_map": torch.full((E,), -1, dtype=torch.int32, device=device),
+        "moe_delta_count": torch.zeros((1,), dtype=torch.int32, device=device),
+        "moe_delta_src_experts": torch.empty((E,), dtype=torch.int32, device=device),
         "moe_hbm_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
         "moe_cold_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),
-        "moe_hbm_o1": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
-        "moe_hbm_o1g": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
-        "moe_hbm_o2": torch.empty((hbm_slots,), dtype=torch.float32, device=device),
+        "moe_hbm_o1": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
+        "moe_hbm_o1g": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
+        "moe_hbm_o2": torch.empty((max_hbm_slots,), dtype=torch.float32, device=device),
         "moe_cold_o1": torch.empty((E,), dtype=torch.float32, device=device),
         "moe_cold_o1g": torch.empty((E,), dtype=torch.float32, device=device),
         "moe_cold_o2": torch.empty((E,), dtype=torch.float32, device=device),
-        "moe_hbm_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
-        "moe_cold_body_arena": torch.empty((896 << 20,), dtype=torch.uint8, device=device),
+        "moe_hbm_body_arena": torch.empty((128 << 20,), dtype=torch.uint8, device=device),
+        "moe_cold_body_arena": torch.empty((128 << 20,), dtype=torch.uint8, device=device),
         "moe_router_part_buf": torch.empty((9 * min(M, 32) * E,), dtype=torch.float32, device=device),
     })
+    if num_retained > 0:
+        bufs["prefill_retained_partials"] = torch.empty((num_retained, M, H), dtype=torch.bfloat16, device=device)
     if router_dtype == torch.float32:
         bufs["router_in_f32"] = torch.empty((M, H), dtype=torch.float32, device=device)
         bufs["pref_in_f32"] = torch.empty((min(M, 16), H), dtype=torch.float32, device=device)

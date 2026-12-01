@@ -262,7 +262,7 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
 def test_forward_layer_zero_cold_miss_direct_out_and_shared_path(monkeypatch):
     trace, moe, _, layer, x_bf16, router_logits, correction_bias, out = _setup_fake_moe(monkeypatch)
 
-    assert moe.cold_stream.priority == -1 and moe.shared_stream.priority == -1
+    assert moe.cold_stream.priority == 0 and moe.shared_stream.priority == 0
     moe.forward_layer(x_bf16, router_logits, correction_bias, layer, None, out)
     names = [entry[0] for entry in trace]
     hbm_runs = [entry for entry in trace if entry[0] == "hbm_runner"]
@@ -319,7 +319,9 @@ def test_forward_layer_pingpong_and_selective_staging_contracts(monkeypatch):
     assert "launch_selective_stage_request" not in names
     assert "launch_selective_cold_prepare" not in names
 
-    # Selective mode (selective_stage=True, num_buffers=1) overlaps staging on cold_stream with HBM MoE.
+    # Selective mode (selective_stage=True, num_buffers=1) publishes the mover request
+    # and prepares compact metadata on main_stream before launching 144-SM HBM MoE,
+    # then overlaps wait/fallback/cold_runner on cold_stream with HBM MoE.
     trace2, moe2, stager2, layer2, x_bf16_2, logits2, bias2, out2 = _setup_fake_moe(
         monkeypatch, num_buffers=1, max_staged_rows=6
     )
@@ -352,14 +354,16 @@ def test_forward_layer_pingpong_and_selective_staging_contracts(monkeypatch):
     accum_idx = names2.index("launch_accum_cold_bf16")
 
     assert route_idx < sel_req_idx < prep_idx < wait_idx < fb_idx < cold_run_idx
-    assert trace2[sel_req_idx][1] == "cold"
-    assert trace2[prep_idx][1] == "cold"
+    assert sel_req_idx < hbm_run_idx
+    assert prep_idx < hbm_run_idx
+    assert trace2[sel_req_idx][1] == "main"
+    assert trace2[prep_idx][1] == "main"
     assert trace2[wait_idx][1] == "cold"
     assert trace2[fb_idx][1] == "cold"
     assert trace2[hbm_run_idx][1] == "main"
     assert cold_run_idx < join_idx
     assert hbm_run_idx < join_idx < accum_idx
-    # Selective staging runs on cold_stream after routing rather than blocking main_stream beforehand.
+    # Selective staging waits on cold_stream after routing rather than blocking main_stream beforehand.
     assert route_idx < wait_idx
 
     # When persistent mover is active (worker_running != 0), selective_cold_fallback_copy is skipped.

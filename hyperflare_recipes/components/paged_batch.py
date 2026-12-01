@@ -191,6 +191,75 @@ class Metadata:
                           if max_query_tokens is None else max_query_tokens)
         if type(query_capacity) is not int or query_capacity < 1:
             raise ValueError("per-request query capacity must be a positive integer")
+        if (
+            tokens.is_cuda
+            and rows <= 64
+            and starts.dtype == torch.int64
+            and state_rows.dtype == torch.int64
+            and pages.dtype == torch.int32
+            and tokens.dtype == torch.int64
+            and lengths.dtype in (torch.int32, torch.int64)
+            and live_rows.dtype in (torch.int32, torch.int64)
+            and (rotary_offset is None or rotary_offset.dtype == torch.int64)
+        ):
+            from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+            seams = loaded_if_ready(tokens.device)
+            if seams is not None:
+                device = tokens.device
+                blocks = int(pages.shape[1])
+                out_token_ids = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+                out_sample_indices = torch.empty((sample_count,), dtype=torch.int64, device=device)
+                out_query_start_loc = torch.empty((rows + 1,), dtype=torch.int32, device=device)
+                out_state_rows = torch.empty((rows,), dtype=torch.int64, device=device)
+                out_starts = torch.empty((rows,), dtype=torch.int64, device=device)
+                out_lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+                out_requests = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+                out_positions = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+                out_page_table = torch.empty((rows, blocks), dtype=torch.int32, device=device)
+                out_token_page_table = (
+                    None if rows == 1 else torch.empty((token_capacity, blocks), dtype=torch.int32, device=device)
+                )
+                out_live_counts = torch.empty((2,), dtype=torch.int32, device=device)
+                out_rotary_positions = (
+                    None if rotary_offset is None else torch.empty((token_capacity, 1), dtype=torch.int64, device=device)
+                )
+                seams.launch_fused_metadata_pack_pdl(
+                    starts.contiguous(),
+                    lengths.contiguous(),
+                    state_rows.contiguous(),
+                    pages if pages.stride(1) == 1 else pages.contiguous(),
+                    tokens.contiguous(),
+                    live_rows.contiguous(),
+                    None if rotary_offset is None else rotary_offset.contiguous(),
+                    out_token_ids,
+                    out_sample_indices,
+                    out_query_start_loc,
+                    out_state_rows,
+                    out_starts,
+                    out_lengths,
+                    out_requests,
+                    out_positions,
+                    out_page_table,
+                    out_token_page_table,
+                    out_live_counts,
+                    out_rotary_positions,
+                )
+                return cls(
+                    out_token_ids,
+                    out_sample_indices,
+                    out_query_start_loc,
+                    out_state_rows,
+                    out_starts,
+                    out_lengths,
+                    out_requests,
+                    out_positions,
+                    out_page_table,
+                    out_page_table.expand(token_capacity, -1) if rows == 1 else out_token_page_table,
+                    out_live_counts,
+                    query_capacity,
+                    rotary_positions=out_rotary_positions,
+                )
         offsets = torch.arange(token_capacity, device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths

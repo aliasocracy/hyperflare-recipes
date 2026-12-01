@@ -545,6 +545,256 @@ sm103_residual_mix_1cta_pdl_kernel(
     pdl_launch_dependents();
 }
 
+// 2-pass L2-hot prefill ResidualMix + optional RMSNorm for M > 64 and H <= 4608 (H % 16 == 0).
+// Launches grid=(M, 1, 1) with 288 threads (9 warps, 16 cols = 2 uint4s/thread).
+// Pass 1 computes all S source norms and S*STREAMS query dots with ZERO barriers inside the source loop.
+// One barrier + warp-0 softmax computes all weights s_w[s][k]. Pass 2 mixes from L1/L2-hot sources
+// across all STREAMS simultaneously (reading sources once even for STREAMS=3), using <2 KB SMEM
+// for high occupancy (4-6 CTAs/SM -> ~5-6 TB/s HBM3e).
+template <int STREAMS, bool MIX_ONLY>
+__global__ void __launch_bounds__(288, 3)
+sm103_residual_mix_prefill_pdl_kernel(
+    ResidualSourcePtrs srcs,
+    ResidualStreamPtrs strms,
+    const __nv_bfloat16* __restrict__ addend,
+    int64_t add_stride,
+    int M,
+    int num_sources,
+    bool has_addend,
+    int hidden,
+    float eps
+) {
+    constexpr int kWarps = 9;
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col0 = tid * 16;
+    const int col1 = col0 + 8;
+    const bool act0 = (col0 < hidden);
+    const bool act1 = (col1 < hidden);
+    const float inv_h = 1.0f / static_cast<float>(hidden);
+
+    __shared__ float s_warp_sq[kMaxResidualSources][kWarps];
+    __shared__ float s_warp_d[kMaxResidualSources][kWarps][STREAMS];
+    __shared__ float s_w[kMaxResidualSources][STREAMS];
+    __shared__ float s_out_rstd[STREAMS];
+
+    pdl_wait();
+
+    // Pass 1: accumulate per-source ssq and per-(source, stream) dot with ZERO barriers inside loop.
+    for (int s = 0; s < num_sources; ++s) {
+        float v0[8], v1[8];
+        float ssq = 0.0f;
+        float d[STREAMS];
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) d[k] = 0.0f;
+
+        const __nv_bfloat16* src_row = srcs.ptr[s] + static_cast<int64_t>(m) * srcs.stride[s];
+        const __nv_bfloat16* add_row = (has_addend && s == num_sources - 1)
+                                           ? (addend + static_cast<int64_t>(m) * add_stride)
+                                           : nullptr;
+
+        if (act0) {
+            unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(src_row + col0), v0);
+            if (add_row != nullptr) {
+                float a0[8];
+                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(add_row + col0), a0);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v0[i] += a0[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ssq = fmaf(v0[i], v0[i], ssq);
+            #pragma unroll
+            for (int k = 0; k < STREAMS; ++k) {
+                const float* qp = strms.queries + static_cast<int64_t>(k) * hidden + col0;
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(qp + 0));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(qp + 4));
+                d[k] = fmaf(v0[0], qa.x, d[k]); d[k] = fmaf(v0[1], qa.y, d[k]);
+                d[k] = fmaf(v0[2], qa.z, d[k]); d[k] = fmaf(v0[3], qa.w, d[k]);
+                d[k] = fmaf(v0[4], qb.x, d[k]); d[k] = fmaf(v0[5], qb.y, d[k]);
+                d[k] = fmaf(v0[6], qb.z, d[k]); d[k] = fmaf(v0[7], qb.w, d[k]);
+            }
+        }
+        if (act1) {
+            unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(src_row + col1), v1);
+            if (add_row != nullptr) {
+                float a1[8];
+                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(add_row + col1), a1);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v1[i] += a1[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ssq = fmaf(v1[i], v1[i], ssq);
+            #pragma unroll
+            for (int k = 0; k < STREAMS; ++k) {
+                const float* qp = strms.queries + static_cast<int64_t>(k) * hidden + col1;
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(qp + 0));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(qp + 4));
+                d[k] = fmaf(v1[0], qa.x, d[k]); d[k] = fmaf(v1[1], qa.y, d[k]);
+                d[k] = fmaf(v1[2], qa.z, d[k]); d[k] = fmaf(v1[3], qa.w, d[k]);
+                d[k] = fmaf(v1[4], qb.x, d[k]); d[k] = fmaf(v1[5], qb.y, d[k]);
+                d[k] = fmaf(v1[6], qb.z, d[k]); d[k] = fmaf(v1[7], qb.w, d[k]);
+            }
+        }
+
+        const float w_sq = warp_sum_f32(ssq);
+        float w_d[STREAMS];
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) w_d[k] = warp_sum_f32(d[k]);
+        if (lane == 0) {
+            s_warp_sq[s][warp] = w_sq;
+            #pragma unroll
+            for (int k = 0; k < STREAMS; ++k) s_warp_d[s][warp][k] = w_d[k];
+        }
+    }
+    __syncthreads();
+
+    // Warp 0 reduces all S sources across 9 warps and computes normalized softmax weights s_w[s][k].
+    if (warp == 0) {
+        const bool is_src = (lane < num_sources);
+        float inv_s = 0.0f;
+        if (is_src) {
+            float total_sq = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kWarps; ++w) total_sq += s_warp_sq[lane][w];
+            inv_s = rsqrtf(total_sq * inv_h + eps);
+        }
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) {
+            float score = -INFINITY;
+            if (is_src) {
+                float total_d = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < kWarps; ++w) total_d += s_warp_d[lane][w][k];
+                score = total_d * inv_s;
+            }
+            const float max_sc = warp_max_all_f32(score);
+            const float p = is_src ? expf(score - max_sc) : 0.0f;
+            const float sum_p = warp_sum_all_f32(p);
+            if (is_src) {
+                s_w[lane][k] = (p / sum_p) * inv_s;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: mix L1/L2-hot sources into per-stream accumulators.
+    float mix0[STREAMS][8];
+    float mix1[STREAMS][8];
+    #pragma unroll
+    for (int k = 0; k < STREAMS; ++k) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            mix0[k][i] = 0.0f;
+            mix1[k][i] = 0.0f;
+        }
+    }
+
+    for (int s = 0; s < num_sources; ++s) {
+        const __nv_bfloat16* src_row = srcs.ptr[s] + static_cast<int64_t>(m) * srcs.stride[s];
+        const __nv_bfloat16* add_row = (has_addend && s == num_sources - 1)
+                                           ? (addend + static_cast<int64_t>(m) * add_stride)
+                                           : nullptr;
+        if (act0) {
+            float v0[8];
+            unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(src_row + col0), v0);
+            if (add_row != nullptr) {
+                float a0[8];
+                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(add_row + col0), a0);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v0[i] += a0[i];
+            }
+            #pragma unroll
+            for (int k = 0; k < STREAMS; ++k) {
+                const float w = s_w[s][k];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) mix0[k][i] = fmaf(v0[i], w, mix0[k][i]);
+            }
+        }
+        if (act1) {
+            float v1[8];
+            unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(src_row + col1), v1);
+            if (add_row != nullptr) {
+                float a1[8];
+                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(add_row + col1), a1);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v1[i] += a1[i];
+            }
+            #pragma unroll
+            for (int k = 0; k < STREAMS; ++k) {
+                const float w = s_w[s][k];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) mix1[k][i] = fmaf(v1[i], w, mix1[k][i]);
+            }
+        }
+    }
+
+    if constexpr (MIX_ONLY) {
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) {
+            float* out_row = static_cast<float*>(strms.outputs[k]) + static_cast<int64_t>(m) * hidden;
+            if (act0) {
+                *reinterpret_cast<float4*>(out_row + col0 + 0) = make_float4(mix0[k][0], mix0[k][1], mix0[k][2], mix0[k][3]);
+                *reinterpret_cast<float4*>(out_row + col0 + 4) = make_float4(mix0[k][4], mix0[k][5], mix0[k][6], mix0[k][7]);
+            }
+            if (act1) {
+                *reinterpret_cast<float4*>(out_row + col1 + 0) = make_float4(mix1[k][0], mix1[k][1], mix1[k][2], mix1[k][3]);
+                *reinterpret_cast<float4*>(out_row + col1 + 4) = make_float4(mix1[k][4], mix1[k][5], mix1[k][6], mix1[k][7]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) {
+            float msq = 0.0f;
+            if (act0) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) msq = fmaf(mix0[k][i], mix0[k][i], msq);
+            }
+            if (act1) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) msq = fmaf(mix1[k][i], mix1[k][i], msq);
+            }
+            const float w_msq = warp_sum_f32(msq);
+            if (lane == 0) s_warp_d[0][warp][k] = w_msq;
+        }
+        __syncthreads();
+
+        if (warp == 0 && lane < STREAMS) {
+            float total_msq = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kWarps; ++w) total_msq += s_warp_d[0][w][lane];
+            s_out_rstd[lane] = rsqrtf(total_msq * inv_h + eps);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < STREAMS; ++k) {
+            const float rstd = s_out_rstd[k];
+            __nv_bfloat16* out_row = static_cast<__nv_bfloat16*>(strms.outputs[k]) + static_cast<int64_t>(m) * hidden;
+            if (act0) {
+                float g0[8];
+                unpack_u4_bf16_to_f32(__ldg(reinterpret_cast<const uint4*>(strms.norms[k] + col0)), g0);
+                float out_f[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) out_f[i] = mix0[k][i] * rstd * g0[i];
+                *reinterpret_cast<uint4*>(out_row + col0) = pack_f32_to_u4_bf16(out_f);
+            }
+            if (act1) {
+                float g1[8];
+                unpack_u4_bf16_to_f32(__ldg(reinterpret_cast<const uint4*>(strms.norms[k] + col1)), g1);
+                float out_f[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) out_f[i] = mix1[k][i] * rstd * g1[i];
+                *reinterpret_cast<uint4*>(out_row + col1) = pack_f32_to_u4_bf16(out_f);
+            }
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
 // ---------------------------------------------------------------------------
 // 2. CausalConvolution PDL Kernels (Forward, Decode Forward+Commit, Commit, Batched Commit)
 // ---------------------------------------------------------------------------
@@ -693,6 +943,138 @@ sm103_causal_conv_forward_pdl_kernel(
                     res[i] = __fmul_rn(__fadd_rn(total[i], cur[i]), scale);
                 }
                 conv_u4 = pack_f32_to_u4_bf16(res);
+            }
+            write_conv_output_u4<HAS_ADD0, HAS_ADD1>(Y, Add0, Add1, row, ch, channels, conv_u4);
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
+// 64-token register-tiled sliding-window static CausalConvolution forward (width == 4, tokens >= 64).
+// Reads X once per token (4x less HBM read traffic), preloads weights once per CTA (64x fewer weight reads),
+// and preserves exact non-FMA __fmul_rn/__fadd_rn accumulation order.
+template <bool WEIGHT_BF16, bool HAS_ADD0, bool HAS_ADD1>
+__global__ void __launch_bounds__(128, 4)
+sm103_causal_conv_forward_tiled4_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const void* __restrict__ Weight,
+    const __nv_bfloat16* __restrict__ History,
+    IdxPtr Requests,
+    IdxPtr Positions,
+    IdxPtr QueryStarts,
+    IdxPtr Slots,
+    __nv_bfloat16* __restrict__ Y,
+    __nv_bfloat16* __restrict__ Previous,
+    const __nv_bfloat16* __restrict__ Add0,
+    const __nv_bfloat16* __restrict__ Add1,
+    int tokens,
+    int seqs,
+    int channels,
+    int64_t xs,
+    int64_t ws0,
+    int64_t ws1,
+    int64_t hs0,
+    int64_t hs1,
+    float scale
+) {
+    constexpr int kTileT = 64;
+    const int tile_start = static_cast<int>(blockIdx.x) * kTileT;
+    const int ch = (static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 8;
+
+    pdl_wait();
+
+    if (ch < channels) {
+        // Save Previous history snapshots once (tile 0 handles seq rows)
+        if (blockIdx.x == 0) {
+            for (int r = 0; r < seqs; ++r) {
+                const int64_t slot = Slots.load(r);
+                #pragma unroll
+                for (int lag = 0; lag < 3; ++lag) {
+                    const uint4 val = (slot >= 0)
+                        ? *reinterpret_cast<const uint4*>(History + slot * hs0 + static_cast<int64_t>(lag) * hs1 + ch)
+                        : uint4{0u, 0u, 0u, 0u};
+                    *reinterpret_cast<uint4*>(
+                        Previous + (static_cast<int64_t>(r) * 3 + lag) * channels + ch) = val;
+                }
+            }
+        }
+
+        // Preload static weights [4 taps x 8 channels] into registers ONCE per CTA!
+        float w[4][8];
+        #pragma unroll
+        for (int tap = 0; tap < 4; ++tap) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t w_off = static_cast<int64_t>(ch + i) * ws0 + static_cast<int64_t>(tap) * ws1;
+                w[tap][i] = WEIGHT_BF16
+                    ? __bfloat162float(static_cast<const __nv_bfloat16*>(Weight)[w_off])
+                    : static_cast<const float*>(Weight)[w_off];
+            }
+        }
+
+        const int tile_end = min(tokens, tile_start + kTileT);
+        // Sliding register window: win[0]=lag3, win[1]=lag2, win[2]=lag1 (oldest-first matching tap=0,1,2)
+        float win0[8], win1[8], win2[8];
+        int64_t prev_req = -2;
+        int64_t prev_pos = -2;
+
+        auto load_lag = [&](int64_t row, int64_t begin, int64_t slot, int64_t position, int lag, float (&out_v)[8]) {
+            if (position - lag >= 0) {
+                const int64_t rel = row - begin - lag;
+                const uint4 u = (rel >= 0)
+                    ? *reinterpret_cast<const uint4*>(X + (row - lag) * xs + ch)
+                    : ((slot >= 0)
+                        ? *reinterpret_cast<const uint4*>(History + slot * hs0 + static_cast<int64_t>(3 + rel) * hs1 + ch)
+                        : uint4{0u, 0u, 0u, 0u});
+                unpack_u4_bf16_to_f32(u, out_v);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) out_v[i] = 0.0f;
+            }
+        };
+
+        for (int row = tile_start; row < tile_end; ++row) {
+            const int64_t request = Requests.load(row);
+            const int64_t position = Positions.load(row);
+            const bool live = (position >= 0) && (request >= 0) && (request < seqs);
+            uint4 conv_u4 = {0u, 0u, 0u, 0u};
+            if (live) {
+                float cur[8];
+                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * xs + ch), cur);
+
+                const bool contiguous = (request == prev_req) && (position == prev_pos + 1);
+                if (!contiguous) {
+                    const int64_t begin = QueryStarts.load(request);
+                    const int64_t slot = Slots.load(request);
+                    load_lag(row, begin, slot, position, 3, win0);
+                    load_lag(row, begin, slot, position, 2, win1);
+                    load_lag(row, begin, slot, position, 1, win2);
+                }
+
+                float res[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float t0 = __fmul_rn(win0[i], w[0][i]);
+                    float t1 = __fadd_rn(t0, __fmul_rn(win1[i], w[1][i]));
+                    float t2 = __fadd_rn(t1, __fmul_rn(win2[i], w[2][i]));
+                    float t3 = __fadd_rn(t2, __fmul_rn(cur[i],  w[3][i]));
+                    res[i] = __fmul_rn(__fadd_rn(t3, cur[i]), scale);
+                }
+                conv_u4 = pack_f32_to_u4_bf16(res);
+
+                // Shift sliding register window forward by 1 token (zero HBM reads!)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    win0[i] = win1[i];
+                    win1[i] = win2[i];
+                    win2[i] = cur[i];
+                }
+                prev_req = request;
+                prev_pos = position;
+            } else {
+                prev_req = -2;
+                prev_pos = -2;
             }
             write_conv_output_u4<HAS_ADD0, HAS_ADD1>(Y, Add0, Add1, row, ch, channels, conv_u4);
         }
@@ -1158,6 +1540,38 @@ void dispatch_residual_1cta(
 }
 
 template <int STREAMS, bool MIX_ONLY>
+void dispatch_residual_prefill(
+    cudaStream_t stream,
+    const ResidualSourcePtrs& srcs,
+    const ResidualStreamPtrs& strms,
+    const __nv_bfloat16* add_ptr,
+    int64_t add_stride,
+    int M,
+    int num_sources,
+    bool has_addend,
+    int H,
+    float eps
+) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>(M), 1u, 1u);
+    cfg.blockDim = dim3(288u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_residual_mix_prefill_pdl_kernel<STREAMS, MIX_ONLY>,
+        srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_residual_mix_prefill_pdl failed: ", cudaGetErrorString(err));
+}
+
+template <int STREAMS, bool MIX_ONLY>
 void launch_residual_by_shape(
     cudaStream_t stream,
     const ResidualSourcePtrs& srcs,
@@ -1172,6 +1586,9 @@ void launch_residual_by_shape(
 ) {
     if (M <= 64 && (H % 64) == 0) {
         dispatch_residual_cluster8<STREAMS, MIX_ONLY>(
+            stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps);
+    } else if (M > 64 && H <= kMaxResidualHidden && (H % 16) == 0) {
+        dispatch_residual_prefill<STREAMS, MIX_ONLY>(
             stream, srcs, strms, add_ptr, add_stride, M, num_sources, has_addend, H, eps);
     } else if (H > 2304) {
         dispatch_residual_1cta<576, STREAMS, MIX_ONLY>(
@@ -1378,6 +1795,48 @@ void dispatch_conv_forward_decode(
     TORCH_CHECK(err == cudaSuccess, "sm103_causal_conv_forward_commit_decode_pdl failed: ", cudaGetErrorString(err));
 }
 
+template <bool WEIGHT_BF16, bool HAS_ADD0, bool HAS_ADD1>
+void dispatch_conv_forward_tiled4(
+    cudaStream_t stream,
+    const __nv_bfloat16* x_ptr,
+    const void* w_ptr,
+    const __nv_bfloat16* hist_ptr,
+    IdxPtr reqs,
+    IdxPtr pos,
+    IdxPtr qstarts,
+    IdxPtr slots,
+    __nv_bfloat16* y_ptr,
+    __nv_bfloat16* prev_ptr,
+    const __nv_bfloat16* add0_ptr,
+    const __nv_bfloat16* add1_ptr,
+    int tokens, int seqs, int channels,
+    int64_t xs, int64_t ws0, int64_t ws1,
+    int64_t hs0, int64_t hs1, float scale
+) {
+    constexpr int kTileT = 64;
+    constexpr int kThreads = 128;
+    constexpr int kBlockCh = kThreads * 8;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>((tokens + kTileT - 1) / kTileT),
+                       static_cast<unsigned int>((channels + kBlockCh - 1) / kBlockCh), 1u);
+    cfg.blockDim = dim3(static_cast<unsigned int>(kThreads), 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_causal_conv_forward_tiled4_pdl_kernel<WEIGHT_BF16, HAS_ADD0, HAS_ADD1>,
+        x_ptr, w_ptr, hist_ptr, reqs, pos, qstarts, slots, y_ptr, prev_ptr,
+        add0_ptr, add1_ptr, tokens, seqs, channels, xs, ws0, ws1, hs0, hs1, scale
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_causal_conv_forward_tiled4_pdl failed: ", cudaGetErrorString(err));
+}
+
 void launch_causal_conv_forward_pdl(
     torch::Tensor x,
     torch::Tensor weight,
@@ -1412,12 +1871,6 @@ void launch_causal_conv_forward_pdl(
     const c10::cuda::OptionalCUDAGuard device_guard(x.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
-    const int block_threads = (max_rows <= 64) ? 32 : 128;
-    const int block_ch = block_threads * 8;
-    const dim3 grid(static_cast<unsigned int>(max_rows),
-                    static_cast<unsigned int>((channels + block_ch - 1) / block_ch), 1u);
-    const dim3 block(static_cast<unsigned int>(block_threads), 1u, 1u);
-
     const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     const void* w_ptr = weight.data_ptr();
     const auto* dyn_ptr = is_dynamic ? reinterpret_cast<const __nv_bfloat16*>(dynamic->data_ptr()) : nullptr;
@@ -1432,10 +1885,38 @@ void launch_causal_conv_forward_pdl(
     const IdxPtr qstarts = make_idx_ptr(query_start_loc);
     const IdxPtr slots = make_idx_ptr(state_rows);
 
+    const float scale_f = static_cast<float>(scale);
+
+    // Fast 64-token register-tiled sliding window for static width-4 prefill (tokens >= 64)
+    if (!is_dynamic && width == 4 && tokens >= 64) {
+        #define DISPATCH_TILED4(WBF16, A0, A1) \
+            dispatch_conv_forward_tiled4<WBF16, A0, A1>( \
+                stream, x_ptr, w_ptr, hist_ptr, reqs, pos, qstarts, slots, \
+                y_ptr, prev_ptr, add0_ptr, add1_ptr, tokens, seqs, channels, \
+                x.stride(0), weight.stride(0), weight.stride(1), \
+                history.stride(0), history.stride(1), scale_f)
+        if (!weight_bf16) {
+            if (!has_add0) DISPATCH_TILED4(false, false, false);
+            else if (!has_add1) DISPATCH_TILED4(false, true, false);
+            else DISPATCH_TILED4(false, true, true);
+        } else {
+            if (!has_add0) DISPATCH_TILED4(true, false, false);
+            else if (!has_add1) DISPATCH_TILED4(true, true, false);
+            else DISPATCH_TILED4(true, true, true);
+        }
+        #undef DISPATCH_TILED4
+        return;
+    }
+
+    const int block_threads = (max_rows <= 64) ? 32 : 128;
+    const int block_ch = block_threads * 8;
+    const dim3 grid(static_cast<unsigned int>(max_rows),
+                    static_cast<unsigned int>((channels + block_ch - 1) / block_ch), 1u);
+    const dim3 block(static_cast<unsigned int>(block_threads), 1u, 1u);
+
     const int64_t ds0 = is_dynamic ? dynamic->stride(0) : 0;
     const int64_t ds1 = is_dynamic ? dynamic->stride(1) : 0;
     const int64_t ds2 = is_dynamic ? dynamic->stride(2) : 0;
-    const float scale_f = static_cast<float>(scale);
 
     #define DISPATCH_FWD(DYN, WBF16, A0, A1) \
         dispatch_conv_forward<DYN, WBF16, A0, A1>( \
@@ -1745,6 +2226,1130 @@ void launch_causal_conv_batched_commit_stateless_pdl(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Fused Speculative Decode Metadata, Validation, Draft RNG, Commit & SaveHidden
+// ---------------------------------------------------------------------------
+
+constexpr int kMaxFusedRows = 64;
+constexpr int kMaxFusedSlots = 64;
+constexpr int kMaxFusedWidth = 16;
+
+__global__ void sm103_fused_metadata_pack_pdl_kernel(
+    const int64_t* __restrict__ starts,
+    IdxPtr lengths,
+    const int64_t* __restrict__ state_rows,
+    const int32_t* __restrict__ pages,
+    int64_t pages_stride0,
+    const int64_t* __restrict__ tokens,
+    IdxPtr live_rows,
+    const int64_t* __restrict__ rotary_offset,  // nullable
+    int64_t* __restrict__ out_token_ids,
+    int64_t* __restrict__ out_sample_indices,
+    int32_t* __restrict__ out_query_start_loc,
+    int64_t* __restrict__ out_state_rows,
+    int64_t* __restrict__ out_starts,
+    int32_t* __restrict__ out_lengths,
+    int64_t* __restrict__ out_requests,
+    int64_t* __restrict__ out_positions,
+    int32_t* __restrict__ out_page_table,
+    int32_t* __restrict__ out_token_page_table,  // nullable when rows == 1
+    int32_t* __restrict__ out_live_counts,
+    int64_t* __restrict__ out_rotary_positions,  // nullable
+    int rows,
+    int width,
+    int blocks,
+    int token_capacity,
+    int sample_count
+) {
+    __shared__ int32_t s_ends[kMaxFusedRows];
+    __shared__ int32_t s_begins[kMaxFusedRows];
+    __shared__ int32_t s_lens[kMaxFusedRows];
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        int32_t acc = 0;
+        for (int r = 0; r < rows; ++r) {
+            const int32_t len = static_cast<int32_t>(lengths.load(r));
+            s_lens[r] = len;
+            s_begins[r] = acc;
+            acc += len;
+            s_ends[r] = acc;
+        }
+    }
+    __syncthreads();
+
+    const int32_t total = s_ends[rows - 1];
+    const int bid = static_cast<int>(blockIdx.x);
+
+    if (bid == 0) {
+        if (tid == 0) {
+            out_query_start_loc[0] = 0;
+            out_live_counts[0] = total;
+            const int32_t lr = static_cast<int32_t>(live_rows.load(0));
+            out_live_counts[1] = (lr < 0) ? 0 : ((lr > rows) ? rows : lr);
+        }
+        if (tid < rows) {
+            const int32_t len = s_lens[tid];
+            out_query_start_loc[tid + 1] = s_ends[tid];
+            out_starts[tid] = starts[tid];
+            out_lengths[tid] = len;
+            out_state_rows[tid] = (len > 0) ? state_rows[tid] : 0LL;
+        }
+        const int total_toks = rows * width;
+        for (int off = tid; off < token_capacity; off += static_cast<int>(blockDim.x)) {
+            int req = 0;
+            for (int r = 0; r < rows; ++r) {
+                if (off >= s_ends[r]) req++;
+            }
+            if (req >= rows) req = rows - 1;
+            const int32_t col = off - s_begins[req];
+            const bool live = (off < total);
+            int idx = req * width + col;
+            if (idx < 0) idx = 0;
+            if (idx >= total_toks) idx = total_toks - 1;
+            out_requests[off] = static_cast<int64_t>(req);
+            const int64_t pos = live ? (starts[req] + static_cast<int64_t>(col)) : -1LL;
+            out_positions[off] = pos;
+            out_token_ids[off] = live ? tokens[idx] : 0LL;
+            if (out_rotary_positions != nullptr) {
+                out_rotary_positions[off] = (pos >= 0) ? (pos + rotary_offset[req]) : -1LL;
+            }
+        }
+        const int spr = sample_count / rows;
+        for (int s = tid; s < sample_count; s += static_cast<int>(blockDim.x)) {
+            const int r = s / spr;
+            const int c = s - r * spr;
+            int val = s_begins[r] + c;
+            if (val < 0) val = 0;
+            if (val >= token_capacity) val = token_capacity - 1;
+            out_sample_indices[s] = static_cast<int64_t>(val);
+        }
+    }
+
+    // Copy pages[r, :] -> out_page_table[r, :] (CTAs 0..rows-1) and
+    // pages[req(off), :] -> out_token_page_table[off, :] (CTAs rows..rows+token_capacity-1 when rows > 1).
+    if (bid < rows) {
+        const int32_t* src = pages + static_cast<int64_t>(bid) * pages_stride0;
+        int32_t* dst = out_page_table + static_cast<int64_t>(bid) * blocks;
+        const bool vec4 = ((blocks & 3) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u);
+        if (vec4) {
+            const int vblocks = blocks >> 2;
+            const uint4* src4 = reinterpret_cast<const uint4*>(src);
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+            for (int i = tid; i < vblocks; i += static_cast<int>(blockDim.x)) {
+                dst4[i] = src4[i];
+            }
+        } else {
+            for (int i = tid; i < blocks; i += static_cast<int>(blockDim.x)) {
+                dst[i] = src[i];
+            }
+        }
+    } else if (rows > 1 && out_token_page_table != nullptr) {
+        const int off = bid - rows;
+        if (off < token_capacity) {
+            int req = 0;
+            for (int r = 0; r < rows; ++r) {
+                if (off >= s_ends[r]) req++;
+            }
+            if (req >= rows) req = rows - 1;
+            const int32_t* src = pages + static_cast<int64_t>(req) * pages_stride0;
+            int32_t* dst = out_token_page_table + static_cast<int64_t>(off) * blocks;
+            const bool vec4 = ((blocks & 3) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u);
+            if (vec4) {
+                const int vblocks = blocks >> 2;
+                const uint4* src4 = reinterpret_cast<const uint4*>(src);
+                uint4* dst4 = reinterpret_cast<uint4*>(dst);
+                for (int i = tid; i < vblocks; i += static_cast<int>(blockDim.x)) {
+                    dst4[i] = src4[i];
+                }
+            } else {
+                for (int i = tid; i < blocks; i += static_cast<int>(blockDim.x)) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
+__global__ void sm103_fused_decode_propose_setup_pdl_kernel(
+    const int32_t* __restrict__ row_slot_ids,
+    const int64_t* __restrict__ row_generations,
+    const int32_t* __restrict__ live_rows,
+    const int32_t* __restrict__ query_lengths,
+    const int32_t* __restrict__ page_tables,
+    int64_t page_tables_stride0,
+    const int64_t* __restrict__ request_state_rows,
+    int64_t state_rows_stride0,
+    const int64_t* __restrict__ r_generation,
+    int32_t* __restrict__ r_status,
+    int32_t* __restrict__ r_error_code,
+    const int64_t* __restrict__ r_consumed,
+    int64_t consumed_stride,
+    const int64_t* __restrict__ r_pending,
+    const int64_t* __restrict__ r_seed,
+    const int64_t* __restrict__ owner_generation,
+    const int64_t* __restrict__ owner_offset,
+    const bool* __restrict__ allowed,  // nullable
+    bool* __restrict__ out_active,
+    int64_t* __restrict__ out_before,
+    int32_t* __restrict__ out_limits,
+    int64_t* __restrict__ out_states,
+    int64_t* __restrict__ out_candidates,
+    int64_t* __restrict__ out_drafts,
+    bool* __restrict__ out_valid,
+    int64_t* __restrict__ out_base_offset,
+    int64_t* __restrict__ out_seed,
+    int64_t* __restrict__ out_sampled,
+    int64_t* __restrict__ out_draft_inputs,   // nullable
+    int32_t* __restrict__ out_draft_lengths,  // nullable
+    int64_t* __restrict__ out_markov_token,   // nullable
+    int rows,
+    int capacity,
+    int blocks,
+    int width,
+    int block_size,
+    int target_token_capacity,
+    int page_tokens,
+    IdxPtr memory_capacity,
+    int vocab_size,
+    int64_t noise_token
+) {
+    __shared__ int32_t s_slot[kMaxFusedRows];
+    __shared__ int32_t s_safe[kMaxFusedRows];
+    __shared__ int32_t s_len[kMaxFusedRows];
+    __shared__ bool s_resident[kMaxFusedRows];
+    __shared__ bool s_present[kMaxFusedRows];
+    __shared__ bool s_pages_ok[kMaxFusedRows];
+    __shared__ int32_t s_need_pages[kMaxFusedRows];
+    __shared__ bool s_bad[kMaxFusedRows];
+    __shared__ int32_t s_offered_sum;
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int32_t live_cnt = live_rows[0];
+    const int64_t max_state_rows = memory_capacity.load(0);
+    const int64_t max_pages = memory_capacity.load(1);
+
+    if (tid < rows) {
+        const int32_t sl = row_slot_ids[tid];
+        const int32_t sf = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+        const bool res = (tid < live_cnt) && (sl >= 0) && (sl < capacity) &&
+                         (row_generations[tid] == r_generation[sf]);
+        const int32_t ln = (width > 1) ? query_lengths[tid] : 1;
+        const bool pres = res && (r_status[sf] == 1);
+        const int64_t pos = r_consumed[static_cast<int64_t>(sf) * consumed_stride];
+        const int64_t end = pos + static_cast<int64_t>(ln);
+        int64_t need = (end > 0) ? ((end + page_tokens - 1) / page_tokens) : 0;
+        if (need > blocks) need = blocks;
+        s_slot[tid] = sl;
+        s_safe[tid] = sf;
+        s_len[tid] = ln;
+        s_resident[tid] = res;
+        s_present[tid] = pres;
+        s_need_pages[tid] = static_cast<int32_t>(need);
+        s_pages_ok[tid] = true;
+    }
+    __syncthreads();
+
+    // Parallel page table bounds check across all 256 threads.
+    for (int r = 0; r < rows; ++r) {
+        if (!s_present[r]) continue;
+        const int need = s_need_pages[r];
+        const int32_t* pt = page_tables + static_cast<int64_t>(s_safe[r]) * page_tables_stride0;
+        bool ok = true;
+        for (int p = tid; p < need; p += static_cast<int>(blockDim.x)) {
+            const int32_t pg = pt[p];
+            if (pg < 0 || pg >= max_pages) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) s_pages_ok[r] = false;
+    }
+    if (tid == 0) {
+        int32_t sum = 0;
+        for (int r = 0; r < rows; ++r) {
+            if (s_present[r]) sum += s_len[r];
+        }
+        s_offered_sum = sum;
+    }
+    __syncthreads();
+
+    if (tid < rows) {
+        const int32_t sl = s_slot[tid];
+        const int32_t sf = s_safe[tid];
+        const int32_t ln = s_len[tid];
+        int dup_cnt = 0;
+        if (s_resident[tid]) {
+            for (int j = 0; j < rows; ++j) {
+                if (s_resident[j] && s_slot[j] == sl) dup_cnt++;
+            }
+        }
+        const int64_t pos = r_consumed[static_cast<int64_t>(sf) * consumed_stride];
+        const int64_t end = pos + static_cast<int64_t>(ln);
+        const int64_t st = request_state_rows[static_cast<int64_t>(sf) * state_rows_stride0];
+        const int64_t pend = r_pending[sf];
+        bool valid = (dup_cnt <= 1) && (live_cnt <= rows) && (ln > 0) && (ln <= width) &&
+                     (s_offered_sum <= target_token_capacity) &&
+                     (pos >= 0) && (end <= static_cast<int64_t>(blocks) * page_tokens) &&
+                     s_pages_ok[tid] &&
+                     (st > 0) && (st < max_state_rows) &&
+                     (pend >= 0) && (pend < vocab_size);
+        s_bad[tid] = s_present[tid] && !valid;
+    }
+    __syncthreads();
+
+    // Update status/error_code for any bad slot (single-rank world_size == 1).
+    if (tid < capacity) {
+        bool slot_bad = false;
+        for (int r = 0; r < rows; ++r) {
+            if (s_bad[r] && s_slot[r] == tid) {
+                slot_bad = true;
+                break;
+            }
+        }
+        if (slot_bad) {
+            r_status[tid] = 3;      // ERROR
+            r_error_code[tid] = 32; // validation failure
+        }
+    }
+    __syncthreads();
+
+    // Populate propose() tensors directly from validated request state.
+    if (tid < rows) {
+        const int32_t sf = s_safe[tid];
+        bool act = s_resident[tid] && (r_status[sf] == 1);
+        if (allowed != nullptr) act = act && allowed[tid];
+        const int64_t pend = r_pending[sf];
+        out_active[tid] = act;
+        out_before[tid] = r_consumed[static_cast<int64_t>(sf) * consumed_stride];
+        out_limits[tid] = act ? query_lengths[tid] : 0;
+        out_states[tid] = request_state_rows[static_cast<int64_t>(sf) * state_rows_stride0];
+        out_candidates[static_cast<int64_t>(tid) * width] = pend;
+        for (int c = 1; c < width; ++c) {
+            out_candidates[static_cast<int64_t>(tid) * width + c] = 0LL;
+        }
+        for (int c = 0; c < width - 1; ++c) {
+            out_drafts[static_cast<int64_t>(tid) * (width - 1) + c] = 0LL;
+            out_valid[static_cast<int64_t>(tid) * (width - 1) + c] = false;
+        }
+        out_base_offset[tid] = (owner_generation[sf] == r_generation[sf]) ? owner_offset[sf] : 0LL;
+        out_seed[tid] = r_seed[sf] ^ 0x4D54505F44524146LL;
+        out_sampled[tid] = 0LL;
+        if (out_draft_inputs != nullptr) {
+            out_draft_inputs[static_cast<int64_t>(tid) * block_size] = pend;
+            for (int c = 1; c < block_size; ++c) {
+                out_draft_inputs[static_cast<int64_t>(tid) * block_size + c] = noise_token;
+            }
+        }
+        if (out_draft_lengths != nullptr) {
+            out_draft_lengths[tid] = act ? block_size : 0;
+        }
+        if (out_markov_token != nullptr) {
+            out_markov_token[tid] = act ? pend : 0LL;
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
+__global__ void sm103_fused_commit_draft_rng_pdl_kernel(
+    const int32_t* __restrict__ row_slot_ids,
+    const bool* __restrict__ active,
+    const int64_t* __restrict__ base_offset,
+    const int64_t* __restrict__ r_generation,
+    int64_t* __restrict__ owner_offset,
+    int64_t* __restrict__ owner_generation,
+    const int64_t* __restrict__ drafts,       // nullable
+    int64_t* __restrict__ candidates,         // nullable
+    int rows,
+    int capacity,
+    int width,
+    int advance_drafts
+) {
+    pdl_wait();
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < capacity) {
+        int64_t base_sum = 0;
+        bool matched = false;
+        for (int r = 0; r < rows; ++r) {
+            if (active[r] && row_slot_ids[r] == tid) {
+                matched = true;
+                base_sum += base_offset[r];
+            }
+        }
+        if (matched) {
+            owner_offset[tid] = base_sum + static_cast<int64_t>(4 * advance_drafts);
+            owner_generation[tid] = r_generation[tid];
+        }
+    }
+    if (drafts != nullptr && candidates != nullptr && tid < rows) {
+        for (int c = 0; c < width - 1; ++c) {
+            candidates[static_cast<int64_t>(tid) * width + 1 + c] =
+                drafts[static_cast<int64_t>(tid) * (width - 1) + c];
+        }
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void sm103_fused_speculative_commit_pdl_kernel(
+    // Request state (read + mutated)
+    const int64_t* __restrict__ r_generation,
+    int32_t* __restrict__ r_status,
+    int32_t* __restrict__ r_error_code,
+    int64_t* __restrict__ r_consumed,
+    int64_t consumed_stride,
+    int64_t* __restrict__ r_generated,
+    int64_t* __restrict__ r_pending,
+    const int64_t* __restrict__ r_max_new,
+    const int64_t* __restrict__ r_eos_ids,
+    int eos_width,
+    const int32_t* __restrict__ r_eos_count,
+    int64_t* __restrict__ r_rng_counter,
+    int64_t rng_counter_stride,
+    int32_t* __restrict__ r_histogram,
+    int vocab_size,
+    // Speculative RNG (nullable)
+    int64_t* __restrict__ rng_generation,
+    int64_t* __restrict__ rng_target_offset,
+    // Inputs & Acceptance
+    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ generations,
+    const int32_t* __restrict__ live_rows,
+    const int64_t* __restrict__ inputs,
+    const int64_t* __restrict__ acc_token_ids,
+    const int32_t* __restrict__ acc_proposed,
+    const int32_t* __restrict__ acc_accepted,
+    const int32_t* __restrict__ acc_offered,
+    const bool* __restrict__ acc_valid,
+    const int64_t* __restrict__ acc_rng_inc,
+    const float* __restrict__ acc_survival,      // nullable
+    const int32_t* __restrict__ token_limits,    // nullable
+    const int64_t* __restrict__ copy_offered_mask,  // nullable
+    // Completion records & survival (nullable)
+    int64_t* __restrict__ records,
+    float* __restrict__ survival,
+    const int32_t* __restrict__ frame_index,
+    const int64_t* __restrict__ sequence,
+    // Outputs
+    int64_t* __restrict__ out_emitted_ids,
+    int64_t* __restrict__ out_committed_input_ids,
+    int32_t* __restrict__ out_emitted_count,
+    int32_t* __restrict__ out_accepted_count,
+    int32_t* __restrict__ out_accepted_drafts,
+    int32_t* __restrict__ out_commit_column,
+    int64_t* __restrict__ out_consumed_before,
+    int64_t* __restrict__ out_generated_before,
+    int64_t* __restrict__ out_history_before,
+    int rows,
+    int width,
+    int capacity,
+    int token_capacity,
+    int draft_context_lag  // -1 when None
+) {
+    __shared__ int32_t s_safe[kMaxFusedRows];
+    __shared__ bool s_selected[kMaxFusedRows];
+    __shared__ int32_t s_owner[kMaxFusedSlots];
+
+    // Per-row computed commit state (evaluated before any state mutation).
+    __shared__ int64_t s_emitted[kMaxFusedRows];
+    __shared__ int64_t s_emitted_drafts[kMaxFusedRows];
+    __shared__ int64_t s_offered[kMaxFusedRows];
+    __shared__ int64_t s_remaining[kMaxFusedRows];
+    __shared__ int64_t s_pending_out[kMaxFusedRows];
+    __shared__ int64_t s_pending_rec[kMaxFusedRows];
+    __shared__ int64_t s_consumed_new[kMaxFusedRows];
+    __shared__ int64_t s_generated_new[kMaxFusedRows];
+    __shared__ int32_t s_status_new[kMaxFusedRows];
+    __shared__ int32_t s_error_new[kMaxFusedRows];
+    __shared__ int64_t s_counter_new[kMaxFusedRows];
+    __shared__ int64_t s_rng_off_new[kMaxFusedRows];
+    __shared__ int64_t s_rng_gen_new[kMaxFusedRows];
+    __shared__ int64_t s_gen_val[kMaxFusedRows];
+    __shared__ int32_t s_src_row[kMaxFusedRows];
+    __shared__ bool s_live[kMaxFusedRows];
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int32_t live_cnt = live_rows[0];
+
+    if (tid < capacity) {
+        s_owner[tid] = -1;
+    }
+    if (tid < rows) {
+        const int32_t sl = slots[tid];
+        const int32_t sf = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+        const bool sel = (tid < live_cnt) && (live_cnt >= 0) && (live_cnt <= rows) &&
+                         (sl >= 0) && (sl < capacity) && (r_generation[sf] == generations[tid]);
+        s_safe[tid] = sf;
+        s_selected[tid] = sel;
+        out_consumed_before[tid] = r_consumed[static_cast<int64_t>(sf) * consumed_stride];
+        out_generated_before[tid] = r_generated[sf];
+        out_history_before[tid * 2 + 0] = 0LL;
+        out_history_before[tid * 2 + 1] = 0LL;
+    }
+    __syncthreads();
+
+    if (tid < rows) {
+        const int32_t sf = s_safe[tid];
+        const bool sel = s_selected[tid];
+        const int32_t my_slot = slots[tid];
+        int cnt = 0;
+        int src = 0;
+        if (sel) {
+            for (int j = 0; j < rows; ++j) {
+                if (s_selected[j] && slots[j] == my_slot) {
+                    cnt++;
+                    if (j > src) src = j;
+                }
+            }
+        }
+        const bool leader = sel && (src == tid);
+        if (leader) {
+            s_owner[sf] = tid;
+        }
+        s_src_row[tid] = src;
+
+        const int64_t* ids = acc_token_ids + static_cast<int64_t>(src) * width;
+        const int64_t* inp = inputs + static_cast<int64_t>(src) * width;
+        const int64_t proposed = static_cast<int64_t>(acc_proposed[src]);
+        const int64_t accepted = static_cast<int64_t>(acc_accepted[src]);
+        const int64_t offered = static_cast<int64_t>(acc_offered[src]);
+        const bool dist_valid = acc_valid[src];
+        const int64_t inc = acc_rng_inc[src];
+
+        const int32_t status_before = r_status[sf];
+        const int32_t error_before = r_error_code[sf];
+        const int64_t gen_before = r_generated[sf];
+        const int64_t pend_before = r_pending[sf];
+        const int64_t max_new = r_max_new[sf];
+        const int64_t remaining = (max_new > gen_before) ? (max_new - gen_before) : 0LL;
+        const bool enabled = (cnt == 1) && (status_before == 1) && (remaining > 0);
+
+        bool framing_valid = (offered >= 0) && (offered <= width - 1) &&
+                             (pend_before >= 0) && (pend_before < vocab_size) &&
+                             (inp[0] == pend_before);
+        for (int c = 0; c < width; ++c) {
+            if (c < proposed) {
+                if (ids[c] < 0 || ids[c] >= vocab_size) framing_valid = false;
+                if (inp[c] < 0 || inp[c] >= vocab_size) framing_valid = false;
+            }
+            if (c < width - 1 && c < accepted) {
+                if (ids[c] != inp[c + 1]) framing_valid = false;
+            }
+        }
+        if (rng_generation == nullptr) {
+            framing_valid = framing_valid && (inc == 0);
+        } else {
+            framing_valid = framing_valid && (inc >= 0);
+        }
+        int64_t lim = width;
+        if (token_limits != nullptr) {
+            lim = static_cast<int64_t>(token_limits[src]);
+            framing_valid = framing_valid && (lim >= 1) && (lim <= width);
+        }
+        const bool shape_valid = framing_valid && (proposed >= 1) && (proposed <= width) &&
+                                 (accepted == proposed - 1) && (offered >= accepted);
+        const bool valid = dist_valid && shape_valid;
+
+        const int32_t eos_cnt = r_eos_count[sf];
+        const int64_t* eos_row = r_eos_ids + static_cast<int64_t>(sf) * eos_width;
+        int64_t eos_pos = width;
+        bool is_eos[kMaxFusedWidth];
+        for (int c = 0; c < width; ++c) {
+            bool match = false;
+            const int64_t tok = ids[c];
+            for (int e = 0; e < eos_cnt && e < eos_width; ++e) {
+                if (tok == eos_row[e]) {
+                    match = true;
+                    break;
+                }
+            }
+            is_eos[c] = match;
+            if (match && c < proposed && (c + 1) < eos_pos) {
+                eos_pos = c + 1;
+            }
+        }
+
+        int64_t emitted = proposed;
+        if (remaining < emitted) emitted = remaining;
+        if (eos_pos < emitted) emitted = eos_pos;
+        if (token_limits != nullptr && lim < emitted) emitted = lim;
+        if (!(enabled && valid)) emitted = 0;
+
+        const int64_t acc_nonneg = (accepted > 0) ? accepted : 0LL;
+        const int64_t emitted_drafts = (acc_nonneg < emitted) ? acc_nonneg : emitted;
+        int64_t pend_idx = emitted - 1;
+        if (pend_idx < 0) pend_idx = 0;
+        if (pend_idx >= width) pend_idx = width - 1;
+        const int64_t pending = ids[pend_idx];
+        const int64_t consumed = r_consumed[static_cast<int64_t>(sf) * consumed_stride] + emitted;
+        const int64_t generated = gen_before + emitted;
+
+        bool eos_taken = false;
+        for (int c = 0; c < width; ++c) {
+            if (c < emitted && is_eos[c]) {
+                eos_taken = true;
+                break;
+            }
+        }
+        const bool terminal = (generated >= max_new) || eos_taken;
+        const bool failed = enabled && !valid;
+        const bool duplicate = (cnt > 1);
+        const int32_t status = (duplicate || failed)
+                                   ? 3
+                                   : (((cnt == 1) && (status_before == 1) && (terminal || remaining == 0))
+                                          ? 2
+                                          : status_before);
+        const bool spec_valid = dist_valid
+                                    ? shape_valid
+                                    : (framing_valid && (shape_valid || (proposed == 0 && accepted == 0)));
+        const int32_t error = duplicate ? 4 : (failed ? (spec_valid ? 1 : 6) : error_before);
+        const int64_t gen_v = r_generation[sf];
+        const int64_t counter_new = r_rng_counter[static_cast<int64_t>(sf) * rng_counter_stride] + emitted;
+
+        if (rng_generation != nullptr) {
+            const int64_t off = rng_target_offset[sf];
+            const int64_t base = (rng_generation[sf] == gen_v) ? off : 0LL;
+            const bool adv = (emitted > 0) && (inc > 0);
+            s_rng_off_new[tid] = adv ? (base + inc) : off;
+            s_rng_gen_new[tid] = adv ? gen_v : rng_generation[sf];
+        }
+
+        s_emitted[tid] = emitted;
+        s_emitted_drafts[tid] = emitted_drafts;
+        s_offered[tid] = offered;
+        s_remaining[tid] = remaining;
+        s_pending_out[tid] = (emitted > 0) ? pending : pend_before;
+        s_pending_rec[tid] = (emitted > 0) ? pending : -1LL;
+        s_consumed_new[tid] = consumed;
+        s_generated_new[tid] = generated;
+        s_status_new[tid] = status;
+        s_error_new[tid] = error;
+        s_counter_new[tid] = counter_new;
+        s_gen_val[tid] = gen_v;
+        s_live[tid] = enabled && valid;
+
+        // Per-row outputs (disjoint from request state).
+        for (int c = 0; c < width; ++c) {
+            const bool take = sel && (c < emitted);
+            out_emitted_ids[static_cast<int64_t>(tid) * width + c] = take ? ids[c] : -1LL;
+            out_committed_input_ids[static_cast<int64_t>(tid) * width + c] = take ? inp[c] : -1LL;
+        }
+        out_emitted_count[tid] = sel ? static_cast<int32_t>(emitted) : 0;
+        out_accepted_count[tid] = sel ? static_cast<int32_t>(emitted) : 0;
+        out_accepted_drafts[tid] = sel ? static_cast<int32_t>(emitted_drafts) : 0;
+        out_commit_column[tid] = sel ? static_cast<int32_t>(emitted - 1) : -1;
+    }
+    __syncthreads();
+
+    // Commit per-slot request state, histogram, completion records, and survival.
+    if (tid < capacity) {
+        const int r = s_owner[tid];
+        const int frame = (frame_index != nullptr) ? static_cast<int>(frame_index[0]) : 0;
+        if (r >= 0) {
+            const int src = s_src_row[r];
+            const int64_t* ids = acc_token_ids + static_cast<int64_t>(src) * width;
+            const int64_t emitted = s_emitted[r];
+            const int64_t emitted_drafts = s_emitted_drafts[r];
+            const int64_t offered = s_offered[r];
+            const bool live = s_live[r];
+
+            r_consumed[static_cast<int64_t>(tid) * consumed_stride] = s_consumed_new[r];
+            r_generated[tid] = s_generated_new[r];
+            r_pending[tid] = s_pending_out[r];
+            r_rng_counter[static_cast<int64_t>(tid) * rng_counter_stride] = s_counter_new[r];
+            r_status[tid] = s_status_new[r];
+            r_error_code[tid] = s_error_new[r];
+            if (rng_generation != nullptr) {
+                rng_target_offset[tid] = s_rng_off_new[r];
+                rng_generation[tid] = s_rng_gen_new[r];
+            }
+            for (int c = 0; c < emitted && c < width; ++c) {
+                int64_t tok = ids[c];
+                if (tok < 0) tok = 0;
+                if (tok >= vocab_size) tok = vocab_size - 1;
+                r_histogram[static_cast<int64_t>(tid) * vocab_size + tok] += 1;
+            }
+
+            if (records != nullptr) {
+                const int rec_fields = 16 + token_capacity;
+                int64_t* rec = records + (static_cast<int64_t>(frame) * capacity + tid) * rec_fields;
+                rec[0] = s_gen_val[r];
+                rec[1] = sequence[0];
+                rec[2] = s_consumed_new[r];
+                rec[3] = s_generated_new[r];
+                rec[4] = s_pending_rec[r];
+                rec[5] = static_cast<int64_t>(s_status_new[r]);
+                rec[6] = static_cast<int64_t>(s_error_new[r]);
+                rec[7] = 0LL;
+                rec[8] = emitted;
+                rec[9] = live ? offered : 0LL;
+                rec[10] = emitted_drafts;
+                rec[11] = (live && copy_offered_mask != nullptr) ? copy_offered_mask[src] : 0LL;
+                rec[12] = -1LL;
+                if (draft_context_lag >= 0) {
+                    const int64_t d = s_consumed_new[r] - static_cast<int64_t>(draft_context_lag);
+                    rec[13] = (d > 0) ? d : 0LL;
+                } else {
+                    rec[13] = -1LL;
+                }
+                rec[14] = 0LL;
+                rec[15] = static_cast<int64_t>(width);
+                for (int c = 0; c < token_capacity; ++c) {
+                    rec[16 + c] = (c < emitted && c < width) ? ids[c] : -1LL;
+                }
+            }
+
+            if (survival != nullptr) {
+                const int surv_cols = token_capacity - 1;
+                float* surv = survival + (static_cast<int64_t>(frame) * capacity + tid) * surv_cols;
+                int64_t logical = (s_remaining[r] > 1) ? (s_remaining[r] - 1) : 0LL;
+                if (offered < logical) logical = offered;
+                if (token_limits != nullptr) {
+                    const int64_t tl = (token_limits[src] > 1) ? static_cast<int64_t>(token_limits[src] - 1) : 0LL;
+                    if (tl < logical) logical = tl;
+                }
+                int64_t extent = (emitted > emitted_drafts) ? logical : emitted_drafts;
+                if (logical < extent) extent = logical;
+                const float* src_s = acc_survival + static_cast<int64_t>(src) * (width - 1);
+                for (int c = 0; c < surv_cols; ++c) {
+                    surv[c] = (live && c < extent && c < width - 1) ? src_s[c] : -1.0f;
+                }
+            }
+        } else {
+            if (records != nullptr) {
+                const int rec_fields = 16 + token_capacity;
+                int64_t* rec = records + (static_cast<int64_t>(frame) * capacity + tid) * rec_fields;
+                for (int c = 0; c < 16; ++c) rec[c] = 0LL;
+                rec[4] = -1LL;
+                rec[12] = -1LL;
+                if (draft_context_lag < 0) rec[13] = -1LL;
+                for (int c = 0; c < token_capacity; ++c) rec[16 + c] = -1LL;
+            }
+            if (survival != nullptr) {
+                const int surv_cols = token_capacity - 1;
+                float* surv = survival + (static_cast<int64_t>(frame) * capacity + tid) * surv_cols;
+                for (int c = 0; c < surv_cols; ++c) surv[c] = -1.0f;
+            }
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
+__global__ void sm103_fused_save_last_hidden_pdl_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    __nv_bfloat16* __restrict__ last_hidden,
+    int64_t last_hidden_stride0,
+    const int64_t* __restrict__ state_rows,
+    const int32_t* __restrict__ counts,
+    int rows,
+    int width,
+    int hidden_size
+) {
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    const int32_t cnt = counts[r];
+    if (cnt <= 0) return;
+    int col = cnt - 1;
+    if (col >= width) col = width - 1;
+    const int64_t dst_row = state_rows[r];
+    const __nv_bfloat16* src = hidden + static_cast<int64_t>(r * width + col) * hidden_size;
+    __nv_bfloat16* dst = last_hidden + dst_row * last_hidden_stride0;
+    const int vec = hidden_size >> 3;
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    for (int i = static_cast<int>(threadIdx.x); i < vec; i += static_cast<int>(blockDim.x)) {
+        dst4[i] = src4[i];
+    }
+    pdl_launch_dependents();
+}
+
+void launch_fused_metadata_pack_pdl(
+    torch::Tensor starts,
+    torch::Tensor lengths,
+    torch::Tensor state_rows,
+    torch::Tensor pages,
+    torch::Tensor tokens,
+    torch::Tensor live_rows,
+    c10::optional<torch::Tensor> rotary_offset,
+    torch::Tensor out_token_ids,
+    torch::Tensor out_sample_indices,
+    torch::Tensor out_query_start_loc,
+    torch::Tensor out_state_rows,
+    torch::Tensor out_starts,
+    torch::Tensor out_lengths,
+    torch::Tensor out_requests,
+    torch::Tensor out_positions,
+    torch::Tensor out_page_table,
+    c10::optional<torch::Tensor> out_token_page_table,
+    torch::Tensor out_live_counts,
+    c10::optional<torch::Tensor> out_rotary_positions
+) {
+    const int rows = static_cast<int>(tokens.size(0));
+    const int width = static_cast<int>(tokens.size(1));
+    const int blocks = static_cast<int>(pages.size(1));
+    const int token_capacity = static_cast<int>(out_token_ids.numel());
+    const int sample_count = static_cast<int>(out_sample_indices.numel());
+    TORCH_CHECK(rows >= 1 && rows <= kMaxFusedRows, "fused metadata pack requires 1 <= rows <= 64");
+
+    const c10::cuda::OptionalCUDAGuard device_guard(tokens.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    const unsigned int grid_x = (rows == 1) ? 1u : static_cast<unsigned int>(rows + token_capacity);
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(grid_x, 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_fused_metadata_pack_pdl_kernel,
+        starts.data_ptr<int64_t>(),
+        make_idx_ptr(lengths),
+        state_rows.data_ptr<int64_t>(),
+        pages.data_ptr<int32_t>(),
+        pages.stride(0),
+        tokens.data_ptr<int64_t>(),
+        make_idx_ptr(live_rows),
+        rotary_offset.has_value() ? rotary_offset->data_ptr<int64_t>() : nullptr,
+        out_token_ids.data_ptr<int64_t>(),
+        out_sample_indices.data_ptr<int64_t>(),
+        out_query_start_loc.data_ptr<int32_t>(),
+        out_state_rows.data_ptr<int64_t>(),
+        out_starts.data_ptr<int64_t>(),
+        out_lengths.data_ptr<int32_t>(),
+        out_requests.data_ptr<int64_t>(),
+        out_positions.data_ptr<int64_t>(),
+        out_page_table.data_ptr<int32_t>(),
+        out_token_page_table.has_value() ? out_token_page_table->data_ptr<int32_t>() : nullptr,
+        out_live_counts.data_ptr<int32_t>(),
+        out_rotary_positions.has_value() ? out_rotary_positions->data_ptr<int64_t>() : nullptr,
+        rows, width, blocks, token_capacity, sample_count
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_fused_metadata_pack_pdl failed: ", cudaGetErrorString(err));
+}
+
+void launch_fused_decode_propose_setup_pdl(
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations,
+    torch::Tensor live_rows,
+    torch::Tensor query_lengths,
+    torch::Tensor page_tables,
+    torch::Tensor request_state_rows,
+    torch::Tensor r_generation,
+    torch::Tensor r_status,
+    torch::Tensor r_error_code,
+    torch::Tensor r_consumed,
+    torch::Tensor r_pending,
+    torch::Tensor r_seed,
+    torch::Tensor owner_generation,
+    torch::Tensor owner_offset,
+    c10::optional<torch::Tensor> allowed,
+    torch::Tensor out_active,
+    torch::Tensor out_before,
+    torch::Tensor out_limits,
+    torch::Tensor out_states,
+    torch::Tensor out_candidates,
+    torch::Tensor out_drafts,
+    torch::Tensor out_valid,
+    torch::Tensor out_base_offset,
+    torch::Tensor out_seed,
+    torch::Tensor out_sampled,
+    c10::optional<torch::Tensor> out_draft_inputs,
+    c10::optional<torch::Tensor> out_draft_lengths,
+    c10::optional<torch::Tensor> out_markov_token,
+    int target_token_capacity,
+    int page_tokens,
+    torch::Tensor memory_capacity,
+    int vocab_size,
+    int64_t noise_token
+) {
+    const int rows = static_cast<int>(out_active.numel());
+    const int capacity = static_cast<int>(r_generation.numel());
+    const int blocks = static_cast<int>(page_tables.size(1));
+    const int width = static_cast<int>(out_candidates.size(1));
+    const int block_size = out_draft_inputs.has_value() ? static_cast<int>(out_draft_inputs->size(1)) : 0;
+    TORCH_CHECK(rows >= 1 && rows <= kMaxFusedRows && capacity <= kMaxFusedSlots,
+                "fused decode propose setup requires rows <= 64 and capacity <= 64");
+
+    const c10::cuda::OptionalCUDAGuard device_guard(r_generation.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(1u, 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_fused_decode_propose_setup_pdl_kernel,
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        live_rows.data_ptr<int32_t>(),
+        query_lengths.data_ptr<int32_t>(),
+        page_tables.data_ptr<int32_t>(),
+        page_tables.stride(0),
+        request_state_rows.data_ptr<int64_t>(),
+        request_state_rows.stride(0),
+        r_generation.data_ptr<int64_t>(),
+        r_status.data_ptr<int32_t>(),
+        r_error_code.data_ptr<int32_t>(),
+        r_consumed.data_ptr<int64_t>(),
+        r_consumed.stride(0),
+        r_pending.data_ptr<int64_t>(),
+        r_seed.data_ptr<int64_t>(),
+        owner_generation.data_ptr<int64_t>(),
+        owner_offset.data_ptr<int64_t>(),
+        allowed.has_value() ? allowed->data_ptr<bool>() : nullptr,
+        out_active.data_ptr<bool>(),
+        out_before.data_ptr<int64_t>(),
+        out_limits.data_ptr<int32_t>(),
+        out_states.data_ptr<int64_t>(),
+        out_candidates.data_ptr<int64_t>(),
+        out_drafts.data_ptr<int64_t>(),
+        out_valid.data_ptr<bool>(),
+        out_base_offset.data_ptr<int64_t>(),
+        out_seed.data_ptr<int64_t>(),
+        out_sampled.data_ptr<int64_t>(),
+        out_draft_inputs.has_value() ? out_draft_inputs->data_ptr<int64_t>() : nullptr,
+        out_draft_lengths.has_value() ? out_draft_lengths->data_ptr<int32_t>() : nullptr,
+        out_markov_token.has_value() ? out_markov_token->data_ptr<int64_t>() : nullptr,
+        rows, capacity, blocks, width, block_size,
+        target_token_capacity, page_tokens, make_idx_ptr(memory_capacity), vocab_size, noise_token
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_fused_decode_propose_setup_pdl failed: ", cudaGetErrorString(err));
+}
+
+void launch_fused_commit_draft_rng_pdl(
+    torch::Tensor row_slot_ids,
+    torch::Tensor active,
+    torch::Tensor base_offset,
+    torch::Tensor r_generation,
+    torch::Tensor owner_offset,
+    torch::Tensor owner_generation,
+    c10::optional<torch::Tensor> drafts,
+    c10::optional<torch::Tensor> candidates,
+    int advance_drafts
+) {
+    const int rows = static_cast<int>(active.numel());
+    const int capacity = static_cast<int>(r_generation.numel());
+    const int width = candidates.has_value() ? static_cast<int>(candidates->size(1)) : 1;
+    TORCH_CHECK(rows <= kMaxFusedRows && capacity <= kMaxFusedSlots,
+                "fused commit_draft_rng requires rows <= 64 and capacity <= 64");
+
+    const c10::cuda::OptionalCUDAGuard device_guard(r_generation.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(1u, 1u, 1u);
+    cfg.blockDim = dim3(64u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_fused_commit_draft_rng_pdl_kernel,
+        row_slot_ids.data_ptr<int32_t>(),
+        active.data_ptr<bool>(),
+        base_offset.data_ptr<int64_t>(),
+        r_generation.data_ptr<int64_t>(),
+        owner_offset.data_ptr<int64_t>(),
+        owner_generation.data_ptr<int64_t>(),
+        drafts.has_value() ? drafts->data_ptr<int64_t>() : nullptr,
+        candidates.has_value() ? candidates->data_ptr<int64_t>() : nullptr,
+        rows, capacity, width, advance_drafts
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_fused_commit_draft_rng_pdl failed: ", cudaGetErrorString(err));
+}
+
+void launch_fused_speculative_commit_pdl(
+    torch::Tensor r_generation,
+    torch::Tensor r_status,
+    torch::Tensor r_error_code,
+    torch::Tensor r_consumed,
+    torch::Tensor r_generated,
+    torch::Tensor r_pending,
+    torch::Tensor r_max_new,
+    torch::Tensor r_eos_ids,
+    torch::Tensor r_eos_count,
+    torch::Tensor r_rng_counter,
+    torch::Tensor r_histogram,
+    c10::optional<torch::Tensor> rng_generation,
+    c10::optional<torch::Tensor> rng_target_offset,
+    torch::Tensor slots,
+    torch::Tensor generations,
+    torch::Tensor live_rows,
+    torch::Tensor inputs,
+    torch::Tensor acc_token_ids,
+    torch::Tensor acc_proposed,
+    torch::Tensor acc_accepted,
+    torch::Tensor acc_offered,
+    torch::Tensor acc_valid,
+    torch::Tensor acc_rng_inc,
+    c10::optional<torch::Tensor> acc_survival,
+    c10::optional<torch::Tensor> token_limits,
+    c10::optional<torch::Tensor> copy_offered_mask,
+    c10::optional<torch::Tensor> records,
+    c10::optional<torch::Tensor> survival,
+    c10::optional<torch::Tensor> frame_index,
+    c10::optional<torch::Tensor> sequence,
+    torch::Tensor out_emitted_ids,
+    torch::Tensor out_committed_input_ids,
+    torch::Tensor out_emitted_count,
+    torch::Tensor out_accepted_count,
+    torch::Tensor out_accepted_drafts,
+    torch::Tensor out_commit_column,
+    torch::Tensor out_consumed_before,
+    torch::Tensor out_generated_before,
+    torch::Tensor out_history_before,
+    int vocab_size,
+    int token_capacity,
+    int draft_context_lag
+) {
+    const int rows = static_cast<int>(inputs.size(0));
+    const int width = static_cast<int>(inputs.size(1));
+    const int capacity = static_cast<int>(r_generation.numel());
+    const int eos_width = static_cast<int>(r_eos_ids.size(1));
+    TORCH_CHECK(rows >= 1 && rows <= kMaxFusedRows && width >= 1 && width <= kMaxFusedWidth &&
+                capacity <= kMaxFusedSlots,
+                "fused speculative commit requires rows <= 64, width <= 16, capacity <= 64");
+
+    const c10::cuda::OptionalCUDAGuard device_guard(inputs.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(1u, 1u, 1u);
+    cfg.blockDim = dim3(64u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_fused_speculative_commit_pdl_kernel,
+        r_generation.data_ptr<int64_t>(),
+        r_status.data_ptr<int32_t>(),
+        r_error_code.data_ptr<int32_t>(),
+        r_consumed.data_ptr<int64_t>(),
+        r_consumed.stride(0),
+        r_generated.data_ptr<int64_t>(),
+        r_pending.data_ptr<int64_t>(),
+        r_max_new.data_ptr<int64_t>(),
+        r_eos_ids.data_ptr<int64_t>(),
+        eos_width,
+        r_eos_count.data_ptr<int32_t>(),
+        r_rng_counter.data_ptr<int64_t>(),
+        r_rng_counter.stride(0),
+        r_histogram.data_ptr<int32_t>(),
+        vocab_size,
+        rng_generation.has_value() ? rng_generation->data_ptr<int64_t>() : nullptr,
+        rng_target_offset.has_value() ? rng_target_offset->data_ptr<int64_t>() : nullptr,
+        slots.data_ptr<int32_t>(),
+        generations.data_ptr<int64_t>(),
+        live_rows.data_ptr<int32_t>(),
+        inputs.data_ptr<int64_t>(),
+        acc_token_ids.data_ptr<int64_t>(),
+        acc_proposed.data_ptr<int32_t>(),
+        acc_accepted.data_ptr<int32_t>(),
+        acc_offered.data_ptr<int32_t>(),
+        acc_valid.data_ptr<bool>(),
+        acc_rng_inc.data_ptr<int64_t>(),
+        acc_survival.has_value() ? acc_survival->data_ptr<float>() : nullptr,
+        token_limits.has_value() ? token_limits->data_ptr<int32_t>() : nullptr,
+        copy_offered_mask.has_value() ? copy_offered_mask->data_ptr<int64_t>() : nullptr,
+        records.has_value() ? records->data_ptr<int64_t>() : nullptr,
+        survival.has_value() ? survival->data_ptr<float>() : nullptr,
+        frame_index.has_value() ? frame_index->data_ptr<int32_t>() : nullptr,
+        sequence.has_value() ? sequence->data_ptr<int64_t>() : nullptr,
+        out_emitted_ids.data_ptr<int64_t>(),
+        out_committed_input_ids.data_ptr<int64_t>(),
+        out_emitted_count.data_ptr<int32_t>(),
+        out_accepted_count.data_ptr<int32_t>(),
+        out_accepted_drafts.data_ptr<int32_t>(),
+        out_commit_column.data_ptr<int32_t>(),
+        out_consumed_before.data_ptr<int64_t>(),
+        out_generated_before.data_ptr<int64_t>(),
+        out_history_before.data_ptr<int64_t>(),
+        rows, width, capacity, token_capacity, draft_context_lag
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_fused_speculative_commit_pdl failed: ", cudaGetErrorString(err));
+}
+
+void launch_fused_save_last_hidden_pdl(
+    torch::Tensor hidden,
+    torch::Tensor last_hidden,
+    torch::Tensor state_rows,
+    torch::Tensor counts,
+    int rows,
+    int width
+) {
+    const int hidden_size = static_cast<int>(last_hidden.size(1));
+    TORCH_CHECK(hidden.is_cuda() && hidden.is_contiguous() && hidden.scalar_type() == torch::kBFloat16 &&
+                last_hidden.is_cuda() && last_hidden.scalar_type() == torch::kBFloat16 &&
+                last_hidden.stride(1) == 1 && (hidden_size % 8) == 0 && (last_hidden.stride(0) % 8) == 0,
+                "fused save_last_hidden requires 16B-aligned BF16 tensors");
+
+    const c10::cuda::OptionalCUDAGuard device_guard(hidden.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>(rows), 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_fused_save_last_hidden_pdl_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(last_hidden.data_ptr()),
+        last_hidden.stride(0),
+        state_rows.data_ptr<int64_t>(),
+        counts.data_ptr<int32_t>(),
+        rows, width, hidden_size
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_fused_save_last_hidden_pdl failed: ", cudaGetErrorString(err));
+}
+
 }  // namespace
 }  // namespace flare::sm103_inkling2_seams
 
@@ -1776,4 +3381,56 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("previous_list"), py::arg("x_list"), py::arg("history_list"),
           py::arg("starts"), py::arg("query_start_loc"), py::arg("state_rows"), py::arg("counts"),
           py::arg("tokens"), py::arg("length"));
+    m.def("launch_fused_metadata_pack_pdl", &flare::sm103_inkling2_seams::launch_fused_metadata_pack_pdl,
+          py::arg("starts"), py::arg("lengths"), py::arg("state_rows"), py::arg("pages"),
+          py::arg("tokens"), py::arg("live_rows"), py::arg("rotary_offset") = c10::nullopt,
+          py::arg("out_token_ids"), py::arg("out_sample_indices"), py::arg("out_query_start_loc"),
+          py::arg("out_state_rows"), py::arg("out_starts"), py::arg("out_lengths"),
+          py::arg("out_requests"), py::arg("out_positions"), py::arg("out_page_table"),
+          py::arg("out_token_page_table") = c10::nullopt, py::arg("out_live_counts"),
+          py::arg("out_rotary_positions") = c10::nullopt);
+    m.def("launch_fused_decode_propose_setup_pdl",
+          &flare::sm103_inkling2_seams::launch_fused_decode_propose_setup_pdl,
+          py::arg("row_slot_ids"), py::arg("row_generations"), py::arg("live_rows"),
+          py::arg("query_lengths"), py::arg("page_tables"), py::arg("request_state_rows"),
+          py::arg("r_generation"), py::arg("r_status"), py::arg("r_error_code"),
+          py::arg("r_consumed"), py::arg("r_pending"), py::arg("r_seed"),
+          py::arg("owner_generation"), py::arg("owner_offset"), py::arg("allowed") = c10::nullopt,
+          py::arg("out_active"), py::arg("out_before"), py::arg("out_limits"), py::arg("out_states"),
+          py::arg("out_candidates"), py::arg("out_drafts"), py::arg("out_valid"),
+          py::arg("out_base_offset"), py::arg("out_seed"), py::arg("out_sampled"),
+          py::arg("out_draft_inputs") = c10::nullopt, py::arg("out_draft_lengths") = c10::nullopt,
+          py::arg("out_markov_token") = c10::nullopt,
+          py::arg("target_token_capacity"), py::arg("page_tokens"), py::arg("memory_capacity"),
+          py::arg("vocab_size"), py::arg("noise_token"));
+    m.def("launch_fused_commit_draft_rng_pdl",
+          &flare::sm103_inkling2_seams::launch_fused_commit_draft_rng_pdl,
+          py::arg("row_slot_ids"), py::arg("active"), py::arg("base_offset"),
+          py::arg("r_generation"), py::arg("owner_offset"), py::arg("owner_generation"),
+          py::arg("drafts") = c10::nullopt, py::arg("candidates") = c10::nullopt,
+          py::arg("advance_drafts"));
+    m.def("launch_fused_speculative_commit_pdl",
+          &flare::sm103_inkling2_seams::launch_fused_speculative_commit_pdl,
+          py::arg("r_generation"), py::arg("r_status"), py::arg("r_error_code"),
+          py::arg("r_consumed"), py::arg("r_generated"), py::arg("r_pending"),
+          py::arg("r_max_new"), py::arg("r_eos_ids"), py::arg("r_eos_count"),
+          py::arg("r_rng_counter"), py::arg("r_histogram"),
+          py::arg("rng_generation") = c10::nullopt, py::arg("rng_target_offset") = c10::nullopt,
+          py::arg("slots"), py::arg("generations"), py::arg("live_rows"),
+          py::arg("inputs"), py::arg("acc_token_ids"), py::arg("acc_proposed"),
+          py::arg("acc_accepted"), py::arg("acc_offered"), py::arg("acc_valid"),
+          py::arg("acc_rng_inc"), py::arg("acc_survival") = c10::nullopt,
+          py::arg("token_limits") = c10::nullopt, py::arg("copy_offered_mask") = c10::nullopt,
+          py::arg("records") = c10::nullopt, py::arg("survival") = c10::nullopt,
+          py::arg("frame_index") = c10::nullopt, py::arg("sequence") = c10::nullopt,
+          py::arg("out_emitted_ids"), py::arg("out_committed_input_ids"),
+          py::arg("out_emitted_count"), py::arg("out_accepted_count"),
+          py::arg("out_accepted_drafts"), py::arg("out_commit_column"),
+          py::arg("out_consumed_before"), py::arg("out_generated_before"),
+          py::arg("out_history_before"),
+          py::arg("vocab_size"), py::arg("token_capacity"), py::arg("draft_context_lag"));
+    m.def("launch_fused_save_last_hidden_pdl",
+          &flare::sm103_inkling2_seams::launch_fused_save_last_hidden_pdl,
+          py::arg("hidden"), py::arg("last_hidden"), py::arg("state_rows"),
+          py::arg("counts"), py::arg("rows"), py::arg("width"));
 }

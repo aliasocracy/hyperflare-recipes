@@ -282,62 +282,62 @@ __global__ void sm103_expand_nvfp4_csf_rows_kernel(
     bool expand_all
 ) {
     const uint32_t total_tasks = P13_tpl.tasks + P2_tpl.tasks;
-    const uint32_t active_idx = blockIdx.x / total_tasks;
-    const uint32_t task_idx = blockIdx.x - active_idx * total_tasks;
 
     asm volatile("griddepcontrol.wait;" ::: "memory");
     const int32_t count = expand_all ? static_count : *active_count_ptr;
-    if (count <= 0 || static_cast<int32_t>(active_idx) >= count) {
+    if (count <= 0) {
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
         return;
     }
 
-    const int32_t src_r = expand_all ? static_cast<int32_t>(active_idx) : src_rows[active_idx];
-    const int32_t dst_s = expand_all ? static_cast<int32_t>(active_idx) : dst_slots[active_idx];
-    if (src_r < 0 || dst_s < 0) {
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-        return;
-    }
-
-    const uint8_t* row_ptr = csf_rows_base + static_cast<uint64_t>(src_r) * csf_row_stride;
-    const uint32_t* hdr = reinterpret_cast<const uint32_t*>(row_ptr);
-
+    const uint32_t total_work = static_cast<uint32_t>(count) * total_tasks;
     __shared__ __align__(16) uint8_t s_groups[8][512];
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
 
-    if (task_idx < P13_tpl.tasks) {
-        CsfPlaneDesc P13 = P13_tpl;
-        P13.storage = row_ptr;
-        P13.off_bases      = hdr[0];
-        P13.off_codes      = hdr[1];
-        P13.off_page_bases = hdr[2];
-        P13.off_offsets    = hdr[3];
-        P13.off_rec_pos    = hdr[4];
-        P13.off_rec_val    = hdr[5];
-        const uint32_t base_g = task_idx * kCsfGroupsPerCta + warp * kCsfGroupsPerWarp;
-        #pragma unroll
-        for (uint32_t i = 0u; i < kCsfGroupsPerWarp; ++i) {
-            const uint32_t group = base_g + i;
-            if (group < P13.groups) {
-                decode_csf_group_warp(P13, 0, dst_s, group, lane, s_groups[warp]);
+    for (uint32_t flat = blockIdx.x; flat < total_work; flat += gridDim.x) {
+        const uint32_t active_idx = flat / total_tasks;
+        const uint32_t task_idx = flat - active_idx * total_tasks;
+        const int32_t src_r = expand_all ? static_cast<int32_t>(active_idx) : src_rows[active_idx];
+        const int32_t dst_s = expand_all ? static_cast<int32_t>(active_idx) : dst_slots[active_idx];
+        if (src_r < 0 || dst_s < 0) continue;
+
+        const uint8_t* row_ptr = csf_rows_base + static_cast<uint64_t>(src_r) * csf_row_stride;
+        const uint32_t* hdr = reinterpret_cast<const uint32_t*>(row_ptr);
+
+        if (task_idx < P13_tpl.tasks) {
+            CsfPlaneDesc P13 = P13_tpl;
+            P13.storage = row_ptr;
+            P13.off_bases      = hdr[0];
+            P13.off_codes      = hdr[1];
+            P13.off_page_bases = hdr[2];
+            P13.off_offsets    = hdr[3];
+            P13.off_rec_pos    = hdr[4];
+            P13.off_rec_val    = hdr[5];
+            const uint32_t base_g = task_idx * kCsfGroupsPerCta + warp * kCsfGroupsPerWarp;
+            #pragma unroll
+            for (uint32_t i = 0u; i < kCsfGroupsPerWarp; ++i) {
+                const uint32_t group = base_g + i;
+                if (group < P13.groups) {
+                    decode_csf_group_warp(P13, 0, dst_s, group, lane, s_groups[warp]);
+                }
             }
-        }
-    } else {
-        CsfPlaneDesc P2 = P2_tpl;
-        P2.storage = row_ptr;
-        P2.off_bases      = hdr[6];
-        P2.off_codes      = hdr[7];
-        P2.off_page_bases = hdr[8];
-        P2.off_offsets    = hdr[9];
-        P2.off_rec_pos    = hdr[10];
-        P2.off_rec_val    = hdr[11];
-        const uint32_t base_g = (task_idx - P13_tpl.tasks) * kCsfGroupsPerCta + warp * kCsfGroupsPerWarp;
-        #pragma unroll
-        for (uint32_t i = 0u; i < kCsfGroupsPerWarp; ++i) {
-            const uint32_t group = base_g + i;
-            if (group < P2.groups) {
-                decode_csf_group_warp(P2, 0, dst_s, group, lane, s_groups[warp]);
+        } else {
+            CsfPlaneDesc P2 = P2_tpl;
+            P2.storage = row_ptr;
+            P2.off_bases      = hdr[6];
+            P2.off_codes      = hdr[7];
+            P2.off_page_bases = hdr[8];
+            P2.off_offsets    = hdr[9];
+            P2.off_rec_pos    = hdr[10];
+            P2.off_rec_val    = hdr[11];
+            const uint32_t base_g = (task_idx - P13_tpl.tasks) * kCsfGroupsPerCta + warp * kCsfGroupsPerWarp;
+            #pragma unroll
+            for (uint32_t i = 0u; i < kCsfGroupsPerWarp; ++i) {
+                const uint32_t group = base_g + i;
+                if (group < P2.groups) {
+                    decode_csf_group_warp(P2, 0, dst_s, group, lane, s_groups[warp]);
+                }
             }
         }
     }
@@ -1541,10 +1541,213 @@ __global__ void sm103_selective_cold_prepare_kernel(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
+__global__ void sm103_prefill_predict_cold_set_kernel(
+    const float* __restrict__ router_logits,
+    const float* __restrict__ correction_bias,
+    const int32_t* __restrict__ live_slot_map,
+    const int64_t* __restrict__ positions,
+    int32_t* __restrict__ pred_count_out,
+    int32_t* __restrict__ pred_src_experts,
+    int32_t* __restrict__ pred_slot_map,
+    uint32_t num_rows,
+    uint32_t num_experts,
+    uint32_t num_host_experts,
+    uint32_t top_k,
+    uint32_t max_pred,
+    uint32_t row_stride,
+    uint32_t positions_len
+) {
+    if (blockIdx.x != 0u) return;
+    __shared__ int32_t s_slot[kRouteMaxExperts];
+    __shared__ float s_bias[kRouteMaxExperts];
+    __shared__ uint32_t s_cold_mask[kRouteMaskWords];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
+        int32_t slot = -1;
+        asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                     : "=r"(slot) : "l"(live_slot_map + e) : "memory");
+        s_slot[e] = slot;
+        s_bias[e] = correction_bias[e];
+        if (e < num_host_experts) pred_slot_map[e] = -1;
+    }
+    if (tid < kRouteMaskWords) s_cold_mask[tid] = 0u;
+    __syncthreads();
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    for (uint32_t s = warp; s < num_rows; s += 8u) {
+        const uint32_t orig_t = s * row_stride;
+        if (positions != nullptr && orig_t < positions_len && positions[orig_t] < 0) {
+            continue;
+        }
+        float choices[16];
+        uint32_t alive_mask = 0u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            choices[i] = 0.0f;
+            if (e < num_experts) {
+                const float x = router_logits[static_cast<uint64_t>(s) * num_experts + e];
+                choices[i] = (1.0f / (1.0f + expf(-x))) + s_bias[e];
+                alive_mask |= 1u << i;
+            }
+        }
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            float v = 0.0f;
+            uint32_t idx = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t e = lane + i * 32u;
+                if ((alive_mask & (1u << i)) != 0u &&
+                    (idx == 0xFFFFFFFFu || choices[i] > v || (choices[i] == v && e < idx))) {
+                    v = choices[i];
+                    idx = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
+                if (oi != 0xFFFFFFFFu &&
+                    (idx == 0xFFFFFFFFu || ov > v || (ov == v && oi < idx))) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (idx < num_experts) {
+                if (lane == (idx & 31u)) alive_mask &= ~(1u << (idx >> 5));
+                if (lane == 0u && idx < num_host_experts && s_slot[idx] < 0) {
+                    atomicOr(s_cold_mask + (idx >> 5), 1u << (idx & 31u));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t cnt = 0u;
+        const uint32_t num_words = (num_host_experts + 31u) >> 5;
+        for (uint32_t w = 0u; w < num_words; ++w) {
+            uint32_t cm = s_cold_mask[w];
+            while (cm != 0u) {
+                const uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(cm)) - 1);
+                cm &= cm - 1u;
+                const uint32_t e = (w << 5) | bit;
+                if (e < num_host_experts && cnt < max_pred) {
+                    pred_src_experts[cnt] = static_cast<int32_t>(e);
+                    pred_slot_map[e] = static_cast<int32_t>(cnt);
+                    cnt += 1u;
+                }
+            }
+        }
+        *pred_count_out = static_cast<int32_t>(cnt);
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+}
+
+__global__ void sm103_prefill_delta_cold_prepare_kernel(
+    const int32_t* __restrict__ pred_count_ptr,
+    const int32_t* __restrict__ pred_slot_map,
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ src_experts,
+    int32_t* __restrict__ dst_slots,
+    int32_t* __restrict__ delta_count_out,
+    int32_t* __restrict__ delta_src_experts_out,
+    int32_t* __restrict__ cold_ids,
+    float* __restrict__ cold_weights,
+    const float* __restrict__ layer_cold_o1,
+    const float* __restrict__ layer_cold_o1g,
+    const float* __restrict__ layer_cold_o2,
+    float* __restrict__ out_cold_o1,
+    float* __restrict__ out_cold_o1g,
+    float* __restrict__ out_cold_o2,
+    uint32_t num_host_experts,
+    uint32_t cold_local_experts,
+    uint32_t max_active_cold,
+    uint64_t num_routes
+) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    const int32_t raw_cnt = *active_count_ptr;
+    if (raw_cnt <= 0) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            *delta_count_out = 0;
+        }
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        return;
+    }
+    const int32_t raw_pred = *pred_count_ptr;
+    const uint32_t n_pred = (raw_pred > 0)
+        ? (static_cast<uint32_t>(raw_pred) <= cold_local_experts ? static_cast<uint32_t>(raw_pred) : cold_local_experts)
+        : 0u;
+    const uint32_t c_cnt = static_cast<uint32_t>(raw_cnt) <= max_active_cold
+        ? static_cast<uint32_t>(raw_cnt)
+        : max_active_cold;
+
+    __shared__ int32_t s_compact[kRouteMaxExperts];
+    for (uint32_t e = threadIdx.x; e < num_host_experts; e += blockDim.x) {
+        s_compact[e] = -1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        uint32_t d_cnt = 0u;
+        for (uint32_t i = 0u; i < c_cnt; ++i) {
+            const int32_t e = src_experts[i];
+            int32_t slot = -1;
+            if (e >= 0 && static_cast<uint32_t>(e) < num_host_experts) {
+                const int32_t ps = pred_slot_map[e];
+                if (ps >= 0 && static_cast<uint32_t>(ps) < n_pred) {
+                    slot = ps;
+                } else if (n_pred + d_cnt < cold_local_experts) {
+                    slot = static_cast<int32_t>(n_pred + d_cnt);
+                    if (blockIdx.x == 0u) {
+                        delta_src_experts_out[d_cnt] = e;
+                    }
+                    d_cnt += 1u;
+                }
+                s_compact[e] = slot;
+            }
+            if (blockIdx.x == 0u) {
+                dst_slots[i] = slot;
+                if (slot >= 0) {
+                    out_cold_o1[slot] = layer_cold_o1[e];
+                    out_cold_o1g[slot] = layer_cold_o1g[e];
+                    out_cold_o2[slot] = layer_cold_o2[e];
+                }
+            }
+        }
+        if (blockIdx.x == 0u) {
+            *delta_count_out = static_cast<int32_t>(d_cnt);
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        }
+    }
+    __syncthreads();
+
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < num_routes;
+         idx += stride) {
+        const int32_t raw_id = cold_ids[idx];
+        if (raw_id < 0) {
+            const uint32_t e = ~static_cast<uint32_t>(raw_id);
+            const int32_t mapped = (e < num_host_experts) ? s_compact[e] : -1;
+            if (mapped >= 0) {
+                cold_ids[idx] = mapped;
+            } else {
+                cold_ids[idx] = static_cast<int32_t>(cold_local_experts);
+                cold_weights[idx] = 0.0f;
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
 __global__ void sm103_selective_cold_fallback_copy_kernel(
     const uint32_t* __restrict__ req_seq_ptr,
     const int32_t* __restrict__ active_count_ptr,
     const int32_t* __restrict__ src_experts,
+    const int32_t* __restrict__ dst_offset_ptr,
     const uint8_t* __restrict__ src_w13,
     const uint8_t* __restrict__ src_w2,
     const uint8_t* __restrict__ src_csf,
@@ -1559,14 +1762,18 @@ __global__ void sm103_selective_cold_fallback_copy_kernel(
 ) {
     if (*req_seq_ptr != 0u) return;
     const int32_t raw_cnt = *active_count_ptr;
-    if (raw_cnt <= 0) return;
-    const uint32_t c_cnt = static_cast<uint32_t>(raw_cnt) <= max_rows
+    const int32_t raw_off = (dst_offset_ptr != nullptr) ? *dst_offset_ptr : 0;
+    const uint32_t off = (raw_off > 0) ? static_cast<uint32_t>(raw_off) : 0u;
+    if (raw_cnt <= 0 || off >= max_rows) return;
+    const uint32_t rem_rows = max_rows - off;
+    const uint32_t c_cnt = static_cast<uint32_t>(raw_cnt) <= rem_rows
         ? static_cast<uint32_t>(raw_cnt)
-        : max_rows;
+        : rem_rows;
     const uint32_t r = blockIdx.x;
     if (r >= c_cnt) return;
     const int32_t src_e = src_experts[r];
     if (src_e < 0 || static_cast<uint32_t>(src_e) >= num_host_experts) return;
+    const uint64_t dst_r = static_cast<uint64_t>(off + r);
 
     const auto copy_vec16 = [](const uint8_t* src, uint8_t* dst, uint64_t nbytes) {
         const uint64_t vec16 = nbytes >> 4;
@@ -1578,17 +1785,17 @@ __global__ void sm103_selective_cold_fallback_copy_kernel(
     };
     copy_vec16(
         src_w13 + static_cast<uint64_t>(src_e) * w13_row_bytes,
-        dst_w13 + static_cast<uint64_t>(r) * w13_row_bytes,
+        dst_w13 + dst_r * w13_row_bytes,
         w13_row_bytes
     );
     copy_vec16(
         src_w2 + static_cast<uint64_t>(src_e) * w2_row_bytes,
-        dst_w2 + static_cast<uint64_t>(r) * w2_row_bytes,
+        dst_w2 + dst_r * w2_row_bytes,
         w2_row_bytes
     );
     copy_vec16(
         src_csf + static_cast<uint64_t>(src_e) * csf_row_bytes,
-        dst_csf + static_cast<uint64_t>(r) * csf_row_bytes,
+        dst_csf + dst_r * csf_row_bytes,
         csf_row_bytes
     );
 }
@@ -1726,7 +1933,9 @@ void launch_expand_nvfp4_csf_rows(
     CsfPlaneDesc d2  = make_csf_desc(csf_rows, out2, rows2, cols2, 1, 0ull);
     const uint32_t total_tasks = d13.tasks + d2.tasks;
     const uint32_t count_cap = static_cast<uint32_t>(max_active);
-    const dim3 grid(count_cap * total_tasks, 1u, 1u);
+    const uint32_t max_work = count_cap * total_tasks;
+    const uint32_t cta_cap = (!expand_all && count_cap <= 64u) ? 64u : 144u;
+    const dim3 grid(max_work < cta_cap ? max_work : cta_cap, 1u, 1u);
     const dim3 block(256u, 1u, 1u);
 
     cudaLaunchAttribute attr;
@@ -2393,6 +2602,153 @@ void launch_selective_cold_prepare(
     TORCH_CHECK(err == cudaSuccess, "launch_selective_cold_prepare failed: ", cudaGetErrorString(err));
 }
 
+void launch_prefill_predict_cold_set(
+    torch::Tensor router_logits,
+    torch::Tensor correction_bias,
+    torch::Tensor live_slot_map,
+    torch::Tensor pred_count_out,
+    torch::Tensor pred_src_experts,
+    torch::Tensor pred_slot_map,
+    int num_host_experts,
+    int top_k,
+    int max_pred,
+    c10::optional<torch::Tensor> positions = c10::nullopt,
+    int row_stride = 1
+) {
+    TORCH_CHECK(router_logits.is_cuda() && router_logits.scalar_type() == torch::kFloat && router_logits.is_contiguous());
+    TORCH_CHECK(router_logits.dim() == 2 && router_logits.size(0) >= 1 && router_logits.size(1) >= 1);
+    const auto dev = router_logits.device();
+    const uint32_t S = static_cast<uint32_t>(router_logits.size(0));
+    const uint32_t E = static_cast<uint32_t>(router_logits.size(1));
+    TORCH_CHECK(E <= kRouteMaxExperts && num_host_experts >= 1 && static_cast<uint32_t>(num_host_experts) <= E);
+    TORCH_CHECK(top_k >= 1 && top_k <= 16 && static_cast<uint32_t>(top_k) <= E && max_pred >= 1 && row_stride >= 1);
+    TORCH_CHECK(correction_bias.is_cuda() && correction_bias.device() == dev &&
+                correction_bias.scalar_type() == torch::kFloat && correction_bias.is_contiguous() &&
+                correction_bias.numel() >= E);
+    TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.device() == dev &&
+                live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous() &&
+                live_slot_map.numel() >= E);
+    TORCH_CHECK(pred_count_out.is_cuda() && pred_count_out.device() == dev &&
+                pred_count_out.scalar_type() == torch::kInt && pred_count_out.is_contiguous() &&
+                pred_count_out.numel() >= 1);
+    TORCH_CHECK(pred_src_experts.is_cuda() && pred_src_experts.device() == dev &&
+                pred_src_experts.scalar_type() == torch::kInt && pred_src_experts.is_contiguous() &&
+                pred_src_experts.numel() >= max_pred);
+    TORCH_CHECK(pred_slot_map.is_cuda() && pred_slot_map.device() == dev &&
+                pred_slot_map.scalar_type() == torch::kInt && pred_slot_map.is_contiguous() &&
+                pred_slot_map.numel() >= num_host_experts);
+    uint32_t pos_len = 0u;
+    if (positions.has_value()) {
+        TORCH_CHECK(positions->is_cuda() && positions->device() == dev &&
+                    positions->scalar_type() == torch::kLong && positions->is_contiguous());
+        pos_len = static_cast<uint32_t>(positions->numel());
+    }
+    const c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    cudaLaunchAttribute attr;
+    cudaLaunchConfig_t config = make_pdl_launch_config(dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, stream, attr);
+    cudaError_t err = cudaLaunchKernelEx(
+        &config,
+        sm103_prefill_predict_cold_set_kernel,
+        router_logits.data_ptr<float>(),
+        correction_bias.data_ptr<float>(),
+        live_slot_map.data_ptr<int32_t>(),
+        positions.has_value() ? positions->data_ptr<int64_t>() : nullptr,
+        pred_count_out.data_ptr<int32_t>(),
+        pred_src_experts.data_ptr<int32_t>(),
+        pred_slot_map.data_ptr<int32_t>(),
+        S,
+        E,
+        static_cast<uint32_t>(num_host_experts),
+        static_cast<uint32_t>(top_k),
+        static_cast<uint32_t>(max_pred),
+        static_cast<uint32_t>(row_stride),
+        pos_len
+    );
+    TORCH_CHECK(err == cudaSuccess, "launch_prefill_predict_cold_set failed: ", cudaGetErrorString(err));
+}
+
+void launch_prefill_delta_cold_prepare(
+    torch::Tensor pred_count,
+    torch::Tensor pred_slot_map,
+    torch::Tensor active_count,
+    torch::Tensor src_experts,
+    torch::Tensor dst_slots,
+    torch::Tensor delta_count_out,
+    torch::Tensor delta_src_experts_out,
+    torch::Tensor cold_ids,
+    torch::Tensor cold_weights,
+    torch::Tensor layer_cold_o1,
+    torch::Tensor layer_cold_o1g,
+    torch::Tensor layer_cold_o2,
+    torch::Tensor out_cold_o1,
+    torch::Tensor out_cold_o1g,
+    torch::Tensor out_cold_o2,
+    int num_host_experts,
+    int cold_local_experts,
+    int max_active_cold
+) {
+    TORCH_CHECK(cold_ids.is_cuda() && cold_ids.scalar_type() == torch::kInt && cold_ids.is_contiguous());
+    const auto dev = cold_ids.device();
+    const auto check_t = [&](const torch::Tensor& t, torch::ScalarType dt, int64_t min_numel, const char* name) {
+        TORCH_CHECK(t.is_cuda() && t.device() == dev && t.scalar_type() == dt &&
+                    t.is_contiguous() && t.numel() >= min_numel,
+                    name, " has invalid device/dtype/contiguity/capacity");
+    };
+    TORCH_CHECK(num_host_experts > 0 && num_host_experts <= static_cast<int>(kRouteMaxExperts));
+    TORCH_CHECK(cold_local_experts >= 1 && max_active_cold >= 1 && max_active_cold <= cold_local_experts);
+    TORCH_CHECK(cold_ids.dim() == 2 && cold_weights.dim() == 2 && cold_ids.sizes() == cold_weights.sizes());
+    const uint64_t num_routes = static_cast<uint64_t>(cold_ids.numel());
+    check_t(pred_count, torch::kInt, 1, "pred_count");
+    check_t(pred_slot_map, torch::kInt, num_host_experts, "pred_slot_map");
+    check_t(active_count, torch::kInt, 1, "active_count");
+    check_t(src_experts, torch::kInt, max_active_cold, "src_experts");
+    check_t(dst_slots, torch::kInt, max_active_cold, "dst_slots");
+    check_t(delta_count_out, torch::kInt, 1, "delta_count_out");
+    check_t(delta_src_experts_out, torch::kInt, max_active_cold, "delta_src_experts_out");
+    check_t(cold_weights, torch::kFloat, static_cast<int64_t>(num_routes), "cold_weights");
+    check_t(layer_cold_o1, torch::kFloat, num_host_experts, "layer_cold_o1");
+    check_t(layer_cold_o1g, torch::kFloat, num_host_experts, "layer_cold_o1g");
+    check_t(layer_cold_o2, torch::kFloat, num_host_experts, "layer_cold_o2");
+    check_t(out_cold_o1, torch::kFloat, cold_local_experts, "out_cold_o1");
+    check_t(out_cold_o1g, torch::kFloat, cold_local_experts, "out_cold_o1g");
+    check_t(out_cold_o2, torch::kFloat, cold_local_experts, "out_cold_o2");
+    if (num_routes == 0ull) return;
+    const c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    const int blocks = static_cast<int>(std::min<uint64_t>(256ull, std::max<uint64_t>(1ull, (num_routes + 255ull) / 256ull)));
+    cudaLaunchAttribute attr;
+    cudaLaunchConfig_t config = make_pdl_launch_config(
+        dim3(static_cast<unsigned int>(blocks), 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0u, stream, attr
+    );
+    cudaError_t err = cudaLaunchKernelEx(
+        &config,
+        sm103_prefill_delta_cold_prepare_kernel,
+        pred_count.data_ptr<int32_t>(),
+        pred_slot_map.data_ptr<int32_t>(),
+        active_count.data_ptr<int32_t>(),
+        src_experts.data_ptr<int32_t>(),
+        dst_slots.data_ptr<int32_t>(),
+        delta_count_out.data_ptr<int32_t>(),
+        delta_src_experts_out.data_ptr<int32_t>(),
+        cold_ids.data_ptr<int32_t>(),
+        cold_weights.data_ptr<float>(),
+        layer_cold_o1.data_ptr<float>(),
+        layer_cold_o1g.data_ptr<float>(),
+        layer_cold_o2.data_ptr<float>(),
+        out_cold_o1.data_ptr<float>(),
+        out_cold_o1g.data_ptr<float>(),
+        out_cold_o2.data_ptr<float>(),
+        static_cast<uint32_t>(num_host_experts),
+        static_cast<uint32_t>(cold_local_experts),
+        static_cast<uint32_t>(max_active_cold),
+        num_routes
+    );
+    TORCH_CHECK(err == cudaSuccess, "launch_prefill_delta_cold_prepare failed: ", cudaGetErrorString(err));
+}
+
 void launch_selective_cold_fallback_copy(
     torch::Tensor req_seq,
     torch::Tensor active_count,
@@ -2405,7 +2761,8 @@ void launch_selective_cold_fallback_copy(
     torch::Tensor dst_csf,
     int64_t csf_row_bytes,
     int num_host_experts,
-    int max_rows
+    int max_rows,
+    c10::optional<torch::Tensor> dst_offset = c10::nullopt
 ) {
     TORCH_CHECK(src_w13.is_cuda() && src_w13.is_contiguous() && src_w13.dim() >= 2);
     const auto dev = src_w13.device();
@@ -2416,6 +2773,10 @@ void launch_selective_cold_fallback_copy(
                 active_count.is_contiguous() && active_count.numel() >= 1);
     TORCH_CHECK(src_experts.is_cuda() && src_experts.device() == dev && src_experts.scalar_type() == torch::kInt &&
                 src_experts.is_contiguous() && src_experts.numel() >= max_rows);
+    if (dst_offset.has_value()) {
+        TORCH_CHECK(dst_offset->is_cuda() && dst_offset->device() == dev && dst_offset->scalar_type() == torch::kInt &&
+                    dst_offset->is_contiguous() && dst_offset->numel() >= 1);
+    }
     TORCH_CHECK(src_w2.is_cuda() && src_w2.device() == dev && src_w2.is_contiguous() && src_w2.dim() >= 2);
     TORCH_CHECK(src_csf.is_cuda() && src_csf.device() == dev && src_csf.is_contiguous() && src_csf.dim() >= 2);
     TORCH_CHECK(dst_w13.is_cuda() && dst_w13.device() == dev && dst_w13.is_contiguous() && dst_w13.dim() >= 2);
@@ -2441,6 +2802,7 @@ void launch_selective_cold_fallback_copy(
         reinterpret_cast<const uint32_t*>(req_seq.data_ptr()),
         active_count.data_ptr<int32_t>(),
         src_experts.data_ptr<int32_t>(),
+        dst_offset.has_value() ? dst_offset->data_ptr<int32_t>() : nullptr,
         reinterpret_cast<const uint8_t*>(src_w13.data_ptr()),
         reinterpret_cast<const uint8_t*>(src_w2.data_ptr()),
         reinterpret_cast<const uint8_t*>(src_csf.data_ptr()),
@@ -3671,7 +4033,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_add3_bf16", &flare::sm103_nvfp4_csf::launch_add3_bf16);
     m.def("launch_accum_cold_bf16", &flare::sm103_nvfp4_csf::launch_accum_cold_bf16);
     m.def("launch_selective_cold_prepare", &flare::sm103_nvfp4_csf::launch_selective_cold_prepare);
-    m.def("launch_selective_cold_fallback_copy", &flare::sm103_nvfp4_csf::launch_selective_cold_fallback_copy);
+    m.def("launch_prefill_predict_cold_set", &flare::sm103_nvfp4_csf::launch_prefill_predict_cold_set,
+          pybind11::arg("router_logits"), pybind11::arg("correction_bias"), pybind11::arg("live_slot_map"),
+          pybind11::arg("pred_count_out"), pybind11::arg("pred_src_experts"), pybind11::arg("pred_slot_map"),
+          pybind11::arg("num_host_experts"), pybind11::arg("top_k"), pybind11::arg("max_pred"),
+          pybind11::arg("positions") = pybind11::none(), pybind11::arg("row_stride") = 1);
+    m.def("launch_prefill_delta_cold_prepare", &flare::sm103_nvfp4_csf::launch_prefill_delta_cold_prepare);
+    m.def("launch_selective_cold_fallback_copy", &flare::sm103_nvfp4_csf::launch_selective_cold_fallback_copy,
+          pybind11::arg("req_seq"), pybind11::arg("active_count"), pybind11::arg("src_experts"),
+          pybind11::arg("src_w13"), pybind11::arg("src_w2"), pybind11::arg("src_csf"),
+          pybind11::arg("dst_w13"), pybind11::arg("dst_w2"), pybind11::arg("dst_csf"),
+          pybind11::arg("csf_row_bytes"), pybind11::arg("num_host_experts"), pybind11::arg("max_rows"),
+          pybind11::arg("dst_offset") = pybind11::none());
     m.def("configure_inkling2_fused_router", &flare::sm103_nvfp4_csf::configure_inkling2_fused_router);
     m.def("launch_inkling2_bf16_router_split", &flare::sm103_nvfp4_csf::launch_inkling2_bf16_router_split,
           pybind11::arg("x_bf16"), pybind11::arg("router_weight"), pybind11::arg("correction_bias"),

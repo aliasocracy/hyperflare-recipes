@@ -926,8 +926,74 @@ class PreparedSpeculativeStateCommit:
         if copy_offered_mask is None:
             if functional and not self._default_copy_offered_mask:
                 raise ValueError("speculative commit requires its runtime offered-token mask")
-            copy_offered_mask = (torch.zeros(inputs.shape[0], dtype=torch.int64, device=inputs.device)
-                                 if self.copy_offered_mask is None else self.copy_offered_mask)
+            resolved_copy_mask = self.copy_offered_mask
+        else:
+            resolved_copy_mask = copy_offered_mask
+        counter = state.rng_counter.view(torch.int64)
+        if (
+            self.history is None
+            and inputs.is_cuda
+            and inputs.shape[0] <= 64
+            and inputs.shape[1] <= 16
+            and state.capacity <= 64
+            and counter.numel() == state.capacity
+        ):
+            from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+            seams = loaded_if_ready(inputs.device)
+            if seams is not None:
+                seams.launch_fused_speculative_commit_pdl(
+                    state.generation,
+                    state.status,
+                    state.error_code,
+                    state.consumed_tokens,
+                    state.generated_tokens,
+                    state.pending_token,
+                    state.max_new_tokens,
+                    state.eos_token_ids,
+                    state.eos_count,
+                    counter,
+                    state.histogram,
+                    None if self.rng is None else self.rng.generation,
+                    None if self.rng is None else self.rng.target_offset,
+                    slots.contiguous(),
+                    generations.contiguous(),
+                    live_rows.contiguous(),
+                    inputs.contiguous(),
+                    acceptance.token_ids.contiguous(),
+                    acceptance.proposed_count.contiguous(),
+                    acceptance.accepted_drafts.contiguous(),
+                    acceptance.offered_drafts.contiguous(),
+                    acceptance.valid.contiguous(),
+                    acceptance.rng_increment.contiguous(),
+                    None if self.survival is None else acceptance.survival.contiguous(),
+                    None if token_limits is None else token_limits.contiguous(),
+                    None if resolved_copy_mask is None else resolved_copy_mask.contiguous(),
+                    self.records,
+                    self.survival,
+                    self.frame,
+                    self.sequence,
+                    out.emitted_ids,
+                    out.committed_input_ids,
+                    out.emitted_count,
+                    out.accepted_count,
+                    out.accepted_drafts,
+                    out.commit_column,
+                    out.consumed_before,
+                    out.generated_before,
+                    out.history_before,
+                    int(state.vocab_size),
+                    int(self.token_capacity),
+                    -1 if self.draft_context_lag is None else int(self.draft_context_lag),
+                )
+                if self.records is not None and self._logprobs_requested(slots, live_rows):
+                    if logits is None:
+                        self.logprobs()
+                    else:
+                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+                return out
+        copy_offered_mask = (torch.zeros(inputs.shape[0], dtype=torch.int64, device=inputs.device)
+                             if resolved_copy_mask is None else resolved_copy_mask)
         width = columns.numel()
         safe = slots.long().clamp(0, state.capacity - 1)
         selected = ((rows < live_rows[0]) & (live_rows[0] >= 0) & (live_rows[0] <= rows.numel())

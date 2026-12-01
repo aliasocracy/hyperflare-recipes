@@ -113,23 +113,25 @@ def _cpu_pool_stub(model: ModelConfig, *, drafting: bool = True):
 
 def test_parallax_config_defaults_and_export_cli():
     parallax_cfg = Inkling2ParallaxConfig()
-    assert parallax_cfg.hbm_active_slots == 232
+    assert parallax_cfg.hbm_active_slots == 224
     assert parallax_cfg.spare_slots == 2
-    assert parallax_cfg.hbm_slots == 234
+    assert parallax_cfg.hbm_slots == 226
+    assert parallax_cfg.full_hbm_layers == ()
     assert parallax_cfg.pre_expanded_hbm_scales is True
 
     cfg = ParallaxPreparationConfig()
-    assert cfg.prefill_chunk_size == 8192
+    assert cfg.prefill_chunk_size == 16384
     assert cfg.prefill_stage_mode == "selective"
     assert cfg.prefill_stage_min_tokens == 128
     assert cfg.prefill_stage_min_cold == 8
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 232
+    assert cfg.hbm_active_slots == 224
     assert cfg.spare_slots == 2
+    assert cfg.full_hbm_layers == ()
     assert cfg.pre_expanded_hbm_scales is True
-    assert cfg.parallax.hbm_slots == 234
-    assert cfg.max_active == 32
-    assert cfg.speculative_token_capacity == 256
+    assert cfg.parallax.hbm_slots == 226
+    assert cfg.max_active == 16
+    assert cfg.speculative_token_capacity == 128
     assert cfg.speculative_graph_budget == 32
     assert cfg.draft_head_quantization == "mxfp8"
     assert cfg.markov_head_quantization == "mxfp8"
@@ -141,17 +143,18 @@ def test_parallax_config_defaults_and_export_cli():
 
     parser = build_export_parser()
     defaults = parser.parse_args([])
-    assert defaults.hbm_active_slots == 232
+    assert defaults.hbm_active_slots == 224
     assert defaults.spare_slots == 2
+    assert defaults.full_hbm_layers == ""
     assert defaults.pre_expanded_hbm_scales is True
     assert defaults.graph_budget == 32
-    assert defaults.token_capacity == 256
+    assert defaults.token_capacity == 128
     assert defaults.draft_head_quant == "mxfp8"
     assert defaults.markov_head_quant == "mxfp8"
     assert defaults.selective_stage_min_tokens == 128
     assert defaults.prefill_stage_mode == "selective"
-    assert defaults.prefill_chunk == 8192
-    assert defaults.max_active == 32
+    assert defaults.prefill_chunk == 16384
+    assert defaults.max_active == 16
 
     for mode in ("selective", "pingpong", "off"):
         parsed = parser.parse_args(["--prefill-stage-mode", mode])
@@ -245,9 +248,15 @@ def test_select_initial_hbm_experts_and_checkpoint_correction_bias(monkeypatch):
     loaded = weights_mod.load_inkling2_parallax_weights(
         Path("."),
         torch.device("cpu"),
-        parallax=Inkling2ParallaxConfig(),
+        parallax=Inkling2ParallaxConfig(
+            full_hbm_layers=(),
+            mxfp8_attention=False,
+            mxfp8_lm_head=False,
+            host_embed_tokens=False,
+        ),
         storage=None,
         drafting=False,
+        vision=False,
         decoder_layers=1,
     )
     assert len(captured_biases) == 1
@@ -295,14 +304,14 @@ def test_prefill_stage_modes_selective_pingpong_and_off(monkeypatch):
     )
     assert stager_sel is not None
     assert stager_sel.num_buffers == 1
-    assert stager_sel.max_staged_rows == 384 - 232 + 2  # 154
+    assert stager_sel.max_staged_rows == 384 - 224 + 4  # 164
 
     cfg_pp = ParallaxPreparationConfig(prefill_stage_mode="pingpong")
     stager_pp = create_parallax_prefill_stager(
         cfg_pp, num_experts=384, hidden_size=4608, intermediate_size=1536,
         max_csf_row_bytes=2048, device=torch.device("cpu"), stager_cls=_FakeStager,
     )
-    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 154
+    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 164
 
     cfg_off = ParallaxPreparationConfig(prefill_stage_mode="off")
     assert (
@@ -1132,7 +1141,7 @@ def test_sm103_single_station_dispatch_and_scratch_contracts(monkeypatch):
         (8, 48, ("tiled", (8, 11, 3), 16, True, False)),
         (64, 48, ("tiled", (64, 11, 3), 16, True, False)),
         (128, 48, ("tiled", (128, 11, 1), 64, True, False)),
-        (256, 48, ("loop", (256,), 64, True, False)),
+        (256, 48, ("loop", (256, 3), 16, True, False)),
     ):
         qr_launches.clear()
         q_in = torch.empty((T, H, 128), dtype=torch.bfloat16)
@@ -1934,7 +1943,7 @@ def test_sm103_vision_contract_and_selective_stage_defaults():
     cfg = ParallaxPreparationConfig()
     assert cfg.vision is True
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 232
+    assert cfg.hbm_active_slots == 224
     assert cfg.spare_slots == 2
 
     vis_in = VisionInputs.allocate(torch.device("cpu"))
@@ -2136,7 +2145,7 @@ def test_parallax_decoder_compact_head_and_urgent_prefetch(monkeypatch):
         compute_sms=144,
     )
     assert dec_verify.compact_head is True
-    assert dec_verify.use_urgent_prefetch is True
+    assert dec_verify.use_urgent_prefetch is False
     assert dec_verify.compute_sms == 144
 
     meta_decode8 = SimpleNamespace(
@@ -2151,7 +2160,7 @@ def test_parallax_decoder_compact_head_and_urgent_prefetch(monkeypatch):
         queue_header=torch.zeros((16,), dtype=torch.int32),
         shared_scratch=shared,
     )
-    assert dec_d8.use_urgent_prefetch is True
+    assert dec_d8.use_urgent_prefetch is False
 
     meta_decode16 = SimpleNamespace(
         positions=torch.arange(16, dtype=torch.int32),

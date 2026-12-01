@@ -20,9 +20,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-cache", type=Path, default=DEFAULT_KCACHE)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--tag", type=str, default=None)
-    p.add_argument("--hbm-active-slots", type=int, default=232)
+    p.add_argument("--hbm-active-slots", type=int, default=224)
     p.add_argument("--spare-slots", type=int, default=2)
+    p.add_argument("--full-hbm-layers", type=str, default="")
     p.add_argument("--pre-expanded-hbm-scales", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--mxfp8-attention", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--mxfp8-lm-head", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--host-embed-tokens", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--prefill-stage-mode",
         type=str,
@@ -31,8 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--selective-stage-min-tokens", type=int, default=128)
     p.add_argument("--context", type=int, default=1048576)
-    p.add_argument("--prefill-chunk", type=int, default=8192)
-    p.add_argument("--max-active", type=int, default=32)
+    p.add_argument("--prefill-chunk", type=int, default=16384)
+    p.add_argument("--max-active", type=int, default=16)
     p.add_argument("--decoder-layers", type=int, default=None)
     p.add_argument("--no-vision", action="store_true")
     p.add_argument("--image-concurrency", type=int, default=4)
@@ -40,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft-head-quant", type=str, default="mxfp8")
     p.add_argument("--markov-head-quant", type=str, default="mxfp8")
     p.add_argument("--snapshot-budget-gib", type=float, default=2.0)
-    p.add_argument("--token-capacity", type=int, default=256)
+    p.add_argument("--token-capacity", type=int, default=128)
     p.add_argument("--graph-budget", type=int, default=32)
     p.add_argument("--skip-moe-autotune", action="store_true")
     return p
@@ -69,6 +73,9 @@ def main():
     staging_dir.mkdir(parents=True, exist_ok=True)
     args.kernel_cache.mkdir(parents=True, exist_ok=True)
 
+    full_layers = tuple(
+        int(tok.strip()) for tok in args.full_hbm_layers.split(",") if tok.strip()
+    )
     config = ParallaxPreparationConfig(
         devices=(0,),
         context=args.context,
@@ -77,7 +84,11 @@ def main():
         decoder_layers=args.decoder_layers,
         hbm_active_slots=args.hbm_active_slots,
         spare_slots=args.spare_slots,
+        full_hbm_layers=full_layers,
         pre_expanded_hbm_scales=args.pre_expanded_hbm_scales,
+        mxfp8_attention=args.mxfp8_attention,
+        mxfp8_lm_head=args.mxfp8_lm_head,
+        host_embed_tokens=args.host_embed_tokens,
         prefill_stage_mode=args.prefill_stage_mode,
         selective_stage_min_tokens=args.selective_stage_min_tokens,
         vision_enabled=not args.no_vision,

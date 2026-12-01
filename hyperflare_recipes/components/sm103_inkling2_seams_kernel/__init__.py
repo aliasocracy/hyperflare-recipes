@@ -71,3 +71,27 @@ def prepare(kernel_cache: Path | None = None, device=None):
     if _LOADED_MODULE is not None:
         return _LOADED_MODULE
     return initialize(kernel_cache, device=device)
+
+
+def loaded_if_ready(device=None):
+    """Return the SM103 seam extension if already loaded or safely buildable on an SM103 device, else None."""
+    if _LOADED_MODULE is not None:
+        return _LOADED_MODULE
+    import torch
+
+    if device is None:
+        if not torch.cuda.is_available():
+            return None
+        target = torch.device("cuda", torch.cuda.current_device())
+    else:
+        target = torch.device(device)
+        if target.type != "cuda":
+            return None
+    if not is_sm103(target):
+        return None
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+    except RuntimeError:
+        return None
+    return initialize(device=target)

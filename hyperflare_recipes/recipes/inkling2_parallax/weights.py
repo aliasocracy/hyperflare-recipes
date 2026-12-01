@@ -47,35 +47,42 @@ from .vision import Sm103VisionWeights
 ))
 @dataclass(frozen=True)
 class Sm103AttentionWeights:
-    projections: tuple[torch.Tensor, ...]
+    projections: tuple[object, ...]
     query_clip_scale: torch.Tensor
     relative_clip_scale: torch.Tensor
     shifted_rel_proj: torch.Tensor
     key_convolution: torch.Tensor
     value_convolution: torch.Tensor
-    output: torch.Tensor
+    output: object
 
 
 @dataclass(frozen=True)
 class Inkling2ParallaxConfig:
     """Dynamic HBM + Grace LPDDR5X Parallax parameters for 384-expert Inkling-2-Small."""
 
-    hbm_active_slots: int = 232
+    hbm_active_slots: int = 224
     spare_slots: int = 2
+    full_hbm_layers: tuple[int, ...] = ()
     pre_expanded_hbm_scales: bool = True
+    mxfp8_attention: bool = True
+    mxfp8_lm_head: bool = True
+    host_embed_tokens: bool = True
     worker_sm_count: int = 8
     queue_capacity: int = 1024
     decay_shift: int = 6
-    promote_threshold: int = 256
+    promote_threshold: int = 512
     min_age_steps: int = 64
     interval_steps: int = 8
     cooldown_steps: int = 16
-    max_enqueues: int = 2
+    max_enqueues: int = 1
     max_predict_rows: int = 128
 
     @property
     def hbm_slots(self) -> int:
         return self.hbm_active_slots + self.spare_slots
+
+    def is_full_layer(self, layer_idx: int) -> bool:
+        return int(layer_idx) in self.full_hbm_layers
 
 
 @weight_container((
@@ -107,10 +114,11 @@ class ParallaxModelWeights:
     embedding_norm: torch.Tensor
     final_norm: torch.Tensor
     output_query: torch.Tensor
-    unembedding: torch.Tensor
+    unembedding: object
     allocated_bytes: int
     draft: DraftWeights | None = None
     vision: Sm103VisionWeights | None = None
+    embedding_host_region: object | None = None
 
     @property
     def rank(self) -> int:
@@ -121,7 +129,7 @@ class ParallaxModelWeights:
         return 1
 
     @property
-    def head(self) -> torch.Tensor:
+    def head(self) -> object:
         return self.unembedding
 
     @property
@@ -197,25 +205,37 @@ def load_inkling2_parallax_layer_experts(
     gate_softcap: float = 4.0,
     up_softcap: float = 25.0,
     kernel_cache: Path | None = None,
+    is_full_hbm: bool = False,
+    mover_layer_idx: int = -1,
 ) -> Nvfp4CsfLayerWeights:
-    """Load all 384 Inkling-2 NVFP4-CSF SiTU experts into Grace HOST_NUMA + hot HBM pool."""
+    """Load all 384 Inkling-2 NVFP4-CSF SiTU experts into HBM (full or dynamic hot pool + Grace HOST_NUMA)."""
     E, H, I = int(num_experts), int(hidden_size), int(intermediate_size)
-    initial_hbm = select_initial_hbm_experts(E, parallax.hbm_active_slots, correction_bias)
+    layer_hbm_slots = E if is_full_hbm else parallax.hbm_slots
+    initial_hbm = tuple(range(E)) if is_full_hbm else select_initial_hbm_experts(E, parallax.hbm_active_slots, correction_bias)
     prefix = f"{TEXT_PREFIX}.layers.{layer_idx}.mlp.experts"
 
-    tier = Nvfp4CsfDynamicHostTier(
-        num_experts=E,
-        hidden_size=H,
-        intermediate_size=I,
-        hbm_slots=parallax.hbm_slots,
-        initial_hbm_experts=initial_hbm,
-        storage=storage,
-        name=f"layer{layer_idx}.experts",
-        num_host_experts=E,
-    )
-    w13_hbm = persistent_empty((parallax.hbm_slots, 2 * I, H // 2), dtype=torch.uint8, device=device)
-    w2_hbm = persistent_empty((parallax.hbm_slots, H, I // 2), dtype=torch.uint8, device=device)
-    scalars_hbm = persistent_empty((parallax.hbm_slots, 4), dtype=torch.float32, device=device)
+    if is_full_hbm:
+        tier = None
+        w13_stage = torch.empty((E, 2 * I, H // 2), dtype=torch.uint8)
+        w2_stage = torch.empty((E, H, I // 2), dtype=torch.uint8)
+        scalars_stage = torch.empty((E, 4), dtype=torch.float32)
+    else:
+        tier = Nvfp4CsfDynamicHostTier(
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            hbm_slots=layer_hbm_slots,
+            initial_hbm_experts=initial_hbm,
+            storage=storage,
+            name=f"layer{layer_idx}.experts",
+            num_host_experts=E,
+        )
+        w13_stage = tier.w13_host
+        w2_stage = tier.w2_host
+        scalars_stage = tier.scalars_host
+    w13_hbm = persistent_empty((layer_hbm_slots, 2 * I, H // 2), dtype=torch.uint8, device=device)
+    w2_hbm = persistent_empty((layer_hbm_slots, H, I // 2), dtype=torch.uint8, device=device)
+    scalars_hbm = persistent_empty((layer_hbm_slots, 4), dtype=torch.float32, device=device)
     scalars_hbm.zero_()
     scalars_hbm[:, 3].fill_(float(gate_softcap))
     for t in (w13_hbm, w2_hbm, scalars_hbm):
@@ -259,12 +279,12 @@ def load_inkling2_parallax_layer_experts(
         o1_sc = a2_inv
         o2_sc = w2_gs / a2_inv
 
-        tier.w13_host[e].copy_(w13_e)
-        tier.w2_host[e].copy_(w2_e)
-        tier.scalars_host[e, 0] = o1_sc
-        tier.scalars_host[e, 1] = gate_sc
-        tier.scalars_host[e, 2] = o2_sc
-        tier.scalars_host[e, 3] = float(gate_softcap)
+        w13_stage[e].copy_(w13_e)
+        w2_stage[e].copy_(w2_e)
+        scalars_stage[e, 0] = o1_sc
+        scalars_stage[e, 1] = gate_sc
+        scalars_stage[e, 2] = o2_sc
+        scalars_stage[e, 3] = float(gate_softcap)
 
         if is_csf:
             up_p = {c: get_np(f"{ep}.up_proj.weight_scale.csf32_{c}") for c in csf_suffixes}
@@ -298,35 +318,26 @@ def load_inkling2_parallax_layer_experts(
         s13_raw_list, s13_perm_np, s2_raw_list, s2_perm_np, workers=host_workers
     )
     del s13_raw_list, s2_raw_list
-    tier.attach_csf_plane(csf_row_bytes, storage)
     csf_rows_cpu = torch.from_numpy(csf_rows_np)
-    assert tier.csf_host is not None
-    tier.csf_host.copy_(csf_rows_cpu)
 
-    hot_indices = torch.tensor(list(initial_hbm), dtype=torch.long)
-    w13_hbm[: len(initial_hbm)].copy_(tier.w13_host[hot_indices], non_blocking=True)
-    w2_hbm[: len(initial_hbm)].copy_(tier.w2_host[hot_indices], non_blocking=True)
-    scalars_hbm[: len(initial_hbm)].copy_(tier.scalars_host[hot_indices], non_blocking=True)
-    if parallax.pre_expanded_hbm_scales:
+    if is_full_hbm:
+        w13_hbm.copy_(w13_stage, non_blocking=True)
+        w2_hbm.copy_(w2_stage, non_blocking=True)
+        scalars_hbm.copy_(scalars_stage, non_blocking=True)
         from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
 
         csf_hbm = None
-        w13_scale_hbm = persistent_zeros(
-            (parallax.hbm_slots, 2 * I, H // 16), dtype=torch.float8_e4m3fn, device=device
-        )
-        w2_scale_hbm = persistent_zeros(
-            (parallax.hbm_slots, H, I // 16), dtype=torch.float8_e4m3fn, device=device
-        )
+        w13_scale_hbm = persistent_zeros((E, 2 * I, H // 16), dtype=torch.float8_e4m3fn, device=device)
+        w2_scale_hbm = persistent_zeros((E, H, I // 16), dtype=torch.float8_e4m3fn, device=device)
         for t in (w13_scale_hbm, w2_scale_hbm):
             record_numeric_tensor(t)
         kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
         csf_ext = prepare_csf_kernels(kcache)
-        hot_src = torch.tensor(list(initial_hbm), dtype=torch.int32, device=device)
-        hot_dst = torch.arange(len(initial_hbm), dtype=torch.int32, device=device)
-        hot_cnt = torch.tensor([len(initial_hbm)], dtype=torch.int32, device=device)
-        assert tier.csf_device is not None
+        tmp_csf_dev = csf_rows_cpu.to(device=device)
+        hot_src = torch.arange(E, dtype=torch.int32, device=device)
+        hot_cnt = torch.tensor([E], dtype=torch.int32, device=device)
         csf_ext.launch_expand_nvfp4_csf_rows(
-            tier.csf_device,
+            tmp_csf_dev,
             csf_row_bytes,
             w13_scale_hbm,
             2 * I,
@@ -336,23 +347,73 @@ def load_inkling2_parallax_layer_experts(
             I // 16,
             hot_cnt,
             hot_src,
-            hot_dst,
-            len(initial_hbm),
-            False,
+            hot_src,
+            E,
+            True,
         )
+        torch.cuda.synchronize(device)
+        del tmp_csf_dev, w13_stage, w2_stage, csf_rows_cpu, csf_rows_np
+        tier_slot_map = persistent_copy(torch.arange(E, dtype=torch.int32, device=device))
+        record_numeric_tensor(tier_slot_map)
+        csf_row_bytes_out = 0
     else:
-        w13_scale_hbm = None
-        w2_scale_hbm = None
-        csf_hbm = persistent_empty((parallax.hbm_slots, csf_row_bytes), dtype=torch.uint8, device=device)
-        record_numeric_tensor(csf_hbm)
-        csf_hbm[: len(initial_hbm)].copy_(csf_rows_cpu[hot_indices], non_blocking=True)
+        assert tier is not None
+        tier.attach_csf_plane(csf_row_bytes, storage)
+        assert tier.csf_host is not None
+        tier.csf_host.copy_(csf_rows_cpu)
 
-    cold_o1 = persistent_copy(tier.scalars_host[:, 0].to(device=device).contiguous())
-    cold_o1g = persistent_copy(tier.scalars_host[:, 1].to(device=device).contiguous())
-    cold_o2 = persistent_copy(tier.scalars_host[:, 2].to(device=device).contiguous())
-    gate_alpha_hbm = persistent_empty((parallax.hbm_slots,), dtype=torch.float32, device=device).fill_(float(gate_softcap))
+        hot_indices = torch.tensor(list(initial_hbm), dtype=torch.long)
+        w13_hbm[: len(initial_hbm)].copy_(tier.w13_host[hot_indices], non_blocking=True)
+        w2_hbm[: len(initial_hbm)].copy_(tier.w2_host[hot_indices], non_blocking=True)
+        scalars_hbm[: len(initial_hbm)].copy_(tier.scalars_host[hot_indices], non_blocking=True)
+        if parallax.pre_expanded_hbm_scales:
+            from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
+
+            csf_hbm = None
+            w13_scale_hbm = persistent_zeros(
+                (layer_hbm_slots, 2 * I, H // 16), dtype=torch.float8_e4m3fn, device=device
+            )
+            w2_scale_hbm = persistent_zeros(
+                (layer_hbm_slots, H, I // 16), dtype=torch.float8_e4m3fn, device=device
+            )
+            for t in (w13_scale_hbm, w2_scale_hbm):
+                record_numeric_tensor(t)
+            kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
+            csf_ext = prepare_csf_kernels(kcache)
+            hot_src = torch.tensor(list(initial_hbm), dtype=torch.int32, device=device)
+            hot_dst = torch.arange(len(initial_hbm), dtype=torch.int32, device=device)
+            hot_cnt = torch.tensor([len(initial_hbm)], dtype=torch.int32, device=device)
+            assert tier.csf_device is not None
+            csf_ext.launch_expand_nvfp4_csf_rows(
+                tier.csf_device,
+                csf_row_bytes,
+                w13_scale_hbm,
+                2 * I,
+                H // 16,
+                w2_scale_hbm,
+                H,
+                I // 16,
+                hot_cnt,
+                hot_src,
+                hot_dst,
+                len(initial_hbm),
+                False,
+            )
+        else:
+            w13_scale_hbm = None
+            w2_scale_hbm = None
+            csf_hbm = persistent_empty((layer_hbm_slots, csf_row_bytes), dtype=torch.uint8, device=device)
+            record_numeric_tensor(csf_hbm)
+            csf_hbm[: len(initial_hbm)].copy_(csf_rows_cpu[hot_indices], non_blocking=True)
+        tier_slot_map = None
+        csf_row_bytes_out = csf_row_bytes
+
+    cold_o1 = persistent_copy(scalars_stage[:, 0].to(device=device).contiguous())
+    cold_o1g = persistent_copy(scalars_stage[:, 1].to(device=device).contiguous())
+    cold_o2 = persistent_copy(scalars_stage[:, 2].to(device=device).contiguous())
+    gate_alpha_hbm = persistent_empty((layer_hbm_slots,), dtype=torch.float32, device=device).fill_(float(gate_softcap))
     gate_alpha_cold = persistent_empty((E,), dtype=torch.float32, device=device).fill_(float(gate_softcap))
-    gate_beta_hbm = persistent_empty((parallax.hbm_slots,), dtype=torch.float32, device=device).fill_(float(up_softcap))
+    gate_beta_hbm = persistent_empty((layer_hbm_slots,), dtype=torch.float32, device=device).fill_(float(up_softcap))
     gate_beta_cold = persistent_empty((E,), dtype=torch.float32, device=device).fill_(float(up_softcap))
     input_global_scale = persistent_empty((1,), dtype=torch.float32, device=device).fill_(float(a1_shared))
     for t in (cold_o1, cold_o1g, cold_o2, gate_alpha_hbm, gate_alpha_cold, gate_beta_hbm, gate_beta_cold, input_global_scale):
@@ -361,7 +422,7 @@ def load_inkling2_parallax_layer_experts(
     return Nvfp4CsfLayerWeights(
         layer_idx=layer_idx,
         num_experts=E,
-        hbm_slots=parallax.hbm_slots,
+        hbm_slots=layer_hbm_slots,
         hidden_size=H,
         intermediate_size=I,
         w13_hbm=w13_hbm,
@@ -376,11 +437,69 @@ def load_inkling2_parallax_layer_experts(
         gate_beta_cold=gate_beta_cold,
         input_global_scale=input_global_scale,
         csf_hbm=csf_hbm,
-        csf_row_bytes=csf_row_bytes,
+        csf_row_bytes=csf_row_bytes_out,
         host_tier=tier,
+        tier_slot_map=tier_slot_map,
         w13_scale_hbm=w13_scale_hbm,
         w2_scale_hbm=w2_scale_hbm,
+        mover_layer_idx=-1 if is_full_hbm else mover_layer_idx,
     )
+
+
+def _quantize_mxfp8_projection(weight_bf16: torch.Tensor):
+    """Quantize a temporary BF16 [N, K] projection into persistent 128-aligned MXFP8LinearWeight."""
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+
+    rows, cols = weight_bf16.shape
+    rows_pad = ((rows + 127) // 128) * 128
+    if rows_pad != rows:
+        padded = torch.zeros((rows_pad, cols), dtype=torch.bfloat16, device=weight_bf16.device)
+        padded[:rows].copy_(weight_bf16)
+        return mxfp8_draft_head(padded)
+    return mxfp8_draft_head(weight_bf16.contiguous())
+
+
+def _fuse_qkv_projections_parallax(placed, columns: Columns, *, local: bool, mxfp8_first: bool):
+    """Fuse attention QKV projections; quantize stream 0 (QKV0) to MXFP8 without pinning BF16 storage."""
+    if not mxfp8_first:
+        return fuse_projections(placed, columns, local=local)
+    names = {
+        "query": "query",
+        "gate": "output_gate",
+        "key": "key",
+        "value": "value",
+        "relative": "relative_query",
+        "sink": "sink",
+        "key_lags": "key_convolution_dynamic",
+        "value_lags": "value_convolution_dynamic",
+    }
+    hidden = placed["query"].shape[1]
+    device = placed["query"].device
+    fused: list[object] = []
+    for s_idx, (stream, width) in enumerate(zip(columns.streams, columns.widths(), strict=True)):
+        if s_idx == 0:
+            rows_pad = ((width + 127) // 128) * 128
+            tmp = torch.zeros((rows_pad, hidden), dtype=torch.bfloat16, device=device)
+            offset = 0
+            for name, rows in stream:
+                source = placed[names[name]]
+                if source.shape != (rows, hidden):
+                    raise ValueError(f"{names[name]} has {tuple(source.shape)} rows, the fused projection requires {rows}")
+                tmp[offset : offset + rows].copy_(source)
+                offset += rows
+            fused.append(_quantize_mxfp8_projection(tmp))
+            del tmp
+        else:
+            weight = persistent_zeros((width, hidden), dtype=torch.bfloat16, device=device)
+            offset = 0
+            for name, rows in stream:
+                source = placed[names[name]]
+                if source.shape != (rows, hidden):
+                    raise ValueError(f"{names[name]} has {tuple(source.shape)} rows, the fused projection requires {rows}")
+                weight[offset : offset + rows].copy_(source)
+                offset += rows
+            fused.append(weight)
+    return tuple(fused)
 
 
 def load_inkling2_parallax_weights(
@@ -407,6 +526,7 @@ def load_inkling2_parallax_weights(
     w13_perm, s13_perm_np, w2_perm, s2_perm_np = _trtllm_row_permutations(c.hidden, c.intermediate)
 
     reader = _ShardReader(snapshot)
+    embed_host_region = None
     try:
         def load_dev(name: str, dtype: torch.dtype | None = None) -> torch.Tensor:
             t = reader.tensor(name)
@@ -417,19 +537,37 @@ def load_inkling2_parallax_weights(
         first, last = shard.padded_partition(c.vocabulary, alignment=64)
         stop = min(last, c.vocabulary)
 
-        def load_vocab(name: str) -> torch.Tensor:
-            buf = persistent_zeros((last - first, c.hidden), dtype=torch.bfloat16, device=device)
+        def load_vocab(name: str, *, persistent: bool = True) -> torch.Tensor:
+            buf = (
+                persistent_zeros((last - first, c.hidden), dtype=torch.bfloat16, device=device)
+                if persistent
+                else torch.zeros((last - first, c.hidden), dtype=torch.bfloat16, device=device)
+            )
             src = reader.tensor(name)[first:stop].to(device=device, dtype=torch.bfloat16)
             buf[: stop - first].copy_(src)
             return buf
 
-        embedding = load_vocab(TEXT_PREFIX + ".embed_tokens.weight")
-        unembedding = load_vocab("lm_head.weight")
+        if parallax.host_embed_tokens:
+            embed_host_region = storage.host_allocate(
+                "model.embed_tokens", ((last - first) * c.hidden,), torch.bfloat16
+            )
+            embed_hv = embed_host_region.host_view.view(last - first, c.hidden)
+            embed_hv.zero_()
+            embed_hv[: stop - first].copy_(
+                reader.tensor(TEXT_PREFIX + ".embed_tokens.weight")[first:stop].to(dtype=torch.bfloat16)
+            )
+            embedding = embed_host_region.device_view.view(last - first, c.hidden)
+            record_numeric_tensor(embedding)
+        else:
+            embedding = load_vocab(TEXT_PREFIX + ".embed_tokens.weight", persistent=True)
+
+        lm_head_bf16 = load_vocab("lm_head.weight", persistent=not parallax.mxfp8_lm_head)
         final_norm = load_dev(TEXT_PREFIX + ".norm.weight")
         embedding_norm = load_dev(TEXT_PREFIX + ".embed_norm.weight")
         output_query = scaled_query(reader.tensor(TEXT_PREFIX + ".final_input.query").to(device), c.hidden)
 
         layers: list[ParallaxLayerWeights] = []
+        mover_idx = 0
         for idx in range(count):
             t0 = time.monotonic()
             prefix = f"{TEXT_PREFIX}.layers.{idx}"
@@ -460,12 +598,21 @@ def load_inkling2_parallax_weights(
                 norms = tuple(load_dev(prefix + f".{n}_input_layernorm.weight") for n in ("q", "k", "v"))
 
             cols = Columns.of(local, c.heads, c.kv_heads, c.head_dim, c.convolution_width, separate_inputs=False)
-            fused_projs = fuse_projections(placed, cols, local=local)
+            fused_projs = _fuse_qkv_projections_parallax(
+                placed, cols, local=local, mxfp8_first=parallax.mxfp8_attention
+            )
             del placed
 
             rel_proj = reader.tensor(a + ".rel_logits_proj.proj").to(device=device, dtype=torch.bfloat16)
             shifted_rel = persistent_copy(shift_rel_proj(rel_proj, is_local=local))
             del rel_proj
+
+            if parallax.mxfp8_attention:
+                o_tmp = reader.tensor(a + ".o_proj.weight").to(device=device, dtype=torch.bfloat16).contiguous()
+                o_proj = _quantize_mxfp8_projection(o_tmp)
+                del o_tmp
+            else:
+                o_proj = load_dev(a + ".o_proj.weight", torch.bfloat16)
 
             attn_w = Sm103AttentionWeights(
                 projections=fused_projs,
@@ -474,9 +621,13 @@ def load_inkling2_parallax_weights(
                 shifted_rel_proj=shifted_rel,
                 key_convolution=key_conv,
                 value_convolution=val_conv,
-                output=load_dev(a + ".o_proj.weight", torch.bfloat16),
+                output=o_proj,
             )
             correction_cpu = reader.tensor(f"{prefix}.mlp.gate.e_score_correction_bias").float()
+            is_full = parallax.is_full_layer(idx)
+            layer_mover_idx = -1 if is_full else mover_idx
+            if not is_full:
+                mover_idx += 1
             experts = load_inkling2_parallax_layer_experts(
                 reader=reader,
                 layer_idx=idx,
@@ -492,6 +643,8 @@ def load_inkling2_parallax_weights(
                 s2_perm_np=s2_perm_np,
                 correction_bias=correction_cpu,
                 kernel_cache=kernel_cache,
+                is_full_hbm=is_full,
+                mover_layer_idx=layer_mover_idx,
             )
             router_cpu = maybe_exact_bf16_router(reader.tensor(prefix + ".mlp.gate.weight"))
             router = persistent_copy(router_cpu.to(device=device, non_blocking=True).contiguous())
@@ -521,8 +674,9 @@ def load_inkling2_parallax_weights(
                 )
             )
             if progress is not None and ((idx + 1) % 8 == 0 or idx == 0 or idx + 1 == count):
+                tag = "FULL-384" if is_full else f"dyn-{experts.hbm_slots}"
                 progress(
-                    f"Loaded Parallax layer {idx + 1}/{count} ({time.monotonic() - t0:.1f}s, "
+                    f"Loaded Parallax layer {idx + 1}/{count} ({tag}, {time.monotonic() - t0:.1f}s, "
                     f"csf_row={experts.csf_row_bytes}B)"
                 )
 
@@ -547,16 +701,25 @@ def load_inkling2_parallax_weights(
 
     draft = None
     if drafting:
+        # When lm_head itself is MXFP8, DSpark shares weights.unembedding directly (no duplicate draft_head).
         draft = DraftWeights.load(
             snapshot,
             config,
             device,
             shard,
-            target_head=unembedding,
+            target_head=lm_head_bf16,
             progress=progress,
-            draft_head_quantization=draft_head_quantization,
+            draft_head_quantization=None if parallax.mxfp8_lm_head else draft_head_quantization,
             markov_head_quantization=markov_head_quantization,
         )
+
+    if parallax.mxfp8_lm_head:
+        from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+
+        unembedding = mxfp8_draft_head(lm_head_bf16)
+        del lm_head_bf16
+    else:
+        unembedding = lm_head_bf16
 
     return ParallaxModelWeights(
         config=config,
@@ -571,4 +734,5 @@ def load_inkling2_parallax_weights(
         allocated_bytes=allocated_tensor_bytes(device) - before,
         draft=draft,
         vision=vision_weights,
+        embedding_host_region=embed_host_region,
     )

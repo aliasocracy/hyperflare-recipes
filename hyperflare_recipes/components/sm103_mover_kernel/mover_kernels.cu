@@ -440,8 +440,13 @@ __global__ void sm103_selective_stage_request_kernel(
     uint64_t dst_plane1,
     uint64_t dst_plane2,
     uint64_t dst_plane3,
+    uint64_t row_bytes0,
+    uint64_t row_bytes1,
+    uint64_t row_bytes2,
+    uint64_t row_bytes3,
     const int32_t* __restrict__ cold_src_experts,
     const int32_t* __restrict__ cold_active_count,
+    const int32_t* __restrict__ dst_offset_ptr,
     uint32_t* __restrict__ req_seq_out,
     uint32_t max_staged_rows,
     uint32_t max_list_rows
@@ -449,12 +454,15 @@ __global__ void sm103_selective_stage_request_kernel(
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     asm volatile("griddepcontrol.wait;" ::: "memory");
     const int32_t raw_cnt = *cold_active_count;
-    if (raw_cnt <= 0 || max_staged_rows == 0u || max_list_rows == 0u) {
+    const int32_t raw_off = (dst_offset_ptr != nullptr) ? *dst_offset_ptr : 0;
+    const uint32_t off = (raw_off > 0) ? static_cast<uint32_t>(raw_off) : 0u;
+    if (raw_cnt <= 0 || off >= max_staged_rows || max_list_rows == 0u) {
         *req_seq_out = 0u;
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
         return;
     }
-    const uint32_t list_cap = max_staged_rows < max_list_rows ? max_staged_rows : max_list_rows;
+    const uint32_t rem_rows = max_staged_rows - off;
+    const uint32_t list_cap = rem_rows < max_list_rows ? rem_rows : max_list_rows;
     const uint32_t capped = static_cast<uint32_t>(raw_cnt) <= list_cap
         ? static_cast<uint32_t>(raw_cnt)
         : list_cap;
@@ -490,15 +498,16 @@ __global__ void sm103_selective_stage_request_kernel(
     [[maybe_unused]] uint32_t dummy = 0u;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(dummy) : "l"(&hdr->stage_in_flight) : "memory");
-    slot->dst_planes[0] = dst_plane0;
-    slot->dst_planes[1] = dst_plane1;
-    slot->dst_planes[2] = dst_plane2;
-    slot->dst_planes[3] = dst_plane3;
+    const uint64_t off64 = static_cast<uint64_t>(off);
+    slot->dst_planes[0] = dst_plane0 + off64 * row_bytes0;
+    slot->dst_planes[1] = dst_plane1 + off64 * row_bytes1;
+    slot->dst_planes[2] = dst_plane2 + off64 * row_bytes2;
+    slot->dst_planes[3] = dst_plane3 + off64 * row_bytes3;
     slot->staged_mask = reinterpret_cast<uint64_t>(cold_src_experts);
     slot->layer_idx = layer_idx;
     slot->min_cold = 0u;
     slot->staged_count = capped;
-    slot->max_staged_rows = max_staged_rows;
+    slot->max_staged_rows = rem_rows;
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
     asm volatile("st.release.gpu.global.u32 [%0], %1;"
                  :: "l"(&slot->req_seq), "r"(seq) : "memory");
@@ -879,6 +888,8 @@ __global__ void sm103_layer_enter_predict_kernel(
                 uint32_t sc = scores[e];
 
                 // TinyLFU: maintain decayed frequency score for BOTH resident and cold experts.
+                // Geometric decay (decay_shift) bounds steady-state scores naturally while preserving
+                // full 16-bit frequency resolution (sc >> 9) for resident victim ordering.
                 if (decay_shift > 0u && decay_shift < 31u) {
                     sc = sc - (sc >> decay_shift);
                 }
@@ -2123,7 +2134,9 @@ void launch_selective_stage_request(
     torch::Tensor cold_src_experts,
     torch::Tensor cold_active_count,
     torch::Tensor req_seq_out,
-    int max_staged_rows
+    int max_staged_rows,
+    c10::optional<torch::Tensor> dst_offset = c10::nullopt,
+    int64_t csf_row_bytes = -1
 ) {
     TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous() &&
                 reinterpret_cast<uintptr_t>(queue_header.data_ptr()) % 64 == 0);
@@ -2145,6 +2158,18 @@ void launch_selective_stage_request(
     TORCH_CHECK(req_seq_out.is_cuda() && req_seq_out.device() == dev &&
                 req_seq_out.scalar_type() == torch::kInt &&
                 req_seq_out.is_contiguous() && req_seq_out.numel() >= 1);
+    if (dst_offset.has_value()) {
+        TORCH_CHECK(dst_offset->is_cuda() && dst_offset->device() == dev &&
+                    dst_offset->scalar_type() == torch::kInt &&
+                    dst_offset->is_contiguous() && dst_offset->numel() >= 1);
+    }
+    const uint64_t rb0 = static_cast<uint64_t>(plane0.stride(0) * plane0.element_size());
+    const uint64_t rb1 = static_cast<uint64_t>(plane1.stride(0) * plane1.element_size());
+    const uint64_t rb2 = static_cast<uint64_t>(plane2.stride(0) * plane2.element_size());
+    const uint64_t rb3 = csf_row_bytes > 0
+        ? static_cast<uint64_t>(csf_row_bytes)
+        : static_cast<uint64_t>(plane3.stride(0) * plane3.element_size());
+    TORCH_CHECK((rb0 % 16ull == 0ull) && (rb1 % 16ull == 0ull) && (rb2 % 16ull == 0ull) && (rb3 % 16ull == 0ull));
     const uint32_t max_list_rows = static_cast<uint32_t>(std::min<int64_t>(
         max_staged_rows,
         cold_src_experts.numel()
@@ -2170,8 +2195,10 @@ void launch_selective_stage_request(
         reinterpret_cast<uint64_t>(plane1.data_ptr()),
         reinterpret_cast<uint64_t>(plane2.data_ptr()),
         reinterpret_cast<uint64_t>(plane3.data_ptr()),
+        rb0, rb1, rb2, rb3,
         cold_src_experts.data_ptr<int32_t>(),
         cold_active_count.data_ptr<int32_t>(),
+        dst_offset.has_value() ? dst_offset->data_ptr<int32_t>() : nullptr,
         reinterpret_cast<uint32_t*>(req_seq_out.data_ptr()),
         static_cast<uint32_t>(max_staged_rows),
         max_list_rows
@@ -2397,7 +2424,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("queue_header"), py::arg("layer_idx"),
           py::arg("plane0"), py::arg("plane1"), py::arg("plane2"), py::arg("plane3"),
           py::arg("cold_src_experts"), py::arg("cold_active_count"),
-          py::arg("req_seq_out"), py::arg("max_staged_rows"));
+          py::arg("req_seq_out"), py::arg("max_staged_rows"),
+          py::arg("dst_offset") = py::none(), py::arg("csf_row_bytes") = -1);
     m.def("launch_layer_enter_staged", &flare::sm103_mover::launch_layer_enter_staged,
           py::arg("live_slot_map"), py::arg("base_control"), py::arg("staged_control"),
           py::arg("layer_epoch"), py::arg("staged_mask"),

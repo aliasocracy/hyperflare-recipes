@@ -52,10 +52,84 @@ from .pool import ContinuationPool, KV_DTYPE, PAGE_TOKENS
 from .weights import Sm103AttentionWeights
 
 
-def _bf16_linear(x: torch.Tensor, weight: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
-    """Native SM103 BF16 GEMM using CuTe DSL at M <= 64 and cuBLASLt above."""
+_MXFP8_QMOD = None
+_MXFP8_RUNNERS: dict[tuple[str, int, int], object] = {}
+
+
+def _get_mxfp8_exec(backend: str, device: torch.device):
+    global _MXFP8_QMOD
+    if _MXFP8_QMOD is None:
+        from flashinfer.quantization.fp8_quantization import gen_mxfp8_quantization_sm100_module
+
+        _MXFP8_QMOD = gen_mxfp8_quantization_sm100_module().build_and_load()
+    major, minor = torch.cuda.get_device_capability(device)
+    key = (backend, major, minor)
+    runner = _MXFP8_RUNNERS.get(key)
+    if runner is None:
+        from flashinfer.gemm import gemm_base
+
+        runner = (
+            gemm_base.get_cutlass_mxfp8_gemm_module(major).cutlass_mxfp8_gemm_runner()
+            if backend == "cutlass"
+            else gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
+        )
+        _MXFP8_RUNNERS[key] = runner
+    return _MXFP8_QMOD, runner
+
+
+def _mxfp8_linear(
+    x: torch.Tensor,
+    weight,
+    ws: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    aq_buf: torch.Tensor | None = None,
+    asf_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native SM103 MXFP8 GEMM using caller-owned workspace (zero unowned CUDA graph pools)."""
+    from b12x.gemm.blockscaled._a16 import scale_storage
+    from flashinfer import SfLayout
+
+    x_2d = x.contiguous()
+    m, k = x_2d.shape
+    backend = "cute-dsl" if m <= 64 else "cutlass"
+    qmod, runner = _get_mxfp8_exec(backend, x_2d.device)
+    w_q = weight.weight.values
+    w_sf = scale_storage(weight.weight.scale_mma, weight.out_features, weight.padded_in_features, 32)
+    aq_elems = m * k
+    aq = (
+        aq_buf[:aq_elems].view(torch.float8_e4m3fn).view(m, k)
+        if (aq_buf is not None and aq_buf.numel() >= aq_elems)
+        else torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x_2d.device)
+    )
+    sf_size = triton.cdiv(m, 128) * triton.cdiv(k // 32, 4) * 512
+    asf = (
+        asf_buf[:sf_size]
+        if (asf_buf is not None and asf_buf.numel() >= sf_size)
+        else torch.empty((sf_size,), dtype=torch.uint8, device=x_2d.device)
+    )
+    qmod.mxfp8_quantize(x_2d, aq, asf, SfLayout.layout_128x4.value, 32, True)
+    if out is None:
+        out = torch.empty((m, weight.out_features), dtype=torch.bfloat16, device=x_2d.device)
+    runner(inputs=[aq, w_q.T, asf, w_sf, torch.bfloat16, out, ws], tactic=-1)
+    return out
+
+
+def _bf16_linear(
+    x: torch.Tensor,
+    weight,
+    ws: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    aq_buf: torch.Tensor | None = None,
+    asf_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native SM103 BF16 or MXFP8 GEMM using CuTe DSL at M <= 64 and cuBLASLt/CUTLASS above."""
+    if not isinstance(weight, torch.Tensor):
+        return _mxfp8_linear(x, weight, ws, out=out, aq_buf=aq_buf, asf_buf=asf_buf)
     m = x.shape[0]
-    out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    if out is None:
+        out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
     backend = "cute-dsl" if m <= 64 and weight.shape[0] % 8 == 0 and weight.shape[1] % 8 == 0 else "cublaslt"
     try:
         mm_bf16(x, weight.T, out=out, backend=backend, pdl=(backend == "cute-dsl"), workspace_buffer=ws)
@@ -151,7 +225,7 @@ class PreparedSm103Attention(torch.nn.Module):
         self.value_convolution = PreparedCausalConvolution(
             weights.value_convolution, cache.value_history, dynamic_heads=0 if self.local else self.kv_heads
         )
-        device = weights.output.device
+        device = weights.output.device if isinstance(weights.output, torch.Tensor) else weights.output.weight.values.device
         self.ones_gain = shared_attn_scratch["ones_gain"]
         self.num_sms = (
             int(torch.cuda.get_device_properties(device).multi_processor_count)
@@ -164,6 +238,24 @@ class PreparedSm103Attention(torch.nn.Module):
         self.rel_buf = shared_attn_scratch["rel_buf"][: tokens + 128]
         self.attn_out = shared_attn_scratch["attn_out"][:tokens]
         self.tau_buf = shared_attn_scratch["tau_buf"][:tokens]
+        self.mxfp8_aq = shared_attn_scratch.get("mxfp8_aq")
+        self.mxfp8_asf = shared_attn_scratch.get("mxfp8_asf")
+        self.attn_proj_buf = shared_attn_scratch.get("attn_proj_buf") if mode == "prefill" else None
+        self.mxfp8_o_out = (
+            shared_attn_scratch["mxfp8_o_out"][:tokens]
+            if (mode == "prefill" and "mxfp8_o_out" in shared_attn_scratch)
+            else None
+        )
+        self.local_k_buf = (
+            shared_attn_scratch["local_k_buf"][:tokens]
+            if (mode == "prefill" and self.local and "local_k_buf" in shared_attn_scratch)
+            else None
+        )
+        self.local_v_buf = (
+            shared_attn_scratch["local_v_buf"][:tokens]
+            if (mode == "prefill" and self.local and "local_v_buf" in shared_attn_scratch)
+            else None
+        )
 
         if self.local and mode in ("decode", "verify"):
             ring_cols = self.ring // PAGE_TOKENS
@@ -216,8 +308,20 @@ class PreparedSm103Attention(torch.nn.Module):
     def attend(self, streams, m, global_lengths=None, local_decode_ring=None):
         t = self.text
         inputs = streams if len(streams) == len(self.weights.projections) else streams * len(self.weights.projections)
-        parts = self.columns.split([_bf16_linear(src, w, self.mm_ws) for src, w in zip(inputs, self.weights.projections, strict=True)])
         tokens = self.tokens
+        proj_outs = []
+        proj_off = 0
+        for src, w in zip(inputs, self.weights.projections, strict=True):
+            out_cols = w.shape[0] if isinstance(w, torch.Tensor) else int(w.out_features)
+            need = tokens * out_cols
+            p_out = None
+            if self.attn_proj_buf is not None and proj_off + need <= self.attn_proj_buf.numel():
+                p_out = self.attn_proj_buf[proj_off : proj_off + need].view(tokens, out_cols)
+                proj_off += need
+            proj_outs.append(
+                _bf16_linear(src, w, self.mm_ws, out=p_out, aq_buf=self.mxfp8_aq, asf_buf=self.mxfp8_asf)
+            )
+        parts = self.columns.split(proj_outs)
         key_raw, value_raw = parts["key"], parts["value"]
         dyn_shape = (tokens, self.kv_heads, t.convolution_width)
         key_dyn = None if self.local else parts["key_lags"].reshape(dyn_shape)
@@ -274,8 +378,16 @@ class PreparedSm103Attention(torch.nn.Module):
             pages = m.page_table
             lengths = global_lengths if global_lengths is not None else torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
         else:  # prefill (local)
-            key = torch.empty((tokens, self.kv_heads * self.dim), dtype=key_raw.dtype, device=key_raw.device)
-            value = torch.empty((tokens, self.kv_heads * self.dim), dtype=value_raw.dtype, device=value_raw.device)
+            key = (
+                self.local_k_buf
+                if self.local_k_buf is not None
+                else torch.empty((tokens, self.kv_heads * self.dim), dtype=key_raw.dtype, device=key_raw.device)
+            )
+            value = (
+                self.local_v_buf
+                if self.local_v_buf is not None
+                else torch.empty((tokens, self.kv_heads * self.dim), dtype=value_raw.dtype, device=value_raw.device)
+            )
             key_prev, val_prev = fused_kv_conv_clip_write(
                 key_raw, value_raw,
                 self.key_convolution.weight, self.value_convolution.weight,
@@ -327,7 +439,14 @@ class PreparedSm103Attention(torch.nn.Module):
                 num_splits=self.decode_splits, draft=False,
             )
 
-        out = _bf16_linear(attended, self.weights.output, self.mm_ws)
+        out = _bf16_linear(
+            attended,
+            self.weights.output,
+            self.mm_ws,
+            out=self.mxfp8_o_out,
+            aq_buf=self.mxfp8_aq,
+            asf_buf=self.mxfp8_asf,
+        )
         records = dict(
             key_raw=key_raw, value_raw=value_raw,
             key_previous=key_prev, value_previous=val_prev,
@@ -368,6 +487,12 @@ def allocate_sm103_decoder_scratch(
     staged_total = -(-(text.window - 1 + max_query_tokens) // PAGE_TOKENS)
     fa4_f32_tokens = min(max_tokens, 1024 if max_query_tokens >= 2048 else max_query_tokens)
     ring_pages_count = (text.window + 2 * PAGE_TOKENS) // PAGE_TOKENS
+    max_k_mxfp8 = max(int(text.hidden), H * D)
+    max_sf_bytes = triton.cdiv(max_tokens, 128) * triton.cdiv(max_k_mxfp8 // 32, 4) * 512
+    max_proj_cols = max(
+        sum(Columns.of(True, H, HKV, D, text.convolution_width).widths()),
+        sum(Columns.of(False, H, HKV, D, text.convolution_width).widths()),
+    ) + 512
     bufs = {
         "ones_gain": persistent_empty((D,), torch.bfloat16, device).fill_(1.0),
         "q_buf": torch.empty((max_tokens, H, D), dtype=KV_DTYPE, device=device),
@@ -385,6 +510,12 @@ def allocate_sm103_decoder_scratch(
         "mlp_out": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
         "res_source_ex": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
         "mm_workspace": torch.empty((DEFAULT_WORKSPACE_SIZE,), dtype=torch.uint8, device=device),
+        "mxfp8_aq": torch.empty((max_tokens * max_k_mxfp8,), dtype=torch.uint8, device=device),
+        "mxfp8_asf": torch.empty((max_sf_bytes,), dtype=torch.uint8, device=device),
+        "attn_proj_buf": torch.empty((max_tokens * max_proj_cols,), dtype=torch.bfloat16, device=device),
+        "mxfp8_o_out": torch.empty((max_tokens, text.hidden), dtype=torch.bfloat16, device=device),
+        "local_k_buf": torch.empty((max_tokens, HKV * D), dtype=torch.bfloat16, device=device),
+        "local_v_buf": torch.empty((max_tokens, HKV * D), dtype=torch.bfloat16, device=device),
     }
     if draft is not None:
         d_tok = max_requests * draft.block_size
@@ -1418,6 +1549,26 @@ def _softcap_mask_logits_inplace_kernel(
     capped = softcap * tldevice.tanh(tl.div_rn(raw, softcap))
     out = tl.where(cols < valid_vocab, capped, float("-inf"))
     tl.store(ptr, out, mask=mask)
+
+
+@triton.jit
+def _softcap_mask_logits_cast_kernel(
+    RawLogits,
+    raw_stride_r,
+    OutLogits,
+    out_stride_r,
+    softcap,
+    valid_vocab,
+    TOTAL_V: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < TOTAL_V
+    raw = tl.load(RawLogits + row * raw_stride_r + cols, mask=mask, other=0.0).to(tl.float32)
+    capped = softcap * tldevice.tanh(tl.div_rn(raw, softcap))
+    out = tl.where(cols < valid_vocab, capped, float("-inf"))
+    tl.store(OutLogits + row * out_stride_r + cols, out, mask=mask)
 
 
 @triton.jit
