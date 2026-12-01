@@ -1320,10 +1320,11 @@ def gate_sink(
     T, H = sinks.shape
     D = gate.shape[1] // H
     out_2d = output.reshape(T, H * D)
-    _gate_sink_kernel[(T, triton.cdiv(H * D, 512))](
+    block = 1024 if (H * D) >= 1024 else 512
+    _gate_sink_kernel[(T, triton.cdiv(H * D, block))](
         out_2d, gate, lse, sinks, result,
         out_2d.stride(0), gate.stride(0), lse.stride(1), lse.stride(0), sinks.stride(0),
-        H=H, D=D, BLOCK=512, enable_fp_fusion=False,
+        H=H, D=D, BLOCK=block, num_warps=4, enable_fp_fusion=False,
     )
     return result
 

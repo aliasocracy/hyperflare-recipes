@@ -262,7 +262,7 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
 def test_forward_layer_zero_cold_miss_direct_out_and_shared_path(monkeypatch):
     trace, moe, _, layer, x_bf16, router_logits, correction_bias, out = _setup_fake_moe(monkeypatch)
 
-    assert moe.cold_stream.priority == 0 and moe.shared_stream.priority == 0
+    assert moe.cold_stream.priority == -1 and moe.shared_stream.priority == 0
     moe.forward_layer(x_bf16, router_logits, correction_bias, layer, None, out)
     names = [entry[0] for entry in trace]
     hbm_runs = [entry for entry in trace if entry[0] == "hbm_runner"]

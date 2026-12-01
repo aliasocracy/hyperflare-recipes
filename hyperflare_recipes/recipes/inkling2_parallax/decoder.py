@@ -81,6 +81,7 @@ class PreparedParallaxLayer(torch.nn.Module):
         examples: dict,
         compute_sms: int | None = None,
         retain_slot: int | None = None,
+        aux_tap_slot: int | None = None,
     ):
         super().__init__()
         self.layer = layer
@@ -140,6 +141,12 @@ class PreparedParallaxLayer(torch.nn.Module):
         )
         if mode == "prefill":
             if (
+                aux_tap_slot is not None
+                and "auxiliary_backing" in shared_attn_scratch
+                and aux_tap_slot < shared_attn_scratch["auxiliary_backing"].shape[0]
+            ):
+                self.next_partial_buf = shared_attn_scratch["auxiliary_backing"][aux_tap_slot, :tokens]
+            elif (
                 retain_slot is not None
                 and "prefill_retained_partials" in shared_attn_scratch
                 and retain_slot < shared_attn_scratch["prefill_retained_partials"].shape[0]
@@ -505,11 +512,36 @@ class PreparedParallaxDecoder(torch.nn.Module):
 
         ex = {} if examples is None else examples
         n_layers = len(weights.layers)
-        draft_taps = set(weights.config.draft.taps) if weights.draft is not None else set()
+        draft_tap_order = (
+            tuple(int(t_idx) for t_idx in weights.config.draft.taps)
+            if weights.draft is not None
+            else ()
+        )
+        has_aux_backing = (
+            mode == "prefill"
+            and weights.draft is not None
+            and "auxiliary_backing" in shared_scratch
+            and shared_scratch["auxiliary_backing"].shape[0] >= len(draft_tap_order)
+        )
+        # In prefill mode, write draft taps directly into auxiliary_backing[tap_slot, :tokens]
+        # so prefill_retained_partials only holds residual block boundaries (7 vs 14 slots, -1 GiB)
+        # and the final auxiliary tensor skips stacking all 7 intermediate taps.
+        aux_tap_map = (
+            {tap_idx - 1: slot for slot, tap_idx in enumerate(draft_tap_order) if 1 <= tap_idx < n_layers}
+            if has_aux_backing
+            else {}
+        )
+        draft_taps_set = set(draft_tap_order)
         retained_indices = [
             idx
             for idx in range(n_layers)
-            if ((idx + 1) < n_layers and ((idx + 1) % text.residual_block == 0 or (idx + 1) in draft_taps))
+            if (
+                (idx + 1) < n_layers
+                and (
+                    (idx + 1) % text.residual_block == 0
+                    or ((not has_aux_backing) and (idx + 1) in draft_taps_set)
+                )
+            )
         ]
         retain_map = {idx: slot for slot, idx in enumerate(retained_indices)}
         self.layers = torch.nn.ModuleList([
@@ -521,6 +553,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
                 session=session, name=f"{name}.layer{idx}", examples=ex,
                 compute_sms=compute_sms,
                 retain_slot=retain_map.get(idx),
+                aux_tap_slot=aux_tap_map.get(idx),
             )
             for idx, layer_w in enumerate(weights.layers)
         ])
@@ -558,6 +591,18 @@ class PreparedParallaxDecoder(torch.nn.Module):
             )
         else:
             self.ring_decode_pages = self.ring_decode_lengths = None
+        self.auxiliary_backing = (
+            shared_scratch["auxiliary_backing"][:, :tokens]
+            if (weights.draft is not None and "auxiliary_backing" in shared_scratch)
+            else None
+        )
+        self._aux_direct = bool(
+            has_aux_backing
+            and self.auxiliary_backing is not None
+            and len(draft_tap_order) > 0
+            and all((1 <= t_idx < n_layers) for t_idx in draft_tap_order[:-1])
+            and draft_tap_order[-1] == n_layers
+        )
         self.auxiliary = (
             (shared_scratch["auxiliary"][:tokens]
              if "auxiliary" in shared_scratch
@@ -581,7 +626,7 @@ class PreparedParallaxDecoder(torch.nn.Module):
         )
 
     def release_outputs(self):
-        self.scratch = self.local_logits = self.auxiliary = None
+        self.scratch = self.local_logits = self.auxiliary = self.auxiliary_backing = None
 
     def __call__(self, metadata):
         w, t, m = self.weights, self.weights.config.text, metadata
@@ -633,12 +678,16 @@ class PreparedParallaxDecoder(torch.nn.Module):
         if self.skip_head:
             if w.draft is not None:
                 normalized = self.output_mix((*state.blocks, state.partial))[0]
-                taps.append(normalized)
-                auxiliary = (
-                    torch.stack(taps, dim=1, out=self.auxiliary)
-                    if (self.auxiliary is not None and len(taps) == self.auxiliary.shape[1])
-                    else torch.stack(taps, dim=1)
-                )
+                if self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
+                    self.auxiliary_backing[-1].copy_(normalized)
+                    auxiliary = self.auxiliary
+                else:
+                    taps.append(normalized)
+                    auxiliary = (
+                        torch.stack(taps, dim=1, out=self.auxiliary)
+                        if (self.auxiliary is not None and len(taps) == self.auxiliary.shape[1])
+                        else torch.stack(taps, dim=1)
+                    )
             else:
                 auxiliary = None
             return None, None, auxiliary, tuple(records)
@@ -760,7 +809,10 @@ class PreparedParallaxDecoder(torch.nn.Module):
             if self.compact_head:
                 logits = logits[m.sample_indices]
         sampled_hidden = normalized[m.sample_indices] if self.compact_head else head_hidden
-        if taps:
+        if self._aux_direct and self.auxiliary_backing is not None and self.auxiliary is not None:
+            self.auxiliary_backing[-1].copy_(normalized)
+            auxiliary = self.auxiliary
+        elif taps:
             auxiliary = (
                 torch.stack(taps, dim=1, out=self.auxiliary)
                 if (self.auxiliary is not None and len(taps) == self.auxiliary.shape[1])
@@ -816,11 +868,10 @@ def allocate_parallax_scratch(
     max_hbm_slots = max(int(parallax.hbm_slots), E if getattr(parallax, "full_hbm_layers", ()) else 0)
     sf_rows = (M + 15) // 16 * 16
     pred_rows = min(M, 512)
-    draft_taps = set(draft.taps) if draft is not None else set()
     num_retained = sum(
         1
         for idx in range(int(text.layers))
-        if ((idx + 1) < int(text.layers) and ((idx + 1) % int(text.residual_block) == 0 or (idx + 1) in draft_taps))
+        if ((idx + 1) < int(text.layers) and ((idx + 1) % int(text.residual_block) == 0))
     )
     bufs.update({
         "router_logits": torch.empty((M, E), dtype=torch.float32, device=device),
@@ -846,6 +897,7 @@ def allocate_parallax_scratch(
         "moe_pred_count": torch.zeros((1,), dtype=torch.int32, device=device),
         "moe_pred_src_experts": torch.empty((E,), dtype=torch.int32, device=device),
         "moe_pred_slot_map": torch.full((E,), -1, dtype=torch.int32, device=device),
+        "moe_pred_scratch": torch.zeros((32,), dtype=torch.int32, device=device),
         "moe_delta_count": torch.zeros((1,), dtype=torch.int32, device=device),
         "moe_delta_src_experts": torch.empty((E,), dtype=torch.int32, device=device),
         "moe_hbm_out": torch.empty((M, H), dtype=torch.bfloat16, device=device),

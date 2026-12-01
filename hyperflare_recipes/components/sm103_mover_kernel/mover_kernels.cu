@@ -17,9 +17,9 @@
 
 namespace flare::sm103_mover {
 
-static constexpr uint32_t kTmaChunkBytes = 16384u;     // 16 KiB x 14 stages (7 warps x 2 stages) = 224 KiB dynamic SMEM
-static constexpr uint32_t kTmaWarps = 7u;
-static constexpr uint32_t kTmaStagesPerWarp = 2u;
+static constexpr uint32_t kTmaChunkBytes = 16384u;     // 16 KiB x 12 stages (3 warps x 4 stages) = 192 KiB dynamic SMEM
+static constexpr uint32_t kTmaWarps = 3u;
+static constexpr uint32_t kTmaStagesPerWarp = 4u;
 static constexpr uint32_t kTmaStages = kTmaWarps * kTmaStagesPerWarp;
 static constexpr uint32_t kMoverBlockThreads = 256u;   // 8 warps (warps 0..6 drive independent TMA pipelines)
 static constexpr uint32_t kMaxPredictExperts = 1024u;
@@ -1129,8 +1129,11 @@ __global__ void sm103_persistent_mover_kernel(
     __shared__ __align__(8) uint16_t s_pred_hits[kMaxPredictExperts];
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane_id = threadIdx.x & 31u;
-    uint8_t* const my_buf0 = (warp_id < kTmaWarps) ? (smem + (warp_id * kTmaStagesPerWarp + 0u) * kTmaChunkBytes) : nullptr;
-    uint8_t* const my_buf1 = (warp_id < kTmaWarps) ? (smem + (warp_id * kTmaStagesPerWarp + 1u) * kTmaChunkBytes) : nullptr;
+    uint8_t* my_bufs[kTmaStagesPerWarp];
+    #pragma unroll
+    for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
+        my_bufs[s] = (warp_id < kTmaWarps) ? (smem + (warp_id * kTmaStagesPerWarp + s) * kTmaChunkBytes) : nullptr;
+    }
 
     if (threadIdx.x == 0) {
         #pragma unroll
@@ -1142,8 +1145,13 @@ __global__ void sm103_persistent_mover_kernel(
     }
     __syncthreads();
 
-    uint32_t phase0 = 0u;
-    uint32_t phase1 = 0u;
+    uint32_t phases[kTmaStagesPerWarp];
+    #pragma unroll
+    for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
+        phases[s] = 0u;
+    }
+    uint64_t evict_first_policy = 0ull;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(evict_first_policy));
     uint32_t local_sense = 0u;
     uint64_t swaps_completed = 0ull;
     uint64_t bytes_copied = 0ull;
@@ -1824,17 +1832,20 @@ __global__ void sm103_persistent_mover_kernel(
             const uint32_t chunk_start = blockIdx.x * kTmaWarps + warp_id;
             uint64_t* const my_mbar = mbar + warp_id * kTmaStagesPerWarp;
 
-            uint8_t* pending_dst0 = nullptr;
-            uint8_t* pending_dst1 = nullptr;
-            uint32_t pending_bytes0 = 0u;
-            uint32_t pending_bytes1 = 0u;
+            uint8_t* pending_dst[kTmaStagesPerWarp];
+            uint32_t pending_bytes[kTmaStagesPerWarp];
+            #pragma unroll
+            for (uint32_t s = 0u; s < kTmaStagesPerWarp; ++s) {
+                pending_dst[s] = nullptr;
+                pending_bytes[s] = 0u;
+            }
             uint32_t iter = 0u;
             uint32_t st = 0u;
             uint32_t store_st = 0u;
 
             auto issue_store = [&](uint32_t stage) {
                 const uint32_t b_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&my_mbar[stage]));
-                uint32_t cur_phase = (stage == 0u) ? phase0 : phase1;
+                uint32_t cur_phase = phases[stage];
                 uint32_t done = 0u;
                 do {
                     asm volatile(
@@ -1844,15 +1855,11 @@ __global__ void sm103_persistent_mover_kernel(
                         : "=r"(done) : "r"(b_addr), "r"(cur_phase) : "memory"
                     );
                 } while (!done);
-                if (stage == 0u) {
-                    phase0 ^= 1u;
-                } else {
-                    phase1 ^= 1u;
-                }
+                phases[stage] ^= 1u;
                 asm volatile("fence.proxy.async.shared::cta;");
-                uint8_t* const stage_buf = (stage == 0u) ? my_buf0 : my_buf1;
-                uint8_t* const stage_dst = (stage == 0u) ? pending_dst0 : pending_dst1;
-                const uint32_t stage_bytes = (stage == 0u) ? pending_bytes0 : pending_bytes1;
+                uint8_t* const stage_buf = my_bufs[stage];
+                uint8_t* const stage_dst = pending_dst[stage];
+                const uint32_t stage_bytes = pending_bytes[stage];
                 const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(stage_buf));
                 asm volatile(
                     "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n"
@@ -1892,33 +1899,31 @@ __global__ void sm103_persistent_mover_kernel(
                                    static_cast<uint64_t>(dst_row) * row_bytes + off;
 
                 if (iter >= kTmaStagesPerWarp) {
-                    // With 2 stages/warp and lead 1, wait until the preceding store finishes reading my_buf[st].
-                    asm volatile("cp.async.bulk.wait_group.read 0;");
+                    // With kTmaStagesPerWarp=4 and lead=2, keep 1 newer HBM store in flight
+                    // while guaranteeing the oldest store from my_bufs[st] has completed.
+                    asm volatile("cp.async.bulk.wait_group.read 1;");
                 }
-                uint8_t* const st_buf = (st == 0u) ? my_buf0 : my_buf1;
+                uint8_t* const st_buf = my_bufs[st];
                 const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(st_buf));
                 const uint32_t b_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&my_mbar[st]));
-                if (st == 0u) {
-                    pending_dst0 = dst_ptr;
-                    pending_bytes0 = chunk_bytes;
-                } else {
-                    pending_dst1 = dst_ptr;
-                    pending_bytes1 = chunk_bytes;
-                }
+                pending_dst[st] = dst_ptr;
+                pending_bytes[st] = chunk_bytes;
                 asm volatile(
                     "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
-                    "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%2], [%3], %1, [%0];\n"
-                    :: "r"(b_addr), "r"(chunk_bytes), "r"(s_addr), "l"(src_ptr) : "memory"
+                    "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%2], [%3], %1, [%0], %4;\n"
+                    :: "r"(b_addr), "r"(chunk_bytes), "r"(s_addr), "l"(src_ptr), "l"(evict_first_policy) : "memory"
                 );
-                if (iter >= 1u) {
+                if (iter >= kTmaStagesPerWarp - 2u) {
                     issue_store(store_st);
-                    store_st ^= 1u;
+                    store_st = (store_st + 1u == kTmaStagesPerWarp) ? 0u : (store_st + 1u);
                 }
-                st ^= 1u;
+                st = (st + 1u == kTmaStagesPerWarp) ? 0u : (st + 1u);
                 iter += 1u;
             }
-            if (iter > 0u) {
+            const uint32_t drain = (iter < (kTmaStagesPerWarp - 2u)) ? iter : (kTmaStagesPerWarp - 2u);
+            for (uint32_t d = 0u; d < drain; ++d) {
                 issue_store(store_st);
+                store_st = (store_st + 1u == kTmaStagesPerWarp) ? 0u : (store_st + 1u);
             }
             asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
             asm volatile("fence.proxy.async.global;" ::: "memory");

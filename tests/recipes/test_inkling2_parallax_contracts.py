@@ -113,9 +113,9 @@ def _cpu_pool_stub(model: ModelConfig, *, drafting: bool = True):
 
 def test_parallax_config_defaults_and_export_cli():
     parallax_cfg = Inkling2ParallaxConfig()
-    assert parallax_cfg.hbm_active_slots == 224
+    assert parallax_cfg.hbm_active_slots == 228
     assert parallax_cfg.spare_slots == 2
-    assert parallax_cfg.hbm_slots == 226
+    assert parallax_cfg.hbm_slots == 230
     assert parallax_cfg.full_hbm_layers == ()
     assert parallax_cfg.pre_expanded_hbm_scales is True
 
@@ -125,11 +125,11 @@ def test_parallax_config_defaults_and_export_cli():
     assert cfg.prefill_stage_min_tokens == 128
     assert cfg.prefill_stage_min_cold == 8
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 224
+    assert cfg.hbm_active_slots == 228
     assert cfg.spare_slots == 2
     assert cfg.full_hbm_layers == ()
     assert cfg.pre_expanded_hbm_scales is True
-    assert cfg.parallax.hbm_slots == 226
+    assert cfg.parallax.hbm_slots == 230
     assert cfg.max_active == 16
     assert cfg.speculative_token_capacity == 128
     assert cfg.speculative_graph_budget == 32
@@ -143,7 +143,7 @@ def test_parallax_config_defaults_and_export_cli():
 
     parser = build_export_parser()
     defaults = parser.parse_args([])
-    assert defaults.hbm_active_slots == 224
+    assert defaults.hbm_active_slots == 228
     assert defaults.spare_slots == 2
     assert defaults.full_hbm_layers == ""
     assert defaults.pre_expanded_hbm_scales is True
@@ -304,14 +304,14 @@ def test_prefill_stage_modes_selective_pingpong_and_off(monkeypatch):
     )
     assert stager_sel is not None
     assert stager_sel.num_buffers == 1
-    assert stager_sel.max_staged_rows == 384 - 224 + 4  # 164
+    assert stager_sel.max_staged_rows == 384 - 228 + 4  # 160
 
     cfg_pp = ParallaxPreparationConfig(prefill_stage_mode="pingpong")
     stager_pp = create_parallax_prefill_stager(
         cfg_pp, num_experts=384, hidden_size=4608, intermediate_size=1536,
         max_csf_row_bytes=2048, device=torch.device("cpu"), stager_cls=_FakeStager,
     )
-    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 164
+    assert stager_pp is not None and stager_pp.num_buffers == 2 and stager_pp.max_staged_rows == 160
 
     cfg_off = ParallaxPreparationConfig(prefill_stage_mode="off")
     assert (
@@ -1943,7 +1943,7 @@ def test_sm103_vision_contract_and_selective_stage_defaults():
     cfg = ParallaxPreparationConfig()
     assert cfg.vision is True
     assert cfg.selective_stage_min_tokens == 128
-    assert cfg.hbm_active_slots == 224
+    assert cfg.hbm_active_slots == 228
     assert cfg.spare_slots == 2
 
     vis_in = VisionInputs.allocate(torch.device("cpu"))

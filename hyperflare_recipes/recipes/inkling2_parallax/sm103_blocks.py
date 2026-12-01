@@ -523,7 +523,9 @@ def allocate_sm103_decoder_scratch(
             plan_decode_splits(False, 1, draft.block_size, draft.heads, draft.kv_heads, draft.window, num_sms),
             plan_decode_splits(True, 1, draft.block_size, draft.heads, draft.kv_heads, draft.window + draft.block_size, num_sms),
         )
-        bufs["auxiliary"] = torch.empty((max_tokens, len(draft.taps), text.hidden), dtype=torch.bfloat16, device=device)
+        aux_backing = torch.empty((len(draft.taps), max_tokens, text.hidden), dtype=torch.bfloat16, device=device)
+        bufs["auxiliary_backing"] = aux_backing
+        bufs["auxiliary"] = aux_backing.transpose(0, 1)
         bufs["draft_o_part"] = torch.empty((d_splits, d_tok, draft.heads, draft.head_dim), dtype=torch.float32, device=device)
         bufs["draft_lse_part"] = torch.empty((d_splits, d_tok, draft.heads), dtype=torch.float32, device=device)
         bufs["draft_out_buf"] = torch.empty((d_tok, draft.heads * draft.head_dim), dtype=torch.bfloat16, device=device)

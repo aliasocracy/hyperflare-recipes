@@ -907,7 +907,7 @@ class PreparedTrtllmTierRunner:
         if not isinstance(cached, dict):
             raise ValueError("tactic_cache must contain a JSON object or be a dictionary")
         flush_bytes = 256 * 1024 * 1024 if l2_flush_buf is None else l2_flush_buf.numel() * l2_flush_buf.element_size()
-        conc_tag = "-conc-p0" if (concurrent_hbm_runner is not None and concurrent_hbm_args is not None) else ""
+        conc_tag = "-conc-p1" if (concurrent_hbm_runner is not None and concurrent_hbm_args is not None) else ""
         if active_cold_experts is not None:
             route_tag = f"sparse-cold-{int(active_cold_experts)}{conc_tag}-seed0-cold-l2-v2"
         elif sparse_token_frac is not None:
@@ -1033,7 +1033,7 @@ class PreparedTrtllmTierRunner:
             best_tactic = None
             best_us = float("inf")
             use_concurrent = concurrent_hbm_runner is not None and concurrent_hbm_args is not None
-            conc_stream = torch.cuda.Stream(device=device, priority=0) if use_concurrent else None
+            conc_stream = torch.cuda.Stream(device=device, priority=-1) if use_concurrent else None
             for _, tactic in sorted(screened)[:finalists]:
                 runner = None
                 graph = None
@@ -1438,8 +1438,9 @@ class PreparedSm103Nvfp4CsfMoE:
             )
         )
 
-        # Equal priority (0) prevents Grace C2C cold_runner from preempting HBM MoE or attention.
-        self.cold_stream = torch.cuda.Stream(device=device, priority=0) if cold_stream is None else cold_stream
+        # High priority (-1) allows compact non-cluster Grace C2C cold_runner and prefill CSF expansion
+        # to overlap ahead of 144-SM HBM MoE waves instead of serializing behind them.
+        self.cold_stream = torch.cuda.Stream(device=device, priority=-1) if cold_stream is None else cold_stream
         self.shared_stream = torch.cuda.Stream(device=device, priority=0) if shared_stream is None else shared_stream
         self._fused_router_supported = (
             num_tokens <= 32 and num_experts == 384 and hidden_size == 4608 and top_k == 8
@@ -1500,6 +1501,9 @@ class PreparedSm103Nvfp4CsfMoE:
             self.delta_src_experts = shared_scratch.setdefault(
                 "moe_delta_src_experts", torch.empty((self.num_host_experts,), dtype=torch.int32, device=device)
             )[: self.max_active_cold]
+            self.pred_scratch = shared_scratch.setdefault(
+                "moe_pred_scratch", torch.zeros((32,), dtype=torch.int32, device=device)
+            )
         else:
             self.x_fp4 = torch.empty((num_tokens, hidden_size // 2), dtype=torch.uint8, device=device)
             self.x_sf_raw = torch.empty((sf_rows, hidden_size // 16), dtype=torch.uint8, device=device)
@@ -1529,6 +1533,7 @@ class PreparedSm103Nvfp4CsfMoE:
             self.pred_slot_map = torch.full((self.num_host_experts,), -1, dtype=torch.int32, device=device)
             self.delta_count = torch.zeros((1,), dtype=torch.int32, device=device)
             self.delta_src_experts = torch.empty((self.max_active_cold,), dtype=torch.int32, device=device)
+            self.pred_scratch = torch.zeros((32,), dtype=torch.int32, device=device)
         for name, tensor in (("x_fp4", self.x_fp4), ("x_sf_raw", self.x_sf_raw)):
             if tensor.data_ptr() % 16 or (tensor.stride(0) * tensor.element_size()) % 16:
                 raise ValueError(f"{name} requires 16-byte-aligned storage and row stride")
@@ -1585,6 +1590,7 @@ class PreparedSm103Nvfp4CsfMoE:
             max_pred,
             positions,
             int(row_stride),
+            self.pred_scratch,
         )
         prefill_stager.start_selective(
             self.queue_header,
@@ -1971,43 +1977,84 @@ class PreparedSm103Nvfp4CsfMoE:
             if use_staged
             else layer.gate_beta_cold
         )
+        # When non-DA staged prefill runs at M >= 4096, HBM MoE (~2.3ms) finishes well before
+        # selective TMA staging (~7.4ms); running cold_runner on main_stream after joining cold_stream
+        # preserves full TMA/CSF-expand overlap while sharing the ~1.8 GB trtllm workspace with HBM.
+        cold_on_main = bool(use_staged and (not getattr(self.cold_runner, "_use_da", True)) and self.num_tokens >= 4096)
+
         with torch.cuda.stream(self.cold_stream):
-            if use_selective:
-                if pre_attn_predicted:
-                    prefill_stager.wait(self.queue_header, buf_idx=s_buf, req_seq=prefill_stager.pred_req_seq[s_buf])
-                    prefill_stager.wait(self.queue_header, buf_idx=s_buf, req_seq=prefill_stager.req_seq[s_buf])
-                    if tier.csf_device is not None and not self._is_persistent_mover_active(persistent_mover_active):
-                        self.ext.launch_selective_cold_fallback_copy(
-                            prefill_stager.pred_req_seq[s_buf],
-                            self.pred_count,
-                            self.pred_src_experts,
-                            tier.w13_device,
-                            tier.w2_device,
-                            tier.csf_device,
-                            cold_w13,
-                            cold_w2,
-                            cold_csf,
-                            layer.csf_row_bytes,
-                            self.num_host_experts,
-                            self.max_active_cold,
-                            None,
-                        )
-                        self.ext.launch_selective_cold_fallback_copy(
-                            prefill_stager.req_seq[s_buf],
-                            self.delta_count,
-                            self.delta_src_experts,
-                            tier.w13_device,
-                            tier.w2_device,
-                            tier.csf_device,
-                            cold_w13,
-                            cold_w2,
-                            cold_csf,
-                            layer.csf_row_bytes,
-                            self.num_host_experts,
-                            self.max_active_cold,
-                            self.pred_count,
-                        )
-                else:
+            if use_selective and pre_attn_predicted:
+                mover_active = self._is_persistent_mover_active(persistent_mover_active)
+                prefill_stager.wait(self.queue_header, buf_idx=s_buf, req_seq=prefill_stager.pred_req_seq[s_buf])
+                if tier.csf_device is not None and not mover_active:
+                    self.ext.launch_selective_cold_fallback_copy(
+                        prefill_stager.pred_req_seq[s_buf],
+                        self.pred_count,
+                        self.pred_src_experts,
+                        tier.w13_device,
+                        tier.w2_device,
+                        tier.csf_device,
+                        cold_w13,
+                        cold_w2,
+                        cold_csf,
+                        layer.csf_row_bytes,
+                        self.num_host_experts,
+                        self.max_active_cold,
+                        None,
+                    )
+                # Expand pre-staged predicted CSF rows immediately (slots 0..pred_count-1)
+                # so CSF expansion overlaps both delta TMA transfer and 144-SM HBM MoE.
+                self.ext.launch_expand_nvfp4_csf_rows(
+                    cold_csf,
+                    layer.csf_row_bytes,
+                    cold_w13_scale,
+                    rows13,
+                    cols13,
+                    cold_w2_scale,
+                    rows2,
+                    cols2,
+                    self.pred_count,
+                    None,
+                    None,
+                    self.max_active_cold,
+                    False,
+                    None,
+                )
+                prefill_stager.wait(self.queue_header, buf_idx=s_buf, req_seq=prefill_stager.req_seq[s_buf])
+                if tier.csf_device is not None and not mover_active:
+                    self.ext.launch_selective_cold_fallback_copy(
+                        prefill_stager.req_seq[s_buf],
+                        self.delta_count,
+                        self.delta_src_experts,
+                        tier.w13_device,
+                        tier.w2_device,
+                        tier.csf_device,
+                        cold_w13,
+                        cold_w2,
+                        cold_csf,
+                        layer.csf_row_bytes,
+                        self.num_host_experts,
+                        self.max_active_cold,
+                        self.pred_count,
+                    )
+                self.ext.launch_expand_nvfp4_csf_rows(
+                    cold_csf,
+                    layer.csf_row_bytes,
+                    cold_w13_scale,
+                    rows13,
+                    cols13,
+                    cold_w2_scale,
+                    rows2,
+                    cols2,
+                    self.delta_count,
+                    None,
+                    None,
+                    self.max_active_cold,
+                    False,
+                    self.pred_count,
+                )
+            else:
+                if use_selective:
                     prefill_stager.wait(self.queue_header, buf_idx=s_buf)
                     if tier.csf_device is not None and not self._is_persistent_mover_active(persistent_mover_active):
                         self.ext.launch_selective_cold_fallback_copy(
@@ -2024,37 +2071,38 @@ class PreparedSm103Nvfp4CsfMoE:
                             self.num_host_experts,
                             self.max_active_cold,
                         )
-            self.ext.launch_expand_nvfp4_csf_rows(
-                cold_csf,
-                layer.csf_row_bytes,
-                cold_w13_scale,
-                rows13,
-                cols13,
-                cold_w2_scale,
-                rows2,
-                cols2,
-                self.cold_active_count,
-                self.cold_dst_slots,
-                self.cold_dst_slots,
-                self.max_active_cold,
-                False,
-            )
-            self.cold_runner.run(
-                self.x_fp4,
-                x_sf,
-                self.cold_ids,
-                self.cold_weights,
-                cold_w13,
-                cold_w13_scale,
-                cold_w2,
-                cold_w2_scale,
-                cold_o1,
-                cold_o1g,
-                cold_o2,
-                cold_gate_alpha,
-                self.cold_out,
-                gate_beta=cold_gate_beta,
-            )
+                self.ext.launch_expand_nvfp4_csf_rows(
+                    cold_csf,
+                    layer.csf_row_bytes,
+                    cold_w13_scale,
+                    rows13,
+                    cols13,
+                    cold_w2_scale,
+                    rows2,
+                    cols2,
+                    self.cold_active_count,
+                    self.cold_dst_slots,
+                    self.cold_dst_slots,
+                    self.max_active_cold,
+                    False,
+                )
+            if not cold_on_main:
+                self.cold_runner.run(
+                    self.x_fp4,
+                    x_sf,
+                    self.cold_ids,
+                    self.cold_weights,
+                    cold_w13,
+                    cold_w13_scale,
+                    cold_w2,
+                    cold_w2_scale,
+                    cold_o1,
+                    cold_o1g,
+                    cold_o2,
+                    cold_gate_alpha,
+                    self.cold_out,
+                    gate_beta=cold_gate_beta,
+                )
 
         # 3c. Hot HBM tier on main stream (zero-cost pre-expanded HBM scales or Tier-Split CSF expand + trtllm_w4a4)
         if layer.w13_scale_hbm is not None and layer.w2_scale_hbm is not None:
@@ -2102,6 +2150,23 @@ class PreparedSm103Nvfp4CsfMoE:
         if use_dekker:
             self.ext.launch_layer_exit(tier.layer_epoch)
         main_stream.wait_stream(self.cold_stream)
+        if cold_on_main:
+            self.cold_runner.run(
+                self.x_fp4,
+                x_sf,
+                self.cold_ids,
+                self.cold_weights,
+                cold_w13,
+                cold_w13_scale,
+                cold_w2,
+                cold_w2_scale,
+                cold_o1,
+                cold_o1g,
+                cold_o2,
+                cold_gate_alpha,
+                self.cold_out,
+                gate_beta=cold_gate_beta,
+            )
         if shared_out is not None:
             main_stream.wait_stream(self.shared_stream)
             self.ext.launch_add3_bf16(self.hbm_out, self.cold_out, shared_out, out)

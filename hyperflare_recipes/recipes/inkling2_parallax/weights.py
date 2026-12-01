@@ -60,7 +60,7 @@ class Sm103AttentionWeights:
 class Inkling2ParallaxConfig:
     """Dynamic HBM + Grace LPDDR5X Parallax parameters for 384-expert Inkling-2-Small."""
 
-    hbm_active_slots: int = 224
+    hbm_active_slots: int = 228
     spare_slots: int = 2
     full_hbm_layers: tuple[int, ...] = ()
     pre_expanded_hbm_scales: bool = True

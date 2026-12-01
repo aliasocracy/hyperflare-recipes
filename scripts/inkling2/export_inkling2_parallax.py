@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-cache", type=Path, default=DEFAULT_KCACHE)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--tag", type=str, default=None)
-    p.add_argument("--hbm-active-slots", type=int, default=224)
+    p.add_argument("--hbm-active-slots", type=int, default=228)
     p.add_argument("--spare-slots", type=int, default=2)
     p.add_argument("--full-hbm-layers", type=str, default="")
     p.add_argument("--pre-expanded-hbm-scales", action=argparse.BooleanOptionalAction, default=True)

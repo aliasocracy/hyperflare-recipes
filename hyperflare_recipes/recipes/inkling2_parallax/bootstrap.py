@@ -169,7 +169,7 @@ class ParallaxPreparationConfig(BasePreparationConfig):
     prefill_chunk_size: int = 16384
     max_active: int = 16
     decoder_layers: int | None = None
-    hbm_active_slots: int = 224
+    hbm_active_slots: int = 228
     spare_slots: int = 2
     full_hbm_layers: tuple[int, ...] = ()
     pre_expanded_hbm_scales: bool = True
@@ -494,14 +494,14 @@ def _autotune_parallax_moe_tactics(
                 and m >= config.prefill_stage_min_tokens
             )
         if not use_staged_prefill:
-            if m <= 8:
+            if m <= 4:
                 active_cold = 1
             elif m <= 16:
                 active_cold = 2
             else:
                 miss_frac = max(0.03, min(0.25, (1.0 - config.hbm_active_slots / max(1, text.experts)) * 0.12))
                 active_cold = max(1, min(text.experts, int(round(m * text.experts_per_token * miss_frac))))
-            # Time Grace C2C cold finalists concurrently with HBM runner on priority=0 stream so cluster
+            # Time Grace C2C cold finalists concurrently with HBM runner on priority=-1 stream so cluster
             # tactics that starve HBM MoE are rejected in favor of non-cluster c1x1x1 tactics.
             conc_hbm_runner = None
             conc_hbm_args = None
@@ -537,7 +537,7 @@ def _autotune_parallax_moe_tactics(
                 output1_scale=dyn_layer.cold_o1, output1_gate_scale=dyn_layer.cold_o1g, output2_scale=dyn_layer.cold_o2,
                 gate_alpha=dyn_layer.gate_alpha_cold, gate_beta=dyn_layer.gate_beta_cold,
                 device=device, activation="situ",
-                finalists=10 if m <= 16 else 6, iters=5, warmup=2, l2_flush_buf=l2_flush, tactic_cache=cold_cache,
+                finalists=16 if m <= 16 else 8, iters=5, warmup=2, l2_flush_buf=l2_flush, tactic_cache=cold_cache,
                 active_cold_experts=active_cold,
                 concurrent_hbm_runner=conc_hbm_runner,
                 concurrent_hbm_args=conc_hbm_args,
@@ -1053,7 +1053,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             compute_sms=compute_sms,
             router_dtype=router_dtype,
         )
-        shared_moe_cold_stream = torch.cuda.Stream(device=device, priority=0)
+        shared_moe_cold_stream = torch.cuda.Stream(device=device, priority=-1)
         vision_inputs = vision_prefill = vision_state = None
         patches: tuple[int, ...] = ()
         if config.vision and weights.vision is not None:

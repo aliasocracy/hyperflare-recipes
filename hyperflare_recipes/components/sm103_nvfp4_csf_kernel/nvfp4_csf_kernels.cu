@@ -278,13 +278,17 @@ __global__ void sm103_expand_nvfp4_csf_rows_kernel(
     const int32_t* __restrict__ active_count_ptr,
     const int32_t* __restrict__ src_rows,
     const int32_t* __restrict__ dst_slots,
+    const int32_t* __restrict__ slot_offset_ptr,
     int32_t static_count,
     bool expand_all
 ) {
     const uint32_t total_tasks = P13_tpl.tasks + P2_tpl.tasks;
 
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    const int32_t count = expand_all ? static_count : *active_count_ptr;
+    const int32_t raw_count = expand_all ? static_count : *active_count_ptr;
+    const int32_t off = (!expand_all && slot_offset_ptr != nullptr && *slot_offset_ptr > 0) ? *slot_offset_ptr : 0;
+    const int32_t max_rem = static_count > off ? (static_count - off) : 0;
+    const int32_t count = raw_count < max_rem ? raw_count : max_rem;
     if (count <= 0) {
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
         return;
@@ -298,8 +302,12 @@ __global__ void sm103_expand_nvfp4_csf_rows_kernel(
     for (uint32_t flat = blockIdx.x; flat < total_work; flat += gridDim.x) {
         const uint32_t active_idx = flat / total_tasks;
         const uint32_t task_idx = flat - active_idx * total_tasks;
-        const int32_t src_r = expand_all ? static_cast<int32_t>(active_idx) : src_rows[active_idx];
-        const int32_t dst_s = expand_all ? static_cast<int32_t>(active_idx) : dst_slots[active_idx];
+        const int32_t src_r = (expand_all || src_rows == nullptr)
+            ? (off + static_cast<int32_t>(active_idx))
+            : src_rows[active_idx];
+        const int32_t dst_s = (expand_all || dst_slots == nullptr)
+            ? (off + static_cast<int32_t>(active_idx))
+            : dst_slots[active_idx];
         if (src_r < 0 || dst_s < 0) continue;
 
         const uint8_t* row_ptr = csf_rows_base + static_cast<uint64_t>(src_r) * csf_row_stride;
@@ -1549,6 +1557,7 @@ __global__ void sm103_prefill_predict_cold_set_kernel(
     int32_t* __restrict__ pred_count_out,
     int32_t* __restrict__ pred_src_experts,
     int32_t* __restrict__ pred_slot_map,
+    uint32_t* __restrict__ pred_scratch,
     uint32_t num_rows,
     uint32_t num_experts,
     uint32_t num_host_experts,
@@ -1557,10 +1566,12 @@ __global__ void sm103_prefill_predict_cold_set_kernel(
     uint32_t row_stride,
     uint32_t positions_len
 ) {
-    if (blockIdx.x != 0u) return;
+    const bool multi_cta = (pred_scratch != nullptr && gridDim.x > 1u);
+    if (!multi_cta && blockIdx.x != 0u) return;
     __shared__ int32_t s_slot[kRouteMaxExperts];
     __shared__ float s_bias[kRouteMaxExperts];
     __shared__ uint32_t s_cold_mask[kRouteMaskWords];
+    __shared__ uint32_t s_is_last;
     const uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
         int32_t slot = -1;
@@ -1568,14 +1579,17 @@ __global__ void sm103_prefill_predict_cold_set_kernel(
                      : "=r"(slot) : "l"(live_slot_map + e) : "memory");
         s_slot[e] = slot;
         s_bias[e] = correction_bias[e];
-        if (e < num_host_experts) pred_slot_map[e] = -1;
+        if (!multi_cta && e < num_host_experts) pred_slot_map[e] = -1;
     }
     if (tid < kRouteMaskWords) s_cold_mask[tid] = 0u;
+    if (tid == 0u) s_is_last = 0u;
     __syncthreads();
 
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    for (uint32_t s = warp; s < num_rows; s += 8u) {
+    const uint32_t row_start = multi_cta ? (blockIdx.x * 8u + warp) : warp;
+    const uint32_t row_step = multi_cta ? (gridDim.x * 8u) : 8u;
+    for (uint32_t s = row_start; s < num_rows; s += row_step) {
         const uint32_t orig_t = s * row_stride;
         if (positions != nullptr && orig_t < positions_len && positions[orig_t] < 0) {
             continue;
@@ -1623,6 +1637,56 @@ __global__ void sm103_prefill_predict_cold_set_kernel(
         }
     }
     __syncthreads();
+
+    if (multi_cta) {
+        if (tid < kRouteMaskWords) {
+            const uint32_t wv = s_cold_mask[tid];
+            if (wv != 0u) atomicOr(pred_scratch + tid, wv);
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            uint32_t arrived = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(arrived) : "l"(pred_scratch + kRouteMaskWords) : "memory");
+            if (arrived + 1u == gridDim.x) {
+                s_is_last = 1u;
+            }
+        }
+        __syncthreads();
+        if (s_is_last == 0u) return;
+        for (uint32_t e = tid; e < num_host_experts; e += blockDim.x) {
+            pred_slot_map[e] = -1;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t cnt = 0u;
+            const uint32_t num_words = (num_host_experts + 31u) >> 5;
+            for (uint32_t w = 0u; w < kRouteMaskWords; ++w) {
+                uint32_t cm = 0u;
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                             : "=r"(cm) : "l"(pred_scratch + w) : "memory");
+                pred_scratch[w] = 0u;
+                if (w < num_words) {
+                    while (cm != 0u) {
+                        const uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(cm)) - 1);
+                        cm &= cm - 1u;
+                        const uint32_t e = (w << 5) | bit;
+                        if (e < num_host_experts && cnt < max_pred) {
+                            pred_src_experts[cnt] = static_cast<int32_t>(e);
+                            pred_slot_map[e] = static_cast<int32_t>(cnt);
+                            cnt += 1u;
+                        }
+                    }
+                }
+            }
+            pred_scratch[kRouteMaskWords] = 0u;
+            *pred_count_out = static_cast<int32_t>(cnt);
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        }
+        return;
+    }
 
     if (tid == 0u) {
         uint32_t cnt = 0u;
@@ -1915,10 +1979,11 @@ void launch_expand_nvfp4_csf_rows(
     int rows2,
     int cols2,
     torch::Tensor active_count,
-    torch::Tensor src_rows,
-    torch::Tensor dst_slots,
+    c10::optional<torch::Tensor> src_rows,
+    c10::optional<torch::Tensor> dst_slots,
     int max_active,
-    bool expand_all
+    bool expand_all,
+    c10::optional<torch::Tensor> slot_offset = c10::nullopt
 ) {
     TORCH_CHECK(csf_rows.is_cuda() && csf_rows.scalar_type() == torch::kByte && csf_rows.is_contiguous());
     TORCH_CHECK(csf_row_stride > 0 && (csf_row_stride % 16) == 0);
@@ -1926,6 +1991,11 @@ void launch_expand_nvfp4_csf_rows(
     TORCH_CHECK(out2.is_cuda() && out2.is_contiguous());
     TORCH_CHECK(rows13 % 128 == 0 && cols13 % 4 == 0 && rows2 % 128 == 0 && cols2 % 4 == 0);
     TORCH_CHECK(max_active > 0);
+    if (slot_offset.has_value()) {
+        TORCH_CHECK(slot_offset->is_cuda() && slot_offset->device() == csf_rows.device() &&
+                    slot_offset->scalar_type() == torch::kInt && slot_offset->is_contiguous() &&
+                    slot_offset->numel() >= 1);
+    }
     const c10::cuda::CUDAGuard guard(csf_rows.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
@@ -1947,8 +2017,9 @@ void launch_expand_nvfp4_csf_rows(
         static_cast<uint64_t>(csf_row_stride),
         d13, d2,
         expand_all ? nullptr : active_count.data_ptr<int32_t>(),
-        expand_all ? nullptr : src_rows.data_ptr<int32_t>(),
-        expand_all ? nullptr : dst_slots.data_ptr<int32_t>(),
+        (expand_all || !src_rows.has_value()) ? nullptr : src_rows->data_ptr<int32_t>(),
+        (expand_all || !dst_slots.has_value()) ? nullptr : dst_slots->data_ptr<int32_t>(),
+        (expand_all || !slot_offset.has_value()) ? nullptr : slot_offset->data_ptr<int32_t>(),
         static_cast<int32_t>(count_cap),
         expand_all
     );
@@ -2613,7 +2684,8 @@ void launch_prefill_predict_cold_set(
     int top_k,
     int max_pred,
     c10::optional<torch::Tensor> positions = c10::nullopt,
-    int row_stride = 1
+    int row_stride = 1,
+    c10::optional<torch::Tensor> pred_scratch = c10::nullopt
 ) {
     TORCH_CHECK(router_logits.is_cuda() && router_logits.scalar_type() == torch::kFloat && router_logits.is_contiguous());
     TORCH_CHECK(router_logits.dim() == 2 && router_logits.size(0) >= 1 && router_logits.size(1) >= 1);
@@ -2643,10 +2715,20 @@ void launch_prefill_predict_cold_set(
                     positions->scalar_type() == torch::kLong && positions->is_contiguous());
         pos_len = static_cast<uint32_t>(positions->numel());
     }
+    uint32_t* scratch_ptr = nullptr;
+    uint32_t grid_x = 1u;
+    if (pred_scratch.has_value()) {
+        TORCH_CHECK(pred_scratch->is_cuda() && pred_scratch->device() == dev &&
+                    pred_scratch->scalar_type() == torch::kInt && pred_scratch->is_contiguous() &&
+                    pred_scratch->numel() >= static_cast<int64_t>(kRouteMaskWords + 1u));
+        scratch_ptr = reinterpret_cast<uint32_t*>(pred_scratch->data_ptr<int32_t>());
+        const uint32_t blocks = (S + 7u) / 8u;
+        grid_x = blocks < 64u ? (blocks > 0u ? blocks : 1u) : 64u;
+    }
     const c10::cuda::CUDAGuard guard(dev);
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     cudaLaunchAttribute attr;
-    cudaLaunchConfig_t config = make_pdl_launch_config(dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, stream, attr);
+    cudaLaunchConfig_t config = make_pdl_launch_config(dim3(grid_x, 1u, 1u), dim3(256u, 1u, 1u), 0u, stream, attr);
     cudaError_t err = cudaLaunchKernelEx(
         &config,
         sm103_prefill_predict_cold_set_kernel,
@@ -2657,6 +2739,7 @@ void launch_prefill_predict_cold_set(
         pred_count_out.data_ptr<int32_t>(),
         pred_src_experts.data_ptr<int32_t>(),
         pred_slot_map.data_ptr<int32_t>(),
+        scratch_ptr,
         S,
         E,
         static_cast<uint32_t>(num_host_experts),
@@ -3974,7 +4057,13 @@ void launch_glm_route_split_hybrid(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_expand_nvfp4_csf_pair", &flare::sm103_nvfp4_csf::launch_expand_nvfp4_csf_pair);
-    m.def("launch_expand_nvfp4_csf_rows", &flare::sm103_nvfp4_csf::launch_expand_nvfp4_csf_rows);
+    m.def("launch_expand_nvfp4_csf_rows", &flare::sm103_nvfp4_csf::launch_expand_nvfp4_csf_rows,
+          pybind11::arg("csf_rows"), pybind11::arg("csf_row_stride"),
+          pybind11::arg("out13"), pybind11::arg("rows13"), pybind11::arg("cols13"),
+          pybind11::arg("out2"), pybind11::arg("rows2"), pybind11::arg("cols2"),
+          pybind11::arg("active_count"), pybind11::arg("src_rows") = pybind11::none(),
+          pybind11::arg("dst_slots") = pybind11::none(), pybind11::arg("max_active"),
+          pybind11::arg("expand_all") = false, pybind11::arg("slot_offset") = pybind11::none());
     m.def("launch_pre_attn_urgent_prefetch", &flare::sm103_nvfp4_csf::launch_pre_attn_urgent_prefetch,
           pybind11::arg("router_logits"), pybind11::arg("correction_bias"), pybind11::arg("live_slot_map"),
           pybind11::arg("queue_header"), pybind11::arg("layer_idx"), pybind11::arg("num_host_experts"),
@@ -4037,7 +4126,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("router_logits"), pybind11::arg("correction_bias"), pybind11::arg("live_slot_map"),
           pybind11::arg("pred_count_out"), pybind11::arg("pred_src_experts"), pybind11::arg("pred_slot_map"),
           pybind11::arg("num_host_experts"), pybind11::arg("top_k"), pybind11::arg("max_pred"),
-          pybind11::arg("positions") = pybind11::none(), pybind11::arg("row_stride") = 1);
+          pybind11::arg("positions") = pybind11::none(), pybind11::arg("row_stride") = 1,
+          pybind11::arg("pred_scratch") = pybind11::none());
     m.def("launch_prefill_delta_cold_prepare", &flare::sm103_nvfp4_csf::launch_prefill_delta_cold_prepare);
     m.def("launch_selective_cold_fallback_copy", &flare::sm103_nvfp4_csf::launch_selective_cold_fallback_copy,
           pybind11::arg("req_seq"), pybind11::arg("active_count"), pybind11::arg("src_experts"),

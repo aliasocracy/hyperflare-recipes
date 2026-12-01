@@ -82,6 +82,22 @@ __device__ __forceinline__ uint4 pack_f32_to_u4_bf16(const float (&in)[8]) {
     return out;
 }
 
+__device__ __forceinline__ void unpack_u2_bf16_to_f32(uint2 u, float (&out)[4]) {
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+    float2 f0 = __bfloat1622float2(b2[0]);
+    float2 f1 = __bfloat1622float2(b2[1]);
+    out[0] = f0.x; out[1] = f0.y;
+    out[2] = f1.x; out[3] = f1.y;
+}
+
+__device__ __forceinline__ uint2 pack_f32_to_u2_bf16(const float (&in)[4]) {
+    uint2 out;
+    __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&out);
+    b2[0] = __floats2bfloat162_rn(in[0], in[1]);
+    b2[1] = __floats2bfloat162_rn(in[2], in[3]);
+    return out;
+}
+
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
@@ -951,11 +967,11 @@ sm103_causal_conv_forward_pdl_kernel(
     pdl_launch_dependents();
 }
 
-// 64-token register-tiled sliding-window static CausalConvolution forward (width == 4, tokens >= 64).
-// Reads X once per token (4x less HBM read traffic), preloads weights once per CTA (64x fewer weight reads),
-// and preserves exact non-FMA __fmul_rn/__fadd_rn accumulation order.
+// 32-token register-tiled sliding-window static CausalConvolution forward (width == 4, tokens >= 64).
+// Uses 4 BF16s/thread (uint2) with 256 threads/CTA and compact BF16 sliding history registers to keep
+// register pressure low (<56 regs/thread -> 32-48 warps/SM) while preserving exact non-FMA rounding.
 template <bool WEIGHT_BF16, bool HAS_ADD0, bool HAS_ADD1>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(256, 4)
 sm103_causal_conv_forward_tiled4_pdl_kernel(
     const __nv_bfloat16* __restrict__ X,
     const void* __restrict__ Weight,
@@ -978,9 +994,9 @@ sm103_causal_conv_forward_tiled4_pdl_kernel(
     int64_t hs1,
     float scale
 ) {
-    constexpr int kTileT = 64;
+    constexpr int kTileT = 32;
     const int tile_start = static_cast<int>(blockIdx.x) * kTileT;
-    const int ch = (static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 8;
+    const int ch = (static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 4;
 
     pdl_wait();
 
@@ -991,21 +1007,21 @@ sm103_causal_conv_forward_tiled4_pdl_kernel(
                 const int64_t slot = Slots.load(r);
                 #pragma unroll
                 for (int lag = 0; lag < 3; ++lag) {
-                    const uint4 val = (slot >= 0)
-                        ? *reinterpret_cast<const uint4*>(History + slot * hs0 + static_cast<int64_t>(lag) * hs1 + ch)
-                        : uint4{0u, 0u, 0u, 0u};
-                    *reinterpret_cast<uint4*>(
+                    const uint2 val = (slot >= 0)
+                        ? *reinterpret_cast<const uint2*>(History + slot * hs0 + static_cast<int64_t>(lag) * hs1 + ch)
+                        : uint2{0u, 0u};
+                    *reinterpret_cast<uint2*>(
                         Previous + (static_cast<int64_t>(r) * 3 + lag) * channels + ch) = val;
                 }
             }
         }
 
-        // Preload static weights [4 taps x 8 channels] into registers ONCE per CTA!
-        float w[4][8];
+        // Preload static weights [4 taps x 4 channels] into registers ONCE per CTA.
+        float w[4][4];
         #pragma unroll
         for (int tap = 0; tap < 4; ++tap) {
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 const int64_t w_off = static_cast<int64_t>(ch + i) * ws0 + static_cast<int64_t>(tap) * ws1;
                 w[tap][i] = WEIGHT_BF16
                     ? __bfloat162float(static_cast<const __nv_bfloat16*>(Weight)[w_off])
@@ -1014,69 +1030,101 @@ sm103_causal_conv_forward_tiled4_pdl_kernel(
         }
 
         const int tile_end = min(tokens, tile_start + kTileT);
-        // Sliding register window: win[0]=lag3, win[1]=lag2, win[2]=lag1 (oldest-first matching tap=0,1,2)
-        float win0[8], win1[8], win2[8];
+        // Compact BF16 sliding register window (6 32-bit regs instead of 24 FP32 regs).
+        uint2 win0_u = {0u, 0u}, win1_u = {0u, 0u}, win2_u = {0u, 0u};
         int64_t prev_req = -2;
         int64_t prev_pos = -2;
 
-        auto load_lag = [&](int64_t row, int64_t begin, int64_t slot, int64_t position, int lag, float (&out_v)[8]) {
+        auto load_lag_u2 = [&](int64_t row, int64_t begin, int64_t slot, int64_t position, int lag) -> uint2 {
             if (position - lag >= 0) {
                 const int64_t rel = row - begin - lag;
-                const uint4 u = (rel >= 0)
-                    ? *reinterpret_cast<const uint4*>(X + (row - lag) * xs + ch)
+                return (rel >= 0)
+                    ? *reinterpret_cast<const uint2*>(X + (row - lag) * xs + ch)
                     : ((slot >= 0)
-                        ? *reinterpret_cast<const uint4*>(History + slot * hs0 + static_cast<int64_t>(3 + rel) * hs1 + ch)
-                        : uint4{0u, 0u, 0u, 0u});
-                unpack_u4_bf16_to_f32(u, out_v);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) out_v[i] = 0.0f;
+                        ? *reinterpret_cast<const uint2*>(History + slot * hs0 + static_cast<int64_t>(3 + rel) * hs1 + ch)
+                        : uint2{0u, 0u});
             }
+            return uint2{0u, 0u};
         };
 
         for (int row = tile_start; row < tile_end; ++row) {
             const int64_t request = Requests.load(row);
             const int64_t position = Positions.load(row);
             const bool live = (position >= 0) && (request >= 0) && (request < seqs);
-            uint4 conv_u4 = {0u, 0u, 0u, 0u};
-            if (live) {
-                float cur[8];
-                unpack_u4_bf16_to_f32(*reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * xs + ch), cur);
+            const int64_t out_off = static_cast<int64_t>(row) * channels + ch;
 
+            // Preload addends before conv compute to overlap DRAM latency with ALU.
+            uint2 add0_u = {0u, 0u};
+            uint2 add1_u = {0u, 0u};
+            if constexpr (HAS_ADD0) {
+                add0_u = *reinterpret_cast<const uint2*>(Add0 + out_off);
+            }
+            if constexpr (HAS_ADD1) {
+                add1_u = *reinterpret_cast<const uint2*>(Add1 + out_off);
+            }
+
+            uint2 conv_u2 = {0u, 0u};
+            if (live) {
+                const uint2 cur_u = *reinterpret_cast<const uint2*>(X + static_cast<int64_t>(row) * xs + ch);
                 const bool contiguous = (request == prev_req) && (position == prev_pos + 1);
                 if (!contiguous) {
                     const int64_t begin = QueryStarts.load(request);
                     const int64_t slot = Slots.load(request);
-                    load_lag(row, begin, slot, position, 3, win0);
-                    load_lag(row, begin, slot, position, 2, win1);
-                    load_lag(row, begin, slot, position, 1, win2);
+                    win0_u = load_lag_u2(row, begin, slot, position, 3);
+                    win1_u = load_lag_u2(row, begin, slot, position, 2);
+                    win2_u = load_lag_u2(row, begin, slot, position, 1);
                 }
 
-                float res[8];
+                float cur[4], f0[4], f1[4], f2[4];
+                unpack_u2_bf16_to_f32(cur_u, cur);
+                unpack_u2_bf16_to_f32(win0_u, f0);
+                unpack_u2_bf16_to_f32(win1_u, f1);
+                unpack_u2_bf16_to_f32(win2_u, f2);
+
+                float res[4];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float t0 = __fmul_rn(win0[i], w[0][i]);
-                    float t1 = __fadd_rn(t0, __fmul_rn(win1[i], w[1][i]));
-                    float t2 = __fadd_rn(t1, __fmul_rn(win2[i], w[2][i]));
-                    float t3 = __fadd_rn(t2, __fmul_rn(cur[i],  w[3][i]));
+                for (int i = 0; i < 4; ++i) {
+                    float t0 = __fmul_rn(f0[i],  w[0][i]);
+                    float t1 = __fadd_rn(t0, __fmul_rn(f1[i],  w[1][i]));
+                    float t2 = __fadd_rn(t1, __fmul_rn(f2[i],  w[2][i]));
+                    float t3 = __fadd_rn(t2, __fmul_rn(cur[i], w[3][i]));
                     res[i] = __fmul_rn(__fadd_rn(t3, cur[i]), scale);
                 }
-                conv_u4 = pack_f32_to_u4_bf16(res);
+                conv_u2 = pack_f32_to_u2_bf16(res);
 
-                // Shift sliding register window forward by 1 token (zero HBM reads!)
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    win0[i] = win1[i];
-                    win1[i] = win2[i];
-                    win2[i] = cur[i];
-                }
+                win0_u = win1_u;
+                win1_u = win2_u;
+                win2_u = cur_u;
                 prev_req = request;
                 prev_pos = position;
             } else {
                 prev_req = -2;
                 prev_pos = -2;
             }
-            write_conv_output_u4<HAS_ADD0, HAS_ADD1>(Y, Add0, Add1, row, ch, channels, conv_u4);
+
+            if constexpr (!HAS_ADD0) {
+                *reinterpret_cast<uint2*>(Y + out_off) = conv_u2;
+            } else {
+                float c[4], a0[4];
+                unpack_u2_bf16_to_f32(conv_u2, c);
+                unpack_u2_bf16_to_f32(add0_u, a0);
+                if constexpr (HAS_ADD1) {
+                    float a1[4], out_f[4];
+                    unpack_u2_bf16_to_f32(add1_u, a1);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        out_f[i] = __fadd_rn(__fadd_rn(a0[i], a1[i]), c[i]);
+                    }
+                    *reinterpret_cast<uint2*>(Y + out_off) = pack_f32_to_u2_bf16(out_f);
+                } else {
+                    float out_f[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        out_f[i] = __fadd_rn(a0[i], c[i]);
+                    }
+                    *reinterpret_cast<uint2*>(Y + out_off) = pack_f32_to_u2_bf16(out_f);
+                }
+            }
         }
     }
 
@@ -1813,9 +1861,9 @@ void dispatch_conv_forward_tiled4(
     int64_t xs, int64_t ws0, int64_t ws1,
     int64_t hs0, int64_t hs1, float scale
 ) {
-    constexpr int kTileT = 64;
-    constexpr int kThreads = 128;
-    constexpr int kBlockCh = kThreads * 8;
+    constexpr int kTileT = 32;
+    constexpr int kThreads = 256;
+    constexpr int kBlockCh = kThreads * 4;
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned int>((tokens + kTileT - 1) / kTileT),
                        static_cast<unsigned int>((channels + kBlockCh - 1) / kBlockCh), 1u);
