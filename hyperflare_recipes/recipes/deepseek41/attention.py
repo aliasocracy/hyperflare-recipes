@@ -730,7 +730,10 @@ class PreparedAttention:
             raise ValueError("dfly_target_layer is only valid in draft attention mode")
         if pipelined_mode not in (None, "full", "mla_wo"):
             raise ValueError(f"unsupported pipelined attention mode: {pipelined_mode!r}")
-        if qkv_encoded is not None and pipelined_mode != "full":
+        if qkv_encoded is not None and (
+            (mode == "prefill" and pipelined_mode != "full")
+            or (mode != "prefill" and pipelined_mode is not None)
+        ):
             raise ValueError("preencoded qkv_a requires full pipelined attention")
         if pipelined_mode == "full" and ("compressor" in weights or "index_q" in weights):
             raise ValueError("full pipelined attention requires a non-source, non-indexer layer")
@@ -1495,14 +1498,15 @@ class PreparedAttention:
         return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-                 shard_inputs=None):
+                 shard_inputs=None, qkv_encoded_bases=None):
         output, record, selection, _ = self._run(source, metadata, selection, indices=indices,
                                                replay_start=replay_start, window_cache=window_cache,
-                                               shard_inputs=shard_inputs)
+                                               shard_inputs=shard_inputs,
+                                               qkv_encoded_bases=qkv_encoded_bases)
         return output, record, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             shard_inputs=None):
+             shard_inputs=None, qkv_encoded_bases=None):
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)
@@ -1527,8 +1531,11 @@ class PreparedAttention:
         if self.mode == "prefill":
             gather_rows(self.window, m.state_rows, window_cache[:, :128 * 528])
         qkv = self.projections["qkv_a"]
-        qkv_encoded_bases = (None if getattr(qkv, "encoded_layout", None) is None else tuple(
-            torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in qkv.encoded_layout))
+        if (qkv_encoded_bases is None
+                and getattr(qkv, "encoded_layout", None) is not None
+                and getattr(qkv, "quantizer_plan", None) is not None):
+            qkv_encoded_bases = tuple(
+                torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in qkv.encoded_layout)
         projected = (qkv(source, encoded_bases=qkv_encoded_bases) if isinstance(qkv, QuantizedProjection)
                      else qkv(source))
         encoded_bases = None

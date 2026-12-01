@@ -484,16 +484,16 @@ class PendingMHCSinkhorn:
 
 
 class SplitLaggedMHC:
-    """Split lagged mHC for SM120 decode, verify, and draft (up to b12x's supported M, M <= 128).
+    """Split lagged mHC for SM120 decode, verify, and draft (up to b12x's supported M).
 
     Stage 1 (``post_y_norm``) runs ``ClusterMhcPostYNorm`` on the main stream to
     produce ``(residual_out, normalized)`` and optionally pre-quantized MXFP8
-    ``(a_values, a_scales)`` for compact W4A8 micro routed experts.
+    ``(a_values, a_scales)`` for MXFP8 GEMMs or compact W4A8 micro routed experts.
 
     Stage 2 (``start_sinkhorn`` / ``finish_sinkhorn``) runs ``ReadOnlyFnPartialM8``
-    (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= 128) and ``_SplitFinalize`` on
-    ``workspace.auxiliary_stream`` concurrently with the sublayer's tensor-parallel
-    AllReduce.
+    (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= SPLIT_LAGGED_MAX_TOKENS) and
+    ``_SplitFinalize`` on ``workspace.auxiliary_stream`` concurrently with the
+    sublayer's tensor-parallel AllReduce.
     """
 
     def __init__(
@@ -508,6 +508,7 @@ class SplitLaggedMHC:
         sinkhorn_iters: int,
         norm_eps: float,
         experts=None,
+        emit_mxfp8: bool = False,
         compile_post_y: bool = True,
     ):
         from b12x.norm.mhc import (
@@ -560,7 +561,7 @@ class SplitLaggedMHC:
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
         self.experts = experts
-        self.emit_mxfp8 = False
+        self.emit_mxfp8 = bool(emit_mxfp8)
         self.compile_post_y = bool(compile_post_y)
         register_finalizer(session, self._finalize)
 
@@ -575,7 +576,10 @@ class SplitLaggedMHC:
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
         ):
-            self.emit_mxfp8 = supports_prequant_mxfp8(self.experts.plan, self.tokens)
+            self.emit_mxfp8 = bool(
+                self.emit_mxfp8
+                or supports_prequant_mxfp8(self.experts.plan, self.tokens)
+            )
         self.experts = None
         ordinal = int(self.device.index or 0)
         if self.compile_post_y:

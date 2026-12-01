@@ -4,6 +4,7 @@
 
 """Tensor-parallel DeepSeek text stack with lagged hyperconnections."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 import inspect
 
@@ -610,10 +611,11 @@ class PreparedDecoderBoundary:
 def _roce_split_mhc_max_tokens(compile_fn=None) -> int:
     """Return the RoCE decode/verify token cap for ``SplitLaggedMHC``.
 
-    Allows up to 128 tokens when ``compile_readonly_fn_sinkhorn`` accepts
-    ``wide_grid_ctas`` for ``ReadOnlyFnPartial`` grid capping on low-SM GPUs;
-    falls back to 48 tokens on uncapped ``b12x`` builds to avoid SM contention
-    with the RoCE communication proxy.
+    Allows up to ``SPLIT_LAGGED_MAX_TOKENS`` (at least 128) when
+    ``compile_readonly_fn_sinkhorn`` accepts ``wide_grid_ctas`` for
+    ``ReadOnlyFnPartial`` grid capping on low-SM GPUs; falls back to 48 tokens
+    on uncapped ``b12x`` builds to avoid SM contention with the RoCE
+    communication proxy.
     """
     if compile_fn is None:
         from b12x.norm.mhc import compile_readonly_fn_sinkhorn
@@ -623,7 +625,52 @@ def _roce_split_mhc_max_tokens(compile_fn=None) -> int:
         params = inspect.signature(compile_fn).parameters
     except (TypeError, ValueError):
         return 48
-    return 128 if "wide_grid_ctas" in params else 48
+    if "wide_grid_ctas" not in params:
+        return 48
+    from b12x.norm.mhc import SPLIT_LAGGED_MAX_TOKENS
+
+    return max(128, int(SPLIT_LAGGED_MAX_TOKENS))
+
+
+def _split_mhc_qkv_encoded(weights, source: torch.Tensor, tokens: int, session, examples):
+    """Allocate pre-quantized MXFP8 bases for ``qkv_a`` when ``attention_hc`` emits them."""
+    if weights.attention is None or not isinstance(weights.attention, Mapping) or source.device.type != "cuda":
+        return None
+    hidden = source.shape[-1]
+    if hidden % 128 != 0:
+        return None
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components import sm103_projection
+
+    if sm103_projection.is_sm103(source.device):
+        return None
+    qkv_weight = weights.attention.get("qkv_a")
+    q_b_weight = weights.attention.get("q_b")
+    if (not isinstance(qkv_weight, MXFP8LinearWeight)
+            or not isinstance(getattr(qkv_weight, "weight", None), mxfp8.MXFP8Rows)
+            or qkv_weight.padded_in_features != hidden):
+        return None
+    paired_mxfp8 = isinstance(getattr(q_b_weight, "weight", None), mxfp8.MXFP8Rows)
+    use_a16_qkv = (paired_mxfp8 and tokens <= 28
+                   and not getattr(session, "native_dense_activations", False))
+    if use_a16_qkv:
+        return None
+    shapes = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+    vals = declaration_tensor(examples, "split_mhc.attn_vals", shapes[0], torch.float8_e4m3fn, source.device)
+    srows = declaration_tensor(examples, "split_mhc.attn_srows", shapes[1], torch.uint8, source.device)
+    smma = declaration_tensor(examples, "split_mhc.attn_smma", shapes[2], torch.uint8, source.device)
+    return mxfp8.dense_rows_from_bases(vals, srows, smma)
+
+
+def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
+    """Return the BF16 mean across 4 hyperconnection streams matching ATen FP32 order."""
+    if residual.ndim == 3 and residual.shape[1] == 4:
+        return (
+            ((((0.0 + residual[:, 0].float()) + residual[:, 1].float())
+              + residual[:, 2].float()) + residual[:, 3].float()) * 0.25
+        ).bfloat16()
+    return residual.float().mean(1).bfloat16()
 
 
 class PreparedLayer:
@@ -768,6 +815,7 @@ class PreparedLayer:
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
         self.fused_mhc_runtime = None
+        attn_qkv_encoded = None
         if self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = ((s.mlp_output[:st], s.ffn_hc.residual[:st], s.ffn_hc.post[:st], s.ffn_hc.comb[:st])
@@ -785,9 +833,11 @@ class PreparedLayer:
                 pre_mix=s.pre_mix[:h], pre_out=s.attn_mix[:h], **options)
         elif self.split_mhc:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
+            attn_qkv_encoded = _split_mhc_qkv_encoded(weights, source, tokens, session, examples)
+            split_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"),
-                session=session, workspace=workspace, **options)
+                session=session, workspace=workspace, **split_attn_kwargs, **options)
             if carry and PreparedFusedMhcAllReducePostYNorm.fits(
                 runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype,
                 device=source.device,
@@ -795,14 +845,13 @@ class PreparedLayer:
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming, _mhc_weights(weights, "attn", "attn_norm"),
                     runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                    has_addend=True, release_dependents=True,
+                    has_addend=True, release_dependents=True, **split_attn_kwargs,
                 )
         else:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
             self.attention_hc = None if boundary is not None else PreparedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"), s.attention_hc,
                 session=session, name=name + ".attn_hc", workspace=workspace, pre_mix=s.pre_mix, pre_out=s.attn_mix, **options)
-        attn_qkv_encoded = None
         attn_gather_in = None
         attn_gather_out = None
         if self.row_shard_dma and self.pipelined_attn == "full" and not self.row_shard_attention:
@@ -2268,6 +2317,7 @@ class PreparedLayer:
             att_a = self.cr_att_0.finish(p_att_a, out_b)
         else:
             pending_attn_hc = None
+            attn_prequant_v = attn_prequant_s = None
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
@@ -2284,12 +2334,13 @@ class PreparedLayer:
                 if getattr(self, "split_mhc", False):
                     if len(incoming) == 5 and getattr(self, "attn_fused_mhc", None) is not None:
                         prev_routed, prev_shared, prev_res, prev_post, prev_comb = incoming
-                        residual, normalized, _, _ = self.attn_fused_mhc(
+                        residual, normalized, attn_prequant_v, attn_prequant_s = self.attn_fused_mhc(
                             prev_routed, prev_res, prev_post, prev_comb,
                             pre_mix=pre_mix, input_addend=prev_shared,
                         )
                     else:
-                        residual, normalized, _, _ = self.attention_hc.post_y_norm(*incoming, pre_mix=pre_mix)
+                        residual, normalized, attn_prequant_v, attn_prequant_s = self.attention_hc.post_y_norm(
+                            *incoming, pre_mix=pre_mix)
                     if getattr(self, "ffn_fused_mhc", None) is not None:
                         pending_attn_hc = self.attention_hc.start_sinkhorn(residual, normalized)
                     post = comb = attn_mix = None
@@ -2315,8 +2366,18 @@ class PreparedLayer:
                 )
                 pending_engram = _start_concurrent(
                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
+            attn_kwargs = {}
+            if attn_prequant_v is not None and attn_prequant_s is not None:
+                hidden = normalized.shape[1]
+                qkv_srows = attn_prequant_s.view(1, normalized.shape[0], hidden // 32)
+                qkv_smma = pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                attn_kwargs["qkv_encoded_bases"] = (
+                    attn_prequant_v.view(torch.float8_e4m3fn),
+                    qkv_srows,
+                    qkv_smma,
+                )
             attended, records, selection = self.attention(normalized, metadata, selection,
-                indices=indices, window_cache=window_cache)
+                indices=indices, window_cache=window_cache, **attn_kwargs)
             att_reduce_deps = ()
             if pending_engram is not None:
                 engram_chunk = cr_engram.finish(pending_engram, attended)
@@ -3121,8 +3182,15 @@ class PreparedDecoder:
             selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embedding.device), None, None)
         staging = (None if self.staging_shape is None else torch.empty(
             self.staging_shape, dtype=torch.uint8, device=embedding.device))
-        auxiliary = (None if self.encoder_only
-                     else torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=embedding.device))
+        if self.encoder_only:
+            auxiliary = None
+            aux_inputs = None
+        elif self.dfly2_indices or not self.aux_layers:
+            auxiliary = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=embedding.device)
+            aux_inputs = None
+        else:
+            auxiliary = None
+            aux_inputs = [None] * len(self.aux_layers)
         suffix, records = None, []
         has_image_mask = any(layer.has_image_mask for layer in self.layers)
         image_mask = metadata.token_ids >= 129280 if has_image_mask else None
@@ -3144,12 +3212,8 @@ class PreparedDecoder:
                 selection = (torch.full((metadata.positions.numel(), 512), -1,
                                        dtype=torch.int32, device=embedding.device), None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
-            if index in self.aux_layers:
-                feedback = incoming[0].float().mean(1)
-                if suffix is not None:
-                    feedback = torch.where(suffix.live[:, None], feedback, 0)
-                column = self.aux_layers.index(index)
-                auxiliary[:, column * 5120:(column + 1) * 5120].copy_(feedback)
+            if aux_inputs is not None and index in self.aux_layers:
+                aux_inputs[self.aux_layers.index(index)] = incoming[0]
             engram_projected = None
             engram_gathered = None
             if index in engram_states:
@@ -3208,6 +3272,11 @@ class PreparedDecoder:
         logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.compact_head and not self.compact_logits:
             hidden = hidden[samples]
+        if aux_inputs is not None:
+            parts = [_mean_four_streams_bf16(residual_in) for residual_in in aux_inputs]
+            auxiliary = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+            if suffix is not None:
+                auxiliary = torch.where(suffix.live[:, None], auxiliary, 0)
         if self.mode != "verify":
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
         return hidden, logits, auxiliary, (staging, tuple(records), raw_history)

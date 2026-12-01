@@ -937,3 +937,119 @@ def test_parallel_draft_accepts_param_and_pre_sliced_logit_indexing():
     assert len(seen_source_logits) == 2
     assert torch.equal(seen_source_logits[0][1], pre_sliced_logits[:, 0])
     assert torch.equal(seen_source_logits[1][1], pre_sliced_logits[:, 1])
+
+
+def test_mean_four_streams_bf16_matches_aten_mean_bitwise():
+    from hyperflare_recipes.recipes.deepseek41.decoder import _mean_four_streams_bf16
+
+    g = torch.Generator().manual_seed(20261130)
+    random_rows = torch.randn((25000, 4, 16), dtype=torch.bfloat16, generator=g) * 10.0
+    all_bits = torch.arange(0, 65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    finite_vals = all_bits[torch.isfinite(all_bits)]
+    edge_idx = torch.randint(0, finite_vals.numel(), (100000, 4), generator=g)
+    edge_rows = finite_vals[edge_idx].view(100000, 4, 1)
+    special_rows = torch.tensor([
+        [0.0, 0.0, 0.0, 0.0],
+        [-0.0, -0.0, -0.0, -0.0],
+        [0.0, -0.0, 0.0, -0.0],
+        [1e-38, 1e-38, 1e-38, 1e-38],
+        [1e-40, 1e-40, 1e-40, 1e-40],
+        [1e-44, 1e-44, 1e-44, 1e-44],
+        [3.38e38, 3.38e38, 3.38e38, 3.38e38],
+        [1.0, -1.0, 1e-4, 1e-4],
+        [1.0, 1e-3, -1.0, 1e-3],
+        [1.0, 2.0, 3.0, 4.0],
+    ], dtype=torch.bfloat16).unsqueeze(-1)
+
+    for case in (random_rows, edge_rows, special_rows):
+        expected = case.float().mean(1).bfloat16()
+        actual = _mean_four_streams_bf16(case)
+        assert actual.dtype == torch.bfloat16
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_decoder_aux_layers_fuses_without_aten_mean_or_copy(monkeypatch):
+    from types import SimpleNamespace
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+
+    monkeypatch.setattr(ds_decoder, "normalize", lambda x, w, out, eps: out.copy_(x))
+
+    class FakeTableRequests:
+        def __call__(self, metadata):
+            return None
+
+        def commit(self, *args):
+            return None
+
+    tokens, hidden = 8, 5120
+    dec = object.__new__(ds_decoder.PreparedDecoder)
+    dec.encoder_only = False
+    dec.dfly2_indices = False
+    dec.aux_layers = (1, 2)
+    dec.auxiliary_shape = (tokens, 2 * hidden)
+    dec.auxiliary_dtype = torch.bfloat16
+    dec.index_capture_layers = ()
+    dec.engram_consumers = {}
+    dec.engram_overlaps = {}
+    dec.ffn_engram_overlaps = {}
+    dec.engram_projects = {}
+    dec.row_shard_dma = False
+    dec.row_shard_roce = False
+    dec.row_shard_roce_attn = False
+    dec.row_shard_attention = False
+    dec.staging_shape = None
+    dec.compact_head = True
+    dec.compact_logits = True
+    dec.scoring = None
+    dec.vision = None
+    dec.mode = "decode"
+    dec.window_metadata = lambda m: None
+    dec.table_requests = FakeTableRequests()
+    dec.weights = SimpleNamespace(
+        config=SimpleNamespace(decoder_start=None, text={"rms_norm_eps": 1e-6}),
+        norm=torch.ones(hidden, dtype=torch.bfloat16),
+    )
+    dec.head = lambda x, row_indices=None: x[:, :4]
+
+    g = torch.Generator().manual_seed(7)
+    deltas = [torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, generator=g) * 0.25 for _ in range(3)]
+    emb = torch.randn((tokens, hidden), dtype=torch.bfloat16, generator=g)
+    dec.safe_tokens = torch.zeros(tokens, dtype=torch.int64)
+    dec.embedding = lambda *, token_ids, num_rows: emb
+
+    class FakeLayer:
+        boundary = None
+        has_image_mask = False
+
+        def __init__(self, idx):
+            self.idx = idx
+
+        def __call__(self, incoming, pre_mix, metadata, indices, selection, **kwargs):
+            return (incoming[0] + deltas[self.idx],), pre_mix, None, selection
+
+    dec.layers = tuple(FakeLayer(i) for i in range(3))
+    meta = SimpleNamespace(
+        token_ids=dec.safe_tokens,
+        live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+        lengths=torch.ones(1, dtype=torch.int32),
+    )
+
+    _, _, auxiliary, _ = dec(meta)
+    r0 = emb[:, None, :].expand(-1, 4, -1).contiguous()
+    r1 = r0 + deltas[0]
+    r2 = r1 + deltas[1]
+    expected_aux = torch.cat((r1.float().mean(1).bfloat16(), r2.float().mean(1).bfloat16()), dim=1)
+    assert auxiliary.dtype == torch.bfloat16 and auxiliary.shape == (tokens, 2 * hidden)
+    assert torch.equal(auxiliary.view(torch.int16), expected_aux.view(torch.int16))
+
+    gm = make_fx(lambda res1, res2, live: torch.where(
+        live[:, None],
+        torch.cat((ds_decoder._mean_four_streams_bf16(res1), ds_decoder._mean_four_streams_bf16(res2)), dim=1),
+        0,
+    ))(r1, r2, torch.tensor([True, False] * 4))
+    targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
+    assert torch.ops.aten.mean.dim not in targets
+    assert torch.ops.aten.copy_.default not in targets

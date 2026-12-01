@@ -350,7 +350,9 @@ def test_split_mhc_layer_passes_num_valid_tokens_before_prequant_experts():
     assert seen == [("route", None, [3]), ("experts", True, True)]
 
 
-def test_roce_split_mhc_max_tokens_checks_wide_grid_ctas_parameter():
+def test_roce_split_mhc_max_tokens_checks_wide_grid_ctas_parameter(monkeypatch):
+    from b12x.norm import mhc
+
     def uncapped(ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *, max_tokens=None, m8_grid_ctas=None):
         return None
 
@@ -361,11 +363,13 @@ def test_roce_split_mhc_max_tokens_checks_wide_grid_ctas_parameter():
         return None
 
     assert decoder._roce_split_mhc_max_tokens(uncapped) == 48
-    assert decoder._roce_split_mhc_max_tokens(capped) == 128
+    assert decoder._roce_split_mhc_max_tokens(capped) == max(128, int(mhc.SPLIT_LAGGED_MAX_TOKENS))
     assert decoder._roce_split_mhc_max_tokens(object()) == 48
+    monkeypatch.setattr(mhc, "SPLIT_LAGGED_MAX_TOKENS", 256)
+    assert decoder._roce_split_mhc_max_tokens(capped) == 256
 
 
-@pytest.mark.parametrize("rows", [1, 16, 32, 48, 49, 64, 128, 129])
+@pytest.mark.parametrize("rows", [1, 16, 32, 48, 49, 64, 128, 129, 256, 257])
 @pytest.mark.parametrize("is_roce", [False, True])
 @pytest.mark.parametrize("has_wide_grid_ctas", [False, True])
 def test_layer_split_mhc_roce_token_cap_tracks_wide_grid_ctas(monkeypatch, rows, is_roce, has_wide_grid_ctas):
@@ -391,6 +395,7 @@ def test_layer_split_mhc_roce_token_cap_tracks_wide_grid_ctas(monkeypatch, rows,
     monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
     monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
     monkeypatch.setattr(collectives, "_roce", lambda rt: is_roce)
+    monkeypatch.setattr(mhc, "SPLIT_LAGGED_MAX_TOKENS", 256)
     monkeypatch.setattr(
         mhc,
         "supports_split_lagged",
@@ -433,7 +438,7 @@ def test_layer_split_mhc_roce_token_cap_tracks_wide_grid_ctas(monkeypatch, rows,
         shard=SimpleNamespace(world_size=4), mode="decode", runtime=object(), coordinator=None,
         session=object(), name="layer", workspace=FakeArena(), carry=False, defer_post=True,
     )
-    roce_cap = 128 if has_wide_grid_ctas else 48
+    roce_cap = max(128, int(mhc.SPLIT_LAGGED_MAX_TOKENS)) if has_wide_grid_ctas else 48
     expected = (
         rows <= min(roce_cap, mhc.SPLIT_LAGGED_MAX_TOKENS)
         if is_roce
@@ -508,3 +513,204 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
         assert len(reduce_calls) == 1
         assert torch.equal(reduce_calls[0], x * 5)
         assert len(sinkhorn_triggers[-1]) == 2
+
+
+def test_split_lagged_mhc_emit_mxfp8_parameter_and_finalize(monkeypatch):
+    from b12x import preparation as b12x_prep
+    from b12x.moe import fused_moe
+    from b12x.norm import mhc
+
+    from hyperflare_recipes.components import mhc_overlap
+
+    monkeypatch.setattr(mhc, "supports_split_lagged", lambda *a: True)
+    monkeypatch.setattr(mhc, "split_lagged_partials_shape", lambda t, h: (t, h // 32, 32))
+    monkeypatch.setattr(mhc, "compile_cluster_post_y_norm", lambda *a, **kw: ("post_y", kw["emit_mxfp8"]))
+    monkeypatch.setattr(mhc, "compile_readonly_fn_sinkhorn", lambda *a, **kw: "fn_sink")
+    monkeypatch.setattr(b12x_prep, "load_programs", lambda *a: None)
+    monkeypatch.setattr(fused_moe, "supports_prequant_mxfp8", lambda plan, tokens: False)
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda *a, **kw: None)
+
+    class FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+        @property
+        def auxiliary_stream(self):
+            return SimpleNamespace(cuda_stream=1234)
+
+    weights = mhc_overlap.MHCWeights(
+        fn=torch.empty((24, 4 * 5120), dtype=torch.float32),
+        scale=torch.empty((3,), dtype=torch.float32),
+        base=torch.empty((24,), dtype=torch.float32),
+        norm=torch.empty((5120,), dtype=torch.bfloat16),
+    )
+    residual = torch.empty((64, 4, 5120), dtype=torch.bfloat16)
+    sl = mhc_overlap.SplitLaggedMHC(
+        (residual,), weights,
+        session=object(), workspace=FakeArena(),
+        rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20, norm_eps=1e-6,
+        emit_mxfp8=True,
+    )
+    assert sl.emit_mxfp8 is True
+    sl._finalize()
+    assert sl.emit_mxfp8 is True
+
+    calls = []
+    monkeypatch.setattr(
+        mhc_overlap,
+        "_mhc_cluster_post_y_norm_mxfp8",
+        lambda *args: calls.append(args),
+    )
+    out, y, a_values, a_scales = sl.post_y_norm(residual, pre_mix=torch.empty((64, 4), dtype=torch.float32))
+    assert len(calls) == 1
+    assert out.shape == (64, 4, 5120) and out.dtype == torch.bfloat16
+    assert y.shape == (64, 5120) and y.dtype == torch.bfloat16
+    assert a_values.shape == (64, 5120) and a_values.dtype == torch.uint8
+    assert a_scales.shape == (64, 160) and a_scales.dtype == torch.uint8
+
+
+def test_split_mhc_layer_forwards_prequant_qkv_encoded_bases(monkeypatch):
+    from hyperflare_recipes.components import mhc_overlap
+    from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention
+
+    # 1. Verify PreparedLayer forwards attention_hc pre-quantized MXFP8 into self.attention.
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.engram = layer.concurrent_shared = layer.boundary = layer.post = None
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.split_mhc = True
+    layer.has_valid_tokens = False
+    layer.has_image_mask = False
+    layer.defer_mlp_reduce = False
+    layer.attn_fused_mhc = None
+    layer.ffn_fused_mhc = None
+
+    tokens, hidden = 115, 5120
+    prequant_v = torch.randint(0, 255, (tokens, hidden), dtype=torch.uint8)
+    prequant_s = torch.randint(100, 140, (tokens, hidden // 32), dtype=torch.uint8)
+    pending = SimpleNamespace(pre_out=torch.zeros((tokens, 4)))
+    layer.attention_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], torch.zeros((tokens, hidden), dtype=torch.bfloat16), prequant_v, prequant_s),
+        start_sinkhorn=lambda *args: pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    seen_attn = []
+
+    def fake_attention(source, m, selected, *, indices=None, window_cache=None, qkv_encoded_bases=None):
+        seen_attn.append(qkv_encoded_bases)
+        return source, None, selected
+
+    layer.attention = fake_attention
+    layer.attention_reduce = lambda source, **kwargs: source
+    layer.ffn_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+        start_sinkhorn=lambda *args: pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    layer.router_projection = lambda source: source
+    layer.router = lambda logits, **kwargs: SimpleNamespace(
+        ids=torch.zeros((tokens, 1), dtype=torch.int32),
+        weights=torch.ones((tokens, 1), dtype=torch.float32),
+        selected_logits=logits[:, :1],
+    )
+    layer.experts = lambda source, ids, weights, **kwargs: source
+
+    class FakeShared:
+        supports_residual = True
+
+        def __call__(self, source, residual=None):
+            return source
+
+    layer.shared = FakeShared()
+    layer.mlp_reduce = lambda source, **kwargs: source
+
+    meta = SimpleNamespace(token_ids=torch.zeros(tokens, dtype=torch.int64))
+    layer((torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16),),
+          torch.zeros((tokens, 4), dtype=torch.float32), meta, None,
+          (torch.zeros((tokens, 1), dtype=torch.int32), None, None))
+    assert len(seen_attn) == 1
+    qkv_bases = seen_attn[0]
+    assert qkv_bases is not None and len(qkv_bases) == 3
+    assert qkv_bases[0].dtype == torch.float8_e4m3fn and qkv_bases[0].shape == (tokens, hidden)
+    assert torch.equal(qkv_bases[0].view(torch.uint8), prequant_v)
+    assert qkv_bases[1].dtype == torch.uint8 and qkv_bases[1].shape == (1, tokens, hidden // 32)
+    assert torch.equal(qkv_bases[1].view(tokens, hidden // 32), prequant_s)
+    assert torch.equal(qkv_bases[2], mhc_overlap.pack_mxfp8_scale_mma(prequant_s, hidden))
+
+    # 2. Verify _split_mhc_qkv_encoded admission boundaries across token counts and native_dense_activations.
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components import sm103_projection
+
+    class FakeDeviceTensor:
+        def __init__(self, shape):
+            self.shape = shape
+            self.device = SimpleNamespace(type="cuda", index=0)
+
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda dev: False)
+    monkeypatch.setattr(mxfp8, "MXFP8Rows", type("FakeMXFP8Rows", (), {}))
+    monkeypatch.setattr(mxfp8, "dense_rows_storage_shapes", lambda m, k: ((m, k), (1, m, k // 32), (1, 1, k // 128, 32, 4, 4)))
+    monkeypatch.setattr(mxfp8, "dense_rows_from_bases", lambda v, sr, sm: ("encoded", v, sr, sm))
+    monkeypatch.setattr(decoder, "declaration_tensor", lambda ex, name, shape, dtype, dev: (name, shape, dtype))
+
+    fake_qkv = MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(),
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1792,
+    )
+    fake_qb = MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(),
+        in_features=1280,
+        padded_in_features=1280,
+        out_features=8192,
+    )
+    attn_weights = SimpleNamespace(attention={"qkv_a": fake_qkv, "q_b": fake_qb})
+    src = FakeDeviceTensor((16, 5120))
+
+    assert decoder._split_mhc_qkv_encoded(attn_weights, src, 16, SimpleNamespace(native_dense_activations=False), None) is None
+    assert decoder._split_mhc_qkv_encoded(attn_weights, src, 16, SimpleNamespace(native_dense_activations=True), None)[0] == "encoded"
+    assert decoder._split_mhc_qkv_encoded(attn_weights, src, 115, SimpleNamespace(native_dense_activations=False), None)[0] == "encoded"
+
+    # 3. Verify PreparedAttention accepts qkv_encoded_bases in _run and rejects decode+pipelined_mode.
+    with pytest.raises(ValueError, match="preencoded qkv_a requires full pipelined attention"):
+        ds_attention.PreparedAttention(
+            0, {}, None, None, None, None, None, mode="decode", world=4,
+            session=None, name="attn", workspace=None, pipelined_mode="mla_wo",
+            qkv_encoded=object(),
+        )
+
+    class FakePreencodedQkv(ds_attention.QuantizedProjection):
+        quantizer_plan = None
+        encoded_layout = (((4, 16), torch.float8_e4m3fn),)
+
+        def __init__(self):
+            pass
+
+        def __call__(self, source, *, encoded_bases=None):
+            if encoded_bases is None:
+                raise ValueError("functional preencoded projection requires encoded_bases")
+            seen_bases.append(encoded_bases)
+            raise StopIteration("reached qkv")
+
+    seen_bases = []
+    attn = ds_attention.PreparedAttention.__new__(ds_attention.PreparedAttention)
+    attn.owns_window_metadata = False
+    attn.shard_rows = None
+    attn.mode = "decode"
+    attn.window = None
+    attn.ratio = 0
+    attn.dfly_indexed = False
+    attn.projections = {"qkv_a": FakePreencodedQkv()}
+    meta_min = SimpleNamespace(starts=torch.zeros(1), state_rows=torch.zeros(1, dtype=torch.int64))
+    idx_min = SimpleNamespace(window_indices=None, window_lengths=None, angles={(False, 0): None})
+
+    with pytest.raises(ValueError, match="functional preencoded projection requires encoded_bases"):
+        attn(torch.zeros((4, 16), dtype=torch.bfloat16), meta_min, (None, None, None), indices=idx_min)
+    supplied = (torch.zeros((4, 16), dtype=torch.float8_e4m3fn),)
+    with pytest.raises(StopIteration, match="reached qkv"):
+        attn(torch.zeros((4, 16), dtype=torch.bfloat16), meta_min, (None, None, None),
+             indices=idx_min, qkv_encoded_bases=supplied)
+    assert seen_bases == [supplied]
