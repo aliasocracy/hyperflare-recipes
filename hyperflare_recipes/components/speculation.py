@@ -675,13 +675,18 @@ class PreparedSpeculativeStateCommit:
 
     def __init__(self, requests: DeviceRequestState, acceptance: SpeculativeAcceptance,
                  input_ids, slots, generations, live_rows, completion, frame_index,
-                 submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None):
+                 submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None,
+                 verification_width=None):
         records = None if completion is None else completion.records
         batch, width = input_ids.shape
         tokens = width if completion is None else completion.token_capacity
         if width > tokens:
             raise ValueError("native speculative width exceeds completion token capacity")
+        reported_width = width if verification_width is None else verification_width
+        if type(reported_width) is not int or not width <= reported_width <= tokens:
+            raise ValueError("verification_width must be an integer between native speculative width and completion token capacity")
         self.token_capacity = tokens
+        self.verification_width = reported_width
         record_fields = VECTOR_TOKENS_FIELD + tokens
         _geometry(batch, width)
         device = input_ids.device
@@ -888,7 +893,7 @@ class PreparedSpeculativeStateCommit:
                 torch.full_like(emitted, -1),
                 ((consumed - self.draft_context_lag).clamp_min(0) if self.draft_context_lag is not None
                  else torch.full_like(emitted, -1)),
-                torch.zeros_like(emitted), torch.full_like(emitted, width)), 1),
+                torch.zeros_like(emitted), torch.full_like(emitted, self.verification_width)), 1),
                 torch.where(take, ids, -1), torch.full((emitted.numel(), self.token_capacity - width), -1, dtype=torch.int64, device=ids.device)), 1)
 
         # Records and per-row outputs precede request-state mutation: compiled graphs must not

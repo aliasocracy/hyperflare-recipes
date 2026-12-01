@@ -407,7 +407,8 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         eff_width = eff_drafts + 1
         target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
         target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
-            generate_proposals=False, target_token_capacity=packed_tokens)
+            generate_proposals=False, target_token_capacity=packed_tokens,
+            reported_verification_width=logical_width)
         target.prepare()
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,

@@ -70,7 +70,8 @@ class PreparedParallelDraftRound:
     """
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
-                 target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None):
+                 target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
+                 reported_verification_width=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         self.name = name
@@ -79,6 +80,13 @@ class PreparedParallelDraftRound:
         if (type(tokens) is not int or not batch <= tokens <= batch * width
                 or (proposal_only and target_token_capacity is not None)):
             raise ValueError("packed verification capacity must cover the request batch within its prefix bounds")
+        if reported_verification_width is not None and (
+            type(reported_verification_width) is not int
+            or reported_verification_width < width
+            or proposal_only
+        ):
+            raise ValueError("reported_verification_width must be an integer >= width on target rounds")
+        self.reported_verification_width = reported_verification_width
         self.target_token_capacity = tokens
         self.generate_proposals = generate_proposals
         self.proposal_only = proposal_only
@@ -358,6 +366,7 @@ class PreparedParallelDraftRound:
             logits=None if private else self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
             draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b],
+            verification_width=None if private else self.reported_verification_width,
         )
         commit.prepare()
         if commit.logprobs is not None:
@@ -468,7 +477,8 @@ class PreparedParallelDraftRound:
         commit = PreparedSpeculativeCommit(o.requests, verify.output, self.candidates,
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
             o.completion, o.frame, o.sequence, rng=o.rng, draft_context_lag=0,
-            token_limits=o.inputs.query_lengths[:b], logprobs=logprobs)
+            token_limits=o.inputs.query_lengths[:b], logprobs=logprobs,
+            verification_width=self.reported_verification_width)
         commit.prepare()
         self.operations = target, (), verify, commit
         self.decoder.release_outputs()

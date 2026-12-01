@@ -317,3 +317,56 @@ def test_idle_completion_record_traces_without_host_tensor_constants(tokens, con
     assert all(node.op != "get_attr" for node in traced.graph.nodes)
     assert all(node.target != torch.ops.aten.index_put_.default for node in traced.graph.nodes)
     assert any(node.target == torch.ops.aten.fill_.Scalar for node in traced.graph.nodes)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_narrowed_commit_reports_declared_verification_width(functional):
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+
+    state = request_state(batch=2)
+    slots, generations, live = metadata(batch=2)
+    inputs = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6]])
+    acceptance = SpeculativeAcceptance.allocate(2, 4, "cpu")
+    acceptance.token_ids.copy_(inputs + 1)
+    acceptance.proposed_count.fill_(3)
+    acceptance.accepted_drafts.fill_(2)
+    acceptance.offered_drafts.fill_(3)
+    acceptance.valid.fill_(True)
+    acceptance.survival.fill_(0.5)
+    completion = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 8), device="cpu")
+    commit = PreparedSpeculativeStateCommit(
+        state, acceptance, inputs, slots, generations, live,
+        completion, torch.tensor([0], dtype=torch.int32), torch.tensor([13]),
+        logprobs=NoLogprobs(), verification_width=8,
+    )
+    commit.prepare()
+    if functional:
+        commit.functional()
+        commit(torch.zeros((2, 4, 64)), acceptance=acceptance, inputs=inputs)
+    else:
+        commit()
+    records = completion.records[0]
+    assert records[:, 15].tolist() == [8, 8]
+    assert records[:, 8].tolist() == [3, 3]
+    assert records[:, 9].tolist() == [3, 3]
+    assert records[:, VECTOR_TOKENS_FIELD:VECTOR_TOKENS_FIELD + 3].tolist() == [[4, 5, 6], [4, 5, 6]]
+    assert records[:, VECTOR_TOKENS_FIELD + 3:].tolist() == [[-1] * 5, [-1] * 5]
+    assert completion.speculative_survival[0, :, :3].tolist() == [[0.5] * 3, [0.5] * 3]
+    assert completion.speculative_survival[0, :, 3:].tolist() == [[-1.0] * 4, [-1.0] * 4]
+
+
+@pytest.mark.parametrize("bad_width", [True, 3, 9, 0, -1])
+def test_commit_rejects_invalid_reported_verification_width(bad_width):
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+
+    state = request_state(batch=1)
+    slots, generations, live = metadata(batch=1)
+    inputs = torch.tensor([[3, 4, 5, 6]])
+    acceptance = SpeculativeAcceptance.allocate(1, 4, "cpu")
+    completion = CompletionOutputs.allocate((2, 1, VECTOR_TOKENS_FIELD + 8), device="cpu")
+    with pytest.raises(ValueError, match="verification_width"):
+        PreparedSpeculativeStateCommit(
+            state, acceptance, inputs, slots, generations, live,
+            completion, torch.tensor([0], dtype=torch.int32), torch.tensor([1]),
+            logprobs=NoLogprobs(), verification_width=bad_width,
+        )
