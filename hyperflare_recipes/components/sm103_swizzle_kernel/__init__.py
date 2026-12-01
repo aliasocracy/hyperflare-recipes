@@ -48,14 +48,20 @@ def _build(kernel_cache: Path):
     build.mkdir(parents=True, exist_ok=True)
     return load(
         name="flare_sm103_swizzle",
-        sources=[str(root / "csrc/sm103_swizzle.cu")],
+        sources=[
+            str(root / "csrc/sm103_swizzle.cu"),
+            str(root / "csrc/sm103_batched_wv_kernel.cu"),
+        ],
+        extra_cflags=["-DFLARE_SWIZZLE_EMBEDDED"],
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",
             "-lineinfo",
             "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
+            "-DFLARE_SWIZZLE_EMBEDDED",
             "-gencode=arch=compute_103a,code=sm_103a",
         ],
+        extra_ldflags=["-lcuda"],
         build_directory=str(build),
         verbose=False,
     )

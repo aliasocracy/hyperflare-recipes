@@ -6,12 +6,13 @@
 import torch
 
 from hyperflare_recipes.components.resume import PreparedResumeState
+from hyperflare_recipes.recipes.deepseek41.reference_model import prepare_target_head_projection
 from ignition.components.sampling import PreparedSampling
 
 
 class ReferenceResume:
     def __init__(self, model, requests, pool, inputs, completion, frame, sequence, *, rows, session,
-                 speculation_enabled=True):
+                 speculation_enabled=True, workspace=None, name=None):
         if requests.vocab_size != model.cfg.vocab_size:
             raise ValueError("reference resume vocabulary differs from request storage")
         if type(speculation_enabled) is not bool:
@@ -20,8 +21,11 @@ class ReferenceResume:
         self.state = PreparedResumeState(requests, pool.reserved_region("last_hidden"), inputs.row_slot_ids[:rows],
             inputs.row_generations[:rows], inputs.live_rows, world_size=1,
             state_rows=inputs.request_state_rows).functional()
-        example = torch.empty((rows, model.cfg.vocab_size), dtype=torch.float32,
-                              device=requests.generation.device)
+        device = requests.generation.device
+        proj_name = f"reference.target_head.{name}" if name else f"reference.target_head.resume.{rows}"
+        self.target_head_proj, logit_dtype = prepare_target_head_projection(
+            model, rows, device=device, session=session, workspace=workspace, name=proj_name)
+        example = torch.empty((rows, model.cfg.vocab_size), dtype=logit_dtype, device=device)
         self.sampling = PreparedSampling(example, requests, inputs.row_slot_ids[:rows],
             inputs.row_generations[:rows], inputs.live_rows, completion, frame, sequence)
         self.sampling.prepare()
@@ -32,5 +36,8 @@ class ReferenceResume:
 
         validation, present = self.state.validate()
         hidden = self.state.gather(validation, present=present)
-        logits = get_logits(hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
+        if self.target_head_proj is not None:
+            logits = self.target_head_proj(hidden.contiguous())
+        else:
+            logits = get_logits(hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
         self.sampling.run(logits)

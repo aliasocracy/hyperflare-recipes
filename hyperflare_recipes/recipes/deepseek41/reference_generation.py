@@ -8,6 +8,7 @@ import torch
 from ignition.components.sampling import PreparedCompletion, PreparedSampling
 from ignition.components.state import save_hidden
 from hyperflare_recipes.recipes.deepseek41.reference_metadata import ReferenceDecodeMetadata, ReferencePrefillMetadata
+from hyperflare_recipes.recipes.deepseek41.reference_model import prepare_target_head_projection
 
 
 class ReferenceGeneration:
@@ -20,7 +21,7 @@ class ReferenceGeneration:
     """
 
     def __init__(self, model, batch, history, completion, frame, sequence, *, session, vision=None,
-                 speculation_enabled=True):
+                 speculation_enabled=True, workspace=None, name=None):
         if batch.shard.world_size != 1 or batch.verification_width != 1:
             raise ValueError("reference generation requires one GPU and ordinary token consumption")
         if batch.requests.vocab_size != model.cfg.vocab_size:
@@ -43,8 +44,11 @@ class ReferenceGeneration:
                 yoco_keep_tokens=getattr(model, "yoco_keep_tokens", None))
             if batch.mode == "prefill"
             else ReferenceDecodeMetadata(model.cfg, self.pool.geometry))
-        example = torch.empty((batch.rows, model.cfg.vocab_size), dtype=torch.float32,
-                              device=batch.requests.generation.device)
+        device = batch.requests.generation.device
+        proj_name = f"reference.target_head.{name}" if name else f"reference.target_head.{batch.mode}.{batch.rows}"
+        self.target_head_proj, logit_dtype = prepare_target_head_projection(
+            model, batch.rows, device=device, session=session, workspace=workspace, name=proj_name)
+        example = torch.empty((batch.rows, model.cfg.vocab_size), dtype=logit_dtype, device=device)
         b, rows = batch.inputs, batch.rows
         self.sampling = PreparedSampling(example, batch.requests, b.row_slot_ids[:rows],
             b.row_generations[:rows], b.live_rows, completion, frame, sequence,
@@ -82,7 +86,10 @@ class ReferenceGeneration:
         else:
             sample_indices = packed.sample_indices
         hidden = target[sample_indices]
-        logits = get_logits(hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
+        if self.target_head_proj is not None:
+            logits = self.target_head_proj(hidden.contiguous())
+        else:
+            logits = get_logits(hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
         live = packed.lengths > 0
         save_hidden(hidden, self.pool.reserved_region("last_hidden"), packed.state_rows, live)
         self.history.commit(packed, packed.lengths, prepared)

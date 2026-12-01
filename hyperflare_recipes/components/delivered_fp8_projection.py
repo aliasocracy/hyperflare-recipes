@@ -254,10 +254,6 @@ class DeliveredFP8Projection(nn.Module):
         self._sm103 = bool(is_sm103(values.device))
         self._kernel_cache_str = ""
         self._plans = None
-        if self._sm103:
-            from .sm103_swizzle_kernel import prepare as prepare_swizzle
-
-            prepare_swizzle()
         record_numeric_tensor(values)
         record_numeric_tensor(scales)
 

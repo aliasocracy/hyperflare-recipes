@@ -9,11 +9,19 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.megamoe_weights import (
-    MegaMoeWeights, allocate_mxfp4_weights, load_mxfp4_weights_into,
-    load_shared_fp8_planes, mxfp4_weight_layouts, pack_shared_fp8_planes,
+    MegaMoeCsfScales, MegaMoeWeights, allocate_mxfp4_weights, load_mxfp4_weights_into,
+    load_shared_fp8_planes, mxfp4_weight_layouts, mxfp4_weight_layouts_csf, pack_shared_fp8_planes,
 )
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+class CsfLayerHandle:
+    """Non-dataclass owner for pointer-bearing CSF descriptor/control tensors (excluded from weight declarations)."""
+
+    def __init__(self, desc: torch.Tensor, control: torch.Tensor | None = None):
+        self.desc = desc
+        self.control = control
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,17 @@ class MegaMoeLayerWeights:
     expert_map: torch.Tensor
     host_experts: tuple[int, ...] = ()
     hbm_experts: tuple[int, ...] = ()
+    csf_scales: MegaMoeCsfScales | None = None
+    csf_handle: CsfLayerHandle | None = None
+
+
+def make_hbm_csf_control(experts: int, csf_desc: torch.Tensor, *, device) -> torch.Tensor:
+    """Create a MegaMoE control block for all-HBM experts using inline 1-bit CSF scales."""
+    header = torch.zeros(16 + experts, dtype=torch.int32)
+    header[0] = 0x48435244  # "DRCH" (all-HBM + inline 1-bit CSF scales)
+    header[:16].view(torch.int64)[2] = int(csf_desc.data_ptr())
+    # Omit record_numeric_tensor: stores 64-bit csf_desc pointer that export_core must scan.
+    return persistent_copy(header.to(device))
 
 
 @dataclass(frozen=True)
@@ -145,10 +164,11 @@ class MegaMoeDynamicHostTier:
     Dekker/epoch-RCU grace period via ``layer_epoch`` before reclaiming the evicted slot.
     """
 
-    MAGIC_INDIR = 0x49505244  # "DRPI"
+    MAGIC_INDIR = 0x49505244      # "DRPI"
+    MAGIC_INDIR_CSF = 0x43495244  # "DRIC" (dynamic indirection + inline 1-bit CSF scales)
 
     def __init__(self, geometry, *, hbm_slots, initial_hbm_experts, storage, name, host_experts=None,
-                 host_lane_clusters=0):
+                 host_lane_clusters=0, csf_desc=None):
         device = torch.device("cuda", storage.device)
         initial_hbm_experts = tuple(initial_hbm_experts)
         host_count = geometry.experts if host_experts is None else host_experts
@@ -176,12 +196,23 @@ class MegaMoeDynamicHostTier:
         self.hbm_slots = hbm_slots
         self.host_lane_clusters = host_lane_clusters
         self.indirection = True
+        self.csf_desc = csf_desc
+        self.use_csf = csf_desc is not None
         self.predictor_binding = None
         self.regions, self.host_views, self.device_views = [], [], []
         self.plane_row_bytes = []
         labels = ("gate_up", "gate_up_scales", "down", "down_scales")
-        layouts = mxfp4_weight_layouts(host_count, geometry.hidden, geometry.intermediate)
+        layouts = (mxfp4_weight_layouts_csf(host_count, geometry.hidden, geometry.intermediate)
+                   if self.use_csf
+                   else mxfp4_weight_layouts(host_count, geometry.hidden, geometry.intermediate))
         for label, (shape, dtype, stride) in zip(labels, layouts):
+            if math.prod(shape) == 0:
+                empty_cpu = torch.zeros((0,), dtype=dtype)
+                empty_gpu = persistent_zeros((0,), dtype, device)
+                self.host_views.append(empty_cpu)
+                self.device_views.append(empty_gpu)
+                self.plane_row_bytes.append(0)
+                continue
             region = storage.host_allocate(f"{name}.{label}", (math.prod(shape),), dtype)
             self.regions.append(region)
             self.host_views.append(region.host_view.as_strided(shape, stride))
@@ -193,7 +224,8 @@ class MegaMoeDynamicHostTier:
         self.weights = MegaMoeWeights(tuple(self.device_views[:2]), tuple(self.device_views[2:]))
         self.cpu_weights = MegaMoeWeights(tuple(self.host_views[:2]), tuple(self.host_views[2:]))
         for value in self.device_views:
-            record_numeric_tensor(value)
+            if value.numel() > 0:
+                record_numeric_tensor(value)
 
         slot_map = [-1] * geometry.experts
         slot_owner = [-1] * hbm_slots
@@ -205,10 +237,16 @@ class MegaMoeDynamicHostTier:
         self.layer_epoch = persistent_zeros((1,), dtype=torch.int32, device=device)
         self.descriptors = persistent_zeros((160 * 4 * 128,), dtype=torch.uint8, device=device)
         header = torch.zeros(16 + geometry.experts, dtype=torch.int32)
-        header[0] = self.MAGIC_INDIR
+        header[0] = self.MAGIC_INDIR_CSF if self.use_csf else self.MAGIC_INDIR
         header[1] = hbm_slots
         header[10] = host_lane_clusters
-        header[:16].view(torch.int64)[1:5] = torch.tensor([t.data_ptr() for t in self.device_views], dtype=torch.int64)
+        if self.use_csf:
+            header[:16].view(torch.int64)[1] = int(self.device_views[0].data_ptr())
+            header[:16].view(torch.int64)[2] = int(csf_desc.data_ptr())
+            header[:16].view(torch.int64)[3] = int(self.device_views[2].data_ptr())
+            header[:16].view(torch.int64)[4] = 0
+        else:
+            header[:16].view(torch.int64)[1:5] = torch.tensor([t.data_ptr() for t in self.device_views], dtype=torch.int64)
         header[:16].view(torch.int64)[6] = self.layer_epoch.data_ptr()
         header[:16].view(torch.int64)[7] = self.descriptors.data_ptr()
         header[16:16 + geometry.experts] = torch.tensor(slot_map, dtype=torch.int32)
@@ -224,7 +262,13 @@ class MegaMoeDynamicHostTier:
         if type(start) is not int or count <= 0 or start < 0 or start + count > self.rows:
             raise ValueError("MegaMoE host weight copy exceeds the allocated expert rows")
         for src, dst in zip(source, self.host_views):
+            if dst.numel() == 0:
+                if src.numel() != 0:
+                    raise ValueError("MegaMoE CSF host weight copy expects empty scale planes")
+                continue
             if src.shape != (count, *dst.shape[1:]) or src.dtype != dst.dtype or src.stride() != dst.stride():
                 raise ValueError("MegaMoE host weight copy requires the prepared physical layout")
         for src, dst in zip(source, self.host_views):
+            if dst.numel() == 0:
+                continue
             dst[start:start + count].copy_(src)

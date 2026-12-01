@@ -219,6 +219,25 @@ class LowLatencyFP8BatchedWvQuery:
 
 @lru_cache(maxsize=None)
 def _batched_wv_tactics(query: LowLatencyFP8BatchedWvQuery) -> tuple:
+    if (
+        query.groups == 8
+        and query.out_head_dim == 1024
+        and query.group_in_dim == 4096
+        and 1 <= query.rows <= BATCHED_WV_MAX_ROWS
+    ):
+        if query.rows <= 8:
+            return (
+                ("sm103_tcgen05_v2", 2),
+                ("sm103_tcgen05_v2", 4),
+                ("sm103_tcgen05_v2", 1),
+                ("deep_gemm", None),
+            )
+        return (
+            ("sm103_tcgen05_v2", 2),
+            ("sm103_tcgen05_v2", 1),
+            ("deep_gemm", None),
+        )
+
     import cutlass
     from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import autotune_tactics
 
@@ -256,7 +275,7 @@ LOW_LATENCY_BATCHED_WV_CONTRACT = native_contract(
     component_id=BATCHED_WV_COMPONENT,
     query_type=LowLatencyFP8BatchedWvQuery,
     tactics=_batched_wv_tactics,
-    semantic_version=1,
+    semantic_version=2,
 )
 
 
@@ -365,7 +384,7 @@ def _compile_batched_wv_gemm(device_index: int, tactic: tuple[int, int, int, int
 
 
 class PreparedLowLatencyFP8BatchedWv:
-    def __init__(self, query: LowLatencyFP8BatchedWvQuery, tactic, device):
+    def __init__(self, query: LowLatencyFP8BatchedWvQuery, tactic, device, kernel_cache=None):
         self.query = query
         self.backend, self.tactic = tactic
         self.device = torch.device(device)
@@ -373,12 +392,22 @@ class PreparedLowLatencyFP8BatchedWv:
         self.k_tiles = query.group_in_dim // 128
         self.chunk_k = 1024
         self.chunk_n = 512 if query.out_head_dim % 512 == 0 else 128
-        if self.backend == "deep_gemm":
+        if self.backend == "sm103_tcgen05_v2":
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.swizzle_sfb_kernel = None
+            self.transpose_fp8_kernel = None
+            self.out_kernel = None
+            self.compiled_gemm = None
+        elif self.backend == "deep_gemm":
+            self.pdl_lib = None
             self.swizzle_sfb_kernel = None
             self.transpose_fp8_kernel = None
             self.out_kernel = None
             self.compiled_gemm = None
         else:
+            self.pdl_lib = None
             loaded = load_programs(
                 compile_batched_wv_programs(
                     dict(query=LOW_LATENCY_BATCHED_WV_CONTRACT.encode_query(query)),
@@ -404,6 +433,18 @@ class PreparedLowLatencyFP8BatchedWv:
         out_sf,
     ):
         q = self.query
+        if self.backend == "sm103_tcgen05_v2":
+            self.pdl_lib.run_batched_wv(
+                x_fp8,
+                x_sf,
+                wv_weight,
+                wv_sf_f8,
+                out_fp8_or_bf16,
+                out_sf,
+                int(self.tactic),
+                bool(q.quantize_output),
+            )
+            return
         if self.backend == "deep_gemm":
             import deep_gemm
 
@@ -500,12 +541,12 @@ class PreparedLowLatencyFP8BatchedWv:
             )
 
 
-def low_latency_batched_wv_plan(query: LowLatencyFP8BatchedWvQuery, device):
+def low_latency_batched_wv_plan(query: LowLatencyFP8BatchedWvQuery, device, *, kernel_cache=None):
     resolved = torch.device(device)
 
     def compile_jobs(tactic, detected):
         backend, _ = tactic
-        if backend == "deep_gemm":
+        if backend in ("deep_gemm", "sm103_tcgen05_v2"):
             return ()
         return (
             CompileJob.create(
@@ -521,7 +562,9 @@ def low_latency_batched_wv_plan(query: LowLatencyFP8BatchedWvQuery, device):
         device=resolved,
         scratch_bytes=lambda tactic: 0,
         compile_jobs=compile_jobs,
-        materialize=lambda tactic: PreparedLowLatencyFP8BatchedWv(query, tactic, resolved),
+        materialize=lambda tactic: PreparedLowLatencyFP8BatchedWv(
+            query, tactic, resolved, kernel_cache=kernel_cache
+        ),
     )
 
 
@@ -555,7 +598,7 @@ def _fake_low_latency_batched_wv(x_fp8, x_sf, wv_weight, wv_sf_f8, wv_sf_dg, out
 class LowLatencyFP8BatchedWv:
     """Prepared SM103 batched Wv (L=8) dispatcher wrapping ``attn._wv_and_o_proj``."""
 
-    def __init__(self, attn, rows_list, *, session, name: str):
+    def __init__(self, attn, rows_list, *, session, name: str, kernel_cache=None):
         self.attn = attn
         self.groups = int(attn.n_wv_group)
         self.out_head_dim = int(attn.o_head_dim)
@@ -590,7 +633,7 @@ class LowLatencyFP8BatchedWv:
                 group_in_dim=self.group_in_dim,
                 quantize_output=quantize_output,
             )
-            op_plan = low_latency_batched_wv_plan(query, device)
+            op_plan = low_latency_batched_wv_plan(query, device, kernel_cache=kernel_cache)
             self._plans[rows] = op_plan
 
             def make_prepare(
@@ -725,7 +768,7 @@ class LowLatencyFP8BatchedWv:
         return type(attn)._wv_and_o_proj(attn, context, positions)
 
 
-def bind_sm103_batched_wv(attn, rows_list, *, session, name: str):
+def bind_sm103_batched_wv(attn, rows_list, *, session, name: str, kernel_cache=None):
     """Bind SM103 batched L=8 Swap-AB Wv onto a target or DFlash attention module."""
     rows = tuple(sorted({int(r) for r in rows_list if 1 <= int(r) <= BATCHED_WV_MAX_ROWS}))
     if not rows:
@@ -746,6 +789,8 @@ def bind_sm103_batched_wv(attn, rows_list, *, session, name: str):
         or int(attn.wv_group_dim) % 128 != 0
     ):
         return None
-    dispatcher = LowLatencyFP8BatchedWv(attn, rows, session=session, name=name)
+    dispatcher = LowLatencyFP8BatchedWv(
+        attn, rows, session=session, name=name, kernel_cache=kernel_cache
+    )
     attn._wv_and_o_proj = dispatcher
     return dispatcher

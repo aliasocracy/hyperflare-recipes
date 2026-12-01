@@ -64,8 +64,16 @@ def declare_reference_weights(model):
             if isinstance(extra, torch.Tensor) and extra.data_ptr() not in seen_scales:
                 seen_scales.add(extra.data_ptr())
                 scales.append(extra)
-    derived_heads = tuple(h for h in (getattr(model, "draft_head", None), getattr(model, "markov_head", None))
-                          if h is not None)
+    seen_heads, derived_heads = set(), []
+    for head in (
+        getattr(model, "draft_head", None),
+        getattr(model, "target_head", None),
+        getattr(model, "markov_head", None),
+    ):
+        if head is not None and id(head) not in seen_heads:
+            seen_heads.add(id(head))
+            derived_heads.append(head)
+    derived_heads = tuple(derived_heads)
     roots = ReferenceDeclaredWeights(
         layers=tuple(model.experts.weights[f"layers.{i}.ffn"] for i in range(target_count)),
         draft_experts=tuple(model.experts.weights[f"mtp.{i}.ffn"] for i in range(draft_count)),
@@ -80,10 +88,10 @@ def declare_reference_weights(model):
         components.insert(0, "draft_heads")
     aliases = ()
     if draft_count:
-        aliases = (
-            ("weights.model.draft.embed_tokens.weight", "weights.model.model.embed_tokens.weight"),
-            ("weights.model.draft.lm_head.weight", "weights.model.lm_head.weight"),
-        )
+        alias_list = [("weights.model.draft.embed_tokens.weight", "weights.model.model.embed_tokens.weight")]
+        if getattr(model.lm_head, "weight", None) is not None:
+            alias_list.append(("weights.model.draft.lm_head.weight", "weights.model.lm_head.weight"))
+        aliases = tuple(alias_list)
     return declare_weights(roots, components=tuple(components), layers=("layers",), aliases=aliases)
 
 
@@ -92,20 +100,25 @@ class ReferenceExpertPreparation:
     modules: dict
     weights: dict
     mover: object | None = None
+    extra_host_regions: list = None
 
     @classmethod
     def load(cls, checkpoint, placements, *, target_rows, draft_rows=(), storage,
              kernel_cache, session, host_lane_clusters=4, dspark=True,
-             dynamic_mover=None, compute_sm_count=0):
+             dynamic_mover=None, compute_sm_count=0, inline_csf=False):
         """Load all target/draft experts into explicit tiers using bounded batches.
 
         The caller owns the native storage context and retains this preparation
         until graph execution drains. Scale expansion preserves checkpoint bits;
-        the prepared MegaMoE planes use native scales in both physical tiers.
+        when ``inline_csf=True``, target layers keep compact 1-bit CSF scales in
+        HBM and decode them inline inside MegaMoE.
         """
-        from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier, MegaMoeLayerWeights
+        from hyperflare_recipes.components.megamoe_tiers import (
+            CsfLayerHandle, MegaMoeDynamicHostTier, MegaMoeLayerWeights, make_hbm_csf_control,
+        )
         from hyperflare_recipes.components.megamoe_weights import (
-            allocate_mxfp4_weights, load_mxfp4_weights_into,
+            allocate_mxfp4_weights, allocate_mxfp4_weights_csf, has_mxfp4_csf_scales,
+            load_mxfp4_csf_scales, load_mxfp4_weights_into, load_mxfp4_weights_only_into,
             load_shared_fp8_planes, pack_shared_fp8_planes,
         )
         from hyperflare_recipes.components.sm103_expert_mover import SM103ExpertMoverRuntime
@@ -139,6 +152,14 @@ class ReferenceExpertPreparation:
                 workspaces[geometry] = MegaMoeWorkspace(geometry, device=device, kernel_cache=kernel_cache)
             ws = workspaces[geometry]
             with DirectWeightLoader(checkpoint.source, device, prefixes=(name + ".",)) as loader:
+                layer_use_csf = (
+                    bool(inline_csf)
+                    and not draft
+                    and has_mxfp4_csf_scales(
+                        loader, (f"{name}.experts.{e}" for e in range(experts)),
+                        projection_names=("w1", "w3", "w2"), scale_name="scale",
+                    )
+                )
                 if use_dynamic:
                     from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
 
@@ -153,6 +174,15 @@ class ReferenceExpertPreparation:
                     initial_hbm_canonical = pinned_experts + overlapped_hbm
                     initial_hbm_internal = tuple(canonical_to_internal[e] for e in initial_hbm_canonical)
                     hbm_slots = len(placement.hbm) + dynamic_mover.spare_slots
+                    csf_scales = csf_desc = csf_handle = None
+                    if layer_use_csf:
+                        csf_scales, csf_desc = load_mxfp4_csf_scales(
+                            loader,
+                            [f"{name}.experts.{e}" for e in internal_order],
+                            hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                            device=device, projection_names=("w1", "w3", "w2"), scale_name="scale",
+                        )
+                        csf_handle = CsfLayerHandle(csf_desc, None)
                     tier = MegaMoeDynamicHostTier(
                         ws.geometry,
                         hbm_slots=hbm_slots,
@@ -161,29 +191,53 @@ class ReferenceExpertPreparation:
                         name=name,
                         host_experts=len(host_experts),
                         host_lane_clusters=host_lane_clusters,
+                        csf_desc=csf_desc,
                     )
-                    load_mxfp4_weights_into(
-                        loader,
-                        [f"{name}.experts.{e}" for e in host_experts],
-                        tier.cpu_weights,
-                        hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
-                        projection_names=("w1", "w3", "w2"), scale_name="scale",
-                    )
-                    routed = allocate_mxfp4_weights(hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device)
-                    n_pinned = len(pinned_experts)
-                    if n_pinned > 0:
-                        pinned_view = MegaMoeWeights(
-                            (routed.gate_up[0][:n_pinned], routed.gate_up[1][:n_pinned]),
-                            (routed.down[0][:n_pinned], routed.down[1][:n_pinned]),
+                    if layer_use_csf:
+                        load_mxfp4_weights_only_into(
+                            loader,
+                            [f"{name}.experts.{e}" for e in host_experts],
+                            tier.cpu_weights,
+                            hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                            projection_names=("w1", "w3", "w2"),
                         )
+                        routed = allocate_mxfp4_weights_csf(
+                            hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device,
+                        )
+                    else:
                         load_mxfp4_weights_into(
                             loader,
-                            [f"{name}.experts.{e}" for e in pinned_experts],
-                            pinned_view,
+                            [f"{name}.experts.{e}" for e in host_experts],
+                            tier.cpu_weights,
                             hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                             projection_names=("w1", "w3", "w2"), scale_name="scale",
                         )
+                        routed = allocate_mxfp4_weights(hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device)
+                    n_pinned = len(pinned_experts)
+                    if n_pinned > 0:
+                        pinned_view = MegaMoeWeights(
+                            (routed.gate_up[0][:n_pinned], routed.gate_up[1] if layer_use_csf else routed.gate_up[1][:n_pinned]),
+                            (routed.down[0][:n_pinned], routed.down[1] if layer_use_csf else routed.down[1][:n_pinned]),
+                        )
+                        if layer_use_csf:
+                            load_mxfp4_weights_only_into(
+                                loader,
+                                [f"{name}.experts.{e}" for e in pinned_experts],
+                                pinned_view,
+                                hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                                projection_names=("w1", "w3", "w2"),
+                            )
+                        else:
+                            load_mxfp4_weights_into(
+                                loader,
+                                [f"{name}.experts.{e}" for e in pinned_experts],
+                                pinned_view,
+                                hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                                projection_names=("w1", "w3", "w2"), scale_name="scale",
+                            )
                     for dst, src_cpu in zip((*routed.gate_up, *routed.down), tier.host_views):
+                        if dst.numel() == 0:
+                            continue
                         for offset, canonical in enumerate(overlapped_hbm):
                             dst[n_pinned + offset].copy_(src_cpu[canonical_to_internal[canonical]].to(device))
                         dst[len(placement.hbm):].zero_()
@@ -198,8 +252,44 @@ class ReferenceExpertPreparation:
                     weights = MegaMoeLayerWeights(
                         routed, shared, ws, tier, expert_map,
                         host_experts, initial_hbm_canonical,
+                        csf_scales=csf_scales, csf_handle=csf_handle,
                     )
                     dynamic_layers.append((tier, routed))
+                elif layer_use_csf and not placement.host:
+                    # All-HBM target layer (e.g. L0) with inline 1-bit CSF scales.
+                    csf_scales, csf_desc = load_mxfp4_csf_scales(
+                        loader,
+                        [f"{name}.experts.{e}" for e in placement.hbm],
+                        hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                        device=device, projection_names=("w1", "w3", "w2"), scale_name="scale",
+                    )
+                    routed = allocate_mxfp4_weights_csf(
+                        len(placement.hbm), ws.geometry.hidden, ws.geometry.intermediate, device=device,
+                    )
+                    load_mxfp4_weights_only_into(
+                        loader,
+                        [f"{name}.experts.{e}" for e in placement.hbm],
+                        routed,
+                        hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                        projection_names=("w1", "w3", "w2"),
+                    )
+                    shared = pack_shared_fp8_planes(load_shared_fp8_planes(
+                        loader, name + ".shared_experts",
+                        hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
+                        block_size=tuple(model.quantization["weight_block_size"]),
+                        projection_names=("w1", "w3", "w2"), scale_name="scale",
+                    ))
+                    mapping = [0] * experts
+                    for row, canonical in enumerate(placement.hbm):
+                        mapping[canonical] = row
+                    expert_map = persistent_copy(torch.tensor(mapping, dtype=torch.int32, device=device))
+                    record_numeric_tensor(expert_map)
+                    csf_control = make_hbm_csf_control(experts, csf_desc, device=device)
+                    weights = MegaMoeLayerWeights(
+                        routed, shared, ws, None, expert_map,
+                        (), placement.hbm,
+                        csf_scales=csf_scales, csf_handle=CsfLayerHandle(csf_desc, csf_control),
+                    )
                 else:
                     layout = MegaMoeLayerLayout(ws, placement.host, placement.hbm,
                                                 storage, host_lane_clusters)
@@ -226,7 +316,7 @@ class ReferenceExpertPreparation:
                 queue_capacity=dynamic_mover.queue_capacity,
             )
             mover.attach_predictors(dynamic_mover.predictor_config())
-        return cls(modules, owners, mover=mover)
+        return cls(modules, owners, mover=mover, extra_host_regions=[])
 
     def close_host_regions(self):
         """Release mapped host weights after every reader and graph has drained."""
@@ -236,6 +326,32 @@ class ReferenceExpertPreparation:
             if weights.host_tier is not None:
                 for region in weights.host_tier.regions:
                     region.close()
+        if self.extra_host_regions:
+            for region in self.extra_host_regions:
+                region.close()
+
+
+def relocate_embed_tokens_to_host(model, storage) -> None:
+    """Move embed_tokens.weight into mapped Grace HOST_NUMA storage to reclaim ~1.23 GiB HBM."""
+    weight = model.model.embed_tokens.weight
+    shape = tuple(weight.shape)
+    dtype = weight.dtype
+    region = storage.host_allocate("model.embed_tokens.weight", (weight.numel(),), dtype)
+    region.host_view.view(shape).copy_(weight.detach().to("cpu"))
+    host_param = nn.Parameter(region.device_view.view(shape), requires_grad=False)
+    record_numeric_tensor(host_param)
+    model.model.embed_tokens.weight = host_param
+    if getattr(model, "draft", None) is not None and getattr(model.draft, "embed_tokens", None) is not None:
+        model.draft.embed_tokens.weight = host_param
+    if model.experts is not None and model.experts.extra_host_regions is not None:
+        model.experts.extra_host_regions.append(region)
+    else:
+        pending = getattr(model, "_pending_extra_host_regions", None)
+        if pending is None:
+            pending = []
+            model._pending_extra_host_regions = pending
+        pending.append(region)
+    del weight
 
 
 REFERENCE_YOCO_MIN_KEEP_TOKENS = 144
@@ -338,6 +454,22 @@ def _restore_reference_process_globals(compute_sm_count: int = 0) -> None:
                 deep_gemm.set_num_sms(compute_sm_count)
 
 
+def prepare_target_head_projection(model, rows: int, *, device, session, workspace, name: str):
+    """Prepare a functional quantized target-head projection when ``model.target_head`` is bound."""
+    target_head = getattr(model, "target_head", None)
+    if target_head is None:
+        return None, torch.float32
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+
+    source = torch.empty((rows, model.cfg.hidden_size), dtype=torch.bfloat16, device=device)
+    output = torch.empty((rows, model.cfg.vocab_size), dtype=torch.bfloat16, device=device)
+    projection = PreparedVocabularyProjection(
+        source, target_head, output, output, runtime=None, session=session,
+        coordinator=None, name=name, workspace=workspace, gather=False,
+    ).functional(session=session)
+    return projection, torch.bfloat16
+
+
 class ReferenceModel(nn.Module):
     """Own the original computation with Flare expert and Engram storage bindings.
 
@@ -380,6 +512,7 @@ class ReferenceModel(nn.Module):
         self.expert_stagers = {}
         self.stage_min_rows = 1024
         self.draft_head = None
+        self.target_head = None
         self.markov_head = None
         cfg = AttrDict(parameters.config.gpt, runtime_max_model_len=context,
             max_num_seqs=request_capacity, max_num_batched_tokens=max(prefill_tokens, verification_tokens),
@@ -388,7 +521,7 @@ class ReferenceModel(nn.Module):
         target_keys = [f"layers.{i}.ffn" for i in range(cfg.num_hidden_layers)]
         draft_keys = ([f"mtp.{i}.ffn" for i in range(cfg.num_nextn_predict_layers)]
                       if execution.draft_tokens else [])
-        if set(experts.modules) != set(target_keys + draft_keys):
+        if experts is not None and set(experts.modules) != set(target_keys + draft_keys):
             raise ValueError("reference model requires every prepared target and draft expert module")
         cfg.vision = parameters.config.vl_aligner.vision.params
         cfg.aligner = parameters.config.vl_aligner.aligner.params
@@ -399,13 +532,17 @@ class ReferenceModel(nn.Module):
         sources = parameters.model.module.module
         total_layers = cfg.num_hidden_layers + (cfg.num_nextn_predict_layers if execution.draft_tokens else 0)
         topology = build_shared_layer_topology(cfg, total_layers)
+        target_mlps = ([experts.modules[key] for key in target_keys]
+                       if experts is not None else [nn.Identity() for _ in target_keys])
+        draft_mlps = ([experts.modules[key] for key in draft_keys]
+                      if experts is not None else [nn.Identity() for _ in draft_keys])
         self.model = DeepseekModel(sources[:cfg.num_hidden_layers + 1], sources[cfg.num_hidden_layers + 1],
             cfg, execution.draft_tokens, topology,
-            prepared_mlps=[experts.modules[key] for key in target_keys], execution=execution)
+            prepared_mlps=target_mlps, execution=execution)
         self.lm_head = ParallelLMHead(cfg.vocab_size, cfg.hidden_size,
             weight=sources[cfg.num_hidden_layers + 1].shared_head.head.weight)
         self.draft = (DFlash(parameters.model, cfg, self.model.embed_tokens, self.lm_head,
-            prepared_mlps=[experts.modules[key] for key in draft_keys], execution=execution)
+            prepared_mlps=draft_mlps, execution=execution)
             if execution.draft_tokens else None)
         layers = [self.model.layers[index].engram for index in cfg.engram.engram_layer_ids]
         delivery.bind(layers)
@@ -415,25 +552,48 @@ class ReferenceModel(nn.Module):
                 vision_source=parameters.model.vision_pipeline.aligner)
         _record_model_numeric_tensors(self)
 
+    def attach_experts(self, experts: ReferenceExpertPreparation) -> None:
+        """Bind prepared target and draft expert modules after ordinary-parameter assembly."""
+        target_keys = [f"layers.{i}.ffn" for i in range(self.cfg.num_hidden_layers)]
+        draft_keys = ([f"mtp.{i}.ffn" for i in range(self.cfg.num_nextn_predict_layers)]
+                      if self.draft is not None else [])
+        if set(experts.modules) != set(target_keys + draft_keys):
+            raise ValueError("reference model requires every prepared target and draft expert module")
+        self.experts = experts
+        pending = getattr(self, "_pending_extra_host_regions", None)
+        if pending and experts.extra_host_regions is not None:
+            experts.extra_host_regions.extend(pending)
+            pending.clear()
+        for index, key in enumerate(target_keys):
+            self.model.layers[index].mlp = experts.modules[key]
+        if self.draft is not None:
+            for index, key in enumerate(draft_keys):
+                self.draft.layers[index].mlp = experts.modules[key]
+        _record_model_numeric_tensors(self)
+
     def _special_image_token_mask(self, input_ids):
         from deepinfer.model_executor.models.deepseek_vl import DeepseekVLForCausalLM
 
         return DeepseekVLForCausalLM._special_image_token_mask(self, input_ids)
 
-    def bind_draft_heads(self, *, draft_head=None, markov_head=None):
-        """Attach quantized draft vocabulary or Markov heads derived from checkpoint weights."""
+    def bind_draft_heads(self, *, draft_head=None, target_head=None, markov_head=None):
+        """Attach quantized target/draft vocabulary or Markov heads derived from checkpoint weights."""
         if (draft_head is not None or markov_head is not None) and self.draft is None:
             raise ValueError("derived draft heads require an enabled draft model")
         if markov_head is not None and not self.draft.enable_markov:
             raise ValueError("derived Markov head requires an enabled Markov head")
         self.draft_head = draft_head
+        self.target_head = target_head
         self.markov_head = markov_head
-        for obj in (draft_head, markov_head):
+        for obj in (draft_head, target_head, markov_head):
             if obj is None:
                 continue
             for value in vars(obj).values():
                 if isinstance(value, torch.Tensor):
                     record_numeric_tensor(value)
+        if target_head is not None and getattr(self.lm_head, "weight", None) is not None:
+            # Release the BF16 checkpoint weight once the quantized target head replaces it.
+            self.lm_head.register_parameter("weight", None)
 
     def bind_prefill_staging(self, expert_stagers, *, min_rows=1024):
         """Attach prepared double-buffered cold-expert stagers for prompt execution."""
@@ -451,7 +611,7 @@ class ReferenceModel(nn.Module):
             LOW_LATENCY_FP8_MAX_ROWS, LowLatencyFP8Linear, is_sm103,
         )
 
-        if not is_sm103(self.lm_head.weight.device):
+        if not is_sm103(self.model.embed_tokens.weight.device):
             return
         small_target = tuple(sorted({r for r in target_rows if 1 <= r <= LOW_LATENCY_FP8_MAX_ROWS}))
         small_draft = tuple(sorted({r for r in draft_rows if 1 <= r <= LOW_LATENCY_FP8_MAX_ROWS}))
@@ -535,7 +695,10 @@ class ReferenceModel(nn.Module):
         for index, layer in enumerate(self.model.layers):
             wrap_attention(layer.self_attn, small_target, f"layers.{index}.attn",
                            skip_kv_swa=(can_fuse_yoco_swa and index >= yoco_boundary))
-            bind_sm103_batched_wv(layer.self_attn, small_target, session=session, name=f"layers.{index}.attn.wv")
+            bind_sm103_batched_wv(
+                layer.self_attn, small_target, session=session,
+                name=f"layers.{index}.attn.wv", kernel_cache=kernel_cache,
+            )
             if layer.engram is not None and small_target:
                 proj = getattr(layer.engram, "fused_kv_projection", None)
                 if hasattr(proj, "bind_low_latency_fp8"):
@@ -556,7 +719,10 @@ class ReferenceModel(nn.Module):
             if small_draft:
                 for index, layer in enumerate(self.draft.layers):
                     wrap_attention(layer.self_attn, small_draft, f"mtp.{index}.attn")
-                    bind_sm103_batched_wv(layer.self_attn, small_draft, session=session, name=f"mtp.{index}.attn.wv")
+                    bind_sm103_batched_wv(
+                        layer.self_attn, small_draft, session=session,
+                        name=f"mtp.{index}.attn.wv", kernel_cache=kernel_cache,
+                    )
 
     def bind_sm103_decode_optimizations(self, *, target_rows, draft_rows=(), kernel_cache,
                                         session, stream_overlap: bool = True, compute_sm_count: int = 0):
@@ -576,7 +742,7 @@ class ReferenceModel(nn.Module):
         from hyperflare_recipes.components.sm103_projection import is_sm103
         from hyperflare_recipes.components.sm103_router import SM103RouterWorkspace, supports_sm103_router
 
-        device = self.lm_head.weight.device
+        device = self.model.embed_tokens.weight.device
         if not is_sm103(device):
             return ()
         self._compute_sm_count = int(compute_sm_count)
@@ -723,6 +889,8 @@ class ReferenceModel(nn.Module):
                 )
                 bind_swa_kv_overlap(layer.self_attn, small_target, aux_stream=aux_swa_stream, is_draft=False)
                 bind_indexer_kv_overlap(layer.self_attn, small_target, aux_kv_stream=aux_kv_stream)
+                if hasattr(layer.mlp, "bind_sm103_aux_stream"):
+                    layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
             if small_target:
                 resources.extend(bind_engram_mhc_fusion(
                     self, small_target, aux_stream=aux_stream, kernel_cache=kernel_cache,
@@ -738,6 +906,8 @@ class ReferenceModel(nn.Module):
                         is_draft=True, kernel_cache=kernel_cache,
                     )
                     bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_swa_stream, is_draft=True)
+                    if hasattr(layer.mlp, "bind_sm103_aux_stream"):
+                        layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
         return tuple(resources)
 
     def __setstate__(self, state):

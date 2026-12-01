@@ -3,6 +3,7 @@
 
 """Prepare the complete reference parameter tree with explicit storage owners."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -45,7 +46,7 @@ class ReferenceParameters:
         self.assembled = False
 
     @torch.no_grad()
-    def load_ordinary(self, device):
+    def load_ordinary(self, device, *, lm_head_transient=None):
         """Materialize complete ordinary operands without allocating expert/table copies."""
         from deepinfer.hugging_face import model_params
         from deepinfer.hugging_face.weights import load_covered_params
@@ -61,7 +62,13 @@ class ReferenceParameters:
                 continue
             if name in self.coverage.aliases:
                 continue
-            replacements[name] = materialize_hf_parameter(value, device=device)
+            scope = (
+                lm_head_transient()
+                if lm_head_transient is not None and name.endswith(".shared_head.head.weight")
+                else nullcontext()
+            )
+            with scope:
+                replacements[name] = materialize_hf_parameter(value, device=device)
         for name, source in self.coverage.aliases.items():
             original = params[name]
             owner = replacements[source]

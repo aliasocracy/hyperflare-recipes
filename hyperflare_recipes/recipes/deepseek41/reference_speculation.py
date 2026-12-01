@@ -18,6 +18,7 @@ from hyperflare_recipes.components.speculation import (
 from ignition.components.state import save_hidden
 from .reference_cache import ReferenceCacheTransaction
 from .reference_metadata import ReferenceDecodeMetadata
+from .reference_model import prepare_target_head_projection
 
 
 class ReferenceSpeculation:
@@ -87,7 +88,11 @@ class ReferenceSpeculation:
                 prefix_limits[:rows], b.query_lengths[:rows], admitted,
                 token_capacity=self.target_tokens, request_capacity=state.capacity).functional()
         args = state, b.row_slot_ids[:rows], b.row_generations[:rows], b.live_rows
-        logits = torch.zeros((rows, width, vocab), device=device)
+        target_head_rows = self.target_tokens if self.target_tokens < rows * width else rows * width
+        self.target_head_proj, target_logit_dtype = prepare_target_head_projection(
+            model, target_head_rows, device=device, session=session, workspace=workspace,
+            name=f"reference.target_head.{rows}x{width}.t{self.target_tokens}")
+        logits = torch.zeros((rows, width, vocab), dtype=target_logit_dtype, device=device)
         drafts = torch.zeros((rows, width - 1), device=device, dtype=torch.int64)
         candidates = torch.zeros((rows, width), device=device, dtype=torch.int64)
         depth = width - 1
@@ -313,10 +318,17 @@ class ReferenceSpeculation:
         target_hidden = self.model(self.caches, self.metadata(packed, ngram_token_ids=prepared.ngrams)).hidden_states
         sampled_hidden = target_hidden[packed.sample_indices].view(self.rows, width, -1)
         if self.target_tokens < self.rows * width:
-            target_logits = get_logits(target_hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
+            if self.target_head_proj is not None:
+                target_logits = self.target_head_proj(target_hidden.contiguous())
+            else:
+                target_logits = get_logits(target_hidden, self.model.lm_head.weight, self.model.cfg.vocab_size)
             logits = target_logits[packed.sample_indices].view(self.rows, width, -1)
         else:
-            logits = get_logits(sampled_hidden.flatten(0, 1), self.model.lm_head.weight, self.model.cfg.vocab_size).view(self.rows, width, -1)
+            flat_hidden = sampled_hidden.flatten(0, 1).contiguous()
+            if self.target_head_proj is not None:
+                logits = self.target_head_proj(flat_hidden).view(self.rows, width, -1)
+            else:
+                logits = get_logits(flat_hidden, self.model.lm_head.weight, self.model.cfg.vocab_size).view(self.rows, width, -1)
         if self.use_vocab_block_sampling:
             obs_probs = (
                 torch.zeros((self.rows, width, state.vocab_size), dtype=torch.float32, device=logits.device)

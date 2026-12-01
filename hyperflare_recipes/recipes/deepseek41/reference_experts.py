@@ -64,10 +64,15 @@ class ReferenceExperts(nn.Module):
         ids = torch.arange(g.top_k, dtype=torch.int32, device=device).expand(max(rows), -1).contiguous()
         probabilities = torch.full((max(rows), g.top_k), 1 / g.top_k, device=device)
         padding = torch.zeros(max(rows), dtype=torch.bool, device=device)
+        csf_handle = getattr(weights, "csf_handle", None)
+        csf_scales = getattr(weights, "csf_scales", None)
+        csf_desc = None if csf_handle is None else csf_handle.desc
+        csf_control = None if csf_handle is None else csf_handle.control
         operations = {row: PreparedMegaMoe(example[:row], ids[:row], probabilities[:row], padding[:row],
             weights.routed, weights.shared, workspace=weights.workspace, host_tier=weights.host_tier,
             host_shared_first=True, clamp=clamp, session=session, name=f"{name}.{row}",
-            compute_sm_count=compute_sm_count) for row in rows}
+            compute_sm_count=compute_sm_count,
+            csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control) for row in rows}
         return cls(operations, weight=weight, bias=bias, image_bias=image_bias,
                    placement=weights.expert_map.reshape(-1, 1), scaling=scaling, scoring_func=scoring_func)
 
@@ -118,6 +123,11 @@ class ReferenceExperts(nn.Module):
         self.scaling = float(scaling)
         self._sm103_router_handles = {}
         self._sm103_router_part_buf = None
+        self._sm103_aux_stream = 0
+
+    def bind_sm103_aux_stream(self, aux_stream_handle: int) -> None:
+        """Bind an auxiliary CUDA stream handle to offload predictor scoring behind MegaMoE."""
+        self._sm103_aux_stream = int(aux_stream_handle)
 
     def bind_sm103_router(self, rows, *, workspace, kernel_cache, session, name):
         """Bind the high-occupancy SM103 BF16 router for supported decode row counts."""
@@ -178,6 +188,28 @@ class ReferenceExperts(nn.Module):
         image_mask = getattr(input_metadata, "images_seq_mask", None)
         if image_mask is not None and self.image_bias is None:
             raise ValueError("image routing requires the checkpoint image bias")
+        decouple = (
+            expert_stage is None
+            and op.host_tier is not None
+            and op.plan.query.indirection
+            and self._sm103_aux_stream != 0
+            and self._sm103_router_handles.get(hidden_states_bf16.shape[0]) is not None
+        )
+        if decouple:
+            from hyperflare_recipes.components.megamoe import (
+                _layer_enter_snapshot_op,
+                _predict_only_op,
+            )
+
+            _layer_enter_snapshot_op(
+                hidden_states_bf16, op.control, op.live_slot_map, op.layer_epoch, op.plan.handle,
+            )
+            self._run_gate(hidden_states_bf16, input_metadata.valid_token_mask,
+                           image_mask, ids, probabilities)
+            pb = getattr(op.host_tier, "predictor_binding", None)
+            if pb is not None:
+                _predict_only_op(ids, op.live_slot_map, pb.queue_header, op.plan.handle, self._sm103_aux_stream)
+            return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage, layer_entered=True)
         self._run_gate(hidden_states_bf16, input_metadata.valid_token_mask,
                        image_mask, ids, probabilities)
         return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage)

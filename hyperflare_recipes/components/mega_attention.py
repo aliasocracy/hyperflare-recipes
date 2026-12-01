@@ -246,7 +246,7 @@ class MegaAttentionDecoder:
         self._plans = {}
         self._swa_lens_by_width = {}
         self._full_comp_lens = {}
-        eligible_rows = sorted({r for r in rows_list if 1 <= r <= max_rows})
+        eligible_rows = sorted({r for r in rows_list if (compressed or r > 32) and 1 <= r <= max_rows})
         if eligible_rows:
             top_rows = max(eligible_rows)
             max_swa_width = ((swa_width + 64) // 64) * 64

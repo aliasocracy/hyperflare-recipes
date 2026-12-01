@@ -141,12 +141,13 @@ class StageQuery:
     def __post_init__(self):
         object.__setattr__(self, "words", tuple(self.words))
         if (type(self.rows) is not int or self.rows <= 0 or len(self.words) != 4
-                or any(type(n) is not int or n <= 0 for n in self.words)
+                or any(type(n) is not int or n < 0 for n in self.words)
+                or not any(n > 0 for n in self.words)
                 or type(self.min_cold) is not int or not 1 <= self.min_cold <= self.rows
                 or type(self.dynamic) is not bool
                 or type(self.max_cold_rows) is not int or not 0 <= self.max_cold_rows <= self.rows
                 or (self.max_cold_rows > 0 and (not self.dynamic or self.min_cold > self.max_cold_rows))):
-            raise ValueError("expert staging requires four positive row extents and a valid cold-demand threshold")
+            raise ValueError("expert staging requires four nonnegative row extents (at least one positive) and a valid cold-demand threshold")
 
 
 CONTRACT = native_contract(component_id="flare.megamoe.cold_stage", query_type=StageQuery,
@@ -301,7 +302,7 @@ def _join_dynamic_fake(consumer, sources, destinations, live_slot_map, staged_ma
 def _start_worker(anchor: torch.Tensor, destinations: list[torch.Tensor],
                   staged_mask: torch.Tensor, req_seq: torch.Tensor,
                   queue_header: torch.Tensor, layer_idx: int, num_host_experts: int,
-                  min_cold: int, kernel_cache: str) -> None:
+                  min_cold: int, kernel_cache: str, max_cold_rows: int = 0) -> None:
     from hyperflare_recipes.components.sm103_mover_kernel import prepare as prepare_mover
 
     prepare_mover(Path(kernel_cache)).launch_stage_request(
@@ -315,12 +316,13 @@ def _start_worker(anchor: torch.Tensor, destinations: list[torch.Tensor],
         req_seq,
         num_host_experts,
         min_cold,
+        max_cold_rows,
     )
 
 
 @_start_worker.register_fake
 def _start_worker_fake(anchor, destinations, staged_mask, req_seq, queue_header,
-                       layer_idx, num_host_experts, min_cold, kernel_cache):
+                       layer_idx, num_host_experts, min_cold, kernel_cache, max_cold_rows=0):
     pass
 
 
@@ -426,7 +428,6 @@ class PreparedExpertStage:
             raise ValueError("worker-offloaded expert staging requires a nonnegative mover layer_idx")
         self.compact = bool(
             self.dynamic
-            and self.worker_mover is None
             and max_cold_rows is not None
             and 0 < int(max_cold_rows) <= tier.rows
         )
@@ -434,12 +435,12 @@ class PreparedExpertStage:
         self.stream_handle = 0 if stream is None else stream.cuda_stream
         self.layouts = tuple((tuple(t.shape), t.stride(), t.dtype) for t in tier.device_views)
         self.dest_layouts = tuple(
-            ((self.max_cold_rows, *shape[1:]), stride, dtype)
+            (((0,), (1,), dtype) if shape == (0,) else ((self.max_cold_rows, *shape[1:]), stride, dtype))
             for shape, stride, dtype in self.layouts
         )
         self.sources = [t.as_strided((t.numel(),), (1,)).view(torch.uint8) for t in tier.device_views]
         self.dest_shapes = tuple(
-            ((source.numel() // tier.rows) * self.max_cold_rows,)
+            ((0,) if source.numel() == 0 else ((source.numel() // tier.rows) * self.max_cold_rows,))
             for source in self.sources
         )
         self.canonical = persistent_copy(torch.tensor(host_experts, device=mapping.device, dtype=torch.int32))
@@ -527,8 +528,9 @@ class PreparedExpertStage:
             req_seq = torch.empty((1,), dtype=torch.int32, device=anchor.device)
             _start_worker(anchor, planes, staged_mask, req_seq, self.worker_mover.queue_header,
                           self.worker_layer_idx, self.tier.rows, self.query.min_cold,
-                          self.worker_kernel_cache)
-            return PendingExpertStage(planes, staged_mask, req_seq, self.worker_mover.queue_header)
+                          self.worker_kernel_cache, self.max_cold_rows if self.compact else 0)
+            return PendingExpertStage(planes, staged_mask, req_seq, self.worker_mover.queue_header,
+                                      compact=self.compact)
         if self.compact:
             staged_mask = torch.empty((self.tier.rows,), dtype=torch.int32, device=anchor.device)
             compact_ids = torch.empty((self.max_cold_rows,), dtype=torch.int32, device=anchor.device)

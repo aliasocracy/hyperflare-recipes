@@ -640,7 +640,7 @@ struct ParPV {
                 cs_v = __ldg(p.cos_sin + (int64_t)spos * kRopeDim + tid);
             else if (tid < 96)
                 cs_v = __ldg(p.sink + h0 + tid - 64);
-#pragma unroll 1
+            #pragma unroll
             for (int k = 0; k < 3; ++k)
                 if (tid + 256 * k < nslots) slot_table(p, smem, tid + 256 * k, idx[k], len[k], mt);
         }

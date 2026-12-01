@@ -663,6 +663,7 @@ def _fake_dense_out_workspace(source, weight, out, workspace, plan_handle):
 LOW_LATENCY_FP8_COMPONENT = "flare.sm103.low_latency_fp8"
 LOW_LATENCY_FP8_MAX_ROWS = 192
 _LOW_LATENCY_GEMM_MAX_ROWS = 8
+_LOW_LATENCY_MAX_SMEM_BYTES = 114688  # 112 KiB: fits 2 CTAs/SM or aux_stream co-residency in 228 KiB
 
 
 def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
@@ -756,6 +757,9 @@ class LowLatencyFP8Query:
 
 @lru_cache(maxsize=None)
 def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
+    import cutlass
+    from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import _smem_bytes
+
     target = torch.device("cuda", torch.cuda.current_device())
     rows, k, n = query.rows, query.in_features, query.out_features
     a = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(rows, k)
@@ -764,27 +768,47 @@ def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
     out = torch.empty((rows, n), dtype=torch.bfloat16, device="meta")
     candidates = []
     if rows <= _LOW_LATENCY_GEMM_MAX_ROWS:
-        valid = tuple(_mxfp8_runner(_LOW_LATENCY_BACKEND, target).get_valid_tactics(
-            [a, b, sf, sf, torch.bfloat16, out, None], None))
+        valid = tuple(
+            _mxfp8_runner(_LOW_LATENCY_BACKEND, target).get_valid_tactics(
+                [a, b, sf, sf, torch.bfloat16, out, None], None
+            )
+        )
+        low_smem = [
+            t for t in valid
+            if _smem_bytes(cutlass.Float8E4M3FN, cutlass.Float8E4M3FN, 32, *t) <= _LOW_LATENCY_MAX_SMEM_BYTES
+        ]
+        pool = low_smem or list(valid)
         if n >= 16384:
-            preferred = ((128, 5, 1, 1), (128, 6, 1, 1), (128, 4, 1, 1))
-            curated = [t for t in valid if t[2] == 1 and t[3] == 1 and t[0] in (128, 256) and t[1] in (3, 4, 5, 6)]
+            # 256..288 N-blocks -> split_k=1 gives 256..288 CTAs (~2 waves, <= 111 KiB)
+            preferred = ((128, 5, 1, 1), (128, 6, 1, 1), (256, 3, 1, 1), (128, 4, 1, 1))
+            curated = [t for t in pool if t[2] == 1 and t[3] == 1 and t[0] in (128, 256) and t[1] in (3, 4, 5, 6)]
+        elif n >= 8192:
+            # 64..90+ N-blocks (e.g. fused_yoco N=11520 -> 180 CTAs at split_k=2, <= 113 KiB)
+            preferred = ((128, 6, 1, 2), (128, 5, 1, 2), (128, 6, 1, 1))
+            curated = [t for t in pool if t[2] == 1 and t[3] in (1, 2) and t[0] in (128, 256) and t[1] in (3, 4, 5, 6)]
         elif n >= 4096:
-            preferred = ((128, 6, 1, 2), (128, 8, 1, 2), (256, 5, 1, 2))
-            curated = [t for t in valid if t[2] == 1 and t[3] in (1, 2) and t[0] in (128, 256) and t[1] in (5, 6, 8, 9)]
+            # 32..63 N-blocks (e.g. out_proj N=5120 -> [128,6,1,2] / [128,4,1,4] fastest on SM103)
+            preferred = ((128, 6, 1, 2), (128, 4, 1, 4), (128, 5, 1, 2), (128, 6, 1, 4))
+            curated = [t for t in pool if t[2] == 1 and t[3] in (2, 4) and t[0] in (128, 256) and t[1] in (4, 5, 6)]
         else:
-            preferred = ((128, 6, 1, 8), (640, 2, 1, 8), (128, 7, 1, 8), (128, 5, 1, 4))
-            curated = [t for t in valid if t[2] == 1 and t[3] in (4, 8) and t[0] in (128, 256, 640) and t[1] in (2, 4, 5, 6, 7)]
-        ordered = [t for t in preferred if t in valid] + [t for t in curated if t not in preferred]
-        for t in (ordered or valid):
+            # 10..14 N-blocks (q_a_kv, q_a -> 112 / 80 CTAs at split_k=8, <= 114.7 KiB)
+            sk8 = [t for t in pool if t[2] == 1 and t[3] == 8 and t[0] in (128, 256) and t[1] in (4, 5, 6)]
+            preferred = ((128, 5, 1, 8), (128, 6, 1, 8), (128, 5, 1, 4), (128, 6, 1, 4))
+            curated = sk8 if sk8 else [t for t in pool if t[2] == 1 and t[3] == 4 and t[0] in (128, 256) and t[1] in (4, 5, 6)]
+        cset = set(curated) or set(pool)
+        ordered = [t for t in preferred if t in cset] + [t for t in curated if t not in preferred]
+        for t in (ordered or pool):
             candidates.append((_LOW_LATENCY_BACKEND, t))
+        if candidates:
+            return tuple(dict.fromkeys(candidates))
+
     inps = [a, b, sf, sf, torch.bfloat16, out, sf]
     cute_valid = tuple(_mxfp8_runner("cute-dsl", target).get_valid_tactics(inps, None))
     if rows <= 64:
-        # Allow DSMEM split-K tactics (t[4] in (2, 4)) for M <= 32 alongside split_k == 1.
+        tn_allowed = (16, 32) if rows <= 16 else ((32, 64) if rows <= 32 else (64,))
         cute_curated = [
             t for t in cute_valid
-            if t[2] and t[0][0] == 128 and t[0][1] in (8, 16, 32, 64) and t[1] in ((1, 1), (2, 1))
+            if t[2] and t[0][0] == 128 and t[0][1] in tn_allowed and t[1] in ((1, 1), (2, 1))
             and not t[3]
         ]
     else:
@@ -795,10 +819,6 @@ def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
         ]
     for t in cute_curated:
         candidates.append(("cute-dsl", t))
-    if rows > _LOW_LATENCY_GEMM_MAX_ROWS and n % 32 == 0:
-        cutlass_valid = tuple(_mxfp8_runner("cutlass", target).get_valid_tactics(inps, None))
-        for t in cutlass_valid[:10]:
-            candidates.append(("cutlass", t))
     candidates.append(("deep_gemm", None))
     return tuple(dict.fromkeys(candidates))
 
@@ -807,7 +827,7 @@ LOW_LATENCY_FP8_CONTRACT = native_contract(
     component_id=LOW_LATENCY_FP8_COMPONENT,
     query_type=LowLatencyFP8Query,
     tactics=_low_latency_fp8_tactics,
-    semantic_version=5,
+    semantic_version=6,
 )
 
 

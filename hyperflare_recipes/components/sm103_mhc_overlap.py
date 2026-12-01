@@ -40,6 +40,91 @@ from .sm103 import is_sm103
 MHC_SEAM_COMPONENT = "flare.sm103.mhc_seam"
 RMSNORM_F8_COMPONENT = "flare.sm103.rmsnorm_f8_128x4"
 MHC_SEAM_MAX_ROWS = 192
+MHC_AUX_MAX_ROWS = 64
+
+# Persistent per-(device, aux_stream) reduction buffers for sm103_mhc_aux_5120_pdl.
+# Each auxiliary stream serializes its launches and the kernel resets Barrier[m_chunk] = 0.
+_AUX_SCRATCH_BY_STREAM: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_mhc_aux_scratch(device: torch.device, aux_stream: int) -> tuple[torch.Tensor, torch.Tensor]:
+    resolved = torch.device(device)
+    idx = resolved.index if resolved.index is not None else torch.cuda.current_device()
+    key = (idx, int(aux_stream))
+    pair = _AUX_SCRATCH_BY_STREAM.get(key)
+    if pair is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("mhc_aux scratch buffers must be pre-allocated before CUDA graph capture")
+        from ignition.preparation.persistent import persistent_empty, persistent_zeros
+
+        with torch.cuda.device(resolved):
+            ws = persistent_empty((40 * MHC_AUX_MAX_ROWS * 25,), dtype=torch.float32, device=resolved)
+            bar = persistent_zeros(((MHC_AUX_MAX_ROWS + 3) // 4,), dtype=torch.int32, device=resolved)
+        pair = (ws, bar)
+        _AUX_SCRATCH_BY_STREAM[key] = pair
+    return pair
+
+
+def _launch_mhc_aux(
+    pdl_lib,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    prev_pre_mix: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,
+    new_prev_mix: torch.Tensor,
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_bf16_dummy: torch.Tensor,
+    aux_stream: int,
+) -> None:
+    rows, hidden = x.shape
+    aux_launcher = getattr(pdl_lib, "launch_mhc_aux_5120_pdl", None) if pdl_lib is not None else None
+    if (aux_launcher is not None and hidden == 5120 and hc_mult == 4
+            and 1 <= rows <= MHC_AUX_MAX_ROWS
+            and x.is_contiguous() and residual.is_contiguous()
+            and post_mix.is_contiguous() and comb_res_mix.is_contiguous()
+            and new_residual.is_contiguous() and new_prev_mix.is_contiguous()
+            and new_post_mix.is_contiguous() and new_comb_res_mix.is_contiguous()):
+        ws, bar = _get_mhc_aux_scratch(x.device, aux_stream)
+        aux_launcher(
+            x, residual,
+            post_mix.view(rows, 4), comb_res_mix.view(rows, 16),
+            fn, mix_scales, mix_bases,
+            new_residual, new_prev_mix.view(rows, 4),
+            new_post_mix.view(rows, 4), new_comb_res_mix.view(rows, 16),
+            ws, bar,
+            float(hc_norm_eps), float(hc_pre_eps), float(hc_post_scale),
+            float(sinkhorn_eps), int(num_sinkhorn_iters), True,
+        )
+        return
+
+    import deep_gemm
+
+    deep_gemm.mega_mhc(
+        x, residual, prev_pre_mix, post_mix, comb_res_mix,
+        fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
+        hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
+        sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
+        rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
+        new_residual=new_residual, new_prev_mix=new_prev_mix,
+        new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
+        y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
+        y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+    )
 
 
 def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
@@ -260,7 +345,8 @@ class PreparedMHCSeam:
         q = self.query
         if self.pdl_lib is not None:
             shared_ptr = y_shared_sf if (q.mode == 1 and q.shared_block_m > 0) else None
-            self.pdl_lib.launch_mhc_seam_1pass_pdl(
+            launcher = getattr(self.pdl_lib, "launch_mhc_seam_5120_cluster8_pdl", None) or self.pdl_lib.launch_mhc_seam_1pass_pdl
+            launcher(
                 x, res, prev_pre, post_mix, comb, w_norm,
                 y_bf16, y_fp8, y_sf, shared_ptr,
                 float(eps), float(out_scale), 1.0, q.mode, q.shared_block_m,
@@ -333,27 +419,24 @@ def _mhc_seam_and_aux(
     aux_stream: int,
     plan_handle: int,
 ) -> None:
-    import deep_gemm
-
+    state = require_prepared(plan_from_handle(plan_handle), MHC_SEAM_COMPONENT, x.device)
     main = torch.cuda.current_stream(x.device)
     auxiliary = torch.cuda.ExternalStream(aux_stream, device=x.device)
-    # Fork auxiliary stream before seam so seam (main) and deep_gemm.mega_mhc (aux) run concurrently.
+    # Fork auxiliary stream before seam so seam (main) and mhc_aux/mega_mhc (aux) run concurrently.
     auxiliary.wait_stream(main)
-    require_prepared(plan_from_handle(plan_handle), MHC_SEAM_COMPONENT, x.device).run(
+    state.run(
         x, residual, prev_pre_mix, post_mix, comb_res_mix, rmsnorm_weight,
         y_bf16, y_fp8, y_sf, y_shared_sf, rmsnorm_eps, rmsnorm_scale,
     )
     with torch.cuda.stream(auxiliary):
-        deep_gemm.mega_mhc(
+        _launch_mhc_aux(
+            state.pdl_lib,
             x, residual, prev_pre_mix, post_mix, comb_res_mix,
-            fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
-            hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
-            sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
-            rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
-            new_residual=new_residual, new_prev_mix=new_prev_mix,
-            new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
-            y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
-            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+            fn, mix_scales, mix_bases, hc_mult,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+            aux_stream,
         )
 
 
@@ -464,7 +547,8 @@ class PreparedRMSNormF8:
 
     def run(self, x, weight, y_fp8, y_sf, y_bf16, eps, out_scale):
         if self.pdl_lib is not None:
-            self.pdl_lib.launch_rmsnorm_f8_128x4_pdl(
+            launcher = getattr(self.pdl_lib, "launch_rmsnorm_f8_cluster_pdl", None) or self.pdl_lib.launch_rmsnorm_f8_128x4_pdl
+            launcher(
                 x, weight, y_fp8, y_sf, y_bf16, float(eps), float(out_scale), self.query.return_bf16,
             )
             return
@@ -588,10 +672,8 @@ class FastRMSNormF8(nn.Module):
 
 
 def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, shared_block_m_by_rows: dict,
-                            session, name: str, kernel_cache=None):
-    """Declare mHC seam plans and warm up deep_gemm.mega_mhc(..., y_fp8=None) outside capture."""
-    import deep_gemm
-
+                            session, name: str, kernel_cache=None, aux_handle: int = 0):
+    """Declare mHC seam plans and warm up aux mHC / mega_mhc(..., y_fp8=None) outside capture."""
     device = layer.hc_attn.device
     plans = {}
     requests = []
@@ -601,7 +683,7 @@ def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, sh
         op_plan = mhc_seam_plan(query, device, kernel_cache=kernel_cache)
         plans[rows] = (op_plan, sbm)
 
-        def make_prepare(rows=rows, h=hidden_size, mode=mode, sbm=sbm, layer=layer):
+        def make_prepare(rows=rows, h=hidden_size, mode=mode, sbm=sbm, layer=layer, aux_handle=aux_handle):
             def prepare(state):
                 x = torch.zeros((rows, h), dtype=torch.bfloat16, device=device)
                 res = torch.zeros((rows, layer.hc_mult, h), dtype=torch.bfloat16, device=device)
@@ -632,19 +714,18 @@ def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, sh
                     state.run(x, res, prev_pre, post_mix, comb, hc_mod.layer_norm.weight,
                               y_bf16, y_fp8, y_sf, y_shared_sf,
                               hc_mod.layer_norm.variance_epsilon, hc_mod.layer_norm.out_scale)
-                    deep_gemm.mega_mhc(
+                    _launch_mhc_aux(
+                        state.pdl_lib,
                         x, res, prev_pre, post_mix, comb,
-                        fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
-                        hc_mult=layer.hc_mult, hc_norm_eps=layer.hc_norm_eps,
-                        hc_pre_eps=layer.hc_pre_eps, hc_post_scale=layer.hc_post_mult_value,
-                        sinkhorn_eps=layer.hc_sinkhorn_eps, num_sinkhorn_iters=layer.hc_sinkhorn_repeat,
-                        rmsnorm_weight=hc_mod.layer_norm.weight,
-                        rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
-                        rmsnorm_scale=hc_mod.layer_norm.out_scale,
-                        new_residual=new_res, new_prev_mix=new_prev,
-                        new_post_mix=new_post, new_comb_res_mix=new_comb,
-                        y_bf16=y_dummy, y_fp8=None, y_gemm_sf=None,
-                        y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+                        hc_mod.fn, hc_mod.scale, hc_mod.base,
+                        layer.hc_mult, layer.hc_norm_eps,
+                        layer.hc_pre_eps, layer.hc_post_mult_value,
+                        layer.hc_sinkhorn_eps, layer.hc_sinkhorn_repeat,
+                        hc_mod.layer_norm.weight,
+                        hc_mod.layer_norm.variance_epsilon,
+                        hc_mod.layer_norm.out_scale,
+                        new_res, new_prev, new_post, new_comb, y_dummy,
+                        aux_handle,
                     )
 
                 return PreparedCall(run=run_both, output=y_fp8, owners=(hc_mod.fn, hc_mod.layer_norm.weight))
@@ -871,6 +952,8 @@ def bind_mhc_overlap_layer(
         return
     hidden_size = layer.attn_layernorm.weight.numel()
     aux_handle = aux_stream.cuda_stream
+    if is_sm103(layer.attn_layernorm.weight.device) and hidden_size == 5120:
+        _get_mhc_aux_scratch(layer.attn_layernorm.weight.device, aux_handle)
 
     attn_plans = {}
     attn_consumer = getattr(layer.self_attn, "q_a_kv_swa_proj", None) or getattr(layer.self_attn, "q_a_kv_proj", None)
@@ -880,7 +963,7 @@ def bind_mhc_overlap_layer(
         attn_plans = _declare_mhc_seam_plans(
             layer, rows_small, hidden_size=hidden_size, mode=0,
             shared_block_m_by_rows={}, session=session, name=f"{name}.attn_seam",
-            kernel_cache=kernel_cache,
+            kernel_cache=kernel_cache, aux_handle=aux_handle,
         )
 
     ffn_plans = {}
@@ -897,7 +980,7 @@ def bind_mhc_overlap_layer(
             ffn_plans = _declare_mhc_seam_plans(
                 layer, eligible_ffn, hidden_size=hidden_size, mode=1,
                 shared_block_m_by_rows=shared_bms, session=session, name=f"{name}.ffn_seam",
-                kernel_cache=kernel_cache,
+                kernel_cache=kernel_cache, aux_handle=aux_handle,
             )
 
     layer.attn_norm_forward = _OverlappedAttnNorm(layer, attn_plans, aux_handle)
@@ -1446,7 +1529,6 @@ def _engram_mhc_seam_and_aux(
     kernel_cache: str,
 ) -> None:
     from pathlib import Path
-    import deep_gemm
     from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
     lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
@@ -1460,16 +1542,14 @@ def _engram_mhc_seam_and_aux(
     auxiliary = torch.cuda.ExternalStream(aux_stream, device=x.device)
     auxiliary.wait_stream(main)
     with torch.cuda.stream(auxiliary):
-        deep_gemm.mega_mhc(
+        _launch_mhc_aux(
+            lib,
             zero_x, gated_res, prev_pre_mix, zero_post, eye_comb,
-            fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
-            hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
-            sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
-            rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
-            new_residual=new_residual, new_prev_mix=new_prev_mix,
-            new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
-            y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
-            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+            fn, mix_scales, mix_bases, hc_mult,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+            aux_stream,
         )
 
 
@@ -1714,7 +1794,6 @@ def bind_engram_mhc_fusion(
 ):
     """Bind fused mhc_post + engram_gate (+ decode seam + aux mega_mhc) onto eligible Engram layers."""
     from pathlib import Path
-    import deep_gemm
     from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
     rows_small = frozenset(int(r) for r in rows_list if 1 <= int(r) <= MHC_SEAM_MAX_ROWS)
@@ -1735,12 +1814,14 @@ def bind_engram_mhc_fusion(
         return ()
 
     cache_path = None if kernel_cache is None else Path(kernel_cache).resolve()
-    prepare_swizzle(cache_path)
+    lib = prepare_swizzle(cache_path)
     cache_str = "" if cache_path is None else str(cache_path)
     device = eligible[0].attn_layernorm.weight.device
     buffers = _FusedEngramIdentityBuffers(max(rows_small), max_prefill_rows, 5120, device)
+    aux_handle = aux_stream.cuda_stream
+    _get_mhc_aux_scratch(device, aux_handle)
 
-    # Warm deep_gemm.mega_mhc(..., y_fp8=None) for small rows before CUDA graph capture.
+    # Warm aux mHC kernel / deep_gemm.mega_mhc(..., y_fp8=None) for small rows before CUDA graph capture.
     sample_layer = eligible[0]
     hc_mod = sample_layer._attn_hc_modules()
     for r in sorted(rows_small):
@@ -1751,22 +1832,20 @@ def bind_engram_mhc_fusion(
         n_post = torch.empty_like(p_pre)
         n_comb = torch.empty((r, 4, 4), dtype=torch.float32, device=device)
         y_dum = torch.empty((r, 5120), dtype=torch.bfloat16, device=device)
-        deep_gemm.mega_mhc(
+        _launch_mhc_aux(
+            lib,
             buffers.zero_x_small[:r], g_res, p_pre, buffers.zero_post[:r], buffers.eye_comb[:r],
-            fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
-            hc_mult=4, hc_norm_eps=sample_layer.hc_norm_eps,
-            hc_pre_eps=sample_layer.hc_pre_eps, hc_post_scale=sample_layer.hc_post_mult_value,
-            sinkhorn_eps=sample_layer.hc_sinkhorn_eps, num_sinkhorn_iters=sample_layer.hc_sinkhorn_repeat,
-            rmsnorm_weight=hc_mod.layer_norm.weight,
-            rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
-            rmsnorm_scale=hc_mod.layer_norm.out_scale,
-            new_residual=n_res, new_prev_mix=n_prev,
-            new_post_mix=n_post, new_comb_res_mix=n_comb,
-            y_bf16=y_dum, y_fp8=None, y_gemm_sf=None,
-            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+            hc_mod.fn, hc_mod.scale, hc_mod.base,
+            4, sample_layer.hc_norm_eps,
+            sample_layer.hc_pre_eps, sample_layer.hc_post_mult_value,
+            sample_layer.hc_sinkhorn_eps, sample_layer.hc_sinkhorn_repeat,
+            hc_mod.layer_norm.weight,
+            hc_mod.layer_norm.variance_epsilon,
+            hc_mod.layer_norm.out_scale,
+            n_res, n_prev, n_post, n_comb, y_dum,
+            aux_handle,
         )
 
-    aux_handle = aux_stream.cuda_stream
     for layer in eligible:
         layer.forward = _FusedEngramDecoderForward(
             layer, rows_small, aux_handle, buffers, cache_str,

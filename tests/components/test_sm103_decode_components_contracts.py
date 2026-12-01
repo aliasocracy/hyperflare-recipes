@@ -268,16 +268,22 @@ def test_sm103_low_latency_fp8_query_swizzle_and_compile_targets():
 
     ll_plan = sm103_projection.low_latency_fp8_plan(q, torch.device("cpu"))
     assert ll_plan._compile_jobs(SimpleNamespace(tactic=("deep_gemm", None)), detected) == ()
-    ll_jobs = ll_plan._compile_jobs(SimpleNamespace(tactic=("cutedsl_low_latency", (128, 6, 1, 2))), detected)
-    assert len(ll_jobs) == 2
-    assert _resolve_compile_target(ll_jobs[0].factory) is sm103_projection.compile_low_latency_fp8_swizzle
-    assert _resolve_compile_target(ll_jobs[1].factory) is sm103_projection.compile_low_latency_fp8_bf16_quant
+    assert ll_plan._compile_jobs(SimpleNamespace(tactic=("cutedsl_low_latency", (128, 6, 1, 2))), detected) == ()
 
     q_no_bf16 = sm103_projection.LowLatencyFP8Query(rows=8, in_features=5120, out_features=2048, bf16_input=False)
     ll_plan_no_bf16 = sm103_projection.low_latency_fp8_plan(q_no_bf16, torch.device("cpu"))
-    ll_jobs_no_bf16 = ll_plan_no_bf16._compile_jobs(SimpleNamespace(tactic=("cute-dsl", -1)), detected)
-    assert len(ll_jobs_no_bf16) == 1
-    assert _resolve_compile_target(ll_jobs_no_bf16[0].factory) is sm103_projection.compile_low_latency_fp8_swizzle
+    assert ll_plan_no_bf16._compile_jobs(SimpleNamespace(tactic=("cute-dsl", -1)), detected) == ()
+
+    from hyperflare_recipes.components import sm103_batched_wv
+
+    wv_q = sm103_batched_wv.LowLatencyFP8BatchedWvQuery(
+        rows=4, groups=8, out_head_dim=1024, group_in_dim=4096, quantize_output=True,
+    )
+    assert sm103_batched_wv.LOW_LATENCY_BATCHED_WV_CONTRACT.semantic_version >= 2
+    assert sm103_batched_wv._batched_wv_tactics(wv_q)[0] == ("sm103_tcgen05_v2", 2)
+    wv_plan = sm103_batched_wv.low_latency_batched_wv_plan(wv_q, torch.device("cpu"))
+    assert wv_plan._compile_jobs(SimpleNamespace(tactic=("sm103_tcgen05_v2", 2)), detected) == ()
+    assert wv_plan._compile_jobs(SimpleNamespace(tactic=("deep_gemm", None)), detected) == ()
 
 
 def test_pyproject_packages_decode_cuda_sources_and_notices():
@@ -296,7 +302,9 @@ def test_pyproject_packages_decode_cuda_sources_and_notices():
 
     for pkg, rel_dir in (
         ("hyperflare_recipes.components.mega_attention_kernel", "hyperflare_recipes/components/mega_attention_kernel"),
+        ("hyperflare_recipes.components.sm103_mover_kernel", "hyperflare_recipes/components/sm103_mover_kernel"),
         ("hyperflare_recipes.components.sm103_router_kernel", "hyperflare_recipes/components/sm103_router_kernel"),
+        ("hyperflare_recipes.components.sm103_swizzle_kernel", "hyperflare_recipes/components/sm103_swizzle_kernel"),
     ):
         patterns = package_data[pkg]
         root = repo_root / rel_dir
@@ -323,3 +331,47 @@ def test_pyproject_packages_decode_cuda_sources_and_notices():
     )
     assert "void set_num_sms(int n)" in w1_attn_cu
     assert "int get_num_sms()" in w1_attn_cu
+
+
+def test_sm103_predict_only_survives_torch_compile_dce(monkeypatch):
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.aot_autograd import make_boxed_compiler
+    from hyperflare_recipes.components import megamoe
+
+    monkeypatch.setattr(megamoe, "plan_from_handle", lambda h: SimpleNamespace(component_id="test", query=None))
+    monkeypatch.setattr(megamoe, "require_prepared", lambda p, c, d: SimpleNamespace(mover_binding=None))
+
+    observed_ops = []
+
+    def inspect_fw(gm, example_inputs):
+        gm.graph.eliminate_dead_code()
+        for node in gm.graph.nodes:
+            if node.op == "call_function":
+                observed_ops.append(f"{node.target}({node.args[:1]})")
+        return make_boxed_compiler(lambda g, _: g)(gm, example_inputs)
+
+    def fn(ids, live_slot_map, queue_header, out):
+        torch.ops.flare.sm103_predict_only(ids, live_slot_map, queue_header, 1, 0)
+        return out + 1.0
+
+    ids = torch.zeros((4, 6), dtype=torch.int64)
+    live_slot_map = torch.zeros((384,), dtype=torch.int32)
+    queue_header = torch.zeros((256,), dtype=torch.uint8)
+    out = torch.zeros((4, 8), dtype=torch.bfloat16)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(fn, backend=aot_autograd(fw_compiler=inspect_fw), fullgraph=True)
+    with torch.no_grad():
+        res = compiled(ids, live_slot_map, queue_header, out)
+    assert res.shape == out.shape
+    assert any("sm103_predict_only" in op for op in observed_ops), f"DCE removed predict_only: {observed_ops}"
+
+    # Also verify Inductor codegen keeps the custom_op fallback call intact.
+    from torch._inductor.utils import run_and_get_code
+
+    torch._dynamo.reset()
+    ind_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+    with torch.no_grad():
+        ind_res, codes = run_and_get_code(ind_fn, ids, live_slot_map, queue_header, out)
+    assert ind_res.shape == out.shape
+    assert any("sm103_predict_only" in code for code in codes), "Inductor eliminated sm103_predict_only"

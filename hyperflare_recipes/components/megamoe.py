@@ -125,7 +125,7 @@ def _validate_inputs(source, ids, probabilities, padding, geometry, device, rows
         raise ValueError("MegaMoE operands and workspace must share one CUDA device")
 
 
-def _validate_weights(weights, geometry, *, shared, count=None):
+def _validate_weights(weights, geometry, *, shared, count=None, csf=False):
     g = geometry
     prefix = () if shared else (g.experts if count is None else count,)
     values_dtype = torch.float8_e4m3fn if shared else torch.int8
@@ -134,12 +134,15 @@ def _validate_weights(weights, geometry, *, shared, count=None):
         (weights.gate_up, 2 * g.intermediate, g.hidden),
         (weights.down, g.hidden, g.intermediate),
     ):
+        if values.shape != (*prefix, rows, columns // divisor) or values.dtype != values_dtype or not values.is_contiguous():
+            raise ValueError("MegaMoE weights require matching packed values and MN-major UTCCP scales")
+        if csf and not shared:
+            if scales.numel() != 0 or scales.dtype != torch.int32:
+                raise ValueError("MegaMoE inline-CSF weights require empty int32 scale placeholders")
+            continue
         sf_columns = columns // 128
         scale_stride = (1, rows) if shared else (rows * sf_columns, 1, rows)
-        if (values.shape != (*prefix, rows, columns // divisor)
-                or values.dtype != values_dtype or not values.is_contiguous()
-                or scales.shape != (*prefix, rows, sf_columns) or scales.dtype != torch.int32
-                or scales.stride() != scale_stride):
+        if scales.shape != (*prefix, rows, sf_columns) or scales.dtype != torch.int32 or scales.stride() != scale_stride:
             raise ValueError("MegaMoE weights require matching packed values and MN-major UTCCP scales")
 
 
@@ -193,11 +196,12 @@ class _State:
     def run_encoded(self, matrices, output, buffer, control=None, descriptors=None,
                     live_slot_map=None, layer_epoch=None, predictor_binding=None,
                     base_control=None, staged_mask=None, staged_min_cold=0,
-                    staged_req_seq=None, staged_queue_header=None, staged_compact=0):
+                    staged_req_seq=None, staged_queue_header=None, staged_compact=0,
+                    layer_entered=False):
         q = self.query
         shared_gate = tuple(matrices[4:6]) if q.shared_experts else None
         shared_down = tuple(matrices[6:8]) if q.shared_experts else None
-        if q.indirection:
+        if q.indirection and not layer_entered:
             if live_slot_map is None or layer_epoch is None or control is None:
                 raise ValueError("indirection MegaMoE requires live_slot_map, layer_epoch and control buffers")
             if staged_mask is not None:
@@ -274,6 +278,58 @@ def _run_fake(source, ids, probabilities, padding, matrices, output, workspace, 
     pass
 
 
+@torch.library.custom_op("flare::sm103_layer_enter_snapshot", mutates_args=("control", "layer_epoch"))
+def _layer_enter_snapshot_op(
+    source: torch.Tensor,
+    control: torch.Tensor,
+    live_slot_map: torch.Tensor,
+    layer_epoch: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, plan.component_id, source.device)
+    if state.mover_binding is not None:
+        state.mover_binding.launch_layer_enter_snapshot(
+            live_slot_map, control, layer_epoch, plan.query.experts,
+        )
+
+
+@_layer_enter_snapshot_op.register_fake
+def _layer_enter_snapshot_op_fake(source, control, live_slot_map, layer_epoch, handle):
+    pass
+
+
+@torch.library.custom_op("flare::sm103_predict_only", mutates_args=("queue_header",))
+def _predict_only_op(
+    ids: torch.Tensor,
+    live_slot_map: torch.Tensor,
+    queue_header: torch.Tensor,
+    handle: int,
+    aux_stream: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, plan.component_id, ids.device)
+    host_tier = _DYNAMIC_TIERS.get(handle)
+    pb = getattr(host_tier, "predictor_binding", None)
+    if state.mover_binding is None or pb is None:
+        return
+    q = plan.query
+    main = torch.cuda.current_stream(ids.device)
+    auxiliary = torch.cuda.ExternalStream(aux_stream, device=ids.device)
+    auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        state.mover_binding.launch_predict_only(
+            live_slot_map, ids, q.rows, q.top_k, q.experts,
+            pb.state, queue_header, pb.queue_ring,
+            pb.metrics_ptr, pb.metrics_count,
+        )
+
+
+@_predict_only_op.register_fake
+def _predict_only_op_fake(ids, live_slot_map, queue_header, handle, aux_stream):
+    pass
+
+
 @torch.library.custom_op("flare::megamoe_encoded", mutates_args=("output", "workspace", "control", "descriptors", "layer_epoch"))
 def _run_encoded(source: torch.Tensor, encoded: list[torch.Tensor], matrices: list[torch.Tensor], output: torch.Tensor,
                  workspace: torch.Tensor, control: torch.Tensor | None,
@@ -281,7 +337,8 @@ def _run_encoded(source: torch.Tensor, encoded: list[torch.Tensor], matrices: li
                  layer_epoch: torch.Tensor | None, handle: int,
                  base_control: torch.Tensor | None = None, staged_mask: torch.Tensor | None = None,
                  staged_min_cold: int = 0, staged_req_seq: torch.Tensor | None = None,
-                 staged_queue_header: torch.Tensor | None = None, staged_compact: int = 0) -> None:
+                 staged_queue_header: torch.Tensor | None = None, staged_compact: int = 0,
+                 layer_entered: bool = False) -> None:
     plan = plan_from_handle(handle)
     state = require_prepared(plan, plan.component_id, source.device)
     views = state.workspace.slice_inputs(workspace)
@@ -294,13 +351,14 @@ def _run_encoded(source: torch.Tensor, encoded: list[torch.Tensor], matrices: li
     host_tier = _DYNAMIC_TIERS.get(handle)
     state.run_encoded(matrices, output, workspace, control, descriptors, live_slot_map, layer_epoch,
                       getattr(host_tier, "predictor_binding", None),
-                      base_control, staged_mask, staged_min_cold, staged_req_seq, staged_queue_header, staged_compact)
+                      base_control, staged_mask, staged_min_cold, staged_req_seq, staged_queue_header,
+                      staged_compact, layer_entered=layer_entered)
 
 
 @_run_encoded.register_fake
 def _run_encoded_fake(source, encoded, matrices, output, workspace, control, descriptors,
                       live_slot_map, layer_epoch, handle, base_control=None, staged_mask=None, staged_min_cold=0,
-                      staged_req_seq=None, staged_queue_header=None, staged_compact=0):
+                      staged_req_seq=None, staged_queue_header=None, staged_compact=0, layer_entered=False):
     pass
 
 
@@ -309,7 +367,8 @@ class PreparedMegaMoe:
 
     def __init__(self, source, ids, probabilities, padding, routed, shared, *,
                  workspace: MegaMoeWorkspace, clamp: float, session, name, host_tier=None,
-                 host_shared_first: bool = False, compute_sm_count: int = 0):
+                 host_shared_first: bool = False, compute_sm_count: int = 0,
+                 csf_scales=None, csf_desc=None, csf_control=None):
         g = workspace.geometry
         rows = source.shape[0]
         _validate_inputs(source, ids, probabilities, padding, g, workspace.buffer.device, rows)
@@ -319,30 +378,34 @@ class PreparedMegaMoe:
             raise ValueError("MegaMoE shared weights must match the workspace geometry")
         host_rows = 0 if host_tier is None else host_tier.rows
         indirection = bool(getattr(host_tier, "indirection", False))
+        use_csf = bool(csf_scales is not None or csf_desc is not None or getattr(host_tier, "use_csf", False))
         hbm_slots = host_tier.hbm_slots if indirection else (g.experts - host_rows)
         if host_tier is not None and host_tier.geometry != g:
             raise ValueError("MegaMoE host tier must match the protocol workspace geometry")
         if type(compute_sm_count) is not int or compute_sm_count < 0:
             raise ValueError("MegaMoE compute_sm_count must be a nonnegative integer")
-        _validate_weights(routed, g, shared=False, count=hbm_slots)
+        _validate_weights(routed, g, shared=False, count=hbm_slots, csf=use_csf)
         if shared is not None:
             _validate_weights(shared, g, shared=True)
         self.matrices = list((*routed.gate_up, *routed.down))
         if shared is not None:
             self.matrices.extend((*shared.gate_up, *shared.down))
         self.host_tier = host_tier
-        self.control = None if host_tier is None else host_tier.control
+        self.csf_scales = csf_scales
+        self.csf_desc = csf_desc
+        self.control = host_tier.control if host_tier is not None else csf_control
         self.descriptors = None if host_tier is None else host_tier.descriptors
         self.live_slot_map = host_tier.live_slot_map if indirection else None
         self.layer_epoch = host_tier.layer_epoch if indirection else None
         if host_tier is not None:
-            _validate_weights(host_tier.weights, g, shared=False, count=host_rows)
+            _validate_weights(host_tier.weights, g, shared=False, count=host_rows, csf=use_csf)
             self.matrices.extend(host_tier.device_views)
         if any(t.device != workspace.buffer.device for t in
                (source, ids, probabilities, padding, *self.matrices)):
             raise ValueError("MegaMoE operands and workspace must share one CUDA device")
         for tensor in self.matrices:
-            record_numeric_tensor(tensor)
+            if tensor.numel() > 0:
+                record_numeric_tensor(tensor)
         block_m = workspace.library.get_block_m_for_mega_moe(
             1, g.experts, g.capacity, rows, g.top_k, "fp8xfp4") if shared is not None else 1
         q = MegaMoeQuery(rows, g.experts, g.capacity, g.top_k, g.hidden, g.intermediate,
@@ -369,7 +432,7 @@ class PreparedMegaMoe:
                 self.matrices, output, workspace.buffer, self.control, self.descriptors,
                 self.live_slot_map, self.layer_epoch,
                 getattr(self.host_tier, "predictor_binding", None) if indirection else None),
-                output=output, owners=(workspace, self.matrices, self.host_tier))
+                output=output, owners=(workspace, self.matrices, self.host_tier, self.csf_scales, self.csf_desc))
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare),))
         register_finalizer(session, examples.clear)
@@ -404,7 +467,7 @@ class PreparedMegaMoe:
             stager.observe(control)
         return output
 
-    def encoded(self, source, inputs=None, *, staged=None):
+    def encoded(self, source, inputs=None, *, staged=None, layer_entered=False):
         """Consume activations, scales and routes written into this workspace.
 
         The producer must write every active input row and shared-expert scale
@@ -441,7 +504,8 @@ class PreparedMegaMoe:
                 staged_compact = int(bool(getattr(pending, "compact", False)))
         _run_encoded(source, [*inputs, *routed], matrices, output, self.workspace.buffer,
                      control, self.descriptors, self.live_slot_map, self.layer_epoch, self.plan.handle,
-                     base_control, staged_mask, staged_min_cold, staged_req_seq, staged_queue_header, staged_compact)
+                     base_control, staged_mask, staged_min_cold, staged_req_seq, staged_queue_header,
+                     staged_compact, layer_entered=bool(layer_entered))
         if staged is not None:
             stager.observe(control)
         return output

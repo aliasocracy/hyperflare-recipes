@@ -239,7 +239,11 @@ sm103_router_topk_kernel(
     float* __restrict__ out_probs,
     int64_t* __restrict__ out_routes,
     int M,
-    float scaling
+    float scaling,
+    uint32_t* __restrict__ w6c11_ptr,
+    uint32_t* __restrict__ done_cnt_ptr,
+    bool use_r1,
+    bool set_skip_combine
 ) {
     constexpr int WAVES = E / 128;
     const int m = blockIdx.x;
@@ -256,9 +260,6 @@ sm103_router_topk_kernel(
     float4 b_reg = *reinterpret_cast<const float4*>(b_ptr + base);
 
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    // Release dependent kernel (e.g. layer_enter_predict Dekker snapshot) to run its
-    // input-independent prologue concurrently with top-k reduction and normalization.
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     if (!is_valid) {
         if (warp == 0 && lane < TOPK) {
@@ -266,8 +267,7 @@ sm103_router_topk_kernel(
             out_probs[m * TOPK + lane] = 0.0f;
             if (out_routes) out_routes[m * TOPK + lane] = -1;
         }
-        return;
-    }
+    } else {
 
     float4 acc4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
@@ -308,43 +308,78 @@ sm103_router_topk_kernel(
         }
     }
 
-    int sel_expert = local_top_e;
-    if constexpr (WAVES > 1) {
-        if (lane < TOPK) {
-            s_cand_s[warp * TOPK + lane] = local_top_s;
-            s_cand_e[warp * TOPK + lane] = local_top_e;
+        int sel_expert = local_top_e;
+        if constexpr (WAVES > 1) {
+            if (lane < TOPK) {
+                s_cand_s[warp * TOPK + lane] = local_top_s;
+                s_cand_e[warp * TOPK + lane] = local_top_e;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                constexpr int TOTAL_CAND = WAVES * TOPK;
+                float my_s = (lane < TOTAL_CAND) ? s_cand_s[lane] : -INFINITY;
+                int my_e = (lane < TOTAL_CAND) ? s_cand_e[lane] : -1;
+                #pragma unroll
+                for (int k = 0; k < TOPK; ++k) {
+                    float win_s = redux_max_f32(my_s);
+                    uint32_t tied = (my_s == win_s && my_e >= 0) ? static_cast<uint32_t>(my_e) : 0xffffffffu;
+                    int win_e = static_cast<int>(__reduce_min_sync(0xffffffff, tied));
+                    if (my_e == win_e) {
+                        my_s = -INFINITY;
+                        my_e = -1;
+                    }
+                    if (lane == k) sel_expert = win_e;
+                }
+            }
+        } else {
+            __syncwarp();
+        }
+
+        if (warp == 0) {
+            const bool valid_sel = (lane < TOPK && sel_expert >= 0 && sel_expert < E);
+            float sel_u = valid_sel ? s_u[sel_expert] : 0.0f;
+            float sum_u = sel_u;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                sum_u += __shfl_xor_sync(0xffffffff, sum_u, off);
+            }
+            if (lane < TOPK) {
+                out_ids[m * TOPK + lane] = valid_sel ? static_cast<int64_t>(placement[sel_expert]) : -1;
+                out_probs[m * TOPK + lane] = valid_sel ? (sel_u / (sum_u + 1e-20f) * scaling) : 0.0f;
+                if (out_routes) out_routes[m * TOPK + lane] = valid_sel ? static_cast<int64_t>(sel_expert) : -1;
+            }
+        }
+    }
+    __syncthreads();
+    if (w6c11_ptr != nullptr) {
+        if (threadIdx.x == 0) {
+            asm volatile("fence.proxy.async.global;" ::: "memory");
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            bool is_last = (M == 1);
+            if (!is_last && done_cnt_ptr != nullptr) {
+                uint32_t old = 0u;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(old) : "l"(done_cnt_ptr) : "memory");
+                is_last = (old == static_cast<uint32_t>(M - 1));
+                if (is_last) {
+                    asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(done_cnt_ptr) : "memory");
+                }
+            }
+            if (is_last) {
+                if (set_skip_combine) {
+                    asm volatile("st.relaxed.gpu.global.u32 [%0], 1;" :: "l"(w6c11_ptr + 0) : "memory");
+                }
+                if (use_r1 && M <= 32) {
+                    asm volatile("st.relaxed.gpu.global.u32 [%0], 1;" :: "l"(w6c11_ptr + 9) : "memory");
+                    asm volatile("st.release.gpu.global.u32 [%0], 1;" :: "l"(w6c11_ptr + 8) : "memory");
+                } else {
+                    asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(w6c11_ptr + 9) : "memory");
+                }
+            }
         }
         __syncthreads();
-        if (warp != 0) return;
-        constexpr int TOTAL_CAND = WAVES * TOPK;
-        float my_s = (lane < TOTAL_CAND) ? s_cand_s[lane] : -INFINITY;
-        int my_e = (lane < TOTAL_CAND) ? s_cand_e[lane] : -1;
-        #pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            float win_s = redux_max_f32(my_s);
-            uint32_t tied = (my_s == win_s && my_e >= 0) ? static_cast<uint32_t>(my_e) : 0xffffffffu;
-            int win_e = static_cast<int>(__reduce_min_sync(0xffffffff, tied));
-            if (my_e == win_e) {
-                my_s = -INFINITY;
-                my_e = -1;
-            }
-            if (lane == k) sel_expert = win_e;
-        }
-    } else {
-        __syncwarp();
     }
-
-    float sel_u = (lane < TOPK) ? s_u[sel_expert] : 0.0f;
-    float sum_u = sel_u;
-    #pragma unroll
-    for (int off = 4; off >= 1; off >>= 1) {
-        sum_u += __shfl_xor_sync(0xffffffff, sum_u, off);
-    }
-    if (lane < TOPK) {
-        out_ids[m * TOPK + lane] = static_cast<int64_t>(placement[sel_expert]);
-        out_probs[m * TOPK + lane] = sel_u / (sum_u + 1e-20f) * scaling;
-        if (out_routes) out_routes[m * TOPK + lane] = static_cast<int64_t>(sel_expert);
-    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 template <int E, int K, int N_TILE, int K_SPLIT, int M_MAX_TILE>
@@ -363,7 +398,9 @@ void launch_router(
     const __nv_bfloat16* X, const __nv_bfloat16* W, const float* bias,
     const float* ib, const bool* im, const bool* valid, const int32_t* placement,
     float* part_buf, int64_t* ids, float* probs, int64_t* rt,
-    int M, float scaling, cudaStream_t stream
+    int M, float scaling,
+    uint32_t* w6c11_ptr, uint32_t* done_cnt_ptr, bool use_r1, bool set_skip_combine,
+    cudaStream_t stream
 ) {
     constexpr size_t smem = gemm_smem_bytes<E, K, N_TILE, K_SPLIT, M_MAX_TILE>();
     int grid1 = (E / N_TILE) * K_SPLIT;
@@ -392,7 +429,8 @@ void launch_router(
     cfg2.numAttrs = 1;
     cudaError_t e2 = cudaLaunchKernelEx(
         &cfg2, sm103_router_topk_kernel<E, TOPK, K_SPLIT>,
-        part_buf, bias, ib, im, valid, placement, ids, probs, rt, M, scaling);
+        part_buf, bias, ib, im, valid, placement, ids, probs, rt, M, scaling,
+        w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine);
     TORCH_CHECK(e2 == cudaSuccess, "sm103 router top-k launch failed: ", cudaGetErrorString(e2));
 }
 
@@ -413,7 +451,11 @@ void sm103_router_run(
     torch::Tensor valid, torch::Tensor placement,
     torch::Tensor part_buf,
     torch::Tensor ids, torch::Tensor probs, c10::optional<torch::Tensor> routes,
-    double scaling
+    double scaling,
+    uint64_t w6c11_ptr = 0,
+    c10::optional<torch::Tensor> done_cnt = c10::nullopt,
+    bool use_r1 = false,
+    bool set_skip_combine = false
 ) {
     const int M = static_cast<int>(x.size(0));
     const int K = static_cast<int>(x.size(1));
@@ -442,26 +484,28 @@ void sm103_router_run(
     float* prp = probs.data_ptr<float>();
     int64_t* rt = routes.has_value() ? routes->data_ptr<int64_t>() : nullptr;
     const float sc = static_cast<float>(scaling);
+    uint32_t* c11p = (w6c11_ptr != 0ull) ? reinterpret_cast<uint32_t*>(w6c11_ptr) : nullptr;
+    uint32_t* dcnt = done_cnt.has_value() ? reinterpret_cast<uint32_t*>(done_cnt->data_ptr()) : nullptr;
 
     if (E == 384 && TOPK == 6) {
         if (M <= 8) {
-            launch_router<384, 5120, 6, 32, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<384, 5120, 6, 32, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else if (M <= 16) {
-            launch_router<384, 5120, 6, 32, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<384, 5120, 6, 32, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else if (M <= 32) {
-            launch_router<384, 5120, 6, 32, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<384, 5120, 6, 32, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else {
-            launch_router<384, 5120, 6, 32, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<384, 5120, 6, 32, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         }
     } else if (E == 128 && TOPK == 3) {
         if (M <= 8) {
-            launch_router<128, 5120, 3, 16, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<128, 5120, 3, 16, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else if (M <= 16) {
-            launch_router<128, 5120, 3, 16, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<128, 5120, 3, 16, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else if (M <= 32) {
-            launch_router<128, 5120, 3, 16, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<128, 5120, 3, 16, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else {
-            launch_router<128, 5120, 3, 16, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, stream);
+            launch_router<128, 5120, 3, 16, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         }
     } else {
         TORCH_CHECK(false, "unsupported SM103 router geometry (E=", E, ", top_k=", TOPK, ")");
@@ -472,5 +516,12 @@ void sm103_router_run(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm103_router_prepare", &sm103_router_prepare);
-    m.def("sm103_router_run", &sm103_router_run);
+    m.def("sm103_router_run", &sm103_router_run,
+          py::arg("x"), py::arg("w"), py::arg("bias"),
+          py::arg("image_bias") = c10::nullopt, py::arg("image_mask") = c10::nullopt,
+          py::arg("valid"), py::arg("placement"), py::arg("part_buf"),
+          py::arg("ids"), py::arg("probs"), py::arg("routes") = c10::nullopt,
+          py::arg("scaling"),
+          py::arg("w6c11_ptr") = 0ULL, py::arg("done_cnt") = c10::nullopt,
+          py::arg("use_r1") = false, py::arg("set_skip_combine") = false);
 }

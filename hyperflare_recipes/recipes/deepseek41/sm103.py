@@ -141,6 +141,8 @@ class SM103Config:
     execution: str = "reference"
     context: int | None = None
     dynamic_mover: DynamicExpertMoverConfig | None = None
+    inline_csf: bool = False
+    host_embed_tokens: bool = False
 
     @classmethod
     def load(cls, path):
@@ -159,7 +161,7 @@ class SM103Config:
         if execution != "reference":
             raise ValueError("SM103 execution must be 'reference'")
         required = {"version", "placements", "host_lane_clusters"}
-        optional = {"execution", "context", "prefill_staging", "dynamic_mover"}
+        optional = {"execution", "context", "prefill_staging", "dynamic_mover", "inline_csf", "host_embed_tokens"}
         if not required <= set(value) or set(value) - required - optional or not isinstance(value["placements"], dict):
             raise ValueError("SM103 preparation fields do not match reference execution")
         placements = []
@@ -179,8 +181,13 @@ class SM103Config:
             if not isinstance(mover, dict) or set(mover) - allowed_mover:
                 raise ValueError("dynamic_mover contains unsupported fields")
             mover = DynamicExpertMoverConfig(**mover)
+        inline_csf = value.get("inline_csf", False)
+        host_embed_tokens = value.get("host_embed_tokens", False)
+        if type(inline_csf) is not bool or type(host_embed_tokens) is not bool:
+            raise ValueError("inline_csf and host_embed_tokens must be booleans")
         return cls(tuple(placements), value["host_lane_clusters"], staging,
-                   execution=execution, context=value.get("context"), dynamic_mover=mover)
+                   execution=execution, context=value.get("context"), dynamic_mover=mover,
+                   inline_csf=inline_csf, host_embed_tokens=host_embed_tokens)
 
     def __post_init__(self):
         if (not isinstance(self.placements, tuple) or not self.placements
@@ -229,13 +236,18 @@ class SM103Config:
             result["context"] = self.context
         if self.dynamic_mover is not None:
             result["dynamic_mover"] = self.dynamic_mover.to_dict()
+        if self.inline_csf:
+            result["inline_csf"] = True
+        if self.host_embed_tokens:
+            result["host_embed_tokens"] = True
         return result
 
     def staging_bytes(self, model):
         """Conservative three-plane-set allowance for two-consumer lookahead."""
         if self.prefill_staging is None:
             return 0
-        per_expert = 3 * model.text["hidden_size"] * model.text["moe_intermediate_size"] * 17 // 32
+        elements = 3 * model.text["hidden_size"] * model.text["moe_intermediate_size"]
+        per_expert = elements // 2 if self.inline_csf else elements * 17 // 32
         rows = [
             (min(len(p.host), p.experts - len(p.hbm)) if self.dynamic_mover is not None else len(p.host))
             for name, p in self.placements
@@ -248,19 +260,25 @@ class SM103Config:
         return 3 * max(rows) * per_expert
 
     def expert_bytes(self, model, *, dspark):
-        """Native packed MXFP4 payload and expanded UE8M0 scales, including copies and dynamic spare slots."""
+        """Native packed MXFP4 payload and scales, including copies and dynamic spare slots."""
         self.validate_model(model, dspark=dspark)
         elements = 3 * model.text["hidden_size"] * model.text["moe_intermediate_size"]
-        per_expert = elements // 2 + elements // 32
-        hbm_rows = 0
-        host_rows = 0
+        per_expert_full = elements // 2 + elements // 32
+        per_expert_csf_payload = elements // 2
+        hbm_bytes = 0
+        host_bytes = 0
         for name, placement in self.placements:
-            host_rows += len(placement.host)
+            is_csf_layer = self.inline_csf and name.startswith("layers.")
+            per_row = per_expert_csf_payload if is_csf_layer else per_expert_full
+            host_bytes += len(placement.host) * per_row
             if self.dynamic_mover is not None and name.startswith("layers.") and placement.host:
-                hbm_rows += len(placement.hbm) + self.dynamic_mover.spare_slots
+                hbm_bytes += (len(placement.hbm) + self.dynamic_mover.spare_slots) * per_row
             else:
-                hbm_rows += len(placement.hbm)
-        return {"hbm": hbm_rows * per_expert, "host": host_rows * per_expert}
+                hbm_bytes += len(placement.hbm) * per_row
+            if is_csf_layer:
+                # Compact 1-bit CSF fixed + exception + tile-offset overhead (~160 KiB per canonical expert).
+                hbm_bytes += placement.experts * (164 << 10)
+        return {"hbm": hbm_bytes, "host": host_bytes}
 
     def planning_inputs(self, recipe, checkpoint, snapshot, *, dspark, draft_tokens=None):
         """Estimate native tensor extents from headers, independently of CSF file sizes."""

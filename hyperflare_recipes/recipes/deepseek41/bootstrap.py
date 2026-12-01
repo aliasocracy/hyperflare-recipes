@@ -344,19 +344,20 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
 def _bind_reference_draft_heads(model, config):
     if model.draft is None or (config.draft_head_quantization is None and config.markov_head_quantization is None):
         return
-    if model.draft_head is not None or model.markov_head is not None:
+    if model.draft_head is not None or model.target_head is not None or model.markov_head is not None:
         return
     from hyperflare_recipes.components.markov_sampling import fp8_markov_head
     from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 
-    draft_head = None
+    draft_head = target_head = None
     if config.draft_head_quantization == "nvfp4":
         draft_head = nvfp4_draft_head(model.lm_head.weight)
     elif config.draft_head_quantization == "mxfp8":
         draft_head = mxfp8_draft_head(model.lm_head.weight)
+        target_head = draft_head
     markov_head = (fp8_markov_head(model.draft.markov_w2.weight)
                    if config.markov_head_quantization == "fp8" else None)
-    model.bind_draft_heads(draft_head=draft_head, markov_head=markov_head)
+    model.bind_draft_heads(draft_head=draft_head, target_head=target_head, markov_head=markov_head)
 
 
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -435,33 +436,48 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 device.index, config.sm103.dynamic_mover.worker_sm_count
             )
             deep_gemm.set_num_sms(compute_sm_count)
-        parameters = ReferenceParameters(checkpoint)
-        parameters.load_ordinary(device)
-        experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
-            target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
-            kernel_cache=config.kernel_cache, session=session,
-            host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
-            dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count)
-        sequence = torch.zeros(1, dtype=torch.int64, device=device)
-        frame = torch.zeros(1, dtype=torch.int32, device=device)
-        delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
-            capacity=max(config.prefill_chunk_size, config.decode_tokens),
-            sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
-        verification_samples = (config.request_capacity * max(config.speculative_widths)
-                                if config.packed_verification else config.decode_tokens)
-        execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
-            yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
-            index_memory_limit=max(256 << 20, config.context * 1024),
-            sampler_topk=0, confidence_temperature=1.)
-        model = ReferenceModel(parameters, experts, delivery, execution=execution,
-            context=config.context, request_capacity=config.request_capacity,
-            prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
-            yoco_keep_tokens=yoco_keep_tokens)
-        del parameters
+        with core_storage.transient():
+            parameters = ReferenceParameters(checkpoint)
+            parameters.load_ordinary(device)
+            with core_storage.transient():
+                sequence = torch.zeros(1, dtype=torch.int64, device=device)
+                frame = torch.zeros(1, dtype=torch.int32, device=device)
+                delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
+                    capacity=max(config.prefill_chunk_size, config.decode_tokens),
+                    sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
+                verification_samples = (config.request_capacity * max(config.speculative_widths)
+                                        if config.packed_verification else config.decode_tokens)
+                execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
+                    yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
+                    index_memory_limit=max(256 << 20, config.context * 1024),
+                    sampler_topk=0, confidence_temperature=1.)
+                model = ReferenceModel(parameters, None, delivery, execution=execution,
+                    context=config.context, request_capacity=config.request_capacity,
+                    prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
+                    yoco_keep_tokens=yoco_keep_tokens)
+            del parameters
+            gc.collect()
+            release_unused()
+            with core_storage.transient():
+                _bind_reference_draft_heads(model, config)
+                if config.sm103.host_embed_tokens:
+                    from .reference_model import relocate_embed_tokens_to_host
+
+                    relocate_embed_tokens_to_host(model, core_storage)
         gc.collect()
         release_unused()
+        torch.cuda.empty_cache()
         with core_storage.transient():
-            _bind_reference_draft_heads(model, config)
+            experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
+                target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
+                kernel_cache=config.kernel_cache, session=session,
+                host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
+                dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
+                inline_csf=config.sm103.inline_csf)
+            model.attach_experts(experts)
+        gc.collect()
+        release_unused()
+        torch.cuda.empty_cache()
     weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
 
     if progress is not None:
@@ -592,6 +608,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             stage_limit = (model.model.yoco_boundary_layer_idx
                            if model.yoco_keep_tokens is not None and model.yoco_keep_tokens < staging.min_rows
                            else len(model.model.layers))
+            mover_layer_indices = (
+                {tier: idx for idx, (tier, _) in enumerate(experts.mover.layers)}
+                if experts.mover is not None else {}
+            )
             for index in range(stage_limit):
                 expert = experts.weights[f"layers.{index}.ffn"]
                 placement = placements[f"layers.{index}.ffn"]
@@ -601,10 +621,15 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     0 if expert.host_tier is None else expert.host_tier.rows
                 )
                 if expert.host_tier is not None and cold_budget >= staging.min_cold_experts:
+                    worker_mover = None
+                    mover_layer_idx = None
                     if is_indir:
                         stage_map = expert.host_tier.live_slot_map
                         stage_ids = range(expert.host_tier.rows)
                         max_cold_rows = cold_budget
+                        if expert.host_tier in mover_layer_indices:
+                            worker_mover = experts.mover
+                            mover_layer_idx = mover_layer_indices[expert.host_tier]
                     else:
                         stage_map = expert.expert_map
                         stage_ids = host_experts
@@ -613,6 +638,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                         expert.host_tier, streams[len(expert_stagers) % 2],
                         stage_map, stage_ids, session=session, workspace=arena,
                         name=f"prefill-stage-{index}", min_cold=staging.min_cold_experts,
+                        worker_mover=worker_mover, layer_idx=mover_layer_idx,
                         max_cold_rows=max_cold_rows)
             if not expert_stagers:
                 raise ValueError("prefill staging requires eligible target host experts")
@@ -673,7 +699,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                         if terminal:
                             forward = ReferenceGeneration(model, batch_op, history, completion, frame, sequence,
                                 session=session, vision=vision_state if mode == "prefill" else None,
-                                speculation_enabled=enabled)
+                                speculation_enabled=enabled, workspace=arena, name=name)
                         else:
                             forward = ReferencePrefill(model, batch_op, history, completion, frame, sequence,
                                 vision=vision_state)
@@ -736,7 +762,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             for capacity in config.batch_capacities:
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
-                    rows=capacity, session=session, speculation_enabled=enabled)
+                    rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
@@ -749,10 +775,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     transient.close()
     release_unused()
+    torch.cuda.empty_cache()
     if progress is not None:
-        progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
-                 f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
-                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+        msg = (f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
+               f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
+               f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+        progress(msg)
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
 
     unbacked_dynamic = []
@@ -944,7 +972,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
         "vocabulary_parallel_sampling": False,
-        "target_logits_dtype": "float32",
+        "target_logits_dtype": "bfloat16" if getattr(model, "target_head", None) is not None else "float32",
         "draft_logits_dtype": ("bfloat16" if config.draft_head_quantization is not None else "float32") if config.dspark else None,
         "offloaded_bytes": offloaded_bytes,
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,

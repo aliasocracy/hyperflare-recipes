@@ -743,3 +743,120 @@ def test_reference_vision_partitions_padded_varlen_tail_and_preserves_compute_sm
     restored = ReferenceVision.__new__(ReferenceVision)
     restored.__setstate__(state)
     assert restored._compute_sm_count == 144
+
+
+def test_sm103_inline_csf_and_host_embed_config_and_numpy_packer(options, snapshot, tmp_path):
+    import numpy as np
+    from hyperflare_recipes.components.megamoe_weights import pack_mxfp4_csf_layer_numpy
+    from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
+
+    cfg = SM103Config(
+        options.placements,
+        host_lane_clusters=4,
+        execution="reference",
+        context=262144,
+        prefill_staging=PrefillExpertStaging(256, 8),
+        inline_csf=True,
+        host_embed_tokens=True,
+    )
+    path = tmp_path / "sm103-csf.json"
+    path.write_text(json.dumps(cfg.to_dict()))
+    loaded = SM103Config.load(path)
+    assert loaded == cfg
+    assert loaded.inline_csf is True
+    assert loaded.host_embed_tokens is True
+
+    model = ModelConfig.load(snapshot)
+    base_cfg = replace(cfg, inline_csf=False, host_embed_tokens=False)
+    assert cfg.expert_bytes(model, dspark=True)["hbm"] < base_cfg.expert_bytes(model, dspark=True)["hbm"]
+    assert cfg.staging_bytes(model) < base_cfg.staging_bytes(model)
+
+    rng = np.random.default_rng(7)
+    hidden, inter, experts = 256, 128, 2
+    l1_cols, l2_cols = hidden // 32, inter // 32
+    l1_bb, l2_bb = (l1_cols + 7) // 8, (l2_cols + 7) // 8
+    l1_sw, l2_sw = 16 + 16 * l1_bb, 16 + 16 * l2_bb
+
+    def synth(rows, cols, bb, sw):
+        bases = rng.integers(100, 140, size=(rows // 16, 16), dtype=np.uint8)
+        bits = rng.integers(0, 256, size=(rows // 16, 16 * bb), dtype=np.uint8)
+        fixed = np.concatenate([bases, bits], axis=1)
+        exc_pos = np.array([0, 7, 13 * cols + 3, (rows - 1) * cols + (cols - 1)], dtype=np.uint32)
+        # Exercise both inline (<=64) and overflow (>64) exceptions in the first N-tile
+        exc_pos = np.array([r * cols + (r % cols) for r in range(min(72, rows))], dtype=np.uint32)
+        exc_val = np.array([180 + (i % 50) for i in range(len(exc_pos))], dtype=np.uint32)
+        exc = (exc_val << 24) | exc_pos
+        expanded = np.empty((rows, cols), dtype=np.uint8)
+        bview = bits.reshape(rows // 16, 16, bb)
+        for s in range(rows // 16):
+            for r in range(16):
+                for c in range(cols):
+                    expanded[s * 16 + r, c] = bases[s, r] + ((int(bview[s, r, c // 8]) >> (c & 7)) & 1)
+        for p, v in zip(exc_pos, exc_val):
+            expanded[int(p) // cols, int(p) % cols] = int(v)
+        return fixed.reshape(-1), exc, expanded
+
+    w1_f, w1_e, w1_exp, w3_f, w3_e, w3_exp, w2_f, w2_e, w2_exp = [], [], [], [], [], [], [], [], []
+    for _ in range(experts):
+        a, b, c = synth(inter, l1_cols, l1_bb, l1_sw)
+        w1_f.append(a); w1_e.append(b); w1_exp.append(c)
+        a, b, c = synth(inter, l1_cols, l1_bb, l1_sw)
+        w3_f.append(a); w3_e.append(b); w3_exp.append(c)
+        a, b, c = synth(hidden, l2_cols, l2_bb, l2_sw)
+        w2_f.append(a); w2_e.append(b); w2_exp.append(c)
+
+    l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_layer_numpy(
+        w1_f, w1_e, w3_f, w3_e, w2_f, w2_e, hidden_size=hidden, intermediate_size=inter,
+    )
+    assert l1_pkt.shape[1] % 16 == 0 and l2_pkt.shape[1] % 16 == 0
+    assert l1_ovf.size % 4 == 0 and l2_ovf.size % 4 == 0
+
+    def decode_all(pkts, ovf, shape_n, shape_k):
+        n_tiles, k_tiles = shape_n // 128, shape_k // 128
+        hdr_off = 128 + k_tiles * 64
+        out = np.zeros((experts, shape_n, k_tiles), dtype=np.uint32)
+        for e in range(experts):
+            for nb in range(n_tiles):
+                nt = e * n_tiles + nb
+                pkt = pkts[nt]
+                bases_u32 = pkt[:128].view(np.uint32)
+                bits_u16 = pkt[128:hdr_off].view(np.uint16).reshape(k_tiles, 32)
+                hdr = pkt[hdr_off:hdr_off + 16].view(np.uint32)
+                mask64 = int(hdr[0]) | (int(hdr[1]) << 32)
+                exc_cnt = int(hdr[2])
+                ovf_off = int(hdr[3])
+                inline_exc = pkt[hdr_off + 16:hdr_off + 16 + 64 * 4].view(np.uint32)
+                exc_pos = 0
+                for kb in range(k_tiles):
+                    tile_u32 = np.zeros(128, dtype=np.uint32)
+                    for lane in range(32):
+                        base4 = int(bases_u32[lane])
+                        b16 = int(bits_u16[kb, lane])
+                        for i in range(4):
+                            base = (base4 >> (i * 8)) & 0xFF
+                            nib = (b16 >> (i * 4)) & 0xF
+                            val = (base * 0x01010101 + ((nib * 0x00204081) & 0x01010101)) & 0xFFFFFFFF
+                            tile_u32[lane * 4 + i] = np.uint32(val)
+                    if (mask64 >> kb) & 1:
+                        tile_u8 = tile_u32.view(np.uint8)
+                        while exc_pos < exc_cnt:
+                            rec = int(inline_exc[exc_pos]) if exc_pos < 64 else int(ovf[ovf_off + exc_pos - 64])
+                            if (rec >> 24) != kb:
+                                break
+                            tile_u8[rec & 0x1FF] = np.uint8((rec >> 16) & 0xFF)
+                            exc_pos += 1
+                    out[e, nb * 128:(nb + 1) * 128, kb] = tile_u32
+                assert exc_pos == exc_cnt
+        return out
+
+    def utccp(u8):
+        n, cols = u8.shape
+        u32 = u8.reshape(n, cols // 4, 4).view(np.uint32).squeeze(-1)
+        return u32.reshape(n // 128, 4, 32, cols // 4).transpose(0, 2, 1, 3).reshape(n, cols // 4)
+
+    got_l1 = decode_all(l1_pkt, l1_ovf, 2 * inter, hidden)
+    got_l2 = decode_all(l2_pkt, l2_ovf, hidden, inter)
+    for e in range(experts):
+        interleaved = np.stack([w1_exp[e].reshape(inter // 8, 8, l1_cols), w3_exp[e].reshape(inter // 8, 8, l1_cols)], axis=1).reshape(2 * inter, l1_cols)
+        assert np.array_equal(got_l1[e], utccp(interleaved))
+        assert np.array_equal(got_l2[e], utccp(w2_exp[e]))
