@@ -84,8 +84,13 @@ def test_default_catalog_contains_only_packed_rounds_and_width_one_continuations
             expected_drafts = _packed_proposal_depth(
                 signature.batch_capacity, signature.packed_token_capacity, 5
             )
-            assert signature.token_capacity == 6 and signature.draft_tokens == expected_drafts
+            assert signature.token_capacity == expected_drafts + 1 and signature.draft_tokens == expected_drafts
             assert signature.confidence_width == expected_drafts
+            assert signature.packed_token_capacity <= signature.batch_capacity * signature.token_capacity
+            assert name == (
+                f"packed-speculative{signature.batch_capacity}x{signature.token_capacity}"
+                f"-drafts{expected_drafts}-tokens{signature.packed_token_capacity}"
+            )
             assert forward.source.batch == signature.batch_capacity
             assert forward.source.width == expected_drafts + 1
             assert forward.target.width == expected_drafts + 1
@@ -142,7 +147,8 @@ def test_small_physical_budget_keeps_every_width_one_batch(register_catalog):
     batch4_packed = [(forward, s) for forward, s in packed if s.batch_capacity == 4]
     assert {(s.packed_token_capacity, s.draft_tokens) for _, s in batch4_packed} == {(5, 4), (6, 5)}
     for forward, signature in packed:
-        assert forward.source.width == forward.target.width == signature.draft_tokens + 1
+        assert signature.token_capacity == forward.source.width == forward.target.width == signature.draft_tokens + 1
+        assert signature.packed_token_capacity <= signature.batch_capacity * signature.token_capacity
     batch4_proposals = {round.width - 1: round for round in proposals if round.batch == 4}
     assert set(batch4_proposals) == {4, 5}
     assert "draft_backbone" not in batch4_proposals[5].options
@@ -171,7 +177,7 @@ def test_packed_catalog_skips_unused_full_depth_proposal_when_widest_below_draft
     packed = [(forward, s) for _, forward, s in records if "speculative_prefix_limits" in s.inputs]
     assert {(s.packed_token_capacity, s.draft_tokens) for _, s in packed} == {(5, 4), (6, 5)}
     for forward, signature in packed:
-        assert signature.token_capacity == 8
+        assert signature.token_capacity == signature.draft_tokens + 1
         assert forward.source.width == forward.target.width == signature.draft_tokens + 1
 
 

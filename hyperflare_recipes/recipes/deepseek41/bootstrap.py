@@ -398,7 +398,6 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
     for batch, packed_tokens in sorted(config.packed_speculative_shapes,
             key=lambda shape: (shape[1], shape[0]), reverse=True):
-        logical_width = max(config.speculative_widths)
         eff_drafts = (
             config.draft_tokens
             if config.is_dfly2
@@ -409,10 +408,10 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens)
         target.prepare()
-        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        name = f"packed-speculative{batch}x{eff_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
             name=name)
-        add(name, forward, "speculative", batch, logical_width, packed_inputs,
+        add(name, forward, "speculative", batch, eff_width, packed_inputs,
             enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     return confidence
 
