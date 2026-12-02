@@ -17,7 +17,6 @@ import torch
 from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
-    create_dma_all_reduce_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -255,13 +254,16 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             if config.drafting:
                 context_collective = draft_vocabulary_collective = collective
         elif group is not None:
-            # Size decode and prefill reductions for the replicated [T, top_k * hidden] route tensor;
-            # narrower [T, hidden] attention, dense, shared, and draft reductions share the same serial channels.
-            collective = create_all_reduce_runtime(
-                group, device, max_tokens=decode_reduce_tokens, hidden_size=routed_width, ipc=ipc
-            )
-            prefill_collective = create_dma_all_reduce_runtime(
-                group, device, max_tokens=min(tokens, 128), hidden_size=routed_width, ipc=ipc
+            # Share one PCIe AllReduce channel across decode, speculative, and chunked prefill
+            # reductions (sized for [max(decode, min(prefill, 128)), top_k * hidden] routes) so
+            # prefill avoids allocating a separate DmaAllReduce buffer and avoids exploding CUDA
+            # graph node counts across chunked multi-stream DMA reductions.
+            collective = prefill_collective = create_all_reduce_runtime(
+                group,
+                device,
+                max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
+                hidden_size=routed_width,
+                ipc=ipc,
             )
             # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
             vocabulary_collective = create_all_gather_runtime(
