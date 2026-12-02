@@ -527,8 +527,10 @@ def _run_plain_greedy_decode(prepared, prompt: torch.Tensor, count: int) -> list
 def test_ergo_dspark_single_rank_parity(monkeypatch, tmp_path):
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from ignition import runtime_patches
     from ignition.parameters import SpeculationParameters
 
+    runtime_patches.apply()
     _stub_frontend(monkeypatch)
     snapshot = tmp_path / "ergo-mxfp4"
     _build_parity_checkpoint(snapshot, "mxfp4")
@@ -699,3 +701,97 @@ def test_ergo_dspark_tp2_parity(tmp_path):
     for pos in range(4):
         cos = torch.nn.functional.cosine_similarity(gathered_draft_logits[pos], ref_draft_logits[pos], dim=0).item()
         assert cos > 0.99, f"TP2 DSpark draft pos {pos} cosine {cos}"
+
+
+def test_ergo_chunked_moe_prefill_parity(monkeypatch, tmp_path):
+    """Verify chunked MoE (>512 tokens) with partial live rows and incremental DSpark fc projection."""
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from ignition import runtime_patches
+    from ignition.parameters import SpeculationParameters
+
+    runtime_patches.apply()
+    _stub_frontend(monkeypatch)
+    snapshot = tmp_path / "ergo-chunked-mxfp4"
+    _build_parity_checkpoint(snapshot, "mxfp4")
+    draft_snapshot = create_synthetic_dspark_checkpoint(tmp_path / "ergo-chunked-dspark", snapshot)
+
+    params = ErgoParameters(
+        max_concurrency=2,
+        max_concurrency_limit=2,
+        prefill_chunk=1024,
+        speculation=SpeculationParameters(
+            draft_tokens=4,
+            max_draft_tokens=4,
+            token_capacity=32,
+            packed_verification=True,
+            graph_budget=16,
+        ),
+        compiled_forwards=True,
+        autotune_effort="off",
+    )
+    config = PreparationConfig(
+        parameters=params,
+        device=0,
+        context=1024,
+        kernel_cache=str(tmp_path / "kernels"),
+        snapshot_budget_bytes=16 << 20,
+        draft_checkpoint=str(draft_snapshot),
+    )
+    prepared = prepare(snapshot, config)
+    try:
+        from ignition.components.sampling import AdmissionBuffers, RequestAdmission
+
+        forwards = next(r for r in prepared.resources if isinstance(r, dict) and "prefill1024" in r)
+        admission = next(r for r in prepared.resources if isinstance(r, AdmissionBuffers))
+        buffers = prepared.buffers
+        device = buffers["page_tables"].device
+        # 600 tokens crosses the 512-token MoE chunk boundary while leaving 424 inactive tail tokens.
+        torch.manual_seed(19)
+        prompt = torch.randint(12, 1000, (600,), dtype=torch.int64)
+        buffers["request_state_rows"].zero_()
+        buffers["request_state_rows"][0, 0] = 1
+        buffers["row_slot_ids"].fill_(-1)
+        buffers["row_slot_ids"][0] = 0
+        buffers["row_generations"].zero_()
+        buffers["row_generations"][0] = 1
+        buffers["live_rows"].fill_(1)
+        buffers["page_tables"].fill_(-1)
+        buffers["page_tables"][0, :8] = torch.arange(8, dtype=torch.int32, device=device)
+        req = RequestAdmission(
+            generation=1,
+            max_new_tokens=16,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=1,
+            min_p=0.0,
+            repetition_penalty=1.0,
+            presence_penalty=0.0,
+            frequency_penalty=0.0,
+            seed=0,
+            eos_token_ids=(1,),
+        )
+        admission.stage(0, 0, req, prompt.tolist())
+        buffers["admission_count"].fill_(1)
+        buffers["state_request_slots"][0] = 0
+        buffers["state_source_slots"][0] = -1
+        buffers["state_destination_slots"][0] = 1
+        buffers["state_operation"][0] = 1
+        buffers["state_expected_consumed"][0] = 0
+        buffers["state_num_ops"].fill_(1)
+        forwards["init1"]()
+
+        buffers["query_lengths"].zero_()
+        buffers["query_lengths"][0] = 600
+        buffers["token_ids"].zero_()
+        buffers["token_ids"][:600].copy_(prompt.to(device))
+        buffers["sample_enabled"].zero_()
+        buffers["sample_enabled"][0] = 1
+        prefill_obs = forwards["prefill1024"].observe()
+        got_logits = prefill_obs["target.logits"][0].float().cpu()
+
+        ref_logits = reference_forward(snapshot, prompt, device="cuda").float().cpu()[-1]
+        cos = torch.nn.functional.cosine_similarity(got_logits, ref_logits, dim=0).item()
+        assert cos > 0.995, f"chunked 600-tok prefill1024 cosine {cos}"
+    finally:
+        prepared.close()

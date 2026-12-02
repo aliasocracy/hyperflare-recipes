@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
+from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_empty
@@ -202,17 +203,29 @@ class PreparedDecoder:
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "ergo.decoder." + role, shape, dtype, device)
 
-        self.auxiliary_layers = () if weights.draft is None else config.draft.auxiliary_layers
-        self.auxiliary = (
-            example("auxiliary", (tokens, len(self.auxiliary_layers) * config.hidden), torch.bfloat16)
-            if self.auxiliary_layers
-            else None
-        )
-
         local_emb_ex = example("local_embedding", (tokens, config.hidden // shard.world_size), torch.float32)
         residual_ex = example("residual", (tokens, config.hidden), torch.float32)
         hidden_ex = example("hidden", (tokens, config.hidden), torch.bfloat16)
         sampled_ex = example("sampled_hidden", (samples, config.hidden), torch.bfloat16)
+
+        self.auxiliary_layers = () if weights.draft is None else config.draft.auxiliary_layers
+        local_hidden = config.hidden // shard.world_size
+        self.auxiliary = (
+            example("auxiliary", (tokens, local_hidden), torch.bfloat16)
+            if self.auxiliary_layers
+            else None
+        )
+        self.auxiliary_projections = {}
+        if self.auxiliary_layers:
+            aux_part_ex = example("auxiliary_part", (tokens, local_hidden), torch.bfloat16)
+            for slot, layer_index in enumerate(self.auxiliary_layers):
+                self.auxiliary_projections[layer_index] = UnquantizedProjection(
+                    hidden_ex,
+                    weights.draft.projection[slot],
+                    aux_part_ex,
+                    session=session,
+                    name=f"{name}.aux_fc{slot}",
+                ).functional(session=session)
 
         self.embedding = PreparedShardedEmbedding(
             weights.embedding,
@@ -302,15 +315,16 @@ class PreparedDecoder:
         residual = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         hidden = self.initial_norm(residual)
         records = []
-        taps = []
-        tap_layers = self.auxiliary_layers
+        auxiliary_accum = None
         for index, layer in enumerate(self.layers):
             residual, hidden, retained = layer(residual, hidden, metadata)
             if self.mode == "verify":
                 records.append(retained)
-            if index in tap_layers:
-                taps.append(residual.to(torch.bfloat16))
-        auxiliary = torch.cat(taps, dim=-1) if taps else None
+            proj = self.auxiliary_projections.get(index)
+            if proj is not None:
+                part = proj(residual.to(torch.bfloat16)).float()
+                auxiliary_accum = part if auxiliary_accum is None else auxiliary_accum + part
+        auxiliary = None if auxiliary_accum is None else auxiliary_accum.to(torch.bfloat16)
         # After the final layer, post_ffn has already applied the final `norm` into BF16 `hidden`.
         if self.scoring is not None:
             self.scoring(hidden)

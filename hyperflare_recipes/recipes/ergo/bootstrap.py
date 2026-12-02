@@ -261,7 +261,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 group, device, max_tokens=decode_reduce_tokens, hidden_size=routed_width, ipc=ipc
             )
             prefill_collective = create_dma_all_reduce_runtime(
-                group, device, max_tokens=min(tokens, 1024), hidden_size=routed_width, ipc=ipc
+                group, device, max_tokens=min(tokens, 128), hidden_size=routed_width, ipc=ipc
             )
             # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
             vocabulary_collective = create_all_gather_runtime(

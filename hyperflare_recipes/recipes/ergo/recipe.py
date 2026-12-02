@@ -97,17 +97,17 @@ def usage(prepared):
 # - 16 global layers (128-token pages, local KV heads, head_dim=128, K+V FP8)
 #   plus one partial page per slot, 16 KiB last_hidden, and 8 B consumed_tokens, page-aligned.
 _ERGO_PLAIN_RANKS = MappingProxyType({
-    4: RankCosts(13_664_256, 1_048_576, 8 << 30),
-    8: RankCosts(6_848_512, 524_288, 8 << 30),
-    16: RankCosts(6_848_512, 524_288, 8 << 30),
+    4: RankCosts(13_664_256, 1_048_576, 3 << 30),
+    8: RankCosts(6_848_512, 524_288, 3 << 30),
+    16: RankCosts(6_848_512, 524_288, 3 << 30),
 })
 
 # With Amazon-FMR/Ergo-dspark: adds 5 BF16 paged layers (128 tokens, local KV heads, head_dim=128, K+V BF16)
 # to each physical KV page and its partial-page slot in continuation rows (+655,360 B at TP4, +327,680 B at TP8/16).
 _ERGO_DSPARK_RANKS = MappingProxyType({
-    4: RankCosts(14_319_616, 1_703_936, 8 << 30),
-    8: RankCosts(7_176_192, 851_968, 8 << 30),
-    16: RankCosts(7_176_192, 851_968, 8 << 30),
+    4: RankCosts(14_319_616, 1_703_936, 3 << 30),
+    8: RankCosts(7_176_192, 851_968, 3 << 30),
+    16: RankCosts(7_176_192, 851_968, 3 << 30),
 })
 
 

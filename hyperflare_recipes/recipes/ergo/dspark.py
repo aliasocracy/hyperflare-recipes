@@ -112,7 +112,6 @@ class PreparedContext:
         def example(role: str, *shape: int, dtype=torch.bfloat16) -> torch.Tensor:
             return declaration_tensor(examples, "ergo.dspark.context." + role, (tokens, *shape), dtype, device)
 
-        local = example("local", hidden // weights.shard.world_size)
         projected = example("projected", hidden)
         normalized = example("normalized", hidden)
         kv = example("kv", 2 * d.layers * kv_heads * d.head_dim)
@@ -120,11 +119,8 @@ class PreparedContext:
         value = example("value", kv_heads, d.head_dim)
         slots = example("slots", dtype=torch.int64)
 
-        self.project = UnquantizedProjection(
-            auxiliary, draft.projection, local, session=session, name=name + ".fc"
-        ).functional(session=session)
         self.gather = _prepare_context_gather(
-            local, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
+            auxiliary, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
         )
         self.hidden_norm = _norm(projected, draft.hidden_norm, normalized, eps=eps, session=session, name=name + ".hidden_norm")
         self.project_kv = UnquantizedProjection(
@@ -159,7 +155,7 @@ class PreparedContext:
         return self
 
     def __call__(self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata) -> None:
-        projected = self.gather(self.project(auxiliary))
+        projected = self.gather(auxiliary)
         normalized = self.hidden_norm(projected)
         kv = self.project_kv(normalized)
         slots = context_slots(metadata, counts, page_tokens=PAGE_TOKENS)
