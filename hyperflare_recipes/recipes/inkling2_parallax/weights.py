@@ -77,6 +77,7 @@ class Inkling2ParallaxConfig:
     cooldown_steps: int = 16
     max_enqueues: int = 1
     max_predict_rows: int = 128
+    max_score_multiplier: int = 0
 
     @property
     def hbm_slots(self) -> int:

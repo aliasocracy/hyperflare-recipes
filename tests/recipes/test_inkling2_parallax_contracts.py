@@ -119,6 +119,7 @@ def test_parallax_config_defaults_and_export_cli():
     assert parallax_cfg.full_hbm_layers == ()
     assert parallax_cfg.pre_expanded_hbm_scales is True
     assert parallax_cfg.pre_expanded_host_scales is True
+    assert parallax_cfg.max_score_multiplier == 0
 
     cfg = ParallaxPreparationConfig()
     assert cfg.prefill_chunk_size == 24576

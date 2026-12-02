@@ -1133,6 +1133,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                 cooldown_steps=parallax.cooldown_steps,
                 max_enqueues=parallax.max_enqueues,
                 max_predict_rows=parallax.max_predict_rows,
+                max_score_multiplier=parallax.max_score_multiplier,
             )
         )
 

@@ -32,7 +32,14 @@ PREDICTOR_STATE_BYTES = 128
 
 @dataclass(frozen=True)
 class PredictorConfig:
-    """Parameters for the inline on-GPU decayed-miss LRU routing predictor."""
+    """Parameters for the inline on-GPU decayed-miss routing predictor.
+
+    ``max_score_multiplier == 0`` selects uncapped TinyLFU (victim bucket ``sc >> 9``),
+    which prevents swap thrashing when HBM residency is ~60% (such as Inkling-2-Small).
+    ``max_score_multiplier > 0`` selects bounded decayed-LRU (score capped at
+    ``max_score_multiplier * promote_threshold`` and residents below ``promote_threshold``
+    evicted by pure LRU), which improves stale-expert turnover at high (~85%) HBM residency.
+    """
 
     decay_shift: int = 6
     promote_threshold: int = 256
@@ -41,6 +48,7 @@ class PredictorConfig:
     cooldown_steps: int = 16
     max_enqueues: int = 1
     max_predict_rows: int = 128
+    max_score_multiplier: int = 16
 
     def __post_init__(self):
         if any(type(v) is not int for v in vars(self).values()):
@@ -59,6 +67,8 @@ class PredictorConfig:
             raise ValueError("max_enqueues must be in [0, 4]")
         if self.max_predict_rows < 1:
             raise ValueError("max_predict_rows must be positive")
+        if not 0 <= self.max_score_multiplier <= 1024:
+            raise ValueError("max_score_multiplier must be in [0, 1024]")
 
 
 @dataclass(frozen=True)
@@ -177,7 +187,7 @@ def pack_predictor_layer_state(
 ) -> bytes:
     """Pack one 128-byte PredictorLayerState matching mover_kernels.cu."""
     raw = struct.pack(
-        "<4Q11I",
+        "<4Q12I",
         scores_ptr,
         last_seen_ptr,
         born_ptr,
@@ -193,8 +203,9 @@ def pack_predictor_layer_state(
         config.max_enqueues,
         config.max_predict_rows,
         num_host_experts,
+        config.max_score_multiplier,
     )
-    assert len(raw) == 76, len(raw)
+    assert len(raw) == 80, len(raw)
     return raw + b"\x00" * (PREDICTOR_STATE_BYTES - len(raw))
 
 

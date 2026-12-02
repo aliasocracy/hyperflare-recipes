@@ -78,6 +78,10 @@ def test_dynamic_mover_config_validation_rejects_invalid():
         DynamicExpertMoverConfig(cooldown_steps=0)
     with pytest.raises(ValueError, match="max_enqueues"):
         DynamicExpertMoverConfig(max_enqueues=5)
+    with pytest.raises(ValueError, match="max_score_multiplier"):
+        DynamicExpertMoverConfig(max_score_multiplier=-1)
+    assert DynamicExpertMoverConfig(max_score_multiplier=0).predictor_config().max_score_multiplier == 0
+    assert DynamicExpertMoverConfig().predictor_config().max_score_multiplier == 16
 
     # Combining dynamic_mover with prefill_staging roundtrips cleanly and accounts for staging scratch
     combined = SM103Config(
