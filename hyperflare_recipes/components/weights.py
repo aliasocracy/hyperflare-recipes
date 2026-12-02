@@ -1273,7 +1273,10 @@ class DirectWeightLoader:
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
 
     def load_mxfp8_experts(self, prefixes, *, hidden_size, intermediate_size,
-                           intermediate_range=None, swiglu_limit=None):
+                           intermediate_range=None, swiglu_limit=None,
+                           activation="silu",
+                           projection_names=("up_proj", "gate_proj", "down_proj"),
+                           scale_name="weight_scale", weight_name="weight"):
         """Prepare E4M3 experts with their checkpoint E8M0 block scales."""
         import torch
         from b12x.moe import fused_moe as moe
@@ -1283,36 +1286,52 @@ class DirectWeightLoader:
         if is_sm103(self.device):
             raise ValueError("MXFP8 experts require SM120/121")
         prefixes = tuple(prefixes)
+        ungated = activation == "relu2"
+        if ungated:
+            if len(projection_names) != 2:
+                raise ValueError("ungated ReLU-squared MXFP8 experts require two projection names (up, down)")
+            up_name, down_name = projection_names
+            gate_name = None
+        else:
+            if len(projection_names) != 3:
+                raise ValueError("gated MXFP8 experts require three projection names (up, gate, down)")
+            up_name, gate_name, down_name = projection_names
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
         local, count = last - first, len(prefixes)
+        w1_rows = local if ungated else 2 * local
         # No provenance is recorded: _record_fp4_expert_owner_provenance maps unchanged FP4 owners, and
         # b12x swizzles the scale grids copied here, so these experts stay unprovenanced rather than
         # claim a byte mapping that the retained owners do not have.
         plan = moe.plan_weights(source=moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
-            activation=moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16,
+            activation=moe.ActivationSpec(mode="a8", nonlinearity=activation, io_dtype=torch.bfloat16,
                                           swiglu_limit=swiglu_limit),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
-        w13 = persistent_empty((count, 2 * local, hidden_size), dtype=torch.float8_e4m3fn, device=self.device)
+        w13 = persistent_empty((count, w1_rows, hidden_size), dtype=torch.float8_e4m3fn, device=self.device)
         w2 = persistent_empty((count, hidden_size, local), dtype=torch.float8_e4m3fn, device=self.device)
-        s13 = torch.empty((count, 2 * local, hidden_size // 32), dtype=torch.uint8, device=self.device)
+        s13 = torch.empty((count, w1_rows, hidden_size // 32), dtype=torch.uint8, device=self.device)
         s2 = torch.empty((count, hidden_size, local // 32), dtype=torch.uint8, device=self.device)
         for index, prefix in enumerate(prefixes):
-            for projection, values, scales in (
-                ("up_proj", w13[index, :local], s13[index, :local]),
-                ("gate_proj", w13[index, local:], s13[index, local:]),
-                ("down_proj", w2[index], s2[index]),
-            ):
-                source = self._sources[f"{prefix}.{projection}.weight"]
-                scale = self._sources[f"{prefix}.{projection}.weight_scale"]
-                rows, columns = ((hidden_size, intermediate_size) if projection == "down_proj"
+            part_targets = (
+                ((up_name, w13[index], s13[index]),
+                 (down_name, w2[index], s2[index]))
+                if ungated else
+                ((up_name, w13[index, :local], s13[index, :local]),
+                 (gate_name, w13[index, local:], s13[index, local:]),
+                 (down_name, w2[index], s2[index]))
+            )
+            for projection, values, scales in part_targets:
+                source = self._sources[f"{prefix}.{projection}.{weight_name}"]
+                scale = self._sources[f"{prefix}.{projection}.{scale_name}"]
+                is_down = projection == down_name
+                rows, columns = ((hidden_size, intermediate_size) if is_down
                                  else (intermediate_size, hidden_size))
                 if source.dtype != torch.float8_e4m3fn or source.shape != (rows, columns):
                     raise ValueError(f"{prefix}.{projection}: MXFP8 weight geometry or dtype mismatch")
                 if scale.dtype not in (torch.uint8, torch.float8_e8m0fnu) or scale.shape != (rows, columns // 32):
                     raise ValueError(f"{prefix}.{projection}: MXFP8 block scale geometry or dtype mismatch")
-                self._copy(values, source[:, first:last] if projection == "down_proj" else source[first:last])
+                self._copy(values, source[:, first:last] if is_down else source[first:last])
                 scale = scale.view(torch.uint8)
-                self._copy(scales, scale[:, first // 32:last // 32] if projection == "down_proj" else scale[first:last])
+                self._copy(scales, scale[:, first // 32:last // 32] if is_down else scale[first:last])
         self._session.flush()
         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
         return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
