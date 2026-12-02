@@ -319,6 +319,7 @@ class PreparedRound:
             self.decoder.scratch.logits.view(b, w, -1),
             *args,
             self.drafts,
+            token_limits=self.inputs.query_lengths[:b],
         )
         proposals = (
             ()

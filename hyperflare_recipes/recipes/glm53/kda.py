@@ -5,20 +5,20 @@
 """Prepared GLM KDA projections, convolution, recurrence and gated output norm."""
 
 from dataclasses import dataclass, fields
+from types import SimpleNamespace
 
 import torch
 from b12x.sequence import gdn_decode, kda_prefill, short_conv
 from b12x.sequence.gdn_decode import gdn_decode_out as kda_decode_out
 from b12x.sequence.kda_prefill import kda_prefill_out
 
-from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.kda_speculation import KDARecords, _record, register_recording
+from hyperflare_recipes.components.kda_speculation import KDARecords, _record, _record_fused, register_recording
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
 from b12x.preparation import PreparedCall
 from ignition.preparation.scratch import planned_scratch, prime_owners
-from ignition.preparation.tuning import declare
+from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components.recurrent import (
     DeltaMetadata,
@@ -152,7 +152,7 @@ class PreparedGlmKDA:
         self.module, self.weights, self.scratch = module, weights, scratch
         self.arena = workspace
         self.recording = records is not None
-        self.records = self.verification = None
+        self.records = self.fused_plan = self.fused = None
         self.state, self.metadata, self.mode = state, metadata, mode
         module.o_norm.weight = torch.nn.Parameter(weights["o_norm.weight"], requires_grad=False)
         proj_scratch = scratch.rows(self.tokens) if self.row_shard else scratch
@@ -209,21 +209,6 @@ class PreparedGlmKDA:
             "output": (scratch.gated if mode == "decode" else scratch.recurrence).view(self.seg_tokens, self.heads, 128),
         }
         self.options = {"lower_bound": -5.0}
-        if mode == "decode" and records is not None and sm103.is_sm103(self.device):
-            # On SM103 Triton records verification (b12x's CuTe recording runs 1.6x slower there); the gated
-            # output norm follows as a separate launch.
-            from .kda_recovery import PreparedKDAVerification
-
-            self.verification = PreparedKDAVerification(mixed_qkv=scratch.convolved_qkv, raw_g=common["raw_g"],
-                raw_beta=scratch.raw_beta, A_log=weights["A_log"], dt_bias=common["dt_bias"],
-                state=state.recurrent, metadata=metadata, output=scratch.recurrence, records=records,
-                heads=self.heads)
-            self.output_norm = PreparedGatedRMSNorm(scratch.recurrence.view(self.tokens, self.heads, 128),
-                scratch.z.view(self.tokens, self.heads, 128), module.o_norm.weight,
-                scratch.gated.view(self.tokens, self.heads, 128), metadata.num_tokens,
-                eps=module.layer_norm_epsilon)
-            self.recurrent_plan = None
-            return
         if mode == "decode":
             self.options["eps"] = module.layer_norm_epsilon
             # Speculative rounds record each verified token instead of persisting its FP32 state.
@@ -320,6 +305,30 @@ class PreparedGlmKDA:
             session=session, name=f"{name}.{mode}", public_bind=public_bind, bind_method=bind_method,
             mode=mode, workspace=workspace, run_options=self.options,
             set_binding=lambda binding: setattr(self, "recurrence", binding))
+        if self.recording:
+            try:
+                self.fused_plan = gdn_decode.plan_kda_fused_verify(
+                    self.recurrent_plan,
+                    self.conv_plan,
+                    conv_weight=weights["conv1d.weight"],
+                    norm_weight=module.o_norm.weight,
+                    conv_state=conv_state_buf,
+                )
+            except ValueError as error:
+                import warnings
+
+                warnings.warn(f"KDA fused verify disabled for this layer: {error}", stacklevel=2)
+            else:
+                declare(
+                    session,
+                    (
+                        self.fused_plan.request(
+                            name=f"{name}.fused_verify",
+                            prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                        ),
+                    ),
+                )
+                register_finalizer(session, self._finalize_fused, workspace=workspace)
         if mode == "prefill":
             # The canonical sigmoid-gated FP32 RMSNorm, fused, writing the output projection's input.
             self.output_norm = PreparedGatedRMSNorm(scratch.recurrence.view(self.tokens, self.heads, 128),
@@ -327,16 +336,27 @@ class PreparedGlmKDA:
                 scratch.gated.view(self.tokens, self.heads, 128), metadata.num_tokens,
                 eps=module.o_norm.variance_epsilon)
 
+    def _finalize_fused(self):
+        if self.recording and self.fused_plan is not None and self.recurrence is not None and self.conv_binding is not None:
+            try:
+                self.fused = gdn_decode.prepare_kda_fused_verify(
+                    self.recurrence,
+                    self.conv_binding,
+                    retain_examples=False,
+                    plan=self.fused_plan,
+                )
+            except ValueError as error:
+                import warnings
+
+                warnings.warn(f"KDA fused verify disabled for this layer: {error}", stacklevel=2)
+
     def functional(self, *, session):
         if self.gate_overlap is not None:
             self.gate_overlap.functional(session=session)
         for key, projection in self.projections.items():
             release = self.runtime_weights and key != "g_a_proj"
             projection.functional(session=session, release_weight=release)
-        if self.verification is not None:
-            self.verification.functional()
-            self.output_norm.functional(session=session, dynamic_live=True)
-        elif self.mode == "prefill":
+        if self.mode == "prefill":
             self.output_norm.functional(session=session, dynamic_live=True)
         self.scratch = self.metadata = self.records = None
         self.arena.register_preparation_release(self._release_bindings)
@@ -365,6 +385,18 @@ class PreparedGlmKDA:
             z = self.projections["g_b_proj"](gate_input)
         else:
             z = self.gate_overlap.finish(pending, raw_g)
+        raw_g = raw_g.view(tokens, self.heads, 128)
+        z = z.view(tokens, self.heads, 128)
+        raw_beta = projected[:, 3 * self.width:3 * self.width + self.heads]
+        gated = scratch.gated.view(tokens, self.heads, 128)
+        if self.mode == "decode" and self.recording and self.fused is not None:
+            _record_fused([projected_qkv, raw_g, raw_beta, z, self.weights["A_log"],
+                self.weights["dt_bias"].view(self.heads, 128), self.module.o_norm.weight,
+                self.weights["conv1d.weight"], metadata.query_start_loc,
+                metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens,
+                metadata.state_indices, metadata.num_seqs, metadata.num_tokens],
+                self.state.recurrent, gated, *records, self.state.convolution, self.handle)
+            return self.projections["o_proj"](gated.reshape(tokens, -1))
         conv_args = dict(x=projected_qkv, conv_weight=self.weights["conv1d.weight"],
             query_start_loc=metadata.query_start_loc, state_slot_ids=metadata.convolution_slots,
             state_is_fresh=metadata.fresh, num_accepted_tokens=metadata.accepted_tokens,
@@ -373,17 +405,7 @@ class PreparedGlmKDA:
         conv_scratch = torch.empty(self.conv_plan.scratch_specs()[0].nbytes,
                                    dtype=torch.uint8, device=source.device)
         run_short_conv(self.conv_plan, scratch=conv_scratch, **conv_args)
-        raw_g = raw_g.view(tokens, self.heads, 128)
-        z = z.view(tokens, self.heads, 128)
-        raw_beta = projected[:, 3 * self.width:3 * self.width + self.heads]
-        gated = scratch.gated.view(tokens, self.heads, 128)
-        if self.verification is not None:
-            recurrence = scratch.recurrence.view(tokens, self.heads, 128)
-            self.verification(mixed_qkv=scratch.convolved_qkv, raw_g=raw_g, raw_beta=raw_beta,
-                A_log=self.weights["A_log"], dt_bias=self.weights["dt_bias"].view(self.heads, 128),
-                state=self.state.recurrent, metadata=metadata, output=recurrence, records=records)
-            gated = self.output_norm(recurrence, z, live=metadata.num_tokens)
-        elif self.mode == "decode" and self.recording:
+        if self.mode == "decode" and self.recording:
             record_scratch = torch.empty((self.record_scratch_bytes,), dtype=torch.uint8, device=self.device)
             _record([scratch.convolved_qkv, raw_g, raw_beta, z, self.weights["A_log"],
                      self.weights["dt_bias"].view(self.heads, 128), self.module.o_norm.weight,
@@ -615,6 +637,20 @@ class PreparedGlmKDA:
         else:
             new_conv_full = new_conv_3
         self.state.convolution.index_copy_(0, conv_slot, new_conv_full.unsqueeze(0))
+
+    def run_fused(self, reads, recurrent_state, output, corrections, keys_gates, convolution_state):
+        (qkv, raw_g, raw_beta, z, A_log, dt_bias, norm_weight, conv_weight, query_start_loc,
+         convolution_slots, fresh, accepted_tokens, state_indices, num_seqs, num_tokens) = reads
+        binding = SimpleNamespace(raw_g=raw_g, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias,
+            recurrent_state=recurrent_state, query_start_loc=query_start_loc, state_indices=state_indices,
+            num_accepted_tokens=accepted_tokens,
+            num_seqs=num_seqs, num_tokens=num_tokens, output=output, z=z, norm_weight=norm_weight,
+            correction_cache=corrections, kg_cache=keys_gates)
+        convolution = SimpleNamespace(x=qkv, conv_weight=conv_weight, state_slot_ids=convolution_slots,
+            state_is_fresh=fresh, num_accepted_tokens=accepted_tokens, conv_state=convolution_state,
+            query_start_loc=query_start_loc, num_seqs=num_seqs, num_tokens=num_tokens)
+        self.fused.run_dynamic(binding, convolution, scale=128 ** -.5, lower_bound=-5.0,
+                               eps=self.module.layer_norm_epsilon)
 
     def run_recorded(self, reads, recurrent_state, output, corrections, keys_gates, scratch):
         (mixed_qkv, raw_g, raw_beta, z, A_log, dt_bias, norm_weight, query_start_loc,

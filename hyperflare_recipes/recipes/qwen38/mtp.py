@@ -211,9 +211,13 @@ class PreparedMTP:
         if runtime is not None:
             from hyperflare_recipes.components.collectives import PreparedAllReduce
 
-            self.reductions = tuple(PreparedAllReduce(value, scratch.hidden, runtime=runtime,
-                session=session, coordinator=coordinator, name=f"{name}.{label}_reduce")
-                for label, value in (("attention", scratch.qsa.output), ("moe", self.moe.output)))
+            self.reductions = (
+                PreparedAllReduce(scratch.qsa.output, scratch.hidden, runtime=runtime,
+                    session=session, coordinator=coordinator, name=f"{name}.attention_reduce"),
+                PreparedAllReduce(self.moe.output, scratch.hidden, runtime=runtime,
+                    session=session, coordinator=coordinator, name=f"{name}.moe_reduce",
+                    has_addend=not getattr(self.moe.experts, "reduces_into_shared", False)),
+            )
         if vocabulary_runtime is None and weights.draft_head is not None:
             self.lm_head = QuantizedProjection(scratch.selected_hidden, weights.draft_head, scratch.logits,
                                                session=session, name=f"{name}.lm_head", activation_mode="a16", workspace=workspace)
@@ -266,9 +270,14 @@ class PreparedMTP:
             block = self.reductions[0](block)
         residual, normalized = self.attn_hc.combine_norm_runtime(residual, block, injection)
         mixed, injection = self.mlp_hc.mix_runtime(residual, normalized)
-        block = self.moe(mixed)
-        if self.reductions:
-            block = self.reductions[1](block)
+        if (self.reductions and getattr(self.reductions[1], "fused_addend", False)
+                and not getattr(self.moe.experts, "reduces_into_shared", False)):
+            routed, shared = self.moe(mixed, combine_output=False)
+            block = self.reductions[1](routed, addend=shared)
+        else:
+            block = self.moe(mixed)
+            if self.reductions:
+                block = self.reductions[1](block)
         residual = self.mlp_hc.combine_runtime(residual, block, injection)
         residual.masked_fill_(~active[:, None], 0)
         hidden, _ = self.final_mixer.mix_runtime(residual)

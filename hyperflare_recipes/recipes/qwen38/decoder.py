@@ -448,7 +448,8 @@ class PreparedDecoder:
                     partitions=getattr(state, "gdn_partitions", None))
             moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                 scratch=layer_scratch.moe, workspace=workspaces,
-                projection_workspace=workspaces, prefill=state.mode == "prefill")
+                projection_workspace=workspaces, prefill=state.mode == "prefill",
+                num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if self.pipelined_prefill:
                 from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce
@@ -476,9 +477,13 @@ class PreparedDecoder:
             elif runtime is not None:
                 from hyperflare_recipes.components.collectives import PreparedAllReduce
 
-                self.reductions.append(tuple(PreparedAllReduce(value, scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.{label}_reduce")
-                    for label, value in (("attention", attention.scratch.output), ("moe", moe.output))))
+                self.reductions.append((
+                    PreparedAllReduce(attention.scratch.output, scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce"),
+                    PreparedAllReduce(moe.output, scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce",
+                        has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                ))
             if progress is not None:
                 progress(f"prepared {name} layer {index + 1}/48")
         module = language.layers[1].ple
@@ -759,9 +764,14 @@ class PreparedDecoder:
                     block = self.reductions[index][0](block)
                 residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                 mixed, injection = mlp_hc.mix_runtime(residual, normalized)
-                block = moe(mixed)
-                if self.reductions:
-                    block = self.reductions[index][1](block)
+                if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
+                        and not getattr(moe.experts, "reduces_into_shared", False)):
+                    routed, shared = moe(mixed, num_valid_tokens=runtime.gdn.num_tokens, combine_output=False)
+                    block = self.reductions[index][1](routed, addend=shared)
+                else:
+                    block = moe(mixed, num_valid_tokens=runtime.gdn.num_tokens)
+                    if self.reductions:
+                        block = self.reductions[index][1](block)
                 if index == 0 or (not self.sample and index + 1 == len(self.layers)):
                     residual = mlp_hc.combine_runtime(residual, block, injection)
                     normalized = None

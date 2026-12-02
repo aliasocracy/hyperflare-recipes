@@ -42,7 +42,7 @@ class PreparedPredictor:
             reduce_output=not fused, buffers=buffers, **common)
         # FP8 activation rounding compounds through the predictor feedback chain.
         mlp = PreparedFeedForward(layer, w["layer"], c, scratch, name=name + ".mlp", overlap=False,
-                                 activation_mode="a16", **common)
+                                 activation_mode="a16", num_valid_tokens=metadata.live_counts[:1], **common)
         self.layer = PreparedDecoderLayer(w["layer"], attention, mlp, scratch, c.text["rms_norm_eps"],
                                          session=session, name=name + ".layer", runtime=runtime, coordinator=coordinator)
         self.head = None

@@ -276,7 +276,8 @@ class PreparedMLP:
 class PreparedLatentMoE:
     def __init__(self, weights, source, config, shard, *, runtime, router_runtime, coordinator,
                  session, name, workspace, storage, route_runtime=None, prefill_route_runtime=None, examples=None,
-                 chunk_rows=None, row_shard_prefill=False, expert_rs_runtime=None, split_moe=False):
+                 chunk_rows=None, row_shard_prefill=False, expert_rs_runtime=None, split_moe=False,
+                 num_valid_tokens=None):
         tokens, hidden = source.shape
         c, device = config.text, source.device
         latent = c["routed_expert_hidden_size"]
@@ -485,7 +486,8 @@ class PreparedLatentMoE:
                         name=name + ".router_gather").functional(session=session)
                 self.router = PreparedRouter(logits_full, routes, score_func="sigmoid", correction_bias=weights["correction"],
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
-                    name=name + ".route").functional(session=session)
+                    name=name + ".route",
+                    num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
         # Split MoE overlaps the cooperative persistent W4A16 kernel with auxiliary-stream
         # collectives; reserving 4 SMs keeps the cooperative grid below the full SM count so
         # concurrent collective CTAs can always be scheduled without barrier deadlock.
@@ -566,7 +568,7 @@ class PreparedLatentMoE:
         scale_columns(col_normed, self.latent_norm, up_input)
         return self.up(up_input) + shared
 
-    def __call__(self, source, *, fuse_add=False):
+    def __call__(self, source, *, fuse_add=False, num_valid_tokens=None):
         dual = getattr(self, "dual_down_router", None)
         if dual is not None:
             from b12x.gemm.bf16_gemv import bf16_dual_gemv_out
@@ -595,7 +597,7 @@ class PreparedLatentMoE:
                 gathered = self.router_gather(router_input.view(torch.bfloat16)).view(torch.float32)
                 logits = gathered.view(source.shape[0], self.world, self.router_width)[:, :, :self.local_experts].reshape(source.shape[0], -1)
                 latent = self.down_reduce(self.down(source.index_select(1, self.hidden_columns)))
-            routes = self.router(logits)
+            routes = self.router(logits, num_valid_tokens=None if self.pipelined else num_valid_tokens)
             ids, route_weights = routes.ids, routes.weights
         partial = self.experts(latent, ids, route_weights)
         if self.row_norm is None:
@@ -767,12 +769,14 @@ class PreparedDecoder:
                     prefill_route_runtime=prefill_route_runtime if (mode == "prefill" or tokens > ROUTE_ROWS) else None,
                     coordinator=coordinator, session=session, name=prefix + ".moe", workspace=workspace, storage=buffers,
                     examples=examples, chunk_rows=pipeline_chunk, row_shard_prefill=self.row_shard_prefill,
-                    expert_rs_runtime=rs_runtime if self.row_shard_prefill else None, split_moe=use_split_moe)
+                    expert_rs_runtime=rs_runtime if self.row_shard_prefill else None, split_moe=use_split_moe,
+                    num_valid_tokens=metadata.live_counts[:1])
             total = declaration_tensor(examples, "kimi.hidden_output", source.shape, source.dtype, source.device)
             reduce = None
             concurrent_reduce = None
             row_shard_ops = None
             if self.row_shard_prefill:
+                mlp_reduce = None
                 sub_st = reduce_step // world
                 shard_sub = declaration_tensor(examples, "kimi.row_shard.sub", (sub_st, hidden), source.dtype, source.device)
                 n_sub = 2 * self.subchunks
@@ -839,6 +843,11 @@ class PreparedDecoder:
             else:
                 reduce = PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
                     session=session, name=prefix + ".reduce")
+                mlp_reduce = (
+                    PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
+                        session=session, name=prefix + ".mlp_reduce", has_addend=True).functional(session=session)
+                    if isinstance(mlp, PreparedLatentMoE) and not mlp.pipelined else None
+                )
                 mlp_ready = isinstance(mlp, PreparedMLP) or (isinstance(mlp, PreparedLatentMoE) and mlp.pipelined)
                 if (pipeline_chunk is not None and reduce_step is not None and mlp_ready
                         and len(reduce.parts) == tokens // reduce_step
@@ -853,6 +862,8 @@ class PreparedDecoder:
                 if concurrent_reduce is not None:
                     for cr in concurrent_reduce:
                         cr.functional(session=session)
+            if mlp_reduce is not None:
+                mlp.fused_reduce = mlp_reduce
             self.layers.append((w, attention, mlp, reduce, concurrent_reduce, row_shard_ops))
         for index in range(1, len(self.layers)):
             _, _, prev_mlp, _, prev_cr, prev_rs_ops = self.layers[index - 1]
@@ -1637,8 +1648,17 @@ class PreparedDecoder:
             hidden = residual.mix(attended, REPLACE if boundary else ADD, sources=committed + boundary, write=-1,
                 score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps,
                 output=torch.empty_like(delta), reduction_choice=after_attention)
+            mlp_reduce = getattr(mlp, "fused_reduce", None)
             if preceding is not None and preceding.fused and isinstance(mlp, PreparedLatentMoE):
-                delta, preceding_addend = mlp(hidden, fuse_add=True)
+                delta, preceding_addend = mlp(hidden, fuse_add=True, num_valid_tokens=m.live_counts[:1])
+            elif (preceding is None and isinstance(mlp, PreparedLatentMoE)
+                  and mlp_reduce is not None and getattr(mlp_reduce, "fused_addend", False)):
+                delta, shared = mlp(hidden, fuse_add=True, num_valid_tokens=m.live_counts[:1])
+                delta, preceding_addend = mlp_reduce(delta, addend=shared), None
+                mode = ADD
+                continue
+            elif isinstance(mlp, PreparedLatentMoE):
+                delta, preceding_addend = mlp(hidden, num_valid_tokens=m.live_counts[:1]), None
             else:
                 delta, preceding_addend = mlp(hidden), None
             mode = ADD

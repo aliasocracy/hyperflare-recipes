@@ -97,7 +97,7 @@ def partial_rotary(values, positions, inverse):
 
 class PreparedAttention(torch.nn.Module):
     def __init__(self, layer, weights, config, shard, source, scratch, metadata, pool, *, mode,
-                 runtime, coordinator, session, name, workspace):
+                 runtime, coordinator, session, name, workspace, reduce_output=True):
         super().__init__()
         self.geometry, self.metadata = config.attention(layer), metadata
         scratch = self.scratch = scratch.for_kv_heads(self.geometry.local(shard)[1])
@@ -112,8 +112,9 @@ class PreparedAttention(torch.nn.Module):
         else:
             self.output_projection = UnquantizedProjection(attended, weights.output, scratch.partial,
                                                            session=session, name=name + ".output")
-        self.reduction = PreparedAllReduce(scratch.partial, scratch.output, runtime=runtime,
-                                           coordinator=coordinator, session=session, name=name + ".reduce")
+        self.reduction = (PreparedAllReduce(scratch.partial, scratch.output, runtime=runtime,
+                                            coordinator=coordinator, session=session, name=name + ".reduce")
+                          if reduce_output else None)
         geometry = self.geometry
         self.inverse = 1.0 / (geometry.theta ** (torch.arange(0, geometry.rotary_dim, 2,
                                    dtype=torch.float32, device=source.device) / geometry.rotary_dim))
@@ -212,6 +213,8 @@ class PreparedAttention(torch.nn.Module):
             commit_window(self.key_cache, s.key, m.state_rows[0], m.starts[0], m.lengths[0])
             commit_window(self.value_cache, s.value, m.state_rows[0], m.starts[0], m.lengths[0])
         s.partial.copy_(self.output_projection(s.attended.flatten(1)))
+        if self.reduction is None:
+            return s.partial, None
         return self.reduction(s.partial).view_as(hidden_states), None
 
     def commit(self, counts):

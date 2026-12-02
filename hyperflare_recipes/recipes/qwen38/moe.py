@@ -171,7 +171,8 @@ class PreparedQwenMoe:
 
     def __init__(self, source, weights: QwenMoeWeights, *, session: PreparationSession, name: str,
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
-                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False):
+                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False,
+                 num_valid_tokens: torch.Tensor | None = None):
         if (weights.experts.num_experts, weights.experts.hidden_size) != (512, 2560):
             raise ValueError("Qwen MoE requires all 512 experts with hidden size 2560")
         if tuple(weights.router.shape) != (512, 2560):
@@ -188,7 +189,8 @@ class PreparedQwenMoe:
         self.routed_output, self.output = scratch.routed_output, scratch.output
         self.router_projection = UnquantizedProjection(source, weights.router, self.router_logits,
             session=session, name=f"{name}.router")
-        self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
+        self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk",
+            num_valid_tokens=num_valid_tokens)
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
@@ -219,13 +221,14 @@ class PreparedQwenMoe:
         self.routed_output = self.output = None
         return self
 
-    def _functional(self, source):
+    def _functional(self, source, *, num_valid_tokens=None, combine_output=True):
         if self.concurrent_shared is None:
             projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
         logits = self.router_projection(source)
-        routes = self.routing(logits)
+        routes = (self.routing(logits) if num_valid_tokens is None
+                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
             if self.concurrent_shared is not None:
@@ -237,7 +240,9 @@ class PreparedQwenMoe:
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
+        if not combine_output:
+            return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def __call__(self, source: torch.Tensor) -> torch.Tensor:
-        return self._functional(source)
+    def __call__(self, source: torch.Tensor, *, num_valid_tokens=None, combine_output=True) -> torch.Tensor:
+        return self._functional(source, num_valid_tokens=num_valid_tokens, combine_output=combine_output)

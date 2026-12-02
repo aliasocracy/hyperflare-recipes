@@ -1498,7 +1498,7 @@ class PreparedChunkedAllReduce:
     for decode can also reduce prefill activations; the chunks run in order on one stream.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
         rows = source.shape[0]
         step = rows
         if runtime is not None and _roce(runtime):
@@ -1523,8 +1523,10 @@ class PreparedChunkedAllReduce:
                     step = (step + 1) // 2
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         self.parts = [PreparedAllReduce(source[begin:end], output[begin:end], runtime=runtime, session=session,
-                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
+                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}",
+                                        has_addend=has_addend)
                       for index, (begin, end) in enumerate(self.bounds)]
+        self.fused_addend = all(part.fused_addend for part in self.parts)
         self.output = output
 
     def functional(self, *, session):
@@ -1536,7 +1538,7 @@ class PreparedChunkedAllReduce:
                 part.functional(session=session)
         return self
 
-    def __call__(self, source, output=None, *, parts=None, dependencies=()):
+    def __call__(self, source, output=None, *, parts=None, dependencies=(), addend=None):
         if parts is None:
             start_part, end_part = 0, len(self.parts)
         else:
@@ -1560,8 +1562,13 @@ class PreparedChunkedAllReduce:
             begin, end = self.bounds[idx]
             lo, hi = begin - base, end - base
             deps = dependencies if prev is None else (*dependencies, prev)
-            if deps:
+            part_addend = None if addend is None else addend[lo:hi]
+            if deps and part_addend is not None:
+                self.parts[idx](source[lo:hi], output[lo:hi], dependencies=deps, addend=part_addend)
+            elif deps:
                 self.parts[idx](source[lo:hi], output[lo:hi], dependencies=deps)
+            elif part_addend is not None:
+                self.parts[idx](source[lo:hi], output[lo:hi], addend=part_addend)
             else:
                 self.parts[idx](source[lo:hi], output[lo:hi])
             prev = output[lo:hi]

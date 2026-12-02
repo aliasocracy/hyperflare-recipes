@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 import torch
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedAllReduceRMSNorm
+from hyperflare_recipes.components.collectives import (
+    PreparedAllReduce,
+    PreparedAllReduceAdd,
+    PreparedAllReduceRMSNorm,
+)
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -73,7 +77,7 @@ class Scratch:
 
 class PreparedFeedForward(torch.nn.Module):
     def __init__(self, layer, weights, config, scratch, *, runtime, coordinator, session, name, workspace, overlap,
-                 reduce_output=True, activation_mode="auto"):
+                 reduce_output=True, activation_mode="auto", num_valid_tokens=None):
         super().__init__()
         self.scratch = scratch
         source = scratch.normalized
@@ -90,7 +94,7 @@ class PreparedFeedForward(torch.nn.Module):
                                                            session=session, name=name + ".router")
             self.router = PreparedRouter(scratch.router_logits, scratch.router, session=session, name=name + ".route",
                 score_func="sigmoid", renormalize=True, routed_scaling_factor=c["moe_router_scaling_factor"],
-                correction_bias=weights.correction)
+                correction_bias=weights.correction, num_valid_tokens=num_valid_tokens)
             self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids, scratch.router.weights,
                 scratch.experts, session=session, name=name + ".experts", workspace=workspace,
                 router_plan=self.router.plan)
@@ -128,7 +132,7 @@ class PreparedFeedForward(torch.nn.Module):
 
 class PreparedDecoderLayer(torch.nn.Module):
     def __init__(self, weights, attention, feed_forward, scratch, epsilon, *, session, name, accumulate=False,
-                 runtime=None, coordinator=None, input_normalized=False, next_norm=None):
+                 runtime=None, coordinator=None, input_normalized=False, next_norm=None, final_add=False):
         super().__init__()
         self.attention, self.feed_forward = attention, feed_forward
         self.input_norm = None if input_normalized else PreparedRMSNorm(scratch.residual, weights.input_norm, scratch.normalized,
@@ -148,6 +152,10 @@ class PreparedDecoderLayer(torch.nn.Module):
             next_norm, scratch.normalized, eps=epsilon, runtime=runtime, coordinator=coordinator, session=session,
             name=name + ".mlp_reduce_norm", zero_centered=True,
             reduction_dtype=torch.bfloat16 if weights.experts is None else None)
+        self.output_add = None if (next_norm is not None or not final_add) else PreparedAllReduceAdd(mlp_output,
+            scratch.residual, runtime=runtime, coordinator=coordinator, session=session,
+            name=name + ".mlp_reduce_add",
+            reduction_dtype=torch.bfloat16 if weights.experts is None else None)
 
     def forward(self, residual, update=None):
         hidden = update if self.input_norm is None else self.input_norm(residual, update)
@@ -155,7 +163,12 @@ class PreparedDecoderLayer(torch.nn.Module):
         normalized = (self.post_attention_norm(attended, residual) if self.fused_attention
                       else self.post_attention_norm(residual, attended))
         update = self.feed_forward(normalized)
-        return update if self.output_norm is None else self.output_norm(update, residual)
+        if self.output_norm is not None:
+            return self.output_norm(update, residual)
+        if self.output_add is not None:
+            self.output_add(update, residual)
+            return None
+        return update
 
 
 class PreparedDecoder:
@@ -177,11 +190,14 @@ class PreparedDecoder:
             attention = PreparedAttention(index, w, weights.config, weights.shard, scratch.normalized,
                 scratch.attention, metadata, pool, mode=mode, name=prefix + ".attention", reduce_output=not fused, buffers=buffers, **common)
             next_norm = weights.layers[index + 1].input_norm if fused and index + 1 < len(weights.layers) else None
+            final_add = fused and next_norm is None
             feed_forward = PreparedFeedForward(index, w, weights.config, scratch, name=prefix + ".mlp",
-                                               overlap=overlap, reduce_output=next_norm is None, **common)
+                                               overlap=overlap, reduce_output=not (next_norm is not None or final_add),
+                                               num_valid_tokens=metadata.live_counts[:1], **common)
             self.layers.append(PreparedDecoderLayer(w, attention, feed_forward, scratch,
                 weights.config.text["rms_norm_eps"], session=session, name=prefix, accumulate=index > 0,
-                runtime=runtime, coordinator=coordinator, input_normalized=fused and index > 0, next_norm=next_norm))
+                runtime=runtime, coordinator=coordinator, input_normalized=fused and index > 0, next_norm=next_norm,
+                final_add=final_add))
         self.sampled_hidden = (torch.empty_like(scratch.hidden) if buffers is None
                                else buffers.zeros(scratch.hidden.shape, scratch.hidden.dtype))
         self.norm = PreparedRMSNorm(self.sampled_hidden, weights.norm, scratch.hidden,
@@ -204,10 +220,11 @@ class PreparedDecoder:
         update = None
         for layer in self.layers:
             update = layer(residual, update)
-            if layer.output_norm is None:
+            if layer.output_norm is None and layer.output_add is None:
                 # Dense blocks narrow their reduced output before residual addition.
                 update = update.float()
-        residual.add_(update)
+        if update is not None:
+            residual.add_(update)
         if self.auxiliary is not None:
             self.auxiliary.copy_(residual)
         # The checkpoint narrows the residual before its final normalization.

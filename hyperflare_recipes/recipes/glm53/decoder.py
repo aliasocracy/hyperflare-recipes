@@ -135,7 +135,8 @@ class PreparedGlmLayer:
                  context=None, kda_records=None, pipelined=False, row_shard_attention=False,
                  replicated_attention=None, runtime_weights=False, full_attention_input=None,
                  rank_index=None, segment_eye=None, kda_segment_pool=None, kda_local_conv=None,
-                 row_shard_buffers=None, contiguous_shards=False, mlp_quarters=False, gathered_mlp=None):
+                 row_shard_buffers=None, contiguous_shards=False, mlp_quarters=False, gathered_mlp=None,
+                 num_valid_tokens=None):
         if module.block_type not in ("linear_attention", "indexed_attention"):
             raise ValueError("prepared GLM layer requires canonical KDA or sparse MLA attention")
         self.module, self.scratch, self.output = module, scratch, output
@@ -168,7 +169,7 @@ class PreparedGlmLayer:
                               runtime_weights=runtime_weights,
                               rank_index=rank_index, segment_eye=segment_eye,
                               kda_segment_pool=kda_segment_pool, kda_local_conv=kda_local_conv,
-                              row_shard_buffers=row_shard_buffers)
+                              row_shard_buffers=row_shard_buffers, num_valid_tokens=num_valid_tokens)
             return
 
         if gathered_input is None:
@@ -392,7 +393,8 @@ class PreparedGlmLayer:
                      mode, collective, session, name, workspace, mlp_mhc, options, output, defer_post,
                      gathered_input, max_cache_pages, context, kda_records,
                      row_shard_attention=False, replicated_attention=None, runtime_weights=False, rank_index=None,
-                     segment_eye=None, kda_segment_pool=None, kda_local_conv=None, row_shard_buffers=None):
+                     segment_eye=None, kda_segment_pool=None, kda_local_conv=None, row_shard_buffers=None,
+                     num_valid_tokens=None):
         reduce, suffix = (PreparedAllReduce, "reduce") if gathered_input is None else (PreparedReduceScatter, "scatter")
         self.attention_gather = self.mlp_gather = None
         self.sinit_gather = self.halo_gather = self.scan_gather = self.cache_gather = None
@@ -470,13 +472,15 @@ class PreparedGlmLayer:
             )
             self.mlp = PreparedGlmMoe(module.mlp, mlp_input, mlp_weights, scratch.mlp,
                                       session=session, name=f"{name}.moe", workspace=workspace,
-                                      prefill=mode == "prefill", reserve_sms=moe_reserve_sms)
+                                      prefill=mode == "prefill", reserve_sms=moe_reserve_sms,
+                                      num_valid_tokens=num_valid_tokens if gathered_input is None else None)
         else:
             self.mlp = PreparedMLP(mlp_input, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp", workspace=workspace,
                 swiglu_limit=module.mlp.swiglu_limit)
+        mlp_reduce_kwargs = {"has_addend": True} if (gathered_input is None and isinstance(self.mlp, PreparedGlmMoe)) else {}
         self.mlp_reduce = reduce(scratch.mlp.output, scratch.mlp_output,
-            name=f"{name}.mlp_{suffix}", **collective)
+            name=f"{name}.mlp_{suffix}", **mlp_reduce_kwargs, **collective)
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
 
@@ -545,7 +549,8 @@ class PreparedGlmLayer:
         return self
 
     def __call__(self, source, metadata, carry=None, *, records=None, pos_sh=None, attn_weights=None,
-                 weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None):
+                 weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None,
+                 num_valid_tokens=None):
         if self.has_carry:
             if carry is None:
                 raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
@@ -622,8 +627,14 @@ class PreparedGlmLayer:
         )
         if pending_next_w is not None and channel_token is not None:
             order_barrier(mlp_input, [channel_token])
-        mlp_out = self.mlp(mlp_input)
-        mlp = self._sync_reduce(self.mlp_reduce, mlp_out, channel_token)
+        if (isinstance(self.mlp, PreparedGlmMoe) and self.mlp_gather is None
+                and getattr(self.mlp_reduce, "fused_addend", False)):
+            routed, shared = self.mlp(mlp_input, num_valid_tokens=num_valid_tokens, combine_output=False)
+            mlp = self.mlp_reduce(routed, addend=shared)
+        else:
+            mlp_out = (self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
+                       if isinstance(self.mlp, PreparedGlmMoe) and self.mlp_gather is None else self.mlp(mlp_input))
+            mlp = self._sync_reduce(self.mlp_reduce, mlp_out, channel_token)
         out = mlp if self.post is None else self.post(mlp, mlp_residual, mlp_post, mlp_comb)
         carry_out = (mlp_residual, mlp_post, mlp_comb) if self.post is None else None
         if pending_next_w is not None:

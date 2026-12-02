@@ -43,7 +43,7 @@ class PreparedGlmMoe:
     """One rank's intermediate-sharded expert contribution before all-reduce."""
 
     def __init__(self, module, source, weights, scratch: MoeScratch, *, session, name, workspace, prefill=False,
-                 reserve_sms: int = 0):
+                 reserve_sms: int = 0, num_valid_tokens: torch.Tensor | None = None):
         gate = module.gate
         if (gate.num_group != 1 or gate.topk_group != 1 or gate.top_k != 8 or gate.num_experts != 288
                 or not gate.norm_topk_prob or gate.routed_scaling_factor != 2.5):
@@ -60,7 +60,8 @@ class PreparedGlmMoe:
             session=session, name=f"{name}.router")
         self.routing = PreparedRouter(scratch.router_logits, scratch.router, session=session,
             name=f"{name}.route_topk", score_func="sigmoid", renormalize=True,
-            routed_scaling_factor=2.5, correction_bias=weights.correction)
+            routed_scaling_factor=2.5, correction_bias=weights.correction,
+            num_valid_tokens=num_valid_tokens)
         self.shared = PreparedMLP(source, weights.shared, scratch.shared.gate_up, scratch.shared.intermediate,
             scratch.shared.output, session=session, name=f"{name}.shared", workspace=workspace,
             swiglu_limit=module.config.swiglu_limit)
@@ -85,12 +86,15 @@ class PreparedGlmMoe:
         self.source = self.scratch = self.output = None
         return self
 
-    def __call__(self, source):
+    def __call__(self, source, *, num_valid_tokens=None, combine_output=True):
         logits = self.router_projection(source)
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(source)
-        routes = self.routing(logits)
+        routes = (self.routing(logits) if num_valid_tokens is None
+                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
         routed = self.experts(source, routes.ids, routes.weights)
-        if pending is None and getattr(self.shared, "supports_residual", False):
+        if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
             return self.shared(source, residual=routed)
         shared = self.shared(source) if pending is None else self.concurrent_shared.finish(pending, routed)
+        if not combine_output:
+            return routed, shared
         return torch.add(routed, shared)

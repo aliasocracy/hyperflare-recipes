@@ -84,26 +84,30 @@ class PreparedRouting:
             score_func="sqrtsoftplus", renormalize=True, routed_scaling_factor=1.5,
             correction_bias=weights.correction,
             image_correction_bias=weights.vision_correction if self.image_mask else None,
-            image_mask=mask if self.image_mask else None).functional(session=session))
+            image_mask=mask if self.image_mask else None,
+            num_valid_tokens=metadata.live_counts[:1]).functional(session=session))
         self.vision = None
         if self.prefill and self.text is None:
             routes = RouterScratch.allocate(scratch.router_logits.shape[0], scratch.router_logits.device,
                                             experts=scratch.router_logits.shape[1], top_k=6)
             self.vision = PreparedRouter(scratch.router_logits, routes, session=session, name=name + ".vision",
                 score_func="sqrtsoftplus", renormalize=True, routed_scaling_factor=1.5,
-                correction_bias=weights.vision_correction).functional(session=session)
+                correction_bias=weights.vision_correction,
+                num_valid_tokens=metadata.live_counts[:1]).functional(session=session)
 
     def __call__(self, logits, metadata):
         tokens = metadata.token_ids
+        live = metadata.live_counts[:1]
         if self.text is not None:
-            routes = self.text(logits, image_mask=tokens >= 129280 if self.image_mask else None)
+            routes = self.text(logits, image_mask=tokens >= 129280 if self.image_mask else None,
+                               num_valid_tokens=live)
         else:
             ids = self.token_experts[tokens.clamp(0, 129279)]
             selected = F.softplus(logits).sqrt().gather(1, ids.long())
             weights = selected / selected.sum(-1, keepdim=True) * 1.5
             routes = RouterScratch(torch.zeros_like(weights), ids, weights)
         if self.vision is not None:
-            vision = self.vision(logits)
+            vision = self.vision(logits, num_valid_tokens=live)
             image = tokens[:, None] >= 129280
             routes = RouterScratch(routes.selected_logits, torch.where(image, vision.ids, routes.ids),
                                    torch.where(image, vision.weights, routes.weights))
@@ -256,6 +260,7 @@ class PreparedLayer:
             coordinator=coordinator,
             session=session,
             name=name + ".mlp_reduce",
+            has_addend=True,
         ).functional(session=session)
         self.post = (
             None
@@ -284,7 +289,7 @@ class PreparedLayer:
         routed = self.experts(normalized, routes.ids, routes.weights)
         shared = (self.shared(normalized) if pending is None
                   else self.concurrent_shared.finish(pending, routed))
-        output = self.mlp_reduce(routed + shared)
+        output = self.mlp_reduce(routed, addend=shared)
         if self.post is None:
             return (output, residual, post, comb), records
         result = self.post(output, residual, post, comb, torch.empty_like(residual))

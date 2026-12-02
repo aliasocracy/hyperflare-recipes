@@ -8,7 +8,7 @@ from dataclasses import replace
 import torch
 import triton
 
-from ignition.components.flashinfer_sampling import sample_probabilities
+from ignition.components.flashinfer_sampling import sample_probabilities_out
 from hyperflare_recipes.components.causal_prefix import PreparedCausalPrefixAllocation
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.speculation import (
@@ -271,11 +271,8 @@ class ReferenceSpeculation:
                             markov, step_i=index))
                     scratch = self._scratch(sampler, scores.device)
                     sampler.run(scratch, scores[:, None].contiguous(), candidates=drafts)
-                    for row in range(self.rows):
-                        token, ok = sample_probabilities(scratch["probabilities"][row],
-                            seed[row:row + 1], offset[row:row + 1] + 4 * index, return_valid=True)
-                        sampled[row:row + 1].copy_(token)
-                        row_valid[row:row + 1].copy_(ok)
+                    sample_probabilities_out(scratch["probabilities"][:, 0].contiguous(),
+                        sampled, row_valid, seed, offset + 4 * index, row_independent_rng=True)
                     prior = sampled.long()
                     drafts[:, index].copy_(prior)
                     probabilities[:, index].copy_(scratch["probabilities"][:, 0])

@@ -267,7 +267,12 @@ class PreparedRoutedExperts:
         self.output = output
         self.output_source = output
         self.grouped_output = False
-        if route_output is not None and experts.plan.activation.outer_scale == "token":
+        apply_weight_on_input = bool(routing is not None and routing.apply_router_weight_on_input)
+        if route_output is not None and fused_moe.supports_route_output(
+            experts,
+            apply_router_weight_on_input=apply_weight_on_input,
+            activation_mode=activation_mode,
+        ):
             from hyperflare_recipes.components.collectives import WeightedGroupSource
 
             output = route_output
@@ -277,7 +282,7 @@ class PreparedRoutedExperts:
         self.scratch = None
         self.router = router
         self.route_inputs = {}
-        if router is not None and experts.plan.activation.outer_scale == "token":
+        if router is not None and not self.prequantized_input:
             query = router.plan.query
             routing = replace(routing or fused_moe.RoutingSpec(),
                 logits_dtype=router.dtype, score_func=query.score_func,

@@ -73,12 +73,8 @@ class PreparedKDACommit:
         states = [pool.decoder.layers[i].recurrent for i in layers]
         self.plan = plan
         if plan is None:
-            from .kda_recovery import PreparedKDAReplay
-
-            lengths = torch.zeros(state_indices.shape[0], dtype=torch.int32, device=pool.backing.device)
-            self.replay = PreparedKDAReplay(pool.backing, states, records, state_indices, lengths, num_seqs)
-        else:
-            self.replay = PreparedRecordedKDAReplay(pool.backing, states, records, plan, session=session)
+            raise ValueError("KDA commit requires a prepared recurrence plan")
+        self.replay = PreparedRecordedKDAReplay(pool.backing, states, records, plan, session=session)
         self.replay.functional()
 
     def __call__(self, counts, records, metadata):
@@ -271,6 +267,7 @@ class PreparedRound:
         o, b, w = self.owner, self.batch, self.width
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
+                                                 token_limits=o.inputs.query_lengths[:b],
                                                  workspace=self.sampling_scratch["target"])
         proposals = tuple(PreparedDraftDistribution(self.draft_logits.view(b, 1, -1), *args,
             self.drafts, prefix_offset=i, seed=self.seed, offset=self.offset, sampled=self.sampled,

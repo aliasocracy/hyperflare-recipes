@@ -494,6 +494,11 @@ class Gemma4WeightLoader(DirectWeightLoader):
         compressed = self.config.quantization.get(first_base, {}).get("quant_algo") == "COMPRESSED_NVFP4"
         w_suffix = "weight_packed" if compressed else "weight"
         g_suffix = "weight_global_scale" if compressed else "weight_scale_2"
+        a_suffix = "input_global_scale" if compressed else "input_scale"
+        has_input_scales = all(
+            f"{prefix}.experts.0.{proj}.{a_suffix}" in self._sources
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        )
 
         gate_up_weight = persistent_empty((experts, 2 * local_inter, hidden // 2),
                                           dtype=torch.uint8, device=self.device)
@@ -505,13 +510,20 @@ class Gemma4WeightLoader(DirectWeightLoader):
         down_scale = persistent_empty((experts, hidden, local_inter // 16),
                                       dtype=torch.float8_e4m3fn, device=self.device)
         down_scale_2 = persistent_empty((experts,), dtype=torch.float32, device=self.device)
+        a1_gate_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
+                         if has_input_scales else None)
+        a1_up_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
+                       if has_input_scales else None)
+        a2_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
+                    if has_input_scales else None)
         for expert in range(experts):
-            for proj, w_out, s_out, g_out, out_dim, in_dim, w_ext, s_ext in (
+            for proj, w_out, s_out, g_out, a_out, out_dim, in_dim, w_ext, s_ext in (
                 (
                     "gate_proj",
                     gate_up_weight[expert, :local_inter],
                     gate_up_scale[expert, :local_inter],
                     gate_up_scale_2[expert, :1],
+                    None if a1_gate_scale is None else a1_gate_scale[expert:expert + 1],
                     local_inter,
                     hidden,
                     (slice(r0, r1), slice(None)),
@@ -522,6 +534,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
                     gate_up_weight[expert, local_inter:],
                     gate_up_scale[expert, local_inter:],
                     gate_up_scale_2[expert, 1:],
+                    None if a1_up_scale is None else a1_up_scale[expert:expert + 1],
                     local_inter,
                     hidden,
                     (slice(r0, r1), slice(None)),
@@ -532,6 +545,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
                     down_weight[expert],
                     down_scale[expert],
                     down_scale_2[expert:expert + 1],
+                    None if a2_scale is None else a2_scale[expert:expert + 1],
                     hidden,
                     local_inter,
                     (slice(None), slice(r0 // 2, r1 // 2)),
@@ -554,10 +568,55 @@ class Gemma4WeightLoader(DirectWeightLoader):
                 self._copy(w_out, w)
                 self._copy(s_out, s)
                 self._copy(g_out, g.reshape(1))
+                if a_out is not None:
+                    a = self._sources[f"{base}.{a_suffix}"]
+                    if a.dtype != torch.float32 or a.numel() != 1:
+                        raise ValueError(f"{base}.{a_suffix}: expected FP32 scalar")
+                    self._copy(a_out, a.reshape(1))
         self._session.flush()
         if compressed:
             gate_up_scale_2.reciprocal_()
             down_scale_2.reciprocal_()
+        if has_input_scales:
+            from b12x.moe import fused_moe
+
+            if compressed:
+                a1_gscale = torch.minimum(a1_gate_scale, a1_up_scale)
+                a2_gscale = a2_scale
+            else:
+                a1_gscale = torch.maximum(a1_gate_scale, a1_up_scale).reciprocal()
+                a2_gscale = a2_scale.reciprocal()
+            plan = fused_moe.plan_weights(
+                source=fused_moe.PackedSource(
+                    format=fused_moe.PackedSourceFormat.MODELOPT_NVFP4,
+                    w13_layout=fused_moe.W13Layout.W31,
+                ),
+                activation=fused_moe.ActivationSpec(
+                    mode=fused_moe.ActivationMode.A4,
+                    nonlinearity="geglu",
+                    io_dtype=torch.bfloat16,
+                ),
+                geometry=fused_moe.MoEGeometry(
+                    num_experts=experts,
+                    hidden_size=hidden,
+                    intermediate_size=local_inter,
+                ),
+            )
+            return fused_moe.prepare_weights(
+                plan=plan,
+                weights=fused_moe.PackedWeights(
+                    w13=gate_up_weight,
+                    w2=down_weight,
+                    w13_block_scales=gate_up_scale,
+                    w2_block_scales=down_scale,
+                    w13_global_scales=gate_up_scale_2,
+                    w2_global_scales=down_scale_2,
+                    input_scale=a1_gscale,
+                    intermediate_scale=a2_gscale,
+                    immutable_input_scales=True,
+                ),
+                allocate=persistent_empty,
+            )
         for tensor in (gate_up_weight, gate_up_scale, gate_up_scale_2,
                        down_weight, down_scale, down_scale_2):
             record_numeric_tensor(tensor)

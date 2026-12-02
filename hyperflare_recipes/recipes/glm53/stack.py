@@ -505,7 +505,8 @@ class PreparedDecoder:
                 row_shard_buffers=exchange if layer_rs_attn else None,
                 contiguous_shards=self.contiguous_shards,
                 mlp_quarters=self.mlp_quarters,
-                gathered_mlp=gathered_mlp)
+                gathered_mlp=gathered_mlp,
+                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None)
             self.layers.append(layer)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/45")
@@ -609,7 +610,8 @@ class PreparedDecoder:
                 res = layer(value, attention_metadata, carry, records=layer_records,
                             pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
                             weight_gather=self.weight_gather, layer_index=index,
-                            next_layer_index=next_idx, channel_token=channel_token)
+                            next_layer_index=next_idx, channel_token=channel_token,
+                            num_valid_tokens=metadata.recurrent.num_tokens)
                 if len(res) == 3:
                     value, carry, pending_roce_w = res
                 else:
@@ -619,7 +621,8 @@ class PreparedDecoder:
                           if self.weight_gather is not None and layer_needs_w else None)
                 value, carry = layer(value, attention_metadata, carry, records=layer_records,
                                      pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
-                                     channel_token=channel_token)
+                                     channel_token=channel_token,
+                                     num_valid_tokens=metadata.recurrent.num_tokens)
         if channel_token is not None:
             order_barrier(value, [channel_token])
         if self.sharded_final_norm:

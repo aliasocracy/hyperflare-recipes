@@ -29,7 +29,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 from b12x.sequence.short_conv import (
-    speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel,
+    speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel_export,
+)
+_speculative_decode_short_conv_kernel = (
+    _speculative_decode_short_conv_kernel_export
+    if isinstance(_speculative_decode_short_conv_kernel_export, triton.runtime.JITFunction)
+    else _speculative_decode_short_conv_kernel_export()
 )
 
 from ignition.preparation.triton import launch_triton, warmup_triton

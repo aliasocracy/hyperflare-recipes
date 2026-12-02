@@ -280,16 +280,18 @@ class PreparedMTP:
                 self.attention_reduce = PreparedAllReduce(scratch.attention.output, self.attention_output,
                     runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.attention_reduce")
             self.moe = PreparedGlmMoe(moe, self.normalized, weights.mtp.mlp,
-                scratch.moe, session=session, name=f"{name}.moe", workspace=workspace)
-            self.fused_mlp_reduce = PreparedAllReduceRMSNorm.fits(runtime, self.moe.output)
+                scratch.moe, session=session, name=f"{name}.moe", workspace=workspace,
+                num_valid_tokens=metadata.num_tokens)
+            self.fused_mlp_reduce = PreparedAllReduceRMSNorm.fits(runtime, scratch.moe.routed)
             if self.fused_mlp_reduce:
-                self.mlp_reduce = PreparedAllReduceRMSNorm(self.moe.output, self.residual,
+                self.mlp_reduce = PreparedAllReduceRMSNorm(scratch.moe.routed, self.residual,
                     weights.mtp.tensors["shared_head.norm"], self.hidden,
                     eps=self.eps, runtime=runtime, coordinator=coordinator, session=session,
-                    name=f"{name}.mlp_reduce_norm")
+                    name=f"{name}.mlp_reduce_norm", input_addend=scratch.moe.shared.output)
             else:
-                self.mlp_reduce = PreparedAllReduce(self.moe.output, self.mlp_output,
-                    runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce")
+                self.mlp_reduce = PreparedAllReduce(scratch.moe.routed, self.mlp_output,
+                    runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce",
+                    has_addend=True)
             self.local_logits = buffer(rows, 154880 // weights.shard.world_size)
             self.logits = buffer(rows, 154880)
             head = weights.mtp.draft_head if weights.mtp.draft_head is not None else weights.head
@@ -350,9 +352,15 @@ class PreparedMTP:
             attended = self.attention_reduce(self.attention(normalized, m.indexed))
             rms_norm_add_residual(attended, residual, w["post_attention_layernorm"], self.eps, x_out=normalized)
         if getattr(self, "fused_mlp_reduce", False):
-            hidden = self.mlp_reduce(self.moe(normalized), residual)
+            routed, shared = self.moe(normalized, num_valid_tokens=m.num_tokens, combine_output=False)
+            hidden = self.mlp_reduce(routed, residual, input_addend=shared)
+        elif getattr(self.mlp_reduce, "fused_addend", False):
+            routed, shared = self.moe(normalized, num_valid_tokens=m.num_tokens, combine_output=False)
+            mlp = self.mlp_reduce(routed, addend=shared)
+            hidden = torch.empty_like(normalized)
+            rms_norm_add_residual(mlp, residual, w["shared_head.norm"], self.eps, x_out=hidden)
         else:
-            mlp = self.mlp_reduce(self.moe(normalized))
+            mlp = self.mlp_reduce(self.moe(normalized, num_valid_tokens=m.num_tokens))
             hidden = torch.empty_like(normalized)
             rms_norm_add_residual(mlp, residual, w["shared_head.norm"], self.eps, x_out=hidden)
         return hidden, self.head(hidden)

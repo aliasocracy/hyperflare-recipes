@@ -9,7 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x.moe import fused_moe
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.triton import prepare_triton
 
@@ -342,16 +344,6 @@ class PreparedMoE:
             workspace=workspace,
         )
         self.moe_input = zeros("moe_input", (tokens, self.hidden))
-        self.top_k_index = zeros("top_k_index", (total_pairs,), torch.int32)
-        self.top_k_weights = zeros("top_k_weights", (total_pairs,), torch.float32)
-        self.expert_counts = zeros("expert_counts", (self.num_experts,), torch.int32)
-        self.expert_tile_starts = zeros("expert_tile_starts", (self.num_experts,), torch.int32)
-        self.expert_tile_counts = zeros("expert_tile_counts", (self.num_experts,), torch.int32)
-        self.pair_ranks = zeros("pair_ranks", (total_pairs,), torch.int32)
-        self.sorted_pair_ids = zeros("sorted_pair_ids", (max_padded_rows,), torch.int32)
-        self.tile_expert_ids = zeros("tile_expert_ids", (max_tiles,), torch.int32)
-        self.intermediate = zeros("intermediate", (total_pairs, self.inter))
-        self.routed_out = zeros("routed_out", (total_pairs, self.hidden))
         self.partial_out = zeros("partial_out", (tokens, self.hidden))
         self.reduced_out = zeros("reduced_out", (tokens, self.hidden))
         self.reduce = PreparedAllReduce(
@@ -362,6 +354,34 @@ class PreparedMoE:
             coordinator=coordinator,
             name=name + ".reduce",
         )
+
+        experts = weights["experts"]
+        self.b12x_experts = None
+        if isinstance(experts, fused_moe.PreparedExperts):
+            self.route_ids = zeros("route_ids", (tokens, self.top_k), torch.int32)
+            self.route_weights = zeros("route_weights", (tokens, self.top_k), torch.float32)
+            self.b12x_experts = PreparedRoutedExperts(
+                self.moe_input,
+                experts,
+                self.route_ids,
+                self.route_weights,
+                self.partial_out,
+                session=session,
+                name=name + ".experts",
+                workspace=workspace,
+            )
+            return
+
+        self.top_k_index = zeros("top_k_index", (total_pairs,), torch.int32)
+        self.top_k_weights = zeros("top_k_weights", (total_pairs,), torch.float32)
+        self.expert_counts = zeros("expert_counts", (self.num_experts,), torch.int32)
+        self.expert_tile_starts = zeros("expert_tile_starts", (self.num_experts,), torch.int32)
+        self.expert_tile_counts = zeros("expert_tile_counts", (self.num_experts,), torch.int32)
+        self.pair_ranks = zeros("pair_ranks", (total_pairs,), torch.int32)
+        self.sorted_pair_ids = zeros("sorted_pair_ids", (max_padded_rows,), torch.int32)
+        self.tile_expert_ids = zeros("tile_expert_ids", (max_tiles,), torch.int32)
+        self.intermediate = zeros("intermediate", (total_pairs, self.inter))
+        self.routed_out = zeros("routed_out", (total_pairs, self.hidden))
 
         init_cap = max(max_padded_rows, max_tiles, self.num_experts)
         self.init_bins = prepare_triton(
@@ -503,6 +523,14 @@ class PreparedMoE:
             )
 
     def functional(self, *, session):
+        if self.b12x_experts is not None:
+            self.router_proj.functional(session=session)
+            self.b12x_experts.functional(session=session)
+            self.reduce.functional(session=session)
+            for name in ("router_input", "router_logits", "moe_input", "route_ids",
+                         "route_weights", "partial_out", "reduced_out", "num_valid_tokens"):
+                setattr(self, name, None)
+            return self
         names = ("router_input", "router_logits", "moe_input", "top_k_index", "top_k_weights",
                  "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
                  "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out", "partial_out", "reduced_out")
@@ -522,17 +550,25 @@ class PreparedMoE:
         return self
 
     def __call__(self, residual, *, num_valid_tokens):
-        from ignition.preparation.triton import launch_triton
-
-        scratch = {name: torch.zeros(shape, dtype=dtype, device=residual.device)
-                   for name, (shape, dtype) in self.layout.items()}
-        scratch["num_valid_tokens"] = num_valid_tokens
         r_in = rms_norm_no_scale(residual, self.eps) * self.router_scale * self.root_scale
         logits = self.router_proj(r_in)
         probs = torch.softmax(logits.float(), dim=-1)
         weights, indices = torch.topk(probs, k=self.top_k, dim=-1)
         weights = weights / weights.sum(dim=-1, keepdim=True)
         weights = weights * self.per_expert_scale[indices]
+        if self.b12x_experts is not None:
+            live = torch.arange(residual.shape[0], device=residual.device) < num_valid_tokens
+            ids = torch.where(live[:, None], indices.to(torch.int32), -1)
+            weights = torch.where(live[:, None], weights.to(torch.float32), 0.0)
+            moe_input = rms_norm(residual, self.pre_norm, self.eps)
+            partial = self.b12x_experts(moe_input, ids, weights)
+            return rms_norm(self.reduce(partial), self.post_norm, self.eps)
+
+        from ignition.preparation.triton import launch_triton
+
+        scratch = {name: torch.zeros(shape, dtype=dtype, device=residual.device)
+                   for name, (shape, dtype) in self.layout.items()}
+        scratch["num_valid_tokens"] = num_valid_tokens
         scratch["top_k_index"].copy_(indices.reshape(-1).to(torch.int32))
         scratch["top_k_weights"].copy_(weights.reshape(-1).to(torch.float32))
         scratch["moe_input"].copy_(rms_norm(residual, self.pre_norm, self.eps))
