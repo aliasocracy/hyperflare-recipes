@@ -108,7 +108,7 @@ class DraftLayerWeights:
 class DraftWeights:
     """Rank-local Ergo DSpark weights sharing target embedding and vocabulary head."""
 
-    projection: torch.Tensor
+    projection: tuple[torch.Tensor, ...]
     hidden_norm: torch.Tensor
     context_kv: torch.Tensor
     norm: torch.Tensor
@@ -158,7 +158,12 @@ class DraftWeights:
                     raise ValueError(f"Ergo DSpark requires BF16 matrix {name}")
                 return value
 
-            projection = matrix("fc", rows=hidden_rows)
+            # Slice fc.weight per auxiliary tap so PreparedDecoder accumulates each tap
+            # immediately into [tokens, local_hidden] instead of retaining all 5 [tokens, hidden] taps.
+            projection = tuple(
+                matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden))
+                for slot in range(len(d.auxiliary_layers))
+            )
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
             for vec in (hidden_norm, norm):
                 record_numeric_tensor(vec)
