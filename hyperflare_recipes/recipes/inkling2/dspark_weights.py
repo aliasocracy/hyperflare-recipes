@@ -123,7 +123,7 @@ class DraftWeights:
              draft_head_quantization=None, markov_head_quantization=None):
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {draft_head_quantization!r}")
-        if markov_head_quantization not in (None, "nvfp4"):
+        if markov_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {markov_head_quantization!r}")
         snapshot = Path(snapshot)
         sidecar, tensors = _read_header(snapshot / "mtp.safetensors", "mtp.safetensors")
@@ -175,9 +175,9 @@ class DraftWeights:
             head, head_bias = fold_recurrent_head(
                 target_head, hidden_out, hidden_bias, temporary=markov_head_quantization is not None
             )
-            if markov_head_quantization == "nvfp4":
-                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
-                head = nvfp4_draft_head(head)
+            if markov_head_quantization is not None:
+                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+                head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[markov_head_quantization](head)
             recurrent = RecurrentWeights(embedding, persistent_copy(state[:, :2 * rank].contiguous()),
                 persistent_copy(state[:, 2 * rank:].contiguous()), persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
                 head, head_bias, vector("markov_head.dflare_norm.weight", hidden))

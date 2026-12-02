@@ -1,0 +1,14 @@
+[defaults]
+max_concurrency = 32
+speculative_token_capacity = 256
+speculative_graph_budget = 32
+
+[paths]
+core_cache = "/data/checkpoints/flare/inkling2-parallax/cores"
+export_staging = "/data/checkpoints/flare/inkling2-parallax/staging"
+kernel_cache = "/data/checkpoints/flare-research/kernels-sm103"
+cuda = "/usr/local/cuda-13.2"
+
+[preparation]
+compile_workers = 16
+autotune_effort = "off"

@@ -515,25 +515,91 @@ class PreparedParallelDraftRound:
             raise RuntimeError("verification-only preparation cannot generate proposals")
         o, b, w = self.owner, self.batch, self.width
         _, proposals, _, _ = self.operations
-        validation_input, present = self.validator.validate()
-        validated = self.validator.begin(self.validation(validation_input), present=present)
         device = o.requests.histogram.device
-        active = validated.lengths > 0
-        offsets = row_rotary_offsets(validated)
-        if allowed is not None:
-            active = active & allowed
-        slots = o.inputs.row_slot_ids[:b].long()
-        safe = slots.clamp(0, o.requests.capacity - 1)
-        before = o.requests.consumed_tokens[safe]
-        limits = torch.where(active, o.inputs.query_lengths[:b], 0)
-        states = o.inputs.request_state_rows[safe, 0]
-        candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
-        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
-        candidates[:, 0].copy_(o.requests.pending_token[safe])
-        base_offset = torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
-        seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
-        sampled = torch.zeros(b, dtype=torch.int64, device=device)
+        from hyperflare_recipes.components.paged_batch import RotaryBatch
+        from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+        seams = loaded_if_ready(device)
+        use_fused_setup = (
+            seams is not None
+            and o.weights.shard.world_size == 1
+            and not isinstance(self.validator, RotaryBatch)
+            and b <= 64
+            and o.requests.capacity <= 64
+            and w <= 16
+        )
+        fused_draft_inputs = fused_draft_lengths = fused_markov_token = None
+        if use_fused_setup:
+            active = torch.empty((b,), dtype=torch.bool, device=device)
+            before = torch.empty((b,), dtype=torch.int64, device=device)
+            limits = torch.empty((b,), dtype=torch.int32, device=device)
+            states = torch.empty((b,), dtype=torch.int64, device=device)
+            candidates = torch.empty((b, w), dtype=torch.int64, device=device)
+            drafts = torch.empty((b, w - 1), dtype=torch.int64, device=device)
+            valid = torch.empty((b, w - 1), dtype=torch.bool, device=device)
+            base_offset = torch.empty((b,), dtype=torch.int64, device=device)
+            seed = torch.empty((b,), dtype=torch.int64, device=device)
+            sampled = torch.empty((b,), dtype=torch.int64, device=device)
+            if self.draft is not None:
+                fused_draft_inputs = torch.empty((b, o.block_size), dtype=torch.int64, device=device)
+                fused_draft_lengths = torch.empty((b,), dtype=torch.int32, device=device)
+                fused_markov_token = torch.empty((b,), dtype=torch.int64, device=device)
+            seams.launch_fused_decode_propose_setup_pdl(
+                o.inputs.row_slot_ids[:b].contiguous(),
+                o.inputs.row_generations[:b].contiguous(),
+                o.inputs.live_rows.contiguous(),
+                o.inputs.query_lengths[:b].contiguous(),
+                o.inputs.page_tables,
+                o.inputs.request_state_rows,
+                o.requests.generation,
+                o.requests.status,
+                o.requests.error_code,
+                o.requests.consumed_tokens,
+                o.requests.pending_token,
+                o.requests.seed.view(torch.int64),
+                o.generation,
+                o.offset,
+                None if allowed is None else allowed.contiguous(),
+                active,
+                before,
+                limits,
+                states,
+                candidates,
+                drafts,
+                valid,
+                base_offset,
+                seed,
+                sampled,
+                fused_draft_inputs,
+                fused_draft_lengths,
+                fused_markov_token,
+                int(self.target_token_capacity),
+                int(self.validator.page_tokens),
+                o.pool.memory_capacity,
+                int(o.requests.vocab_size),
+                int(o.weights.config.draft.noise_token) if self.draft is not None else 0,
+            )
+            offsets = None
+            safe = o.inputs.row_slot_ids[:b].long().clamp(0, o.requests.capacity - 1)
+        else:
+            validation_input, present = self.validator.validate()
+            validated = self.validator.begin(self.validation(validation_input), present=present)
+            active = validated.lengths > 0
+            offsets = row_rotary_offsets(validated)
+            if allowed is not None:
+                active = active & allowed
+            slots = o.inputs.row_slot_ids[:b].long()
+            safe = slots.clamp(0, o.requests.capacity - 1)
+            before = o.requests.consumed_tokens[safe]
+            limits = torch.where(active, o.inputs.query_lengths[:b], 0)
+            states = o.inputs.request_state_rows[safe, 0]
+            candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
+            drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
+            valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+            candidates[:, 0].copy_(o.requests.pending_token[safe])
+            base_offset = torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
+            seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
+            sampled = torch.zeros(b, dtype=torch.int64, device=device)
         draft_metadata = features = None
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
                              if self.vocabulary_parallel else None)
@@ -541,9 +607,14 @@ class PreparedParallelDraftRound:
                             if getattr(self, "distribution_confidence", False) else None)
         if self.draft is not None:
             block = o.block_size
-            draft_inputs = torch.full((b, block), o.weights.config.draft.noise_token, dtype=torch.int64, device=device)
-            draft_inputs[:, 0].copy_(candidates[:, 0])
-            draft_metadata = Metadata.pack(before, active.int() * block, states,
+            if fused_draft_inputs is not None:
+                draft_inputs = fused_draft_inputs
+                draft_lengths = fused_draft_lengths
+            else:
+                draft_inputs = torch.full((b, block), o.weights.config.draft.noise_token, dtype=torch.int64, device=device)
+                draft_inputs[:, 0].copy_(candidates[:, 0])
+                draft_lengths = active.int() * block
+            draft_metadata = Metadata.pack(before, draft_lengths, states,
                 o.inputs.page_tables[safe], draft_inputs, o.inputs.live_rows,
                 token_capacity=b * block, sample_count=b * block, rotary_offset=offsets)
             result = self.draft(draft_metadata)
@@ -557,7 +628,7 @@ class PreparedParallelDraftRound:
                 draft_logits = draft_output.view(b, -1, draft_output.shape[-1])
                 if self.shortlisted_selector is not None:
                     unary, shortlist_ids = self.shortlisted_selector.prepare_shortlists(draft_logits, features=selector_features)
-            markov_token = torch.where(active, candidates[:, 0], 0)
+            markov_token = fused_markov_token if fused_markov_token is not None else torch.where(active, candidates[:, 0], 0)
             block_state = None
             if self.full_proposal is not None:
                 conf_kw = {"confidence": draft_confidence} if self.distribution_confidence else {}
@@ -584,11 +655,29 @@ class PreparedParallelDraftRound:
                     )
                     step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
+                    precompute = getattr(self.recurrent, "precompute_hidden", None)
+                    hid_proj_all = (
+                        precompute(hidden[:, o.logit_offset:o.logit_offset + proposal_steps].transpose(0, 1).contiguous())
+                        if precompute is not None and proposal_steps > 0
+                        else None
+                    )
                     for index in range(proposal_steps):
-                        state, logits = self.recurrent.step(state, markov_token,
-                            hidden[:, index + o.logit_offset].contiguous(), context,
-                            None if base is None else base[:, index])
-                        scores[:, index].copy_(logits)
+                        target_scores = scores[:, index]
+                        if hid_proj_all is not None:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                None if base is None else base[:, index],
+                                hid_proj=hid_proj_all[index], out=target_scores,
+                            )
+                        else:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                None if base is None else base[:, index],
+                            )
+                        if logits is not target_scores:
+                            target_scores.copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
@@ -655,6 +744,21 @@ class PreparedParallelDraftRound:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
                 else:
                     self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
+        if advance_rng and self.draft is not None and seams is not None and b <= 64 and o.requests.capacity <= 64:
+            seams.launch_fused_commit_draft_rng_pdl(
+                o.inputs.row_slot_ids[:b].contiguous(),
+                active.contiguous(),
+                base_offset.contiguous(),
+                o.requests.generation,
+                o.offset,
+                o.generation,
+                drafts.contiguous(),
+                candidates,
+                int(w - 1),
+            )
+            proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
+                offsets, draft_tile_masses, confidence=draft_confidence)
+            return proposal
         candidates[:, 1:].copy_(drafts)
         proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
             offsets, draft_tile_masses, confidence=draft_confidence)
@@ -665,6 +769,22 @@ class PreparedParallelDraftRound:
     def commit_draft_rng(self, drafts=None, *, proposal):
         o, b, w = self.owner, self.batch, self.width
         drafts = w - 1 if drafts is None else drafts
+        from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+        seams = loaded_if_ready(o.offset.device)
+        if seams is not None and b <= 64 and o.requests.capacity <= 64:
+            seams.launch_fused_commit_draft_rng_pdl(
+                o.inputs.row_slot_ids[:b].contiguous(),
+                proposal.active.contiguous(),
+                proposal.base_offset.contiguous(),
+                o.requests.generation,
+                o.offset,
+                o.generation,
+                None,
+                None,
+                int(drafts),
+            )
+            return
         slots = o.inputs.row_slot_ids[:b].long()
         slot_ids = torch.arange(o.requests.capacity, device=slots.device)
         matches = proposal.active[None, :] & (slots[None, :] == slot_ids[:, None])
@@ -735,13 +855,34 @@ class PreparedParallelDraftRound:
         counts = committed.emitted_count
         if w > 1:
             self.decoder.commit(counts, records, metadata)
-        rows = torch.arange(b, device=hidden.device)
-        if use_compact:
-            last_indices = metadata.sample_indices.view(b, w)[rows, (counts - 1).long().clamp_min(0)]
-            hidden = hidden[last_indices]
+        from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+        seams = loaded_if_ready(hidden.device)
+        if (
+            not use_compact
+            and seams is not None
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and o.pool.last_hidden.dtype == torch.bfloat16
+            and (o.pool.last_hidden.shape[1] % 8) == 0
+            and (o.pool.last_hidden.stride(0) % 8) == 0
+        ):
+            seams.launch_fused_save_last_hidden_pdl(
+                hidden.contiguous(),
+                o.pool.last_hidden,
+                metadata.state_rows.contiguous(),
+                counts.contiguous(),
+                int(b),
+                int(w),
+            )
         else:
-            hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
-        save_hidden(hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
+            rows = torch.arange(b, device=hidden.device)
+            if use_compact:
+                last_indices = metadata.sample_indices.view(b, w)[rows, (counts - 1).long().clamp_min(0)]
+                hidden = hidden[last_indices]
+            else:
+                hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
+            save_hidden(hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
         if pending_context is not None:
             if getattr(self, "overlap_context_main", False):
                 deps = (o.pool.last_hidden,) if o.completion is None else (o.completion.logprobs, o.pool.last_hidden)

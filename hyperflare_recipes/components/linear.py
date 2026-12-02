@@ -24,12 +24,14 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None):
+                       bias=None, source_activation="identity", compute_sms: int | None = None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
 
+    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+        raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
     if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
         raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
     if isinstance(weight, GroupedLinearWeights):
@@ -42,7 +44,9 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
     return QuantizedProjection(source, weight, output, session=session, name=name,
-                               workspace=workspace, activation_mode=activation_mode, bias=bias)
+                               workspace=workspace, activation_mode=activation_mode,
+                               source_activation=source_activation, bias=bias,
+                               compute_sms=compute_sms)
 
 
 class PreparedProjectionGroup:
@@ -257,6 +261,7 @@ class QuantizedProjection:
         encoded=None,
         rhs_prefetch_ready: bool = False,
         allow_bf16_atomic_reduction: bool | None = None,
+        compute_sms: int | None = None,
         buffers=None,
         examples=None,
         example_role=None,
@@ -299,8 +304,13 @@ class QuantizedProjection:
         self.encoded = self.quantizer_plan = None
         self.encoded_layout = None
         self.sm103 = sm103_projection.is_sm103(source.device)
-        if source_activation != "identity" and (self.sm103 or not isinstance(weight, NVFP4LinearWeight)):
-            raise ValueError("rounded SwiGLU projection requires b12x NVFP4 execution")
+        if source_activation != "identity":
+            supported = (
+                (self.sm103 and source_activation == "swiglu_bf16" and isinstance(weight, MXFP8LinearWeight))
+                or (not self.sm103 and isinstance(weight, NVFP4LinearWeight))
+            )
+            if not supported:
+                raise ValueError("rounded SwiGLU projection requires b12x NVFP4 or SM103 MXFP8 execution")
         if mxfp8_min_amax is not None or encoded is not None:
             from b12x.quantization import mxfp8
 
@@ -412,7 +422,8 @@ class QuantizedProjection:
             from b12x.gemm.blockscaled import weight_parts as parts
 
             query = sm103_projection.query_for(
-                source, weight, output, workspace_form="provided")
+                source, weight, output, workspace_form="provided",
+                source_activation=source_activation, compute_sms=compute_sms)
             if native and query.mode != "quantized":
                 raise ValueError(f"{name}: native dense activations are unsupported for this SM103 projection")
             self.plan = sm103_projection.plan(query,

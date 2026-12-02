@@ -25,6 +25,7 @@ needs no activation copy.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 
 import torch
@@ -56,11 +57,60 @@ _MIN_QUANTIZED_N = 128
 # Triton quantizer (6.9 against 12.8 us at 4096x2560); below it b12x's launch is shorter.
 _CUDA_QUANTIZER_ROWS = 256
 _EXPAND_BLOCK = 1024
+_VALID_SOURCE_ACTIVATIONS = ("identity", "swiglu_bf16")
+_MXFP8_SMS_KERNEL_CACHES: dict[int, dict] = {}
+_FP4_SMS_KERNEL_CACHES: dict[int, dict] = {}
 
 
 def is_sm103(device) -> bool:
     device = torch.device(device)
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == CAPABILITY
+
+
+@contextmanager
+def _scoped_compute_sms(compute_sms: int | None):
+    """Bound FlashInfer CuTe-DSL cluster and SM queries to ``compute_sms`` around launch/compile."""
+    if compute_sms is None or compute_sms <= 0:
+        yield
+        return
+    import flashinfer.cute_dsl.utils as cute_utils
+    import flashinfer.gemm.gemm_base as gemm_base
+    import flashinfer.gemm.gemm_bf16_fp4_cute_dsl as fp4_cute_dsl
+    import flashinfer.utils as fi_utils
+
+    limit = int(compute_sms)
+    orig_clusters = cute_utils.get_max_active_clusters
+    orig_fi_sm = fi_utils.get_device_sm_count
+    orig_gb_sm = getattr(gemm_base, "get_device_sm_count", None)
+    orig_fp4_sm = getattr(fp4_cute_dsl, "get_device_sm_count", None)
+    orig_mxfp8_cache = gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
+    orig_fp4_cache = gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE
+
+    def _bounded_clusters(cluster_size: int) -> int:
+        return min(orig_clusters(cluster_size), max(1, limit // max(1, int(cluster_size))))
+
+    def _bounded_sm_count(device=None) -> int:
+        return min(orig_fi_sm(device), limit)
+
+    cute_utils.get_max_active_clusters = _bounded_clusters
+    fi_utils.get_device_sm_count = _bounded_sm_count
+    if orig_gb_sm is not None:
+        gemm_base.get_device_sm_count = _bounded_sm_count
+    if orig_fp4_sm is not None:
+        fp4_cute_dsl.get_device_sm_count = _bounded_sm_count
+    gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE = _MXFP8_SMS_KERNEL_CACHES.setdefault(limit, {})
+    gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE = _FP4_SMS_KERNEL_CACHES.setdefault(limit, {})
+    try:
+        yield
+    finally:
+        gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE = orig_fp4_cache
+        gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE = orig_mxfp8_cache
+        if orig_fp4_sm is not None:
+            fp4_cute_dsl.get_device_sm_count = orig_fp4_sm
+        if orig_gb_sm is not None:
+            gemm_base.get_device_sm_count = orig_gb_sm
+        fi_utils.get_device_sm_count = orig_fi_sm
+        cute_utils.get_max_active_clusters = orig_clusters
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -72,6 +122,8 @@ class PackedProjectionQuery:
     out_features: int
     global_scale_kind: str
     workspace_form: str
+    source_activation: str = "identity"
+    compute_sms: int | None = None
 
     @property
     def mode(self) -> str:
@@ -171,6 +223,12 @@ def _validate_query(query, device):
         raise ValueError("NVFP4 projections require stored K16 and a weight global scale")
     if query.workspace_form not in ("owned", "provided"):
         raise ValueError("workspace form must be owned or provided")
+    if query.source_activation not in _VALID_SOURCE_ACTIVATIONS:
+        raise ValueError(f"unsupported source activation {query.source_activation!r}")
+    if query.source_activation != "identity" and (query.recipe != "mxfp8" or query.mode != "quantized"):
+        raise ValueError("fused SwiGLU SM103 activation requires quantized MXFP8 execution")
+    if query.compute_sms is not None and query.compute_sms <= 0:
+        raise ValueError("compute_sms must be positive when specified")
 
 
 def _validate_config(query, config, device):
@@ -186,7 +244,7 @@ def _validate_config(query, config, device):
 
 TUNING = TuningContract(
     component_id=COMPONENT,
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=2,
     query_fields=frozenset(field.name for field in fields(PackedProjectionQuery)),
     config_fields=frozenset({"backend"}),
@@ -281,11 +339,23 @@ def _expand_constants(query):
 
 
 def _quantize_constants(query):
-    return query.in_features, query.padded_in_features, False, False, 32, 16
+    return (
+        query.in_features,
+        query.padded_in_features,
+        False,
+        False,
+        32,
+        16,
+        query.source_activation == "swiglu_bf16",
+    )
 
 
 def _cuda_quantizer(query):
-    return query.rows >= _CUDA_QUANTIZER_ROWS and query.in_features == query.padded_in_features
+    return (
+        query.source_activation == "identity"
+        and query.rows >= _CUDA_QUANTIZER_ROWS
+        and query.in_features == query.padded_in_features
+    )
 
 
 @program_cache(scope="preparation")
@@ -303,11 +373,36 @@ def compile_programs(query_payload, ordinal):
                                             grid=_expand_grid(query), num_warps=4)}
         from b12x.gemm import blockscaled
 
-        names = ("INPUT_K", "K", "FP4", "RECIPROCAL", "GROUP", "CHUNKS")
+        names = ("INPUT_K", "K", "FP4", "RECIPROCAL", "GROUP", "CHUNKS", "SWIGLU")
         return {"quantize": blockscaled.quantize_warmup(
             torch.bfloat16, torch.float8_e4m3fn, torch.uint8, torch.float32, torch.float32, torch.float32,
             query.rows, **dict(zip(names, _quantize_constants(query))), grid=_quantize_grid(query, query.rows),
             num_warps=4, num_stages=1, enable_fp_fusion=False)}
+
+
+def _resolve_mxfp8_splitk_tactic(query: PackedProjectionQuery, rows: int, out_contiguous: bool,
+                                 device: torch.device, backend: str, tactic):
+    """Pick Split-K slices (4 or 2) for untuned underfilled M<=32 CuTe-DSL MXFP8 GEMMs."""
+    if tactic != -1 or not backend.startswith("cute-dsl") or not out_contiguous:
+        return tactic
+    import cutlass
+    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_splitk import (
+        Sm100BlockScaledSplitKGemmKernel as splitk_kernel,
+    )
+    from flashinfer.utils import get_device_sm_count
+
+    if not splitk_kernel.supports_m(rows):
+        return tactic
+    sm_count = int(query.compute_sms) if query.compute_sms is not None else get_device_sm_count(device)
+    n_tiles = (query.out_features + 127) // 128
+    if n_tiles >= sm_count:
+        return tactic
+    for slices in (4, 2):
+        if n_tiles * slices <= sm_count and splitk_kernel.is_valid_tactic(
+            rows, query.padded_in_features, cutlass.Float8E4M3FN, slices
+        ):
+            return (splitk_kernel.mma_tiler_mn_for_m(rows), (1, 1), True, False, slices)
+    return tactic
 
 
 @dataclass(frozen=True)
@@ -338,12 +433,13 @@ class PreparedPackedProjection:
 
         q = self.query
         nvfp4 = q.recipe == "nvfp4"
+        expected_in = q.in_features * (2 if q.source_activation == "swiglu_bf16" else 1)
         if activation_scale is not None:
             raise ValueError("SM103 packed projections run without an activation global scale")
-        if source.device != self.device or source.dtype != torch.bfloat16 or source.shape[-1] != q.in_features:
+        if source.device != self.device or source.dtype != torch.bfloat16 or source.shape[-1] != expected_in:
             raise ValueError("packed source differs from the prepared dtype, device, or K")
         _check_tensor("source", source, self.device, torch.bfloat16)
-        rows = source.numel() // q.in_features
+        rows = source.numel() // expected_in
         if rows > q.rows:
             raise ValueError("packed source exceeds the prepared row capacity")
         if out is None or out.dtype != torch.bfloat16 or tuple(out.shape) != (*source.shape[:-1], q.out_features):
@@ -371,7 +467,7 @@ class PreparedPackedProjection:
             raise ValueError("output and workspace must not overlap packed operands")
         if rows == 0:
             return out
-        source_2d, out_2d = source.view(rows, q.in_features), out.view(rows, q.out_features)
+        source_2d, out_2d = source.view(rows, expected_in), out.view(rows, q.out_features)
         with torch.cuda.device(self.device), _stream_context(stream, self.device):
             if q.mode == "fp4":
                 from flashinfer.gemm import mm_bf16_fp4, prepare_bf16_fp4_weights
@@ -382,7 +478,8 @@ class PreparedPackedProjection:
                 # SM100-family preparation is a strided view of the packed values and scales.
                 weight, weight_scales, alpha = prepare_bf16_fp4_weights(
                     values, scale_bytes, alpha, backend=self.backend)
-                mm_bf16_fp4(source_2d, weight, weight_scales, alpha, backend=self.backend, out=out_2d)
+                with _scoped_compute_sms(q.compute_sms):
+                    mm_bf16_fp4(source_2d, weight, weight_scales, alpha, backend=self.backend, out=out_2d)
                 return out
             if q.expanded:
                 from flashinfer.gemm import mm_bf16
@@ -416,12 +513,24 @@ class PreparedPackedProjection:
                 self.programs["quantize"][_quantize_grid(q, rows)](
                     source, packed_values, packed_scales, alpha, alpha, alpha, rows, *_quantize_constants(q))
             workspace_buffer = workspace[_offsets(q)[2]:]
-            self.runner(inputs=[packed_values.view(rows, stored_k), values.T, packed_scales, scale_bytes,
-                                torch.bfloat16, out_2d, workspace_buffer], tactic=self.tactic)
+            tactic = _resolve_mxfp8_splitk_tactic(
+                q, rows, out_2d.is_contiguous(), self.device, self.backend, self.tactic
+            )
+            with _scoped_compute_sms(q.compute_sms):
+                self.runner(inputs=[packed_values.view(rows, stored_k), values.T, packed_scales, scale_bytes,
+                                    torch.bfloat16, out_2d, workspace_buffer], tactic=tactic)
             return out
 
 
-def query_for(source, weight, output, *, workspace_form) -> PackedProjectionQuery:
+def query_for(
+    source,
+    weight,
+    output,
+    *,
+    workspace_form,
+    source_activation: str = "identity",
+    compute_sms: int | None = None,
+) -> PackedProjectionQuery:
     from b12x.gemm.blockscaled import NVFP4LinearWeight, weight_parts as _weight_parts
 
     values, _, _, fp4 = _weight_parts(weight)
@@ -431,10 +540,11 @@ def query_for(source, weight, output, *, workspace_form) -> PackedProjectionQuer
         recipe, scale_kind, padded = "mxfp8", "none", weight.padded_in_features
     else:
         raise ValueError("SM103 packed projections support MXFP8 and NVFP4 weights")
+    divisor = 2 if source_activation == "swiglu_bf16" else 1
     return PackedProjectionQuery(
-        recipe=recipe, rows=source.numel() // source.shape[-1], in_features=source.shape[-1],
+        recipe=recipe, rows=source.numel() // source.shape[-1], in_features=source.shape[-1] // divisor,
         padded_in_features=padded, out_features=output.shape[-1], global_scale_kind=scale_kind,
-        workspace_form=workspace_form)
+        workspace_form=workspace_form, source_activation=source_activation, compute_sms=compute_sms)
 
 
 def _triton_programs(query) -> bool:
@@ -571,7 +681,8 @@ def dense_serves(rows: int, out_features: int) -> bool:
 
 
 DENSE_COMPONENT = "flare.sm103.dense_projection"
-_DENSE_BACKENDS = ("cublaslt", "cutlass", "cudnn")
+_DENSE_BACKENDS = ("cutlass", "cudnn", "cublaslt")
+_DENSE_BF16_BACKENDS = ("cute-dsl", "cublaslt", "cutlass", "cudnn")
 
 
 @dataclass(frozen=True)
@@ -595,16 +706,19 @@ class PreparedDenseProjection:
             raise ValueError("SM103 dense projections take no bias")
         rows = source.numel() // source.shape[-1]
         if rows:
+            kwargs = {"pdl": True} if self.backend == "cute-dsl" else {}
             mm_bf16(source.view(rows, -1), weight.T, out=out.view(rows, -1), out_dtype=out.dtype,
-                    backend=self.backend, workspace_buffer=workspace)
+                    backend=self.backend, workspace_buffer=workspace, **kwargs)
         return out
 
 
 def _dense_backends(query):
-    # CUTLASS's and cuDNN's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape (a one-wide shared-expert gate).
+    # CUTLASS's, cuDNN's, and CuTe-DSL's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape.
     output_bytes = 4 if query.out_dtype == "float32" else 2
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
-    return _DENSE_BACKENDS if aligned else _DENSE_BACKENDS[:1]
+    if not aligned:
+        return _DENSE_BACKENDS[:1]
+    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,

@@ -719,6 +719,7 @@ class PreparedSpeculativeStateCommit:
         if rng is not None:
             for name in ("generation", "target_offset"):
                 _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
+        self.requested = None if completion is None else completion.requested
         self.logprobs = None if completion is None else (PreparedLogprobs(logits, completion, slots, generations, live_rows, frame_index)
                         if logprobs is None else logprobs)
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
@@ -777,6 +778,23 @@ class PreparedSpeculativeStateCommit:
         self._functional = True
         return self
 
+    def _logprobs_requested(self, slots, live_rows) -> bool:
+        if self.requested is None:
+            return False
+        try:
+            if torch.cuda.is_current_stream_capturing():
+                return True
+        except RuntimeError:
+            pass
+        n_live = min(int(live_rows[0].item()), int(slots.numel()))
+        if n_live <= 0:
+            return False
+        active_slots = slots[:n_live]
+        valid = (active_slots >= 0) & (active_slots < self.requested.numel())
+        if not bool(valid.any().item()):
+            return False
+        return bool((self.requested[active_slots[valid].long()] != 0).any().item())
+
     def __call__(self, logits=None, *, acceptance=None, inputs=None,
                  slots=None, generations=None, live_rows=None, token_limits=None, sample_indices=None):
         functional = getattr(self, "_functional", False)
@@ -811,6 +829,72 @@ class PreparedSpeculativeStateCommit:
         owners = scratch["owners"]
         consumed_after, history_after = scratch["consumed_after"], scratch["history_after"]
         record_output, survival_output = scratch.get("_records"), scratch.get("_survival")
+        counter = state.rng_counter.view(torch.int64)
+        if (
+            self.history is None
+            and inputs.is_cuda
+            and inputs.shape[0] <= 64
+            and inputs.shape[1] <= 16
+            and state.capacity <= 64
+            and counter.numel() == state.capacity
+        ):
+            from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+            seams = loaded_if_ready(inputs.device)
+            if seams is not None:
+                seams.launch_fused_speculative_commit_pdl(
+                    state.generation,
+                    state.status,
+                    state.error_code,
+                    state.consumed_tokens,
+                    state.generated_tokens,
+                    state.pending_token,
+                    state.max_new_tokens,
+                    state.eos_token_ids,
+                    state.eos_count,
+                    counter,
+                    state.histogram,
+                    None if self.rng is None else self.rng.generation,
+                    None if self.rng is None else self.rng.target_offset,
+                    slots.contiguous(),
+                    generations.contiguous(),
+                    live_rows.contiguous(),
+                    inputs.contiguous(),
+                    acceptance.token_ids.contiguous(),
+                    acceptance.proposed_count.contiguous(),
+                    acceptance.accepted_drafts.contiguous(),
+                    acceptance.offered_drafts.contiguous(),
+                    acceptance.valid.contiguous(),
+                    acceptance.rng_increment.contiguous(),
+                    None if self.survival is None else acceptance.survival.contiguous(),
+                    None if token_limits is None else token_limits.contiguous(),
+                    None,
+                    self.records,
+                    self.survival,
+                    self.frame,
+                    self.sequence,
+                    out.emitted_ids,
+                    out.committed_input_ids,
+                    out.emitted_count,
+                    out.accepted_count,
+                    out.accepted_drafts,
+                    out.commit_column,
+                    out.consumed_before,
+                    out.generated_before,
+                    out.history_before,
+                    int(state.vocab_size),
+                    int(self.token_capacity),
+                    -1 if self.draft_context_lag is None else int(self.draft_context_lag),
+                )
+                if self.records is not None and self._logprobs_requested(slots, live_rows):
+                    if logits is None:
+                        self.logprobs()
+                    elif sample_indices is not None:
+                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
+                                          sample_indices=sample_indices)
+                    else:
+                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+                return out
         width = columns.numel()
         safe = slots.long().clamp(0, state.capacity - 1)
         selected = ((rows < live_rows[0]) & (live_rows[0] >= 0) & (live_rows[0] <= rows.numel())
@@ -948,13 +1032,14 @@ class PreparedSpeculativeStateCommit:
             self.history.copy_(history_after)
         if self.records is not None:
             self.records.index_copy_(0, self.frame.long(), record_output.unsqueeze(0))
-            if logits is None:
-                self.logprobs()
-            elif sample_indices is not None:
-                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                                  sample_indices=sample_indices)
-            else:
-                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            if self._logprobs_requested(slots, live_rows):
+                if logits is None:
+                    self.logprobs()
+                elif sample_indices is not None:
+                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
+                                      sample_indices=sample_indices)
+                else:
+                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
         return out
 
 
