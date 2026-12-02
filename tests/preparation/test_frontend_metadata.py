@@ -14,6 +14,16 @@ from ignition.preparation.frontend import image_settings, prepare_frontend, toke
 from ignition.preparation.core_file import combine, read_index, write_sources
 from ignition.preparation.core_proto import serving
 from ignition.preparation.runtime_core_pb2 import BundleIndex, ModelIndex
+from hyperflare_recipes.components.image_specs import (
+    DEEPSEEK41_IMAGE_SPEC,
+    DEEPSEEK4_IMAGE_SPEC,
+    GLM53_IMAGE_SPEC,
+    INKLING2_IMAGE_SPEC,
+    MIMO_V2_IMAGE_SPEC,
+    QWEN38_DENSE_IMAGE_SPEC,
+    QWEN38_IMAGE_SPEC,
+    qwen_image_spec,
+)
 from hyperflare_recipes.recipes import recipes
 from ignition.declaration import SamplingDefaults, SamplingRange
 
@@ -78,12 +88,12 @@ def qwen_source():
 
 def test_image_metadata_is_a_tight_consumed_contract():
     processor, model = qwen_source()
-    assert image_settings(processor, model, "qwen") == {"qwen": dict(min_pixels=65536,
+    assert image_settings(processor, model, QWEN38_IMAGE_SPEC) == {"qwen": dict(min_pixels=65536,
         max_pixels=16777216, position_side=48, image_token_id=248056, video_token_id=248057)}
     for key, value in (("do_resize", False), ("patch_size", 14), ("rescale_factor", 1.)):
         changed = {**processor, key: value}
         with pytest.raises(ValueError, match="unsupported"):
-            image_settings(changed, model, "qwen")
+            image_settings(changed, model, QWEN38_IMAGE_SPEC)
 
 
 def test_qwen_frontend_checks_the_recipes_model_type(tmp_path):
@@ -91,34 +101,31 @@ def test_qwen_frontend_checks_the_recipes_model_type(tmp_path):
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>"}))
     (tmp_path / "config.json").write_text(json.dumps(model))
     (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
-    accepted = prepare_frontend(tmp_path, eos_token_ids=[248057], image_profile="qwen",
-        qwen_model_type=model["model_type"])
+    accepted = prepare_frontend(tmp_path, eos_token_ids=[248057],
+        image_spec=qwen_image_spec(model["model_type"]))
     assert accepted["image"]["qwen"]["min_pixels"] == 65536
     # Each Qwen recipe names its own model type, so one recipe's checkpoint cannot
     # prepare the other recipe's image frontend.
     with pytest.raises(ValueError, match="model_type"):
-        prepare_frontend(tmp_path, eos_token_ids=[248057], image_profile="qwen",
-            qwen_model_type="qwen3_5")
-    # Without a stated type the profile requires the Flash Next family.
-    assert prepare_frontend(tmp_path, eos_token_ids=[248057], image_profile="qwen") == accepted
+        prepare_frontend(tmp_path, eos_token_ids=[248057], image_spec=QWEN38_DENSE_IMAGE_SPEC)
+    # Without a stated type the default Qwen spec requires the Flash Next family.
+    assert prepare_frontend(tmp_path, eos_token_ids=[248057], image_spec=QWEN38_IMAGE_SPEC) == accepted
     (tmp_path / "config.json").write_text(json.dumps({**model, "model_type": "qwen3_5"}))
     with pytest.raises(ValueError, match="model_type"):
-        prepare_frontend(tmp_path, eos_token_ids=[248057], image_profile="qwen")
+        prepare_frontend(tmp_path, eos_token_ids=[248057], image_spec=QWEN38_IMAGE_SPEC)
 
 
 def test_qwen_dense_vision_configuration_uses_the_qwen_image_profile():
     processor, model = qwen_source()
-    expected = image_settings(processor, model, "qwen", qwen_model_type="qwen4_exp")
-    assert image_settings(processor, {**model, "model_type": "qwen3_5"}, "qwen",
-        qwen_model_type="qwen3_5") == expected
-    assert image_settings(processor, model, "qwen", qwen_model_type="qwen4_exp") == expected
+    expected = image_settings(processor, model, QWEN38_IMAGE_SPEC)
+    assert image_settings(processor, {**model, "model_type": "qwen3_5"}, QWEN38_DENSE_IMAGE_SPEC) == expected
+    assert image_settings(processor, model, QWEN38_IMAGE_SPEC) == expected
     # Each recipe names its own model type; neither accepts a checkpoint for the other.
     with pytest.raises(ValueError, match="model_type"):
-        image_settings(processor, model, "qwen", qwen_model_type="qwen3_5")
+        image_settings(processor, model, QWEN38_DENSE_IMAGE_SPEC)
     for family in ("qwen3_5_vision", "mimo_v2"):
         with pytest.raises(ValueError, match="unsupported model configuration"):
-            image_settings(processor, {**model, "model_type": family}, "qwen",
-                qwen_model_type="qwen3_5")
+            image_settings(processor, {**model, "model_type": family}, QWEN38_DENSE_IMAGE_SPEC)
 
 
 def mimo_source(min_pixels, max_pixels, mean, std):
@@ -136,26 +143,26 @@ def mimo_source(min_pixels, max_pixels, mean, std):
 ])
 def test_mimo_image_profile_packages_the_checkpoint_resize_area_and_normalization(area, mean, std):
     processor, model = mimo_source(*area, mean, std)
-    assert image_settings(processor, model, "mimo") == {"mimo": dict(
+    assert image_settings(processor, model, MIMO_V2_IMAGE_SPEC) == {"mimo": dict(
         min_pixels=area[0], max_pixels=area[1], image_mean=mean, image_std=std)}
     for key, value in (("min_pixels", 0), ("min_pixels", area[1] + 1), ("max_pixels", 1.5),
                        ("image_mean", mean[:2]), ("image_mean", [float("nan"), 0.5, 0.5]),
                        ("image_std", [0.2, 0., 0.2]), ("merge_size", 3)):
         with pytest.raises(ValueError, match="unsupported image processor"):
-            image_settings({**processor, key: value}, model, "mimo")
+            image_settings({**processor, key: value}, model, MIMO_V2_IMAGE_SPEC)
     with pytest.raises(ValueError, match="unsupported model configuration"):
-        image_settings(processor, {**model, "model_type": "qwen4_exp"}, "mimo")
+        image_settings(processor, {**model, "model_type": "qwen4_exp"}, MIMO_V2_IMAGE_SPEC)
 
 
 def test_glm_image_profile_validates_checkpoint_structure():
     fixture = json.loads((Path(__file__).parents[1] / "frontend/glm53_images.json").read_text())
     processor, model = fixture["processor"], fixture["model"]
     model["model_type"] = "glm5_next"
-    assert image_settings(processor, model, "glm") == {"glm": {}}
+    assert image_settings(processor, model, GLM53_IMAGE_SPEC) == {"glm": {}}
     for key, value in (("patch_size", 16), ("max_image_tokens", 4096), ("do_rescale", False)):
         changed = {**processor, "image_processor": {**processor["image_processor"], key: value}}
         with pytest.raises(ValueError, match="unsupported GLM"):
-            image_settings(changed, model, "glm")
+            image_settings(changed, model, GLM53_IMAGE_SPEC)
 
 
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
@@ -163,23 +170,23 @@ def test_padded_grid_image_profile_validates_processor_and_vision_configs(model_
     fixture = json.loads((Path(__file__).parents[1] / "frontend/inkling2_images.json").read_text())
     processor, model = fixture["processor"], fixture["model"]
     model["model_type"] = model_type
-    assert image_settings(processor, model, "padded_grid") == {"padded_grid": {}}
+    assert image_settings(processor, model, INKLING2_IMAGE_SPEC) == {"padded_grid": {}}
     for key, value in (("size", {"height": 32, "width": 32}), ("image_mean", [0.48145466, 0.4578275, 0.40821073]),
                        ("rescale_factor", 1.), ("do_convert_rgb", 1), ("do_resize", True)):
         changed = {**processor, "image_processor": {**processor["image_processor"], key: value}}
         with pytest.raises(ValueError, match="unsupported padded-grid image processor"):
-            image_settings(changed, model, "padded_grid")
+            image_settings(changed, model, INKLING2_IMAGE_SPEC)
     for key, value in (("native_patch_size", 16), ("adapter_merge_size", 1), ("posemb_grid_size", 48),
                        ("temporal_patch_size", 1)):
         changed = {**model, "vision_config": {**model["vision_config"], key: value}}
         with pytest.raises(ValueError, match="unsupported padded-grid vision configuration"):
-            image_settings(processor, changed, "padded_grid")
+            image_settings(processor, changed, INKLING2_IMAGE_SPEC)
     with pytest.raises(ValueError, match="unsupported padded-grid processor"):
-        image_settings({**processor, "processor_class": "Qwen3VLProcessor"}, model, "padded_grid")
+        image_settings({**processor, "processor_class": "Qwen3VLProcessor"}, model, INKLING2_IMAGE_SPEC)
     with pytest.raises(ValueError, match="unsupported padded-grid model configuration"):
-        image_settings(processor, {**model, "model_type": "glm5_next"}, "padded_grid")
+        image_settings(processor, {**model, "model_type": "glm5_next"}, INKLING2_IMAGE_SPEC)
     source = server()
-    source["frontend"]["image"] = image_settings(processor, model, "padded_grid")
+    source["frontend"]["image"] = image_settings(processor, model, INKLING2_IMAGE_SPEC)
     index = ModelIndex(version=4, ranks=[BundleIndex()])
     serving(index, source)
     assert index.frontend.image.WhichOneof("profile") == "padded_grid"
@@ -277,22 +284,23 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
                 / "snapshots" / checkpoint.revision)
     if not (snapshot / "tokenizer_config.json").exists():
         pytest.skip("checkpoint structural metadata is not cached")
-    profiles = {"qwen38": "qwen", "mimo_v2": "mimo", "deepseek4": "deepseek4", "deepseek41": "deepseek_row_major"}
+    specs = {"qwen38": QWEN38_IMAGE_SPEC, "mimo_v2": MIMO_V2_IMAGE_SPEC,
+             "deepseek4": DEEPSEEK4_IMAGE_SPEC, "deepseek41": DEEPSEEK41_IMAGE_SPEC}
     preprocessor = Path("hyperflare_recipes/recipes/deepseek4/assets/preprocessor_config.json") if recipe.name == "deepseek4" else None
     token_source = snapshot / "generation_config.json"
     if not token_source.exists():
         token_source = snapshot / "config.json"
     token_config = json.loads(token_source.read_text())
     eos = 1 if recipe.name == "deepseek41" else token_config.get("text_config", token_config)["eos_token_id"]
-    result = prepare_frontend(snapshot, eos_token_ids=eos, image_profile=profiles.get(recipe.name), preprocessor=preprocessor)
+    result = prepare_frontend(snapshot, eos_token_ids=eos, image_spec=specs.get(recipe.name), preprocessor=preprocessor)
     index = ModelIndex()
     source = server()
     source["frontend"] = result
     source["sampling_defaults"] = recipe.sampling_defaults.as_dict()
     serving(index, source)
     assert index.frontend.tokenizer == ModelIndex.FromString(index.SerializeToString()).frontend.tokenizer
-    if recipe.name in profiles:
-        assert index.frontend.image.WhichOneof("profile") == profiles[recipe.name]
+    if recipe.name in specs:
+        assert index.frontend.image.WhichOneof("profile") == specs[recipe.name].profile
     else:
         assert not index.frontend.HasField("image")
 

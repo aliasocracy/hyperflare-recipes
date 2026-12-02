@@ -112,10 +112,12 @@ def _target_scores_finish(
     V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
     HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
+    COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
 ):
     pid0 = tl.program_id(0)
     row = pid0 // WIDTH
     col = pid0 % WIDTH
+    global_col = col + COL_OFFSET
     prefix = col + PREFIX_OFFSET
     block = tl.arange(0, BLOCK_COUNT)
     maxima = tl.load(BlockMax + pid0 * BLOCKS + block, mask=block < BLOCKS, other=-float("inf"))
@@ -136,12 +138,13 @@ def _target_scores_finish(
     finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
     valid = live & prefix_valid & finite
     if HAS_TOKEN_LIMITS:
-        valid &= col < tl.load(TokenLimits + row)
+        valid &= global_col < tl.load(TokenLimits + row)
     gram_en = tl.load(GrammarEnabled + safe) != 0
+    eff_width = TOTAL_WIDTH if TOTAL_WIDTH > 0 else WIDTH
     if HAS_3D_GRAMMAR:
         cnt = tl.load(GrammarMaskCount + safe)
         valid &= (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
-    elif WIDTH > 1:
+    elif eff_width > 1:
         valid &= (~gram_en) | (prefix == 0)
     tl.store(Maximum + pid0, maximum)
     tl.store(Valid + pid0, valid)
@@ -305,15 +308,19 @@ class PreparedSpeculativeDistributions:
     """
 
     @staticmethod
-    def scratch_layout(batch, width, vocab):
-        return dict(scores=((batch, width, vocab), torch.float32),
+    def scratch_layout(batch, width, vocab, *, chunk_width=None):
+        cw = width if chunk_width is None else min(width, int(chunk_width))
+        if cw < 1:
+            raise ValueError("distribution chunk_width must be a positive integer")
+        return dict(scores=((batch, cw, vocab), torch.float32),
             probabilities=((batch, width, vocab), torch.float32),
             maximum=((batch, width), torch.float32), valid=((batch, width), torch.bool),
-            packed_top_k=((batch * width,), torch.int32), packed_top_p=((batch * width,), torch.float32),
-            top_p_workspace=((probability_filter_workspace_size(batch * width, vocab),), torch.uint8))
+            packed_top_k=((batch * cw,), torch.int32), packed_top_p=((batch * cw,), torch.float32),
+            top_p_workspace=((probability_filter_workspace_size(batch * cw, vocab),), torch.uint8))
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
-                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None, workspace=None):
+                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
+                 workspace=None, chunk_width=None):
         batch, width, vocab = logits.shape
         _geometry(batch, width)
         device = logits.device
@@ -343,21 +350,29 @@ class PreparedSpeculativeDistributions:
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
-        self.vocab_ids = requests.vocab_ids
-        for tensor in (self.rows, self.columns, self.vocab_ids):
+        self.vocab_ids = None if device.type == "cuda" else requests.vocab_ids
+        for tensor in (self.rows, self.columns):
             record_numeric_tensor(tensor)
-        self.layout = self.scratch_layout(batch, width, vocab)
+        if self.vocab_ids is not None:
+            record_numeric_tensor(self.vocab_ids)
+        self.chunk_width = width if chunk_width is None else min(width, int(chunk_width))
+        if self.chunk_width < 1:
+            raise ValueError("distribution chunk_width must be a positive integer")
+        self.layout = (self.scratch_layout(batch, width, vocab) if chunk_width is None
+                       else self.scratch_layout(batch, width, vocab, chunk_width=self.chunk_width))
         for name, tensor in bind_scratch(self.layout,
                                         device=device, workspace=workspace).items():
             setattr(self, name, tensor)
         from hyperflare_recipes.components.probability_normalization import PreparedProbabilityNormalization
-        self.normalization = PreparedProbabilityNormalization(self.probabilities, self.valid)
+        self.normalization = PreparedProbabilityNormalization(
+            self.probabilities[:, :self.chunk_width], self.valid[:, :self.chunk_width])
         self._prepared = False
 
     def prepare_scores(self):
         return self._prepare_scores({name: getattr(self, name) for name in self.layout}, self.logits)
 
-    def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None):
+    def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None,
+                        live_rows=None, token_limits=None, col_offset=0, total_width=None):
         state = self.state
         candidates = self.candidates if candidates is None else candidates
         slots = self.slots if slots is None else slots
@@ -366,11 +381,13 @@ class PreparedSpeculativeDistributions:
         token_limits = self.token_limits if token_limits is None else token_limits
         if (token_limits is not None) != self._has_token_limits:
             raise ValueError("distribution token limits must match the prepared contract")
+        eff_prefix_offset = self.prefix_offset + col_offset
         if logits.device.type == "cuda":
             batch, width, vocab = logits.shape
+            eff_total_width = width if total_width is None else total_width
             blocks = triton.cdiv(vocab, _SCORE_BLOCK)
             block_count = max(16, triton.next_power_of_2(blocks))
-            max_prefix = width - 1 + self.prefix_offset
+            max_prefix = width - 1 + eff_prefix_offset
             has_3d = self.grammar_masks is not None
             gmask = self.grammar_masks if has_3d else state.grammar_mask
             gcount = self.grammar_mask_count if has_3d else slots
@@ -383,7 +400,7 @@ class PreparedSpeculativeDistributions:
                 gmask, state.grammar_enabled, scratch["scores"], block_max,
                 state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0),
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
-                PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
+                PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
                 HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                 enable_fp_fusion=False,
             )
@@ -395,20 +412,22 @@ class PreparedSpeculativeDistributions:
                 scratch["maximum"], scratch["valid"],
                 scratch["packed_top_k"], scratch["packed_top_p"],
                 candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
-                WIDTH=width, V=vocab, PREFIX_OFFSET=self.prefix_offset,
+                WIDTH=width, V=vocab, PREFIX_OFFSET=eff_prefix_offset,
                 MAX_PREFIX=max_prefix, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
                 HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
+                COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
             )
             safe = slots.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
         rows = self.rows if self.rows is not None else torch.arange(logits.shape[0], device=logits.device)
-        columns = self.columns if self.columns is not None else torch.arange(logits.shape[1], device=logits.device)
+        columns = torch.arange(col_offset, col_offset + logits.shape[1], device=logits.device)
+        eff_total_width = logits.shape[1] if total_width is None else total_width
         safe, live = _live(state, slots, generations, live_rows, rows)
         counts = state.histogram[safe, None, :]
         prefix = columns + self.prefix_offset
         prefix_valid = torch.ones_like(scratch["valid"])
-        for index in range(columns.numel() - 1 + self.prefix_offset):
+        for index in range(logits.shape[1] - 1 + eff_prefix_offset):
             ids = candidates[:, index]
             used = index < prefix
             valid = (ids >= 0) & (ids < state.vocab_size)
@@ -438,7 +457,7 @@ class PreparedSpeculativeDistributions:
             count = self.grammar_mask_count[safe, None]
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool()
                                     | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
-        elif columns.numel() > 1:
+        elif eff_total_width > 1:
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
         scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))
         scratch["packed_top_p"].copy_(params[:, 1:2].expand_as(scratch["valid"]).reshape(-1))
@@ -479,25 +498,73 @@ class PreparedSpeculativeDistributions:
     def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None):
         if not self._prepared:
             raise RuntimeError("probability filtering requires prepare() before capture")
-        _, params = self._prepare_scores(scratch, logits, candidates=candidates, slots=slots, generations=generations, live_rows=live_rows, token_limits=token_limits)
-        scores, valid = scratch["scores"], scratch["valid"]
+        batch, width, vocab = logits.shape
+        cw = scratch["scores"].shape[1]
         probabilities = scratch["probabilities"]
-        if logits.device.type == "cuda":
-            batch, width, vocab = logits.shape
-            torch.library.wrap_triton(_mask_invalid_scores)[(batch * width, triton.cdiv(vocab, _SCORE_BLOCK))](
-                scores, valid, V=vocab, BLOCK=_SCORE_BLOCK,
-            )
-        else:
-            dummy = torch.where(self.vocab_ids == 0, 0., -torch.inf)
-            scores.copy_(torch.where(valid[:, :, None], scores, dummy))
-        flat = scores.view(-1, self.state.vocab_size)
+        valid_full = scratch["valid"]
+        max_full = scratch["maximum"]
         library_scratch = self.library_scratch
         if library_scratch is None:
             library_scratch = (torch.zeros(1024 * 1024, dtype=torch.uint8, device=logits.device),
                                torch.empty(1024 * 1024, dtype=torch.uint8, device=logits.device))
-        filter_probabilities_out(flat, scratch["packed_top_k"], scratch["packed_top_p"],
-            *library_scratch, probabilities.view_as(flat), scratch["top_p_workspace"])
-        return self.normalization.run(probabilities, params, probabilities, valid)
+        for c0 in range(0, width, cw):
+            c1 = min(c0 + cw, width)
+            cur_w = c1 - c0
+            if cur_w == width:
+                logits_c = logits
+                scores_c = scratch["scores"]
+                probs_c = probabilities
+                valid_c = valid_full
+                max_c = max_full
+                top_k_c = scratch["packed_top_k"]
+                top_p_c = scratch["packed_top_p"]
+                copy_back = False
+            elif batch == 1:
+                logits_c = logits[:, c0:c1]
+                scores_c = scratch["scores"][:, :cur_w]
+                probs_c = probabilities[:, c0:c1]
+                valid_c = valid_full[:, c0:c1]
+                max_c = max_full[:, c0:c1]
+                top_k_c = scratch["packed_top_k"][:cur_w]
+                top_p_c = scratch["packed_top_p"][:cur_w]
+                copy_back = False
+            else:
+                logits_c = logits[:, c0:c1].contiguous()
+                scores_c = scratch["scores"] if cur_w == cw else scratch["scores"][:, :cur_w].contiguous()
+                probs_c = torch.empty((batch, cur_w, vocab), dtype=torch.float32, device=logits.device)
+                valid_c = torch.empty((batch, cur_w), dtype=torch.bool, device=logits.device)
+                max_c = torch.empty((batch, cur_w), dtype=torch.float32, device=logits.device)
+                top_k_c = scratch["packed_top_k"][:batch * cur_w]
+                top_p_c = scratch["packed_top_p"][:batch * cur_w]
+                copy_back = True
+            chunk_scratch = dict(
+                scores=scores_c,
+                maximum=max_c,
+                valid=valid_c,
+                packed_top_k=top_k_c,
+                packed_top_p=top_p_c,
+            )
+            _, params = self._prepare_scores(
+                chunk_scratch, logits_c, candidates=candidates, slots=slots,
+                generations=generations, live_rows=live_rows, token_limits=token_limits,
+                col_offset=c0, total_width=width,
+            )
+            if logits.device.type == "cuda":
+                torch.library.wrap_triton(_mask_invalid_scores)[(batch * cur_w, triton.cdiv(vocab, _SCORE_BLOCK))](
+                    scores_c, valid_c, V=vocab, BLOCK=_SCORE_BLOCK,
+                )
+            else:
+                dummy = torch.where(self.vocab_ids == 0, 0., -torch.inf)
+                scores_c.copy_(torch.where(valid_c[:, :, None], scores_c, dummy))
+            flat = scores_c.view(-1, vocab)
+            filter_probabilities_out(flat, top_k_c, top_p_c,
+                *library_scratch, probs_c.view_as(flat), scratch["top_p_workspace"])
+            self.normalization.run(probs_c, params, probs_c, valid_c)
+            if copy_back:
+                probabilities[:, c0:c1].copy_(probs_c)
+                valid_full[:, c0:c1].copy_(valid_c)
+                max_full[:, c0:c1].copy_(max_c)
+        return probabilities
 
 
 class PreparedStochasticVerification:
@@ -509,18 +576,18 @@ class PreparedStochasticVerification:
     """
 
     @staticmethod
-    def scratch_layout(batch, width, vocab, *, consume_inputs=False):
+    def scratch_layout(batch, width, vocab, *, consume_inputs=False, inplace_mask=False):
         layout = dict(safe_ids=((batch, width - 1), torch.int32), seed_bits=((batch,), torch.int64),
             offset=((batch,), torch.int64), independent_accepted=((batch,), torch.int32),
             emitted_drafts=((batch,), torch.int32))
-        if not consume_inputs:
+        if not (consume_inputs or inplace_mask):
             layout = dict(safe_draft_probs=((batch, width - 1, vocab), torch.float32),
                 safe_target_probs=((batch, width, vocab), torch.float32), **layout)
         return layout
 
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None):
+                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False):
         batch, width, vocab = target_probs.shape
         _geometry(batch, width)
         device = target_probs.device
@@ -542,9 +609,13 @@ class PreparedStochasticVerification:
         self.output = SpeculativeAcceptance.allocate(batch, width, device) if output is None else output
         self.output.validate(batch, width, device)
         self.rows, self.columns = torch.arange(batch, device=device), torch.arange(width, device=device)
-        self.dummy = (torch.arange(vocab, device=device) == 0).float() if dummy is None else dummy
-        _tensor(self.dummy, (vocab,), torch.float32, device, "dummy probability distribution")
-        self.layout = self.scratch_layout(batch, width, vocab)
+        self.inplace_mask = bool(consume_inputs or inplace_mask)
+        self.dummy = (None if self.inplace_mask and dummy is None
+                      else ((torch.arange(vocab, device=device) == 0).float() if dummy is None else dummy))
+        if self.dummy is not None:
+            _tensor(self.dummy, (vocab,), torch.float32, device, "dummy probability distribution")
+        self.layout = (self.scratch_layout(batch, width, vocab) if not self.inplace_mask
+                       else self.scratch_layout(batch, width, vocab, inplace_mask=True))
         for name, tensor in bind_scratch(self.layout,
                                         device=device, workspace=workspace).items():
             setattr(self, name, tensor)
@@ -555,15 +626,18 @@ class PreparedStochasticVerification:
         self._has_token_limits = token_limits is not None
         self._prepared = False
         self.broadcast = None
-        from .probability_mask import PreparedProbabilityMask
+        if self.inplace_mask:
+            self.probability_masks = ()
+        else:
+            from .probability_mask import PreparedProbabilityMask
 
-        outputs = (self.safe_draft_probs, self.safe_target_probs)
-        self.probability_masks = (
-            PreparedProbabilityMask(self.draft_probs, self.safe_draft_probs, self.output.valid,
-                token_limits, self.dummy, limit_offset=1, outputs=outputs),
-            PreparedProbabilityMask(self.target_probs, self.safe_target_probs, self.output.valid,
-                token_limits, self.dummy, limit_offset=0, outputs=outputs),
-        )
+            outputs = (self.safe_draft_probs, self.safe_target_probs)
+            self.probability_masks = (
+                PreparedProbabilityMask(self.draft_probs, self.safe_draft_probs, self.output.valid,
+                    token_limits, self.dummy, limit_offset=1, outputs=outputs),
+                PreparedProbabilityMask(self.target_probs, self.safe_target_probs, self.output.valid,
+                    token_limits, self.dummy, limit_offset=0, outputs=outputs),
+            )
 
     def prepare_broadcast(self, **kwargs):
         from hyperflare_recipes.components.collectives import PreparedBroadcast
@@ -676,22 +750,33 @@ class PreparedStochasticVerification:
                 mass = slices.sum(-1).sum(-1)
                 valid &= (entries & torch.isfinite(mass) & ((mass - 1).abs() <= 1e-4)).all(-1)
         out.valid.copy_(valid)
-        in_place = consume_inputs and draft_source.device.type == "cuda" and (disjoint or functional)
+        in_place = (self.inplace_mask or (consume_inputs and (disjoint or functional))) and draft_source.device.type == "cuda"
         if in_place:
-            from .probability_mask import _MASK_BLOCK, _mask_invalid_probabilities
+            from .probability_mask import _MASK_BLOCK, _mask_invalid_probabilities, _mask_probabilities_inplace
             batch, width, vocab = target_source.shape
             mask_blocks = triton.cdiv(vocab, _MASK_BLOCK)
             limits_arg = out.valid if token_limits is None else token_limits
             limited = token_limits is not None
-            if width > 1:
-                torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * (width - 1), mask_blocks)](
-                    draft_source, out.valid, limits_arg, dummy,
-                    COLUMNS=width - 1, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
+            if dummy is None:
+                if width > 1:
+                    torch.library.wrap_triton(_mask_probabilities_inplace)[(batch * (width - 1), mask_blocks)](
+                        draft_source, out.valid, limits_arg,
+                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
+                    )
+                torch.library.wrap_triton(_mask_probabilities_inplace)[(batch * width, mask_blocks)](
+                    target_source, out.valid, limits_arg,
+                    COLUMNS=width, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
                 )
-            torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * width, mask_blocks)](
-                target_source, out.valid, limits_arg, dummy,
-                COLUMNS=width, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
-            )
+            else:
+                if width > 1:
+                    torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * (width - 1), mask_blocks)](
+                        draft_source, out.valid, limits_arg, dummy,
+                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
+                    )
+                torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * width, mask_blocks)](
+                    target_source, out.valid, limits_arg, dummy,
+                    COLUMNS=width, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
+                )
             safe_draft_probs, safe_target_probs = draft_source, target_source
         elif disjoint or functional:
             self.probability_masks[0].run_disjoint(draft_source, scratch["safe_draft_probs"],

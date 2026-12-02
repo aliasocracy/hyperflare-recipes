@@ -92,7 +92,9 @@ def test_native_images_match_deepinfer(native_image_processor, tmp_path, sizes):
     assert image == len(sizes)
     contract = json.loads((ROOT / "helios/tests/support/contracts/deepseek41.json").read_text())
     contract.update(input_vocabulary=INPUT_VOCABULARY, frontend=VISION_FRONTEND, vision={**VISION, "feature_slots": 4})
-    settings = prepare_frontend(snapshot, eos_token_ids=[1], image_profile="deepseek_row_major")["image"]
+    from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+
+    settings = prepare_frontend(snapshot, eos_token_ids=[1], image_spec=DEEPSEEK41_IMAGE_SPEC)["image"]
     case = tmp_path / "case.json"
     case.write_text(json.dumps(dict(images=inputs, prompt=prompt, contract=contract, image_settings=settings)))
     subprocess.run([str(binary), str(snapshot), str(ROOT / "ignition/recipes/deepseek41/assets"),

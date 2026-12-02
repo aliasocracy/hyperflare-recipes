@@ -16,7 +16,11 @@ import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
-    PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_graph_count,
+    prefill_modes,
+    terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
 from ignition.parameters import (
@@ -43,6 +47,7 @@ from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import device_memory_info
 from ignition.preparation.deferred import deferred_mode
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
+from hyperflare_recipes.components.image_specs import QWEN38_IMAGE_SPEC
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -87,13 +92,6 @@ def _default_parameters() -> Qwen38Parameters:
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     )
-
-
-def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
-    """Select chunk capacities that split into non-terminal prefill and terminal_prefill graphs."""
-    if not has_terminal_op or not prefill_capacities or prefill_capacities[-1] < 512:
-        return ()
-    return (prefill_capacities[-1],)
 
 
 @dataclass(frozen=True)
@@ -821,7 +819,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         server_config = {"model_id": MODEL_ID, "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
-            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_profile="qwen"),
+            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=QWEN38_IMAGE_SPEC),
             "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
             "assets": {name: {"path": str((manifest.snapshot / filename).resolve()), "sha256": digest}

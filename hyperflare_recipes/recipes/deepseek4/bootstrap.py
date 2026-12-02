@@ -41,6 +41,7 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
+from hyperflare_recipes.components.image_specs import DEEPSEEK4_IMAGE_SPEC
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
@@ -234,6 +235,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4")
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
@@ -590,7 +593,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "state_rows": state_rows,
         "snapshots": snapshots,
         "page_tokens": PAGE_TOKENS,
-        "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V4, image_profile="deepseek4",
+        "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V4, image_spec=DEEPSEEK4_IMAGE_SPEC,
             preprocessor=frontend / "preprocessor_config.json"),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
         "assets": assets,

@@ -81,6 +81,7 @@ def test_draft_taps_and_quantization_exclusions(checkpoint):
 
 
 def test_image_frontend_matches_checkpoint(checkpoint):
+    from hyperflare_recipes.components.image_specs import NEMOTRON_RADIO_IMAGE_SPEC
     from ignition.preparation.frontend import prepare_frontend
     from hyperflare_recipes.recipes.nemotron_h.vision import VisionConfig
     from hyperflare_recipes.recipes.nemotron_h.contract import FRONTEND, VISION
@@ -89,7 +90,7 @@ def test_image_frontend_matches_checkpoint(checkpoint):
     raw = json.loads((checkpoint / "config.json").read_text())
     vision = VisionConfig.from_dict(raw)
     assert vision.hidden == 4096
-    frontend = prepare_frontend(checkpoint, eos_token_ids=[2], image_profile="radio")
+    frontend = prepare_frontend(checkpoint, eos_token_ids=[2], image_spec=NEMOTRON_RADIO_IMAGE_SPEC)
     assert frontend["image"] == {"radio": {}}
     assert FRONTEND["image_layout"] == p.RADIO_IMAGE_LAYOUT
     assert FRONTEND["image_tokens"]["feature_token"] == 18

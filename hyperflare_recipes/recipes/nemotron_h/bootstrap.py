@@ -36,6 +36,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
+from hyperflare_recipes.components.image_specs import NEMOTRON_RADIO_IMAGE_SPEC
 from ignition.preparation.frontend import prepare_frontend
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -457,7 +458,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
-        page_tokens=PAGE_TOKENS, frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids, image_profile="radio"),
+        page_tokens=PAGE_TOKENS, frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=NEMOTRON_RADIO_IMAGE_SPEC),
         sampling_defaults=RECIPE.sampling_defaults.as_dict(), assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency, vocabulary=vocabulary, draft_lag=0 if drafting else None))
     if drafting:

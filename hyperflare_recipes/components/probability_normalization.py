@@ -92,22 +92,24 @@ class PreparedProbabilityNormalization:
         return self.run(probabilities, params, self.output, self.valid)
 
     def run(self, probabilities, params, output, valid):
+        batch_cur, width_cur, _ = probabilities.shape
+        rows_cur = batch_cur * width_cur
         maxima, masses, totals = self.maxima, self.masses, self.totals
-        if maxima is None:
-            maxima = torch.empty((self.rows, self.blocks), dtype=torch.float32, device=probabilities.device)
+        if maxima is None or rows_cur != self.rows:
+            maxima = torch.empty((rows_cur, self.blocks), dtype=torch.float32, device=probabilities.device)
             masses = torch.empty_like(maxima)
-            totals = torch.empty((self.rows,), dtype=torch.float32, device=probabilities.device)
-        grid = (self.rows, self.blocks)
+            totals = torch.empty((rows_cur,), dtype=torch.float32, device=probabilities.device)
+        grid = (rows_cur, self.blocks)
         reduce = triton.next_power_of_2(self.blocks)
         torch.library.wrap_triton(_maxima)[grid](
-            probabilities, params, maxima, self.vocabulary, self.width,
+            probabilities, params, maxima, self.vocabulary, width_cur,
             params.stride(0), self.blocks, _BLOCK)
         torch.library.wrap_triton(_filter)[grid](
             probabilities, params, maxima, masses, output,
-            self.vocabulary, self.width, params.stride(0), self.blocks, reduce, _BLOCK,
+            self.vocabulary, width_cur, params.stride(0), self.blocks, reduce, _BLOCK,
             probabilities is output,
             enable_fp_fusion=False)
-        torch.library.wrap_triton(_totals)[(self.rows,)](
+        torch.library.wrap_triton(_totals)[(rows_cur,)](
             masses, totals, valid, self.blocks, reduce)
         torch.library.wrap_triton(_apply)[grid](
             output, valid, totals, self.vocabulary, _BLOCK)

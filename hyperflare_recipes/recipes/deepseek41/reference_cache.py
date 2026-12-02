@@ -465,7 +465,7 @@ class ReferenceCacheTransaction:
                 )
                 idx += 4
             for before, rows, value, active in pairs[idx:]:
-                scatter_rows(before, rows, value, active)
+                scatter_rows(before, rows, value, active, allow_zero=True)
         else:
             for (value, _, _, _), (rows, written, before) in zip(self.pages, pages, strict=True):
-                scatter_rows(before, rows, value, written & rejected)
+                scatter_rows(before, rows, value, written & rejected, allow_zero=True)

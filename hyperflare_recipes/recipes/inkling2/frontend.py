@@ -12,6 +12,7 @@ the default of the checkpoint chat template and of tml-renderers' Tinker cookboo
 import json
 from pathlib import Path
 
+from hyperflare_recipes.components.image_specs import INKLING2_IMAGE_SPEC
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
@@ -68,7 +69,7 @@ def prepare(snapshot, vision=True):
     if model.get("eos_token_id") != EOS_TOKEN_ID:
         raise ValueError("Inkling 2 configuration must declare EOS token 200006")
     settings = prepare_frontend(snapshot, eos_token_ids=[EOS_TOKEN_ID], prompt_encoder=PromptEncoder.TML_V0,
-        image_profile="padded_grid" if vision else None, preprocessor=snapshot / "processor_config.json")
+        image_spec=INKLING2_IMAGE_SPEC if vision else None, preprocessor=snapshot / "processor_config.json")
     if vision:
         processor = json.loads((snapshot / "processor_config.json").read_text())
         if (processor.get("image_token") != IMAGE_TOKEN or tokenizer.token_to_id(IMAGE_TOKEN) != IMAGE_TOKEN_ID

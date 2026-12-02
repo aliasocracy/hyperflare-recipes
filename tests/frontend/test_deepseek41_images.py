@@ -118,7 +118,9 @@ def test_native_images_match_checkpoint(reference, tmp_path, sizes, start):
     case = tmp_path / "case.json"
     contract = json.loads((ROOT / "helios/tests/support/contracts/deepseek41.json").read_text())
     contract.update(input_vocabulary=INPUT_VOCABULARY, frontend=VISION_FRONTEND, vision={**VISION, "feature_slots": 4})
-    settings = prepare_frontend(SNAPSHOT, eos_token_ids=[1], image_profile="deepseek_row_major")["image"]
+    from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+
+    settings = prepare_frontend(SNAPSHOT, eos_token_ids=[1], image_spec=DEEPSEEK41_IMAGE_SPEC)["image"]
     case.write_text(json.dumps({"images": inputs, "prompt": prompt, "contract": contract, "image_settings": settings}))
     subprocess.run(
         [

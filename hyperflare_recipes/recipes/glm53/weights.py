@@ -104,7 +104,9 @@ class ModelWeights:
             if isinstance(head, torch.Tensor):
                 tree.lm_head.weight = torch.nn.Parameter(head, requires_grad=False)
             tree.lm_head.out_features = head.shape[0] if isinstance(head, torch.Tensor) else head.out_features
-            scales = None if expand_expert_scales else loader.allocate_expert_scale_scratch()
+            scales = (None if expand_expert_scales
+                      or not loader.needs_expert_scale_scratch(len(tree.model.language_model.layers), mtp=mtp)
+                      else loader.allocate_expert_scale_scratch())
             for index in range(len(tree.model.language_model.layers)):
                 layers.append(LayerWeights(loader.load_attention(index), loader.load_mlp(index, scale_scratch=scales),
                                            loader.load_residual(index)))
@@ -262,6 +264,16 @@ class GlmWeightLoader(DirectWeightLoader):
             prefixes, hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
             scale_vectors=_expert_scales(self._sources, prefixes), scale_scratch=scale_scratch,
             swiglu_limit=10.0, activation_mode=self.expert_activation,
+        )
+
+    def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
+        """Return True only when at least one routed MoE or MTP layer uses NVFP4 CSF experts."""
+        from ignition.preparation.quantization import expert_format
+
+        layers = list(range(3, num_layers)) + ([45] if mtp else [])
+        return any(
+            expert_format(self.quantization, f"{self._layer(layer)}.mlp.experts")[0] == "nvfp4_csf"
+            for layer in layers
         )
 
     def allocate_expert_scale_scratch(self, expert_count=288):

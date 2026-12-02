@@ -38,6 +38,7 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from hyperflare_recipes.components.head_exchange import create_head_exchange
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
+from hyperflare_recipes.components.image_specs import GLM53_IMAGE_SPEC
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -306,6 +307,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="GLM")
     from hyperflare_recipes.components.sm103 import is_sm103
 
     expert_activation = config.expert_activation
@@ -764,7 +767,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     server_config = {"identity": identity, "model_id": snapshot.name, "max_sequence_tokens": config.context,
         "prefill_chunk_size": config.prefill_chunk_size, "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": config.page_tokens,
         "frontend": prepare_frontend(snapshot, eos_token_ids=generation["eos_token_id"],
-            image_profile="glm" if vision_state is not None else None, preprocessor=snapshot / "processor_config.json"),
+            image_spec=GLM53_IMAGE_SPEC if vision_state is not None else None, preprocessor=snapshot / "processor_config.json"),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, page_tokens=config.page_tokens, draft_lag=1 if config.mtp else None, regions=cache_regions, image_slots=config.image_concurrency)}
     if config.mtp:

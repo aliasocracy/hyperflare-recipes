@@ -15,7 +15,10 @@ import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
-    PreparedScoredPrefill, PromptScoring, prefill_modes,
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_modes,
+    terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
 from hyperflare_recipes.components.dflash2 import PreparedContext
@@ -34,6 +37,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
+from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
@@ -67,13 +71,6 @@ def _default_parameters() -> Qwen38DenseParameters:
         RECIPE.parameters,
         vision=VisionParameters(separable_encoder=True, language_model_only=True),
     )
-
-
-def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
-    """Select chunk capacities that split into non-terminal prefill and terminal_prefill graphs."""
-    if not has_terminal_op or not prefill_capacities or prefill_capacities[-1] < 512:
-        return ()
-    return (prefill_capacities[-1],)
 
 
 @dataclass(frozen=True)
@@ -478,8 +475,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     from tokenizers import Tokenizer
     tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
     eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
-    frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_profile="qwen" if patches else None,
-        qwen_model_type="qwen3_5")
+    frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None)
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,

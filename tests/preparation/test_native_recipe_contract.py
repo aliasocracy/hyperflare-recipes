@@ -247,8 +247,10 @@ def test_deepseek41_export_geometry_passes_native_bootstrap():
         pytest.skip("DeepSeek V4.1 pinned checkpoint tokenizer is not cached")
     snapshot = Path(tokenizer).parent
     config, contract, manifest = _recipe_metadata("deepseek41", all_variants=False)
+    from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+
     frontend = prepare_frontend(snapshot, eos_token_ids=[1],
-        prompt_encoder=PromptEncoder.DEEPSEEK_V41, image_profile="deepseek_row_major")
+        prompt_encoder=PromptEncoder.DEEPSEEK_V41, image_spec=DEEPSEEK41_IMAGE_SPEC)
     value = dict(identity="00" * 32, model_id=RECIPE.served_model_name,
         max_sequence_tokens=config.context, prefill_chunk_size=config.prefill_chunk_size,
         pages=32768, state_rows=257, snapshots=32, page_tokens=128,

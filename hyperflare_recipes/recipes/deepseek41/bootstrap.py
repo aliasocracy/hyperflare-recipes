@@ -17,6 +17,7 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
@@ -44,6 +45,7 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
+from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
@@ -603,6 +605,8 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         checkpoint = ReferenceCheckpoint(snapshot)
         metadata_path = checkpoint.source.metadata_path
         model_config = ModelConfig.load(metadata_path)
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     dspark_loaded = config.dspark and config.draft_tokens > 0
     config.sm103.validate_model(model_config, dspark=dspark_loaded)
     modes = serving_modes(config.dspark, config.mtp_only)
@@ -1139,7 +1143,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
         "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": PAGE_TOKENS,
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
-            image_profile="deepseek_row_major" if vision_state is not None else None),
+            image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
@@ -1264,6 +1268,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     coordinator = CollectivePreparation(group)
     load_engram_full = (
         shard.world_size > 1
@@ -1458,9 +1464,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 
     modes = serving_modes(config.dspark, config.mtp_only)
     has_terminal_prefill = hasattr(_pb2, "TERMINAL_PREFILL") and weights.config.decoder_start is not None
-    terminal_prefill_count = sum(1 for capacity in config.prefill_capacities if capacity > 128) if has_terminal_prefill else 0
+    terminal_capacities = frozenset(
+        terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
+    )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                           + terminal_prefill_count
+                           + len(terminal_capacities)
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
@@ -1491,7 +1499,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 for capacity in capacities:
                     variants = (
                         (("prefill", True, False), ("terminal_prefill", False, True))
-                        if has_terminal_prefill and kind == "prefill" and capacity > 128
+                        if kind == "prefill" and capacity in terminal_capacities
                         else ((kind, False, True),)
                     )
                     for graph_kind, encoder_only, sample in variants:
@@ -1610,7 +1618,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
         "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": PAGE_TOKENS,
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
-            image_profile="deepseek_row_major" if vision_state is not None else None),
+            image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,

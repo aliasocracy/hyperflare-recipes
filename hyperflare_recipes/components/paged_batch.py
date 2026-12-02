@@ -482,7 +482,10 @@ class RotaryBatch(PreparedBatch):
         previous = gather_rotary_offset(self.rotary_offset, metadata.state_rows)
         endpoint = metadata.starts + metadata.lengths
         delta = torch.maximum(metadata.starts + previous, maximum + 1) - endpoint
-        scatter_rows(delta[:, None], metadata.state_rows, self.rotary_offset, metadata.lengths > 0)
+        scatter_rows(
+            delta[:, None], metadata.state_rows, self.rotary_offset, metadata.lengths > 0,
+            memory_capacity=self.pool.memory_capacity,
+        )
 
 
 def prepare_batch(inputs, requests, metadata, *, pool, **options):

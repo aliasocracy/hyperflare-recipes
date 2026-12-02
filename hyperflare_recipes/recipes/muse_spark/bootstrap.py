@@ -118,6 +118,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+        from hyperflare_recipes.components.model import validate_max_position_embeddings
+        validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Muse Spark")
         headers = [s.header_sha256 for s in manifest.shards]
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.dflash else [])

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.core_proto import serving
 from ignition.preparation.runtime_core_pb2 import ModelIndex
@@ -25,7 +26,7 @@ def test_native_prompt_export():
     vision = model.get("vision_config") is not None
     frontend = prepare_frontend(snapshot, eos_token_ids=[1],
         prompt_encoder=PromptEncoder.DEEPSEEK_V41,
-        image_profile='deepseek_row_major' if vision else None,
+        image_spec=DEEPSEEK41_IMAGE_SPEC if vision else None,
         preprocessor=None)
     assert frontend["prompt_encoder"] == PromptEncoder.DEEPSEEK_V41
     assert frontend.get("image_placeholder_token_id") == (129264 if vision else None)

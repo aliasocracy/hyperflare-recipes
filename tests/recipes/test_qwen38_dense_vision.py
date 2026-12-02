@@ -519,10 +519,10 @@ def test_dense_vision_generation_validates_sanitizes_and_reports_errors():
 
 
 def test_dense_frontend_declares_the_qwen_image_profile():
+    from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
     from ignition.preparation.frontend import prepare_frontend
 
-    frontend = prepare_frontend(_snapshot(), eos_token_ids=[248046, 248044], image_profile="qwen",
-        qwen_model_type="qwen3_5")
+    frontend = prepare_frontend(_snapshot(), eos_token_ids=[248046, 248044], image_spec=QWEN38_DENSE_IMAGE_SPEC)
     assert frontend["image"]["qwen"] == dict(min_pixels=65536, max_pixels=16777216,
         position_side=48, image_token_id=248056, video_token_id=248057)
 

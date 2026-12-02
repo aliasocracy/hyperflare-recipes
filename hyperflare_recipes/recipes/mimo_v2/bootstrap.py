@@ -42,6 +42,7 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
+from hyperflare_recipes.components.image_specs import MIMO_V2_IMAGE_SPEC
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -172,6 +173,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
@@ -549,7 +552,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "page_tokens": PAGE_TOKENS,
         "frontend": prepare_frontend(snapshot,
             eos_token_ids=json.loads((snapshot / "generation_config.json").read_text())["eos_token_id"],
-            image_profile="mimo"),
+            image_spec=MIMO_V2_IMAGE_SPEC),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
         "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency, page_tokens=PAGE_TOKENS, draft_lag=0 if config.dflash else None, regions=cache_regions),

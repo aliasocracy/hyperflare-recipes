@@ -130,7 +130,9 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     top_p = tl.load(TopP + row)
 
     # Top-k keeps every candidate tied with the k-th score.
-    pivot = tl.max(tl.where(rank == top_k - 1, scores, -float("inf")), 0)
+    # Triton tl.max drops NaNs by default; detect NaN explicitly so invalid scores fail row validation.
+    pivot_nan = tl.max(((rank == top_k - 1) & (scores != scores)).to(tl.int32), 0)
+    pivot = tl.where(pivot_nan != 0, float("nan"), tl.max(tl.where(rank == top_k - 1, scores, -float("inf")), 0))
     kept = finite & (scores >= pivot)
     maximum = tl.max(tl.where(kept, scores, -float("inf")), 0)
     weights = tl.where(kept, tl.exp(scores - maximum), 0.)
@@ -250,8 +252,8 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
         False, CAPACITY, V, PREFIX, BLOCK)
     row, block = tl.program_id(0), tl.program_id(1)
     tl.store(Scores + row * V + token, score, mask=inside)
-    score = tl.where(inside, score, -float("inf"))
-    maximum = tl.max(score, 0)
+    has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
+    maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
     tl.store(BlockMax + row * BLOCKS + block, maximum)
 
 
@@ -266,7 +268,9 @@ def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, G
         bias_stride, ADD_BIAS, CAPACITY, V, PREFIX, BLOCK)
     row, block = tl.program_id(0), tl.program_id(1)
     # Validity depends on every score, including nonfinite entries outside the selected support.
-    tl.store(BlockMax + row * BLOCKS + block, tl.max(tl.where(inside, scores, -float("inf")), 0))
+    has_nan = tl.max((inside & (scores != scores)).to(tl.int32), 0)
+    block_max = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, scores, -float("inf")), 0))
+    tl.store(BlockMax + row * BLOCKS + block, block_max)
     tl.store(Probabilities + row * V + tokens, tl.zeros((BLOCK,), tl.float32), inside)
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     top_k = tl.load(TopK + safe)
@@ -298,7 +302,8 @@ def _draft_scores_finish(BlockMax, Candidates, Slots, Generations, LiveRows, Gen
     block = tl.arange(0, BLOCK_COUNT)
     present = block < BLOCKS
     maxima = tl.load(BlockMax + row * BLOCKS + block, mask=present, other=-float("inf"))
-    maximum = tl.max(maxima, 0)
+    has_nan = tl.max((present & (maxima != maxima)).to(tl.int32), 0)
+    maximum = tl.where(has_nan != 0, float("nan"), tl.max(maxima, 0))
     live_rows = tl.load(LiveRows)
     selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
     sharing = 0
