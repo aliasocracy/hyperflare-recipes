@@ -31,7 +31,10 @@ from hyperflare_recipes.components.prompt_logprobs import (
     PromptScoring,
     prefill_graph_count,
     prefill_modes,
+    prefill_variants,
+    terminal_prefill_capacities,
 )
+from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from ignition.components.state_transfer import StateCommands
@@ -340,9 +343,12 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     )
     forwards, signatures = {}, {}
     prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
+    terminal_capacities = set(
+        terminal_prefill_capacities(prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
+    )
     modes = serving_modes(drafting, config.mtp_only)
     count = (
-        len(modes) * (prefill_graph_count(prefill_sizes, scoring) + 4 * len(batch_sizes))
+        len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(batch_sizes))
         + (len(batch_sizes) if False in modes else 0)
         + len(config.speculative_shapes)
     )
@@ -364,47 +370,51 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             ):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = Metadata.allocate(capacity, rows, blocks, device)
-                    scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples)
-                    decoder = PreparedDecoder(
-                        mode_weights,
-                        scratch,
-                        m,
-                        pool,
-                        mode=mode,
-                        scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
-                        vocabulary_runtime=vocabulary_collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name,
-                        workspace=arena,
-                        examples=examples,
-                    )
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
-                    forward = PreparedGeneration(
-                        decoder,
-                        batch,
-                        completion,
-                        frame,
-                        sequence,
-                        runtime=collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".generation",
-                        workspace=arena,
-                        context_factory=PreparedContext if enabled else None,
-                    )
-                    add(
-                        name,
-                        forward,
-                        kind,
-                        rows,
-                        capacity if mode == "prefill" else 1,
-                        forward_inputs,
-                        enabled=enabled,
-                    )
+                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        m = Metadata.allocate(capacity, rows, blocks, device)
+                        scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples)
+                        decoder = PreparedDecoder(
+                            mode_weights,
+                            scratch,
+                            m,
+                            pool,
+                            mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                            vocabulary_runtime=vocabulary_collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name,
+                            workspace=arena,
+                            examples=examples,
+                            sample=sample,
+                        )
+                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
+                        forward = PreparedGeneration(
+                            decoder,
+                            batch,
+                            completion,
+                            frame,
+                            sequence,
+                            runtime=collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name + ".generation",
+                            workspace=arena,
+                            context_factory=PreparedContext if enabled else None,
+                            sample=sample,
+                            absorb_context=enabled,
+                        )
+                        add(
+                            name,
+                            forward,
+                            graph_kind,
+                            rows,
+                            capacity if mode == "prefill" else 1,
+                            forward_inputs,
+                            enabled=enabled,
+                        )
         if speculation is not None:
             for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{batch}x{width}"
@@ -490,7 +500,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "init", "restore", "snapshot"),
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "init", "restore", "snapshot"),
     )
     session.freeze()
     pool.clear_for_preparation()

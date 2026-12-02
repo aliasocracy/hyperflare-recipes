@@ -313,10 +313,15 @@ class CanonicalPreparedLayer:
 
 
 class PreparedDecoder:
+    sample: bool = True
+
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime,
-                 vocabulary_runtime, coordinator, session, name, workspace, overlap=True, vision=None):
+                 vocabulary_runtime, coordinator, session, name, workspace, overlap=True, vision=None, sample=True):
+        if not sample and mode != "prefill":
+            raise ValueError("MiniMax M3 non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         self.mode = mode
+        self.sample = bool(sample)
         self.vision = vision if mode == "prefill" else None
         self.auxiliary = scratch.auxiliary
         self.cache_lengths = (torch.zeros_like(metadata.lengths))
@@ -354,11 +359,14 @@ class PreparedDecoder:
             self.layers.append(prepared)
         self.schedules.finalize(session)
         self.schedules.functional(session=session)
-        self.norm = PreparedIndexedRMSNorm(scratch.residual, metadata.sample_indices, weights.norm, scratch.hidden,
-            eps=c["rms_norm_eps"], zero_centered=True, session=session, name=name + ".norm").functional()
-        self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
-            activation_mode="auto",  workspace=workspace).functional(session=session)
+        if self.sample:
+            self.norm = PreparedIndexedRMSNorm(scratch.residual, metadata.sample_indices, weights.norm, scratch.hidden,
+                eps=c["rms_norm_eps"], zero_centered=True, session=session, name=name + ".norm").functional()
+            self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
+                runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+                activation_mode="auto",  workspace=workspace).functional(session=session)
+        else:
+            self.norm = self.head = None
         self.taps = ({layer + 1: index for index, layer in enumerate(weights.config.target_layers)}
                      if weights.draft is not None else {})
 
@@ -390,6 +398,8 @@ class PreparedDecoder:
             auxiliary[:, self.taps[len(self.layers)]].copy_(hidden)
         if self.taps and self.mode != "verify":
             self.commit(metadata.lengths, auxiliary, metadata)
+        if not self.sample:
+            return None, None, auxiliary, None
         sampled = self.norm(hidden, metadata.sample_indices)
         return sampled, self.head(sampled), auxiliary, auxiliary if self.mode == "verify" and self.taps else None
 

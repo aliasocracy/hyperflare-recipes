@@ -317,8 +317,24 @@ def prefill_modes(prefills, decodes, scoring):
     return result
 
 
-def prefill_graph_count(prefills, scoring):
-    return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring))
+def prefill_graph_count(prefills, scoring, *, terminal=()):
+    return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring)) + len(terminal)
+
+
+def prefill_variants(
+    kind: str,
+    capacity: int,
+    terminal_capacities,
+) -> tuple[tuple[str, bool], ...]:
+    """Return ``(graph_kind, sample)`` pairs for one prefill, scored_prefill, or decode capacity.
+
+    Plain ``prefill`` capacities in ``terminal_capacities`` split into a non-terminal
+    ``("prefill", False)`` graph that omits vocabulary projection and sampling and a
+    ``("terminal_prefill", True)`` graph that runs full sampling on the final chunk.
+    """
+    if kind == "prefill" and capacity in terminal_capacities:
+        return (("prefill", False), ("terminal_prefill", True))
+    return ((kind, True),)
 
 
 def terminal_prefill_capacities(

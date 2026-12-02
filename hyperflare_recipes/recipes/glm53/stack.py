@@ -283,11 +283,16 @@ class PreparedDecoder:
     This object executes in Python only during preparation and CUDA graph capture.
     """
 
+    sample: bool = True
+    need_final_norm: bool = True
+
     def __init__(self, weights: ModelWeights, scratch: DecoderScratch, state: DecoderState,
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
-                 boundary_runtime=None, sharded_feedback=False):
+                 boundary_runtime=None, sharded_feedback=False, sample=True):
+        if not sample and mode != "prefill":
+            raise ValueError("GLM non-sampling decoder requires prefill mode")
         language = weights.tree.model.language_model
         if len(weights.layers) != 45 or len(language.layers) != 45 or len(state.layers) != 45:
             raise ValueError("GLM text execution requires all 45 decoder layers")
@@ -299,8 +304,10 @@ class PreparedDecoder:
         self.tokens, self.blocks, self.sample_rows = (scratch.embedding.shape[0],
             scratch.mla.index.page_table.shape[1], scratch.hidden.shape[0])
         self.mode = mode
+        self.sample = bool(sample)
         self.device, self.context, self.kda_records = metadata.token_ids.device, context, kda_records
         self.full_feedback = feedback is not None
+        self.need_final_norm = self.sample or self.full_feedback or scoring is not None
         self.vision = vision if mode == "prefill" else None
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=154880, session=session, coordinator=coordinator, name=name + ".prompt")
@@ -516,7 +523,8 @@ class PreparedDecoder:
                 self.weight_gather.register_parallel(
                     workspace, _collect_plans(layer.attention, layer.mlp_hc, layer.mlp))
 
-        if ((self.pipelined or self.shard_rows is not None) and self.contiguous_shards and self.scoring is None
+        if (self.need_final_norm and (self.pipelined or self.shard_rows is not None)
+                and self.contiguous_shards and self.scoring is None
                 and self.sample_rows == 1 and boundary_runtime is not None
                 and kda_rank_index is not None and (not self.full_feedback or sharded_feedback)):
             self.sharded_final_norm = True
@@ -525,21 +533,25 @@ class PreparedDecoder:
             self.final_boundary_reduce = PreparedAllReduce(
                 boundary_buf, torch.zeros_like(boundary_buf), runtime=boundary_runtime,
                 coordinator=coordinator, session=session, name=f"{name}.final_boundary")
-        elif self.pipelined:
+        elif self.need_final_norm and self.pipelined:
             self.final_gather_a = PreparedGatherShards(
                 final_norm_source, gathered_input, runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.final_gather.0")
             self.final_gather_b = PreparedGatherShards(
                 final_norm_source, gathered_input, runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.final_gather.1")
-        elif gathered_input is not None:
+        elif self.need_final_norm and gathered_input is not None:
             self.final_gather = PreparedGatherShards(
                 scratch.mlp_hc.normalized, gathered_input, runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.final_gather")
 
-        self.lm_head = PreparedVocabularyProjection(scratch.hidden, weights.head,
-            scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, coordinator=coordinator,
-            session=session, name=f"{name}.lm_head", workspace=workspace)
+        self.lm_head = (
+            PreparedVocabularyProjection(scratch.hidden, weights.head,
+                scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, coordinator=coordinator,
+                session=session, name=f"{name}.lm_head", workspace=workspace)
+            if self.sample
+            else None
+        )
 
     def functional(self, *, session):
         self.embedding.functional(session=session, dynamic_inputs=True)
@@ -555,7 +567,8 @@ class PreparedDecoder:
             self.final_gather_b.functional(session=session)
         if self.final_boundary_reduce is not None:
             self.final_boundary_reduce.functional(session=session)
-        self.lm_head.functional(session=session)
+        if self.lm_head is not None:
+            self.lm_head.functional(session=session)
         self.scratch = self.metadata = self.feedback = self.kda_records = None
         return self
 
@@ -622,6 +635,8 @@ class PreparedDecoder:
                                      channel_token=channel_token)
         if channel_token is not None:
             order_barrier(value, [channel_token])
+        if not self.need_final_norm:
+            return None, None, None, records
         if self.sharded_final_norm:
             return self._finish_sharded_final_norm(language, value, metadata, records)
         auxiliary = None
@@ -642,6 +657,8 @@ class PreparedDecoder:
             hidden = normalized[metadata.sample_indices]
         if self.scoring is not None:
             self.scoring(auxiliary)
+        if not self.sample:
+            return hidden, None, auxiliary, records
         logits = self.lm_head(hidden)
         if self.full_feedback and self.scoring is None:
             order_barrier(auxiliary, [logits])
@@ -709,6 +726,8 @@ class PreparedDecoder:
             else:
                 incoming, pending_mlp_b = result
         order_barrier(incoming[0], [channel_token])
+        if not self.need_final_norm:
+            return None, None, None, records
         if self.sharded_final_norm:
             return self._finish_sharded_final_norm(language, torch.cat(incoming, dim=0), metadata, records)
         if self.mlp_quarters:
@@ -739,6 +758,8 @@ class PreparedDecoder:
         hidden = normalized[metadata.sample_indices]
         if self.scoring is not None:
             self.scoring(auxiliary)
+        if not self.sample:
+            return hidden, None, auxiliary, records
         logits = self.lm_head(hidden)
         if self.full_feedback and self.scoring is None:
             order_barrier(auxiliary, [logits])
@@ -763,8 +784,10 @@ class PreparedDecoder:
         reduced = self.final_boundary_reduce(boundary)
         rank_tails = reduced[:world]
         hidden = reduced[world:world + 1]
+        auxiliary = (norm_sh, rank_tails) if self.full_feedback else None
+        if not self.sample:
+            return hidden, None, auxiliary, records
         logits = self.lm_head(hidden)
         if self.full_feedback:
             order_barrier(norm_sh, [logits])
-        auxiliary = (norm_sh, rank_tails) if self.full_feedback else None
         return hidden, logits, auxiliary, records

@@ -58,9 +58,15 @@ class Scratch:
 
 
 class PreparedDecoder:
+    sample: bool = True
+
     def __init__(self, weights, scratch, metadata, pool, *, mode, session, name, workspace,
-                 runtime=None, coordinator=None, vocabulary_runtime=None, vision_state=None, scoring=None, examples=None):
+                 runtime=None, coordinator=None, vocabulary_runtime=None, vision_state=None, scoring=None, examples=None,
+                 sample=True):
+        if not sample and mode != "prefill":
+            raise ValueError("Nemotron-H non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool, self.session = weights, scratch, pool, session
+        self.sample = bool(sample)
         self.vision_state = vision_state if mode == "prefill" else None
         config, shard, source = weights.config, getattr(weights, "shard", None), scratch.normalized
         self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.activations,
@@ -112,15 +118,20 @@ class PreparedDecoder:
         self.scoring = None if scoring is None else scoring.prepare(scratch.normalized, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
             name=name + ".prompt")
-        self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", activation_mode="auto", workspace=workspace)
+        self.head = (
+            PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
+                runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", activation_mode="auto", workspace=workspace)
+            if self.sample
+            else None
+        )
 
     def release_outputs(self):
         self.embedding.functional(session=self.session, dynamic_inputs=True)
         self.layers = tuple((norm.functional(), block.functional(session=self.session), index, kind, records)
                             for norm, block, index, kind, records in self.layers)
         self.final = self.final.functional()
-        self.head.functional(session=self.session)
+        if self.head is not None:
+            self.head.functional(session=self.session)
         self.scratch = None
         self.auxiliary = None
 
@@ -168,6 +179,8 @@ class PreparedDecoder:
             auxiliary[:, offset:offset + residual.shape[1]].copy_(residual)
         if self.scoring is not None:
             self.scoring(normalized)
+        if not self.sample:
+            return None, None, auxiliary, records
         hidden = normalized[m.sample_indices]
         logits = self.head(hidden)
         return hidden, logits, auxiliary, records

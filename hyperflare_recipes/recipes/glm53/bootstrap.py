@@ -16,6 +16,7 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    prefill_variants, terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
@@ -63,7 +64,7 @@ from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
-_COMPILED_KINDS = ("prefill", "scored_prefill", "decode", "resume", "speculative", "vision", "init", "restore", "snapshot")
+_COMPILED_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision", "init", "restore", "snapshot")
 # Allocator granularity and fragmentation slack beyond the headroom kept after the final KV allocation.
 _KV_ALLOCATION_MARGIN = 64 << 20
 
@@ -514,7 +515,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=ipc, runtime=collective, coordinator=coordinator)
     graph_modes = serving_modes(config.mtp, config.mtp_only)
-    graph_count = (len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
+    terminal_capacities = set(
+        terminal_prefill_capacities(
+            config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL")
+        )
+    )
+    graph_count = (len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring, terminal=terminal_capacities)
                            + 4 * len(config.batch_capacities))
                    + (len(config.batch_capacities) if False in graph_modes else 0)
                        + (len(config.speculative_shapes) if config.mtp else 0))
@@ -559,35 +565,38 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                     config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
                 for capacity in capacities:
                     rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    metadata[name] = DecoderMetadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decoder_storage
-                    scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
-                    feedback = (prefill_feedback[:capacity]
-                                if enabled and kind != "scored_prefill" else None)
-                    decoders[name] = PreparedDecoder(weights, scratch[name], pool.decoder, metadata[name], mode=mode,
-                        scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
-                        row_shard_prefill=mode == "prefill" and config.row_shard_prefill,
-                        row_shard_attention=mode == "prefill" and config.row_shard_attention,
-                        row_shard_exchange=row_shard_exchange if mode == "prefill" else None,
-                        vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                        session=session, name=name, workspace=arena, feedback=feedback,
-                        max_cache_pages=max_cache_pages, context=context, vision=vision_state,
-                        boundary_runtime=collective, sharded_feedback=bool(enabled and mode == "prefill"))
-                    batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard,
-                                          pages=pool.memory_capacity[1:], shards=shards,
-                        validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None)
-                    forward = PreparedGeneration(decoders[name], batch, completion, frame, sequence,
-                        pool=pool, runtime=collective, coordinator=coordinator, session=session, name=f"{name}.generation")
-                    if enabled:
-                        from .speculative import PreparedPrefill
+                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        metadata[name] = DecoderMetadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decoder_storage
+                        scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
+                        feedback = (prefill_feedback[:capacity]
+                                    if enabled and graph_kind != "scored_prefill" else None)
+                        decoders[name] = PreparedDecoder(weights, scratch[name], pool.decoder, metadata[name], mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
+                            row_shard_prefill=mode == "prefill" and config.row_shard_prefill,
+                            row_shard_attention=mode == "prefill" and config.row_shard_attention,
+                            row_shard_exchange=row_shard_exchange if mode == "prefill" else None,
+                            vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
+                            session=session, name=name, workspace=arena, feedback=feedback,
+                            max_cache_pages=max_cache_pages, context=context, vision=vision_state,
+                            boundary_runtime=collective, sharded_feedback=bool(enabled and mode == "prefill"),
+                            sample=sample)
+                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard,
+                                              pages=pool.memory_capacity[1:], shards=shards,
+                            validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None)
+                        forward = PreparedGeneration(decoders[name], batch, completion, frame, sequence,
+                            pool=pool, runtime=collective, coordinator=coordinator, session=session, name=f"{name}.generation",
+                            sample=sample)
+                        if enabled:
+                            from .speculative import PreparedPrefill
 
-                        forward = PreparedPrefill(speculation, forward, name)
-                    fields = (*mode_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else mode_inputs
-                    if mode == "decode":
-                        fields = tuple(field for field in fields if field not in ("token_ids", "query_lengths"))
-                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+                            forward = PreparedPrefill(speculation, forward, name)
+                        fields = (*mode_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else mode_inputs
+                        if mode == "decode":
+                            fields = tuple(field for field in fields if field not in ("token_ids", "query_lengths"))
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
         if speculation is not None:
             from .speculative import PreparedRound
 

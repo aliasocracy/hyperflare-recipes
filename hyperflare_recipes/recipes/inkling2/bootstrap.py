@@ -42,7 +42,7 @@ from .decoder import PreparedDecoder, Scratch
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE
-from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
+from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 
@@ -353,13 +353,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             for mode, sizes in (("prefill", reversed(prefills)), ("decode", () if enabled else reversed(batches))):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
-                    variants = (
-                        (("prefill", f"prefill{capacity}" + suffix, False),
-                         ("terminal_prefill", f"terminal_prefill{capacity}" + suffix, True))
-                        if mode == "prefill" and capacity in terminal_capacities
-                        else ((mode, f"{mode}{capacity}" + (suffix if mode == "prefill" else ""), True),)
-                    )
-                    for kind, name, sample in variants:
+                    for kind, sample in prefill_variants(mode, capacity, terminal_capacities):
+                        name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         storage = prefill_storage if mode == "prefill" else decode_storage
                         decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
@@ -368,7 +363,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=speculation.forwards.context if enabled else None, sample=sample)
+                            context_factory=speculation.forwards.context if enabled else None, sample=sample,
+                            absorb_context=enabled)
                         fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
                         add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
         if speculation is not None:

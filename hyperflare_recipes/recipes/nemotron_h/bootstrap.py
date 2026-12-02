@@ -16,7 +16,9 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    prefill_variants, terminal_prefill_capacities,
 )
+from ignition.preparation import runtime_core_pb2 as contract_proto
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.capacity import (
@@ -335,10 +337,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             runtime=collective, vocabulary_runtime=vocabulary_collective, result_runtime=result_collective,
             examples=examples)
     modes = (drafting,) if config.benchmark_selection is not None else serving_modes(drafting, config.mtp_only)
-    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring) + 4 * len(batch_sizes))
+    terminal_capacities = set(
+        terminal_prefill_capacities(prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
+    )
+    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(batch_sizes))
              + (len(batch_sizes) if False in modes else 0) + len(config.speculative_round_shapes) + len(patches))
     if config.benchmark_selection is not None:
-        count = prefill_graph_count(prefill_sizes, scoring) + len(batch_sizes) + len(config.speculative_round_shapes)
+        count = prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + len(batch_sizes) + len(config.speculative_round_shapes)
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0):
             if kind == "scored_prefill":
@@ -363,23 +368,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     () if enabled or config.benchmark_selection is not None else reversed(batch_sizes), scoring):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                    scratch = Scratch.allocate(capacity, rows, weights.config, device, shard=shard, examples=examples)
-                    decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
-                                       else collective)
-                    decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
-                        scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=decoder_runtime, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                        session=session, name=name, workspace=arena, vision_state=vision_state, examples=examples)
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" else None)
-                    from .dflash import PreparedContext
-                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=partial(PreparedContext, examples=examples) if enabled else None)
-                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1,
-                        (*inputs.buffers(), "sampling_grammar_mask", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)
+                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        scratch = Scratch.allocate(capacity, rows, weights.config, device, shard=shard, examples=examples)
+                        decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
+                                           else collective)
+                        decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=decoder_runtime, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
+                            session=session, name=name, workspace=arena, vision_state=vision_state, examples=examples,
+                            sample=sample)
+                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
+                            validate_prefill=vision_state.validate_prefill if mode == "prefill" else None)
+                        from .dflash import PreparedContext
+                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                            context_factory=partial(PreparedContext, examples=examples) if enabled else None,
+                            sample=sample, absorb_context=enabled)
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
+                            (*inputs.buffers(), "sampling_grammar_mask", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
@@ -427,13 +435,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "vision", "speculative", "init", "restore", "snapshot"))
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "vision", "speculative", "init", "restore", "snapshot"))
     observers = None
     if config.benchmark_selection is not None:
         from ignition.bench.observations import capture_observers
 
         selected = {name: forward for name, forward in forwards.items()
-                    if signatures[name].kind in ("prefill", "speculative")}
+                    if signatures[name].kind in ("prefill", "terminal_prefill", "speculative")}
         observers = capture_observers(selected, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
