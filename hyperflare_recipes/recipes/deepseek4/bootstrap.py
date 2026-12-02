@@ -16,7 +16,9 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    prefill_variants, terminal_prefill_capacities,
 )
+from ignition.preparation import runtime_core_pb2 as contract_proto
 
 from ignition.components.capacity import (
     serving_modes,
@@ -362,8 +364,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
+    terminal_capacities = set(
+        terminal_prefill_capacities(
+            config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL")
+        )
+    )
     count = (
-        len(modes) * (prefill_graph_count(config.prefill_capacities, scoring) + 4 * len(config.batch_capacities))
+        len(modes) * (prefill_graph_count(config.prefill_capacities, scoring, terminal=terminal_capacities) + 4 * len(config.batch_capacities))
         + len(config.speculative_round_shapes)
         + (len(config.batch_capacities) if False in modes else 0)
         + len(PATCH_CAPACITIES)
@@ -387,62 +394,67 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
                 for capacity in capacities:
                     rows = 1 if mode == "prefill" else capacity
-                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decoder_storage
-                    scratch[name] = storage.rows(capacity, rows)
-                    decoder = PreparedDecoder(
-                        mode_weights,
-                        vision_state,
-                        scratch[name],
-                        metadata[name],
-                        pool,
-                        mode=mode, scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
-                        vocabulary_runtime=vocabulary_collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name,
-                        workspace=arena,
-                        examples=examples,
-                    )
-                    batch = PreparedBatch(
-                        inputs,
-                        requests,
-                        metadata[name],
-                        mode=mode,
-                        shard=shard,
-                        pool=pool,
-                        page_tokens=PAGE_TOKENS,
-                        input_vocabulary=129285,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" else None,
-                    )
-                    forward = PreparedGeneration(
-                        decoder,
-                        batch,
-                        completion,
-                        frame,
-                        sequence,
-                        runtime=collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".generation",
-                        workspace=arena,
-                        context_factory=FORWARDS.context,
-                    )
-                    add(
-                        name,
-                        forward,
-                        mode,
-                        rows,
-                        capacity if mode == "prefill" else 1,
-                        (
-                            (*forward_inputs, *vision_prefill.buffers())
-                            if mode == "prefill"
-                            else forward_inputs
-                        ),
-                        enabled=enabled,
-                    )
+                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decoder_storage
+                        scratch[name] = storage.rows(capacity, rows)
+                        decoder = PreparedDecoder(
+                            mode_weights,
+                            vision_state,
+                            scratch[name],
+                            metadata[name],
+                            pool,
+                            mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                            vocabulary_runtime=vocabulary_collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name,
+                            workspace=arena,
+                            examples=examples,
+                            sample=sample,
+                        )
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            metadata[name],
+                            mode=mode,
+                            shard=shard,
+                            pool=pool,
+                            page_tokens=PAGE_TOKENS,
+                            input_vocabulary=129285,
+                            validate_prefill=vision_state.validate_prefill if mode == "prefill" else None,
+                        )
+                        forward = PreparedGeneration(
+                            decoder,
+                            batch,
+                            completion,
+                            frame,
+                            sequence,
+                            runtime=collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name + ".generation",
+                            workspace=arena,
+                            context_factory=FORWARDS.context if enabled else None,
+                            sample=sample,
+                            absorb_context=enabled,
+                        )
+                        add(
+                            name,
+                            forward,
+                            graph_kind,
+                            rows,
+                            capacity if mode == "prefill" else 1,
+                            (
+                                (*forward_inputs, *vision_prefill.buffers())
+                                if mode == "prefill"
+                                else forward_inputs
+                            ),
+                            enabled=enabled,
+                        )
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
@@ -566,7 +578,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         retain_graphs=config.retain_graphs,
         materialize=materialize_cache,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
     )
     session.freeze()
     pool.clear_for_preparation()

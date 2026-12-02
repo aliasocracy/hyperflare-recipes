@@ -241,6 +241,8 @@ class SoftcappedResume(PreparedResume):
 
 
 class PreparedDecoder:
+    sample: bool = True
+
     def __init__(
         self,
         weights,
@@ -257,11 +259,15 @@ class PreparedDecoder:
         coordinator=None,
         vocabulary_runtime=None,
         scoring=None,
+        sample: bool = True,
     ):
+        if not sample and mode != "prefill":
+            raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
         self.pool = pool
+        self.sample = bool(sample)
         self.auxiliary = None
         config = weights.config
         self.config = config
@@ -349,20 +355,22 @@ class PreparedDecoder:
                 name=name + ".prompt",
             )
         )
-        self.head = PreparedVocabularyProjection(
-            scratch.hidden,
-            weights.head,
-            scratch.local_logits,
-            scratch.logits,
-            runtime=vocabulary_runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".head",
-            activation_mode="auto",
-            workspace=workspace,
-        )
-
-        self.head.functional(session=session)
+        if self.sample:
+            self.head = PreparedVocabularyProjection(
+                scratch.hidden,
+                weights.head,
+                scratch.local_logits,
+                scratch.logits,
+                runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".head",
+                activation_mode="auto",
+                workspace=workspace,
+            )
+            self.head.functional(session=session)
+        else:
+            self.head = None
         if self.ple_embedding is not None:
             self.ple_embedding.functional(session=session, dynamic_inputs=True)
             self.ple_model_proj.functional(session=session)
@@ -406,12 +414,16 @@ class PreparedDecoder:
             ple_layer = None if ple_inputs is None else ple_inputs[:, index, :]
             hidden = layer(hidden, cos, sin, ple_layer, metadata=m, cache_metadata=cache_metadata)
 
+        if not self.sample and self.scoring is None:
+            return None, None, None, None
         normalized = rms_norm(hidden, self.weights.norm, self.eps)
         if self.scoring is not None:
             for start, count, projection, reduction in self.scoring.parts:
                 scores = projection(normalized[start:start + count])
                 softcap_logits(scores, self.softcap)
                 reduction(scores)
+        if not self.sample:
+            return None, None, None, None
         sampled = normalized[m.sample_indices]
         logits = self.head(sampled)
         softcap_logits(logits, self.softcap)

@@ -141,6 +141,7 @@ class PreparedPrefill:
 
     def __init__(self, owner, generation, name):
         self.owner, self.generation = owner, generation
+        self.compilation_variant = getattr(generation, "compilation_variant", "shared")
         self.tokens = generation.batch.tokens
         device = owner.inputs.token_ids.device
         metadata = DraftMetadata(self.tokens, 1, owner.inputs.page_tables.shape[1],
