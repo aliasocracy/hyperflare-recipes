@@ -297,6 +297,8 @@ class PreparedLayer:
 
 
 class PreparedDecoder:
+    sample: bool = True
+
     def __init__(
         self,
         weights,
@@ -314,9 +316,13 @@ class PreparedDecoder:
         workspace,
         scoring=None,
         examples=None,
+        sample=True,
     ):
+        if not sample and mode != "prefill":
+            raise ValueError("DeepSeek V4 non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool = weights, scratch, pool
         self.mode, self.vision = mode, vision
+        self.sample = bool(sample)
         self.aux_layers = () if weights.draft is None else weights.config.draft.target_layers
         self.feedback = (PreparedFeedbackCapture(metadata, len(self.aux_layers) * 4096,
             compact_prefill=mode == "prefill") if self.aux_layers else None)
@@ -363,23 +369,26 @@ class PreparedDecoder:
                 )
             )
             carry = defer
-        self.collapse = PreparedMHCHead(
-            scratch.head_residual,
-            weights.head_mix,
-            scratch.collapsed,
-            rms_eps=weights.config.text["rms_norm_eps"],
-            hc_eps=weights.config.text["hc_eps"],
-            session=session,
-            name=name + ".collapse",
-        ).functional()
-        self.norm = PreparedRMSNorm(
-            scratch.collapsed,
-            weights.norm,
-            scratch.hidden,
-            eps=weights.config.text["rms_norm_eps"],
-            session=session,
-            name=name + ".norm",
-        ).functional()
+        if self.sample:
+            self.collapse = PreparedMHCHead(
+                scratch.head_residual,
+                weights.head_mix,
+                scratch.collapsed,
+                rms_eps=weights.config.text["rms_norm_eps"],
+                hc_eps=weights.config.text["hc_eps"],
+                session=session,
+                name=name + ".collapse",
+            ).functional()
+            self.norm = PreparedRMSNorm(
+                scratch.collapsed,
+                weights.norm,
+                scratch.hidden,
+                eps=weights.config.text["rms_norm_eps"],
+                session=session,
+                name=name + ".norm",
+            ).functional()
+        else:
+            self.collapse = self.norm = None
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=129280, session=session, coordinator=coordinator, name=name + ".prompt")
         self.score_collapse = None if self.scoring is None else PreparedMHCHead(scratch.residual,
@@ -388,17 +397,21 @@ class PreparedDecoder:
         self.score_norm = None if self.scoring is None else PreparedRMSNorm(scratch.embedding,
             weights.norm, scratch.embedding, eps=weights.config.text["rms_norm_eps"], session=session,
             name=name + ".prompt_norm").functional()
-        self.head = PreparedVocabularyProjection(
-            scratch.hidden,
-            weights.head,
-            scratch.local_logits,
-            scratch.logits,
-            runtime=vocabulary_runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".head",
-            workspace=workspace,
-        ).functional(session=session)
+        self.head = (
+            PreparedVocabularyProjection(
+                scratch.hidden,
+                weights.head,
+                scratch.local_logits,
+                scratch.logits,
+                runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".head",
+                workspace=workspace,
+            ).functional(session=session)
+            if self.sample
+            else None
+        )
         self.indices.functional()
 
     def release_outputs(self):
@@ -422,9 +435,11 @@ class PreparedDecoder:
             if index in self.aux_layers:
                 self.feedback(capture, result, self.aux_layers.index(index) * 4096)
         residual = result
-        hidden = self.norm(self.collapse(residual[m.sample_indices]))
         if self.scoring is not None:
             self.scoring(self.score_norm(self.score_collapse(residual)))
+        if not self.sample:
+            return None, None, None if capture is None else capture[0], tuple(records)
+        hidden = self.norm(self.collapse(residual[m.sample_indices]))
         return hidden, self.head(hidden), None if capture is None else capture[0], tuple(records)
 
     def commit(self, counts, records, metadata):

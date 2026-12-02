@@ -162,6 +162,8 @@ class PreparedLayer(torch.nn.Module):
 class PreparedDecoder:
     """Functional Ergo decoder returning sampled normalized BF16 hidden state and FP32 logits."""
 
+    sample: bool = True
+
     def __init__(
         self,
         weights,
@@ -183,13 +185,17 @@ class PreparedDecoder:
         scoring=None,
         vocabulary_parallel: bool = False,
         compact_logits: bool = False,
+        sample: bool = True,
     ):
         if compact_logits and not vocabulary_parallel:
             raise ValueError("Ergo compact_logits requires vocabulary_parallel=True")
+        if not sample and mode != "prefill":
+            raise ValueError("Ergo non-sampling decoder requires prefill mode")
         self.weights = weights
         self.scratch = scratch
         self.pool = pool
         self.mode = mode
+        self.sample = bool(sample)
         self.vocabulary_parallel = bool(vocabulary_parallel)
         self.compact_logits = bool(compact_logits)
         config = weights.config
@@ -278,22 +284,26 @@ class PreparedDecoder:
                 logits_dtype=torch.float32,
             )
         )
-        head_source = hidden_ex if self.compact_logits else sampled_ex
-        head_local = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
-        head_output = head_local if self.vocabulary_parallel else scratch.logits
-        self.local_logits = head_local
-        self.head = PreparedVocabularyProjection(
-            head_source,
-            weights.head,
-            head_local,
-            head_output,
-            runtime=vocabulary_runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".head",
-            workspace=workspace,
-            gather=not self.vocabulary_parallel,
-        ).functional(session=session)
+        if self.sample:
+            head_source = hidden_ex if self.compact_logits else sampled_ex
+            head_local = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
+            head_output = head_local if self.vocabulary_parallel else scratch.logits
+            self.local_logits = head_local
+            self.head = PreparedVocabularyProjection(
+                head_source,
+                weights.head,
+                head_local,
+                head_output,
+                runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".head",
+                workspace=workspace,
+                gather=not self.vocabulary_parallel,
+            ).functional(session=session)
+        else:
+            self.local_logits = None
+            self.head = None
 
     def release_outputs(self):
         self.scratch = self.local_logits = self.auxiliary = None
@@ -314,6 +324,8 @@ class PreparedDecoder:
         # After the final layer, post_ffn has already applied the final `norm` into BF16 `hidden`.
         if self.scoring is not None:
             self.scoring(hidden)
+        if not self.sample:
+            return None, None, auxiliary, tuple(records)
         if self.compact_logits:
             logits = self.head(hidden)
             return hidden, logits, auxiliary, tuple(records)

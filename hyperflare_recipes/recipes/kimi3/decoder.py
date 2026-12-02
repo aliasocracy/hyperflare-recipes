@@ -616,15 +616,20 @@ class PreparedLatentMoE:
 class PreparedDecoder:
     """Compose Kimi layers with local residuals and verification records."""
 
+    sample: bool = True
+
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, vocabulary_runtime,
                  embedding_runtime, router_runtime, vision_state, coordinator, session, name,
                  workspace, buffers, kda_records=None, route_runtime=None, context=None,
                  latent_runtimes=(), scoring=None, prefill_route_runtime=None, examples=None,
-                 row_shard_prefill=False, prefill_runtime=None):
+                 row_shard_prefill=False, prefill_runtime=None, sample=True):
         if mode not in ("prefill", "decode", "verify") or mode == "verify" and kda_records is None:
             raise ValueError("Kimi verification requires candidate recording storage")
+        if not sample and mode != "prefill":
+            raise ValueError("Kimi non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool = weights, scratch, pool
         self.mode = mode
+        self.sample = bool(sample)
         self.vision_state = vision_state if mode == "prefill" else None
         config, source = weights.config, scratch.activations
         tokens, hidden = source.shape
@@ -908,13 +913,17 @@ class PreparedDecoder:
                 self.auxiliary_layers if self.auxiliary_stream == "attn_res" else (), self.residual_blocks, rows=tokens)
         self.scoring = None if scoring is None else scoring.prepare(source, weights.head,
             vocabulary=config.text["vocab_size"], session=session, coordinator=coordinator, name=name + ".prompt")
-        self.compact_head = scratch.hidden.shape[0] > tokens and scoring is None
-        head_rows = tokens if self.compact_head else scratch.hidden.shape[0]
-        self.head = PreparedVocabularyProjection(scratch.hidden[:head_rows], weights.head,
-            scratch.local_logits[:head_rows], scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
-            row_indices=metadata.sample_indices if self.compact_head else None).functional(
-            session=session, dynamic_indices=True)
+        if self.sample:
+            self.compact_head = scratch.hidden.shape[0] > tokens and scoring is None
+            head_rows = tokens if self.compact_head else scratch.hidden.shape[0]
+            self.head = PreparedVocabularyProjection(scratch.hidden[:head_rows], weights.head,
+                scratch.local_logits[:head_rows], scratch.logits,
+                runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+                row_indices=metadata.sample_indices if self.compact_head else None).functional(
+                session=session, dynamic_indices=True)
+        else:
+            self.compact_head = False
+            self.head = None
         self.replay = None
         if mode == "verify":
             indices = kda_records.layers
@@ -1665,10 +1674,6 @@ class PreparedDecoder:
             if preceding is None:
                 delta = reduce(delta)
         if self.row_shard_prefill:
-            delta_sh = torch.cat(sharded_deltas, dim=0)
-            hidden_sh = residual.mix(delta_sh, mode, sources=-(-len(self.layers) // size), write=-1,
-                score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
-                output=torch.empty_like(delta_sh))
             world = self.weights.shard.world_size
             sub_st = self.reduce_step // world
             n_sub = 2 * self.subchunks
@@ -1683,7 +1688,14 @@ class PreparedDecoder:
                     cur_deps = (gathered,)
                 return torch.cat(parts, dim=0), cur_deps
 
-            hidden, gather_deps = gather_all_subchunks(hidden_sh)
+            gather_deps = ()
+            hidden = None
+            if self.sample or self.scoring is not None:
+                delta_sh = torch.cat(sharded_deltas, dim=0)
+                hidden_sh = residual.mix(delta_sh, mode, sources=-(-len(self.layers) // size), write=-1,
+                    score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
+                    output=torch.empty_like(delta_sh))
+                hidden, gather_deps = gather_all_subchunks(hidden_sh)
             if auxiliary is not None:
                 aux_cols = []
                 for aux_idx in range(len(self.auxiliary_layers)):
@@ -1693,11 +1705,17 @@ class PreparedDecoder:
                     aux_cols.append(gathered_col)
                 auxiliary = torch.cat(aux_cols, dim=1)
         else:
-            hidden = residual.mix(delta, mode, sources=-(-len(self.layers) // size), write=-1,
-                score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
-                output=torch.empty_like(delta), reduction_choice=preceding, addend=preceding_addend)
+            hidden = (
+                residual.mix(delta, mode, sources=-(-len(self.layers) // size), write=-1,
+                    score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
+                    output=torch.empty_like(delta), reduction_choice=preceding, addend=preceding_addend)
+                if (self.sample or self.scoring is not None or preceding is not None)
+                else None
+            )
         if self.scoring is not None:
             self.scoring(hidden)
+        if not self.sample:
+            return None, None, auxiliary, (records, d)
         if self.compact_head:
             logits = self.head(hidden, row_indices=m.sample_indices)
             sampled = hidden[m.sample_indices]

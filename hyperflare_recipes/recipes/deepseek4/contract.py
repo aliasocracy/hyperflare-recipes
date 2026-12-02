@@ -30,7 +30,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
     cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
         offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=draft_lag)
     pending = c.state_view("request_pending_token", 8)
-    for kind in ("prefill", "mixed"):
+    for kind in ("prefill", "terminal_prefill", "scored_prefill", "mixed"):
         if kind in inputs:
             inputs[kind]["vision_left"] = c.binding("vision_left", p.IMAGE_LEFT_CONTEXT, p.PACKED_TOKEN)
             inputs[kind]["vision_right"] = c.binding("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN)
