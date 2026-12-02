@@ -11,7 +11,9 @@ like b12x plans, while FlashInfer kernels execute the arithmetic.
 MXFP8 weights keep b12x's packed storage. Their UE8M0 scales already use the
 F8_128x4 layout that FlashInfer's MXFP8 GEMMs read, and b12x's Triton quantizer
 packs activations into caller workspace in that same layout. Tuning chooses the
-FlashInfer GEMM backend and its kernel tactic for each shape.
+FlashInfer GEMM backend and its kernel tactic for each shape. Shapes through
+eight rows also admit FlashInfer's low-latency block-scaled GEMM with the same
+packed operands and scale layout.
 
 NVFP4 weights without an activation scale run with BF16 activations through
 FlashInfer's BF16-by-FP4 GEMM, which reads b12x's packed values and F8_128x4
@@ -27,8 +29,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import torch
+from torch import nn
 import triton
 import triton.language as tl
 from b12x.preparation import (
@@ -36,6 +40,7 @@ from b12x.preparation import (
     MemoryRequirements,
     PersistentMemory,
     Plan,
+    PreparedCall,
     custom_plan,
     program_cache,
     register_native_triton_jit,
@@ -44,11 +49,16 @@ from b12x.preparation import (
 from b12x.preparation.tuning import BackendConfig, Knob, TuningContract
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.tuning import declare
+
 from .native_operator import native_contract, native_plan
 
 CAPABILITY = (10, 3)
 COMPONENT = "flare.sm103.packed_projection"
 _QUANTIZED_BACKENDS = ("cute-dsl", "cutlass")
+_LOW_LATENCY_BACKEND = "cutedsl_low_latency"
 _BF16_BACKENDS = ("cute-dsl", "tinygemm", "cutlass")
 _FP4_BACKENDS = ("cute-dsl",)
 # FlashInfer's MXFP8 GEMMs need at least one 128-row output tile.
@@ -148,14 +158,24 @@ def _mxfp8_runner(backend, device):
     major, minor = torch.cuda.get_device_capability(device)
     if backend == "cutlass":
         return gemm_base.get_cutlass_mxfp8_gemm_module(major).cutlass_mxfp8_gemm_runner()
+    if backend == _LOW_LATENCY_BACKEND:
+        return gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(major * 10 + minor, True)
     return gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
+
+
+def _mxfp8_backends(query):
+    # CUTLASS requires 32-aligned output features; the low-latency kernel bounds M at eight.
+    backends = tuple(backend for backend in _QUANTIZED_BACKENDS
+                     if backend != "cutlass" or query.out_features % 32 == 0)
+    if query.rows <= 8 and query.padded_in_features % 128 == 0:
+        backends += (_LOW_LATENCY_BACKEND,)
+    return backends
 
 
 def _mxfp8_tactics(query, device):
     """FlashInfer's valid MXFP8 kernel tactics for one shape, encoded as config strings."""
     if device is None:
-        return tuple(f"{backend}:-1" for backend in _QUANTIZED_BACKENDS
-                     if backend != "cutlass" or query.out_features % 32 == 0)
+        return tuple(f"{backend}:-1" for backend in _mxfp8_backends(query))
     # The identity describes the architecture; enumerate on the process's current device of that architecture.
     target = torch.device("cuda", torch.cuda.current_device())
     rows, k, n = query.rows, query.padded_in_features, query.out_features
@@ -166,13 +186,10 @@ def _mxfp8_tactics(query, device):
     out = torch.empty((rows, n), dtype=torch.bfloat16, device="meta")
     inputs = [a, b, sf, sf, torch.bfloat16, out, sf]
     candidates = []
-    for backend in _QUANTIZED_BACKENDS:
-        # FlashInfer's CUTLASS MXFP8 GEMM requires 32-aligned output features (GLM's TP4 KDA input has 6288).
-        if backend == "cutlass" and n % 32:
-            continue
+    for backend in _mxfp8_backends(query):
         candidates.append(f"{backend}:-1")
         for tactic in _mxfp8_runner(backend, target).get_valid_tactics(inputs, None):
-            if backend == "cutlass" or _curated_cute_tactic(tactic, rows):
+            if backend != "cute-dsl" or _curated_cute_tactic(tactic, rows):
                 candidates.append(f"{backend}:{tactic!r}")
     return tuple(dict.fromkeys(candidates))
 
@@ -236,7 +253,7 @@ def _validate_config(query, config, device):
         raise ValueError(f"{COMPONENT} requires a backend configuration")
     if query.mode == "quantized":
         backend, _ = _decode_tactic(config.backend)
-        if backend not in _QUANTIZED_BACKENDS:
+        if backend not in _mxfp8_backends(query):
             raise ValueError(f"unsupported {COMPONENT} MXFP8 backend {config.backend!r}")
     elif config.backend not in _backends(query, device):
         raise ValueError(f"unsupported {COMPONENT} backend {getattr(config, 'backend', None)!r}")
@@ -246,6 +263,7 @@ TUNING = TuningContract(
     component_id=COMPONENT,
     query_schema_version=2,
     config_schema_version=2,
+    candidate_contract_version=2,
     query_fields=frozenset(field.name for field in fields(PackedProjectionQuery)),
     config_fields=frozenset({"backend"}),
     encode_query=lambda query: {field.name: getattr(query, field.name)
@@ -681,7 +699,7 @@ def dense_serves(rows: int, out_features: int) -> bool:
 
 
 DENSE_COMPONENT = "flare.sm103.dense_projection"
-_DENSE_BACKENDS = ("cutlass", "cudnn", "cublaslt")
+_DENSE_BACKENDS = ("cublaslt", "cutlass", "cudnn")
 _DENSE_BF16_BACKENDS = ("cute-dsl", "cublaslt", "cutlass", "cudnn")
 
 
@@ -734,12 +752,17 @@ def bf16_out(source, weight, out, plan_handle):
     """Run a prepared BF16 projection by its plan handle: FlashInfer's GEMM on SM103, b12x's GEMV elsewhere."""
     plan = plan_from_handle(plan_handle)
     if plan.component_id == DENSE_COMPONENT:
-        from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
-
-        workspace = torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=source.device)
-        _dense_out_workspace(source, weight, out, workspace, plan_handle)
+        dense_out(source, weight, out, plan_handle)
         return
     torch.ops.b12x.bf16_gemv_small_n_out(source, weight, out, plan_handle, None)
+
+
+def dense_out(source, weight, out, plan_handle):
+    """Run a selected SM103 dense plan with compiler-visible workspace."""
+    from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+
+    workspace = torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=source.device)
+    _dense_out_workspace(source, weight, out, workspace, plan_handle)
 
 
 @torch.library.custom_op("flare::sm103_dense_out", mutates_args=("out",))
@@ -762,3 +785,447 @@ def _dense_out_workspace(source: torch.Tensor, weight: torch.Tensor, out: torch.
 @_dense_out_workspace.register_fake
 def _fake_dense_out_workspace(source, weight, out, workspace, plan_handle):
     pass
+
+
+LOW_LATENCY_FP8_COMPONENT = "flare.sm103.low_latency_fp8"
+LOW_LATENCY_FP8_MAX_ROWS = 192
+_LOW_LATENCY_GEMM_MAX_ROWS = 8
+_LOW_LATENCY_MAX_SMEM_BYTES = 114688  # 112 KiB: fits 2 CTAs/SM or aux_stream co-residency in 228 KiB
+
+
+def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
+    """Return int32 element count for FlashInfer F8_128x4 UE8M0 scales across ``rows``."""
+    return ((rows + 127) // 128) * 128 * (cols // 128)
+
+
+@triton.jit
+def _deepgemm_sf_to_f8_128x4(
+    Src, Dst, src_stride_col,
+    M: tl.constexpr,
+    K_TILES: tl.constexpr,
+    M_PAD: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tile_k = tl.program_id(0) * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask_k = tile_k < K_TILES
+    r = tl.arange(0, M_PAD)
+    mask = (r[:, None] < M) & mask_k[None, :]
+    val = tl.load(Src + r[:, None] + tile_k[None, :] * src_stride_col, mask=mask, other=0x7F7F7F7F)
+    dst_off = (
+        (r[:, None] // 128) * (K_TILES * 128)
+        + tile_k[None, :] * 128
+        + (r[:, None] % 32) * 4
+        + ((r[:, None] % 128) // 32)
+    )
+    tl.store(Dst + dst_off, val, mask=mask_k[None, :])
+
+
+@triton.jit
+def _quantize_bf16_to_f8_128x4(
+    X, YFp8, YSf, x_stride_m,
+    M: tl.constexpr,
+    H: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    kt = tl.program_id(1).to(tl.int64)
+    g = tl.arange(0, 4)
+    e = tl.arange(0, 32)
+    col = kt * 128 + g[:, None] * 32 + e[None, :]
+    xf = tl.load(X + m * x_stride_m + col).to(tl.float32)
+    amax = tl.max(tl.abs(xf), axis=1)
+    raw_sf = tl.maximum(amax * (1.0 / 448.0), 1e-30)
+    bits = raw_sf.to(tl.int32, bitcast=True)
+    exp_u8 = ((bits + 0x7FFFFF) >> 23) & 0xFF
+    scale_f = (exp_u8 << 23).to(tl.float32, bitcast=True)
+    q = (xf / scale_f[:, None]).to(tl.float8e4nv)
+    tl.store(YFp8 + m * H + col, q)
+    shifts = tl.arange(0, 4) * 8
+    packed = tl.sum(exp_u8 << shifts, axis=0)
+    m_tile_stride = (H // 128) * 128
+    dst_off = (m // 128) * m_tile_stride + kt * 128 + (m % 32) * 4 + ((m % 128) // 32)
+    tl.store(YSf + dst_off, packed)
+    if M % 128 != 0:
+        if m == 0:
+            in_tile = tl.arange(0, 128)
+            tail_off = (M // 128) * m_tile_stride + kt * 128 + (in_tile % 32) * 4 + (in_tile // 32)
+            tl.store(YSf + tail_off, 0x7F7F7F7F, mask=in_tile >= (M % 128))
+
+
+register_native_triton_jit(_deepgemm_sf_to_f8_128x4, _quantize_bf16_to_f8_128x4)
+
+
+@torch.no_grad()
+def deepgemm_weight_sf_to_f8_128x4(w_sf_int32: torch.Tensor, out_features: int, in_features: int) -> torch.Tensor:
+    """Convert DeepGEMM packed int32 UE8M0 weight scales to FlashInfer F8_128x4 uint8 layout."""
+    if w_sf_int32.dtype != torch.int32 or in_features % 128 or out_features % 128:
+        raise ValueError("low-latency FP8 weight scales require int32 packed UE8M0 and 128-aligned N, K")
+    raw = w_sf_int32.contiguous().view(torch.uint8).reshape(out_features, in_features // 32)
+    k_blk = in_features // 32
+    swizzled = raw.view(out_features // 128, 4, 32, k_blk // 4, 4).permute(0, 3, 2, 1, 4).contiguous()
+    return swizzled.view(-1)
+
+
+@dataclass(frozen=True)
+class LowLatencyFP8Query:
+    rows: int
+    in_features: int
+    out_features: int
+    pre_swizzled_input: bool = False
+    bf16_input: bool = False
+
+    def __post_init__(self):
+        if (type(self.rows) is not int or not 1 <= self.rows <= LOW_LATENCY_FP8_MAX_ROWS
+                or type(self.in_features) is not int or self.in_features <= 0 or self.in_features % 128
+                or type(self.out_features) is not int or self.out_features <= 0 or self.out_features % 128
+                or type(self.pre_swizzled_input) is not bool or type(self.bf16_input) is not bool):
+            raise ValueError(
+                f"SM103 low-latency FP8 projection requires 1..{LOW_LATENCY_FP8_MAX_ROWS} rows and 128-aligned N, K")
+
+
+@lru_cache(maxsize=None)
+def _low_latency_fp8_tactics(query: LowLatencyFP8Query) -> tuple:
+    import cutlass
+    from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import _smem_bytes
+
+    target = torch.device("cuda", torch.cuda.current_device())
+    rows, k, n = query.rows, query.in_features, query.out_features
+    a = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(rows, k)
+    b = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(k, n)
+    sf = torch.empty((1,), dtype=torch.uint8, device=target)
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device="meta")
+    candidates = []
+    if rows <= _LOW_LATENCY_GEMM_MAX_ROWS:
+        valid = tuple(
+            _mxfp8_runner(_LOW_LATENCY_BACKEND, target).get_valid_tactics(
+                [a, b, sf, sf, torch.bfloat16, out, None], None
+            )
+        )
+        low_smem = [
+            t for t in valid
+            if _smem_bytes(cutlass.Float8E4M3FN, cutlass.Float8E4M3FN, 32, *t) <= _LOW_LATENCY_MAX_SMEM_BYTES
+        ]
+        pool = low_smem or list(valid)
+        if n >= 16384:
+            # 256..288 N-blocks -> split_k=1 gives 256..288 CTAs (~2 waves, <= 111 KiB)
+            preferred = ((128, 5, 1, 1), (128, 6, 1, 1), (256, 3, 1, 1), (128, 4, 1, 1))
+            curated = [t for t in pool if t[2] == 1 and t[3] == 1 and t[0] in (128, 256) and t[1] in (3, 4, 5, 6)]
+        elif n >= 8192:
+            # 64..90+ N-blocks (e.g. fused_yoco N=11520 -> 180 CTAs at split_k=2, <= 113 KiB)
+            preferred = ((128, 6, 1, 2), (128, 5, 1, 2), (128, 6, 1, 1))
+            curated = [t for t in pool if t[2] == 1 and t[3] in (1, 2) and t[0] in (128, 256) and t[1] in (3, 4, 5, 6)]
+        elif n >= 4096:
+            # 32..63 N-blocks (e.g. out_proj N=5120 -> [128,6,1,2] / [128,4,1,4] fastest on SM103)
+            preferred = ((128, 6, 1, 2), (128, 4, 1, 4), (128, 5, 1, 2), (128, 6, 1, 4))
+            curated = [t for t in pool if t[2] == 1 and t[3] in (2, 4) and t[0] in (128, 256) and t[1] in (4, 5, 6)]
+        else:
+            # 10..14 N-blocks (q_a_kv, q_a -> 112 / 80 CTAs at split_k=8, <= 114.7 KiB)
+            sk8 = [t for t in pool if t[2] == 1 and t[3] == 8 and t[0] in (128, 256) and t[1] in (4, 5, 6)]
+            preferred = ((128, 5, 1, 8), (128, 6, 1, 8), (128, 5, 1, 4), (128, 6, 1, 4))
+            curated = sk8 if sk8 else [t for t in pool if t[2] == 1 and t[3] == 4 and t[0] in (128, 256) and t[1] in (4, 5, 6)]
+        cset = set(curated) or set(pool)
+        ordered = [t for t in preferred if t in cset] + [t for t in curated if t not in preferred]
+        for t in (ordered or pool):
+            candidates.append((_LOW_LATENCY_BACKEND, t))
+        if candidates:
+            return tuple(dict.fromkeys(candidates))
+
+    inps = [a, b, sf, sf, torch.bfloat16, out, sf]
+    cute_valid = tuple(_mxfp8_runner("cute-dsl", target).get_valid_tactics(inps, None))
+    if rows <= 64:
+        tn_allowed = (16, 32) if rows <= 16 else ((32, 64) if rows <= 32 else (64,))
+        cute_curated = [
+            t for t in cute_valid
+            if t[2] and t[0][0] == 128 and t[0][1] in tn_allowed and t[1] in ((1, 1), (2, 1))
+            and not t[3]
+        ]
+    else:
+        cute_curated = [
+            t for t in cute_valid
+            if t[4] == 1 and not t[2] and t[0][0] == 128 and t[0][1] in (128, 256) and t[1] in ((1, 1), (2, 1))
+            and not t[3]
+        ]
+    for t in cute_curated:
+        candidates.append(("cute-dsl", t))
+    candidates.append(("deep_gemm", None))
+    return tuple(dict.fromkeys(candidates))
+
+
+LOW_LATENCY_FP8_CONTRACT = native_contract(
+    component_id=LOW_LATENCY_FP8_COMPONENT,
+    query_type=LowLatencyFP8Query,
+    tactics=_low_latency_fp8_tactics,
+    semantic_version=6,
+)
+
+
+@program_cache(scope="preparation")
+def compile_low_latency_fp8_swizzle(payload, ordinal):
+    query = LowLatencyFP8Query(**payload["query"])
+    k_tiles = query.in_features // 128
+    m_pad = ((query.rows + 127) // 128) * 128
+    block_k = min(64, triton.next_power_of_2(k_tiles))
+    grid = (triton.cdiv(k_tiles, block_k), 1, 1)
+    with torch.cuda.device(ordinal):
+        return (_deepgemm_sf_to_f8_128x4.warmup(
+            torch.int32, torch.int32, 16,
+            query.rows, k_tiles, m_pad, block_k,
+            grid=grid, num_warps=4,
+        ),)
+
+
+@program_cache(scope="preparation")
+def compile_low_latency_fp8_bf16_quant(payload, ordinal):
+    query = LowLatencyFP8Query(**payload["query"])
+    k_tiles = query.in_features // 128
+    with torch.cuda.device(ordinal):
+        return (_quantize_bf16_to_f8_128x4.warmup(
+            torch.bfloat16, torch.float8_e4m3fn, torch.int32, query.in_features,
+            M=query.rows, H=query.in_features,
+            grid=(query.rows, k_tiles, 1), num_warps=4,
+        ),)
+
+
+class PreparedLowLatencyFP8:
+    def __init__(self, query: LowLatencyFP8Query, tactic, device, kernel_cache=None):
+        self.query = query
+        self.backend, self.tactic = tactic
+        self.device = torch.device(device)
+        self.k_tiles = query.in_features // 128
+        self.m_pad = ((query.rows + 127) // 128) * 128
+        self.needs_workspace = self.backend in ("cute-dsl", "cutlass")
+        if self.backend == "deep_gemm":
+            self.pdl_lib = None
+            self.runner = None
+        else:
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.runner = _mxfp8_runner(self.backend, self.device)
+
+    def run(self, x_fp8, x_sf, weight, weight_sf_f8, weight_sf_dg, out, sf_scratch, workspace):
+        if self.backend == "deep_gemm":
+            import deep_gemm
+
+            deep_gemm.fp8_gemm_nt((x_fp8, x_sf), (weight, weight_sf_dg), out, recipe=(1, 1, 32))
+            return
+        if x_sf.dtype == torch.uint8 and x_sf.ndim == 1:
+            sf_f8 = x_sf
+        else:
+            self.pdl_lib.launch_swizzle_f8_128x4_pdl(
+                x_sf, sf_scratch, self.query.rows, self.k_tiles,
+            )
+            sf_f8 = sf_scratch.view(torch.uint8)
+        ws = workspace if self.needs_workspace else None
+        self.runner(
+            inputs=[x_fp8, weight.T, sf_f8, weight_sf_f8, torch.bfloat16, out, ws],
+            tactic=self.tactic,
+        )
+
+    def run_bf16(self, x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, out, workspace):
+        self.pdl_lib.launch_quantize_bf16_f8_128x4_pdl(
+            x_bf16, x_fp8, sf_scratch, self.query.rows, self.query.in_features,
+        )
+        ws = workspace if self.needs_workspace else None
+        self.runner(
+            inputs=[x_fp8, weight.T, sf_scratch.view(torch.uint8), weight_sf_f8, torch.bfloat16, out, ws],
+            tactic=self.tactic,
+        )
+
+
+def low_latency_fp8_plan(query: LowLatencyFP8Query, device, *, kernel_cache=None) -> Plan:
+    resolved = torch.device(device)
+    return native_plan(
+        contract=LOW_LATENCY_FP8_CONTRACT,
+        query=query,
+        device=resolved,
+        scratch_bytes=lambda tactic: 0,
+        compile_jobs=lambda tactic, detected: (),
+        materialize=lambda tactic: PreparedLowLatencyFP8(query, tactic, resolved, kernel_cache=kernel_cache),
+    )
+
+
+@torch.library.custom_op("flare::sm103_low_latency_fp8", mutates_args=("out", "sf_scratch", "workspace"))
+def _low_latency_fp8(
+    x_fp8: torch.Tensor, x_sf: torch.Tensor, weight: torch.Tensor,
+    weight_sf_f8: torch.Tensor, weight_sf_dg: torch.Tensor,
+    out: torch.Tensor, sf_scratch: torch.Tensor | None,
+    workspace: torch.Tensor | None, plan_handle: int,
+) -> None:
+    require_prepared(plan_from_handle(plan_handle), LOW_LATENCY_FP8_COMPONENT, x_fp8.device).run(
+        x_fp8, x_sf, weight, weight_sf_f8, weight_sf_dg, out, sf_scratch, workspace)
+
+
+@_low_latency_fp8.register_fake
+def _fake_low_latency_fp8(x_fp8, x_sf, weight, weight_sf_f8, weight_sf_dg, out, sf_scratch, workspace, plan_handle):
+    pass
+
+
+@torch.library.custom_op("flare::sm103_low_latency_fp8_bf16", mutates_args=("x_fp8", "sf_scratch", "out", "workspace"))
+def _low_latency_fp8_bf16(
+    x_bf16: torch.Tensor, weight: torch.Tensor, weight_sf_f8: torch.Tensor,
+    x_fp8: torch.Tensor, sf_scratch: torch.Tensor, out: torch.Tensor,
+    workspace: torch.Tensor | None, plan_handle: int,
+) -> None:
+    require_prepared(plan_from_handle(plan_handle), LOW_LATENCY_FP8_COMPONENT, x_bf16.device).run_bf16(
+        x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, out, workspace)
+
+
+@_low_latency_fp8_bf16.register_fake
+def _fake_low_latency_fp8_bf16(x_bf16, weight, weight_sf_f8, x_fp8, sf_scratch, out, workspace, plan_handle):
+    pass
+
+
+class LowLatencyFP8Linear(nn.Module):
+    """Wrap a DeepInfer FP8 ReplicatedLinear to run tuned SM103 FlashInfer GEMMs for M <= 192."""
+
+    def __init__(self, base, rows_list, *, session, name: str,
+                 pre_swizzled_input: bool = False, bf16_input: bool = False,
+                 kernel_cache=None):
+        super().__init__()
+        self.base = base
+        self.input_size = base.input_size
+        self.output_size = base.output_size
+        self.use_fp32_output = base.use_fp32_output
+        self.pre_swizzled_input = pre_swizzled_input
+        self.bf16_input = bf16_input
+        device = base.weight.device
+        sf_f8 = persistent_copy(deepgemm_weight_sf_to_f8_128x4(
+            base.weight.sf, self.output_size, self.input_size))
+        self.register_buffer("weight_sf_f8", sf_f8)
+        record_numeric_tensor(self.weight_sf_f8)
+        self._plans = {}
+        requests = []
+        for rows in sorted({r for r in rows_list if 1 <= r <= LOW_LATENCY_FP8_MAX_ROWS}):
+            query = LowLatencyFP8Query(
+                rows, self.input_size, self.output_size,
+                pre_swizzled_input=pre_swizzled_input, bf16_input=bf16_input,
+            )
+            op_plan = low_latency_fp8_plan(query, device, kernel_cache=kernel_cache)
+            self._plans[rows] = op_plan
+
+            def make_prepare(rows=rows, k=self.input_size, n=self.output_size):
+                def prepare(state):
+                    from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+
+                    out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+                    workspace = (torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+                                 if state.needs_workspace else None)
+                    sf_numel = _f8_128x4_scale_int32_numel(rows, k)
+                    if bf16_input:
+                        x_bf16 = torch.zeros((rows, k), dtype=torch.bfloat16, device=device)
+                        if state.backend == "deep_gemm":
+                            from deepinfer.model_executor.layers.linear import cast_fp8
+
+                            def run_dg():
+                                xf, xs = cast_fp8(x_bf16)
+                                state.run(xf, xs, base.weight, self.weight_sf_f8, base.weight.sf,
+                                          out, None, workspace)
+
+                            return PreparedCall(
+                                run=run_dg,
+                                produce=x_bf16.zero_,
+                                output=out,
+                                owners=(base.weight, base.weight.sf, self.weight_sf_f8),
+                            )
+                        x_fp8 = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
+                        sf_scratch = torch.empty((sf_numel,), dtype=torch.int32, device=device)
+                        return PreparedCall(
+                            run=lambda: state.run_bf16(x_bf16, base.weight, self.weight_sf_f8,
+                                                       x_fp8, sf_scratch, out, workspace),
+                            produce=x_bf16.zero_,
+                            output=out,
+                            owners=(base.weight, base.weight.sf, self.weight_sf_f8),
+                        )
+
+                    x_fp8 = torch.zeros((rows, k), dtype=torch.float8_e4m3fn, device=device)
+                    if pre_swizzled_input and state.backend != "deep_gemm":
+                        x_sf = torch.full((sf_numel * 4,), 0x7F, dtype=torch.uint8, device=device)
+                        sf_scratch = None
+
+                        def produce():
+                            x_fp8.zero_()
+                            x_sf.fill_(0x7F)
+                    else:
+                        aligned_m = ((rows * 4 + 15) // 16) * 16 // 4
+                        x_sf = torch.empty_strided((rows, k // 128), (1, aligned_m), dtype=torch.int32, device=device)
+                        x_sf.fill_(0x7F7F7F7F)
+                        sf_scratch = (None if state.backend == "deep_gemm"
+                                      else torch.empty((sf_numel,), dtype=torch.int32, device=device))
+
+                        def produce():
+                            x_fp8.zero_()
+                            x_sf.fill_(0x7F7F7F7F)
+
+                    return PreparedCall(
+                        run=lambda: state.run(x_fp8, x_sf, base.weight, self.weight_sf_f8, base.weight.sf,
+                                              out, sf_scratch, workspace),
+                        produce=produce,
+                        output=out,
+                        owners=(base.weight, base.weight.sf, self.weight_sf_f8),
+                    )
+                return prepare
+
+            prep = make_prepare()
+            requests.append(op_plan.request(name=f"{name}.m{rows}", prepare_call=prep, benchmark_call=prep))
+        if requests:
+            declare(session, tuple(requests))
+
+    def prefers_f8_128x4_scales(self, rows: int) -> bool:
+        """Whether this projection executes a FlashInfer MXFP8 kernel for ``rows``."""
+        op_plan = self._plans.get(rows)
+        if op_plan is None:
+            return False
+        state = require_prepared(op_plan, LOW_LATENCY_FP8_COMPONENT, self.base.weight.device)
+        return state.backend != "deep_gemm"
+
+    @property
+    def weight(self):
+        return self.base.weight
+
+    @property
+    def bias(self):
+        return self.base.bias
+
+    def forward(self, x, out_acc=None):
+        if out_acc is None:
+            if isinstance(x, torch.Tensor):
+                rows = x.shape[0] if x.ndim == 2 else 0
+            else:
+                rows = x[0].shape[0] if x[0].ndim == 2 else 0
+            op_plan = self._plans.get(rows)
+            if op_plan is not None:
+                state = require_prepared(op_plan, LOW_LATENCY_FP8_COMPONENT, self.base.weight.device)
+                sf_numel = _f8_128x4_scale_int32_numel(rows, self.input_size)
+                if isinstance(x, torch.Tensor):
+                    if (state.backend != "deep_gemm" and self.bf16_input
+                            and x.dtype == torch.bfloat16 and x.stride(1) == 1):
+                        x_fp8 = torch.empty((rows, self.input_size), dtype=torch.float8_e4m3fn, device=x.device)
+                        sf_scratch = torch.empty((sf_numel,), dtype=torch.int32, device=x.device)
+                        out = torch.empty((rows, self.output_size), dtype=torch.bfloat16, device=x.device)
+                        workspace = None
+                        if state.needs_workspace:
+                            from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+                            workspace = torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=x.device)
+                        _low_latency_fp8_bf16(x, self.base.weight, self.weight_sf_f8,
+                                              x_fp8, sf_scratch, out, workspace, op_plan.handle)
+                        return out
+                    from deepinfer.model_executor.layers.linear import cast_fp8
+                    x_fp8, x_sf = cast_fp8(x)
+                else:
+                    x_fp8, x_sf = x
+                pre_swizzled = x_sf.dtype == torch.uint8 and x_sf.ndim == 1
+                if state.backend == "deep_gemm":
+                    if not pre_swizzled:
+                        return self.base((x_fp8, x_sf), out_acc=None)
+                elif x_fp8.is_contiguous() and (pre_swizzled or (x_sf.dtype == torch.int32 and x_sf.stride(0) == 1)):
+                    out = torch.empty((rows, self.output_size), dtype=torch.bfloat16, device=x_fp8.device)
+                    sf_scratch = None if pre_swizzled else torch.empty(
+                        (sf_numel,), dtype=torch.int32, device=x_fp8.device)
+                    workspace = None
+                    if state.needs_workspace:
+                        from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+                        workspace = torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=x_fp8.device)
+                    _low_latency_fp8(x_fp8, x_sf, self.base.weight, self.weight_sf_f8, self.base.weight.sf,
+                                     out, sf_scratch, workspace, op_plan.handle)
+                    return out
+        return self.base(x, out_acc=out_acc)

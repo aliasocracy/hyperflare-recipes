@@ -54,6 +54,35 @@ Flare uses Blackwell hardware E2M1 conversion and binds persistent buffers and
 projections for prepared graph execution. The upstream copyright notices are
 retained in the adapted files.
 
+hyperflare_recipes/components/megamoe_kernel/inputs.py retains vLLM v0.32.0's
+Apache-2.0 Triton input-staging kernel (license text in
+hyperflare_recipes/components/megamoe_kernel/LICENSE.vllm), with a wrapper that
+selects MXFP8 and validates its buffers without importing vLLM.
+
+DeepGEMM (optional SM103 MegaMoE preparation dependency)
+--------------------------------------------------------
+The SM103 MegaMoE preparation components in
+hyperflare_recipes/components/megamoe*.py and
+hyperflare_recipes/components/delivered_fp8_projection.py invoke an externally
+installed DeepGEMM fork (https://github.com/local-inference-lab/DeepGEMM, MIT
+license with tiered MegaMoE extensions) during preparation. Exported CUDA graphs
+retain the compiled kernels; the native serving runtime has no Python or
+DeepGEMM dependency.
+
+DS41 SM103 fused decode attention kernels
+-----------------------------------------
+hyperflare_recipes/components/mega_attention_kernel/include/ carries unchanged
+MIT-licensed ds41 W1 attention headers from chronarion/dsv41 commit
+f8cd311caf3328ed6f4bb158a7c12811e32a06f8 (sourced from Garner McCloud's
+dgx-station-recipes, deepseek-v4.1-flash recipe, commit 8043a68), and
+hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu carries the
+upstream launcher with a thread-safe set_num_sms/get_num_sms override of
+num_sms() for CUDA Green Context cooperative launch clamping. The upstream MIT
+license and attribution notices are retained in
+hyperflare_recipes/components/mega_attention_kernel/LICENSE.ds41,
+hyperflare_recipes/components/mega_attention_kernel/NOTICE, and
+hyperflare_recipes/components/mega_attention_kernel/NOTICE.upstream.
+
 PyTorch
 -------
 helios/src/frontend/images/resize.rs adapts the resize coefficient generator

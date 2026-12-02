@@ -256,7 +256,7 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
     assert "cold_count = copy_limit;" in mover_src
     assert "dst_slots[i] = valid_e ? static_cast<int32_t>(i) : -1;" in csf_src
     assert "const uint32_t e = ~static_cast<uint32_t>(raw_id);" in csf_src
-    assert len(re.findall(r"const uint32_t rec_key = 0x7FFFFFFFu - idle;", mover_src)) == 3
+    assert len(re.findall(r"const uint32_t rec_key = 0x7FFFFFFFu - idle;", mover_src)) == 4
 
 
 def test_forward_layer_zero_cold_miss_direct_out_and_shared_path(monkeypatch):

@@ -260,7 +260,7 @@ def test_draft_round_builds_its_batch_from_the_layout_declaration(monkeypatch):
 
 
 @pytest.mark.parametrize("batch,expected_kernel,expected_grid,expected_chunk,expected_warps", [
-    (1, "_markov_step", (8, 1, 1), 64, 4),
+    (1, "_markov_step", (8, 1, 1), 128, 4),
     (2, "_markov_step_batched", (8, 1, 1), 128, 4),
     (4, "_markov_step_batched4", (8, 1, 1), 128, 2),
     (8, "_markov_step_batched8", (8, 1, 1), 128, 2),

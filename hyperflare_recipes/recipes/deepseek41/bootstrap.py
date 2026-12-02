@@ -5,6 +5,7 @@
 """Prepare DeepSeek text weights, file-backed Engram tables, and native graph catalogs."""
 
 import contextlib
+import ctypes
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -65,6 +66,7 @@ from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from .weights import ModelWeights
+from .sm103 import SM103Config, packed_speculative_depth_shapes as _packed_speculative_depth_shapes
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
@@ -140,6 +142,7 @@ class PreparationConfig(BasePreparationConfig):
     kv_pages: int | None = None
     draft_checkpoint: str | None = None
     speculation_reference_graphs: bool = False
+    sm103: SM103Config | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -248,11 +251,30 @@ class PreparationConfig(BasePreparationConfig):
         if self.row_shard_attention and not self.row_shard_prefill:
             raise ValueError("row_shard_attention requires row_shard_prefill")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
-        if (not isinstance(self.devices, tuple) or len(self.devices) not in (3, 4, 6)
+        if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
+                or self.hosts is not None or self.kernel_cache is None):
+            raise ValueError("SM103 preparation requires explicit placement and kernel cache on one local GPU")
+        if self.sm103 is not None and self.expert_scale_compression is not None:
+            raise ValueError("SM103 MegaMoE requires expanded native expert scales; CSF checkpoint loading remains lossless")
+        if self.sm103 is not None:
+            if self.prompt_logprobs:
+                raise ValueError("reference SM103 preparation does not support --prompt-logprobs")
+            if self.row_shard_prefill:
+                raise ValueError("reference SM103 preparation does not support --row-shard-prefill")
+            if self.vocabulary_parallel_sampling:
+                raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
+            if self.is_dfly2:
+                raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+            if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+                raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
+            if self.markov_head_quantization not in (None, "fp8"):
+                raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
+        worlds = (1,) if self.sm103 is not None else (3, 4, 6)
+        if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, or explicit SM103 TP1 preparation")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -262,6 +284,9 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek context must be 128-aligned in [128,1048576]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
+        if (self.sm103 is not None and self.sm103.prefill_staging is not None
+                and self.sm103.prefill_staging.min_rows > self.prefill_chunk_size):
+            raise ValueError("prefill staging row threshold exceeds the prepared prefill capacity")
         request_capacity(self.max_active)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
             raise ValueError("fixed verification width must belong to the prepared widths")
@@ -292,9 +317,16 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_speculative_shapes(self):
+        if self.sm103 is not None:
+            return tuple(sorted({(batch, tokens) for batch, _, tokens in self.packed_speculative_depth_shapes}))
         from ignition.components.capacity import packed_speculative_shapes
 
         return packed_speculative_shapes(self.max_active, max(self.speculative_widths),
+            self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
+
+    @property
+    def packed_speculative_depth_shapes(self):
+        return _packed_speculative_depth_shapes(self.max_active, self.speculative_widths,
             self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
 
     @property
@@ -453,6 +485,8 @@ def _prefill_dma_tokens(config) -> int:
 
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples):
     """Share one RoCE channel across ordered graph collectives on separate hosts."""
+    if len(config.devices) == 1:
+        return None, None, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens, config.request_capacity * config.draft_block_size)
     sample_rows = max(verification_samples, config.request_capacity * config.draft_block_size)
     layouts = ()
@@ -495,6 +529,699 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
+def _release_dynamic_regions(core_storage, unbacked_dynamic):
+    """Unmap VMM backing for dynamic KV/state regions while preserving their virtual reservations."""
+    for region in core_storage.dynamic_regions:
+        if region.nbytes <= 0:
+            continue
+        unbacked_dynamic.append((region, region.nbytes))
+        while region.mappings:
+            addr, sz = region.mappings[-1]
+            region.cuda.call("cuMemUnmap", ctypes.c_uint64(addr), ctypes.c_size_t(sz))
+            region.mappings.pop()
+            region.nbytes -= sz
+
+
+def _restore_dynamic_regions(unbacked_dynamic):
+    """Restore VMM backing for previously unmapped dynamic KV/state regions."""
+    while unbacked_dynamic:
+        region, saved_nbytes = unbacked_dynamic[-1]
+        region.grow(saved_nbytes)
+        unbacked_dynamic.pop()
+
+
+def _bind_reference_draft_heads(model, config):
+    if model.draft is None or (config.draft_head_quantization is None and config.markov_head_quantization is None):
+        return
+    if model.draft_head is not None or model.target_head is not None or model.markov_head is not None:
+        return
+    from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+
+    draft_head = target_head = None
+    if config.draft_head_quantization == "nvfp4":
+        draft_head = nvfp4_draft_head(model.lm_head.weight)
+    elif config.draft_head_quantization == "mxfp8":
+        draft_head = mxfp8_draft_head(model.lm_head.weight)
+        target_head = draft_head
+    markov_head = (fp8_markov_head(model.draft.markov_w2.weight)
+                   if config.markov_head_quantization == "fp8" else None)
+    model.bind_draft_heads(draft_head=draft_head, target_head=target_head, markov_head=markov_head)
+
+
+def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    import gc
+    from deepinfer.model_executor.execution_settings import ExecutionSettings
+    from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
+    from ignition.preparation.persistent import allocated_tensor_bytes
+    from .config import ModelConfig
+    from .reference_checkpoint import ReferenceCheckpoint
+    from .reference_engram import ReferenceEngramDelivery
+    from .reference_model import (
+        ReferenceExpertPreparation, ReferenceModel,
+        _restore_reference_process_globals, reference_yoco_keep_tokens,
+    )
+    from .reference_parameters import ReferenceParameters
+
+    if core_storage is None:
+        raise ValueError("DeepSeek preparation requires core storage")
+    if rank != 0 or group is not None or len(config.devices) != 1:
+        raise ValueError("reference SM103 preparation requires one local GPU rank")
+    snapshot = Path(snapshot).resolve()
+    device = torch.device("cuda", config.devices[0])
+    torch.cuda.set_device(device)
+    if torch.cuda.get_device_capability(device) != (10, 3):
+        raise ValueError("reference SM103 preparation requires an SM103 GPU")
+    if torch.distributed.is_initialized():
+        raise ValueError("reference SM103 preparation requires single-device process geometry")
+    if PG.world is None:
+        PG.initialize_local()
+    if not isinstance(PG.world, LocalProcessGroup):
+        raise ValueError("reference SM103 preparation requires LocalProcessGroup")
+
+    with phase(progress, "Inspect checkpoint"):
+        checkpoint = ReferenceCheckpoint(snapshot)
+        metadata_path = checkpoint.source.metadata_path
+        model_config = ModelConfig.load(metadata_path)
+    dspark_loaded = config.dspark and config.draft_tokens > 0
+    config.sm103.validate_model(model_config, dspark=dspark_loaded)
+    modes = serving_modes(config.dspark, config.mtp_only)
+    verification_width = max(config.speculative_widths) if dspark_loaded else 1
+    yoco_keep_tokens = reference_yoco_keep_tokens(
+        model_config.decoder_start if model_config.decoder_start is not None else model_config.layers,
+        model_config.layers, model_config.text["sliding_window"], verification_width,
+        config.prefill_chunk_size)
+    target_row_set = set(config.prefill_capacities)
+    if yoco_keep_tokens is not None:
+        target_row_set.add(yoco_keep_tokens)
+    if False in modes:
+        target_row_set.update(config.batch_capacities)
+    if True in modes:
+        target_row_set.update(batch for batch, _ in config.speculative_shapes)
+        target_row_set.update(tokens for _, _, tokens in config.packed_speculative_depth_shapes)
+    target_rows = tuple(sorted(target_row_set))
+    draft_rows = tuple(sorted({batch * (width - 1) for batch, width, _ in config.packed_speculative_depth_shapes}))
+
+    identity = hashlib.sha256(json.dumps({"config": json.loads((metadata_path / "config.json").read_text()),
+        "headers": [s.header_sha256 for s in checkpoint.source.shards], "world_size": 1,
+        "contract": "deepseek41.reference-sm103.v2",
+        "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
+    session = RecordedPreparationSession(
+        compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
+        tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
+        lock_gpu_clocks=config.lock_gpu_clocks, device=device, checkpoint=identity,
+        workload_schema="deepseek41-reference-sm103", numerical_policy="reference-checkpoint",
+        coordinator=None, headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+    session.__enter__()
+
+    before_weights = allocated_tensor_bytes(device)
+    with phase(progress, "Load reference model and tiered experts"):
+        compute_sm_count = 0
+        if config.sm103.dynamic_mover is not None:
+            import deep_gemm
+            from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
+
+            _, compute_sm_count = query_green_context_compute_sms(
+                device.index, config.sm103.dynamic_mover.worker_sm_count
+            )
+            deep_gemm.set_num_sms(compute_sm_count)
+        with core_storage.transient():
+            parameters = ReferenceParameters(checkpoint)
+            parameters.load_ordinary(device)
+            with core_storage.transient():
+                sequence = torch.zeros(1, dtype=torch.int64, device=device)
+                frame = torch.zeros(1, dtype=torch.int32, device=device)
+                delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
+                    capacity=max(config.prefill_chunk_size, config.decode_tokens),
+                    sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
+                verification_samples = (config.request_capacity * max(config.speculative_widths)
+                                        if config.packed_verification else config.decode_tokens)
+                execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
+                    yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
+                    index_memory_limit=max(256 << 20, config.context * 1024),
+                    sampler_topk=0, confidence_temperature=1.)
+                model = ReferenceModel(parameters, None, delivery, execution=execution,
+                    context=config.context, request_capacity=config.request_capacity,
+                    prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
+                    yoco_keep_tokens=yoco_keep_tokens)
+            del parameters
+            gc.collect()
+            release_unused()
+            with core_storage.transient():
+                _bind_reference_draft_heads(model, config)
+                if config.sm103.host_embed_tokens:
+                    from .reference_model import relocate_embed_tokens_to_host
+
+                    relocate_embed_tokens_to_host(model, core_storage)
+        gc.collect()
+        release_unused()
+        torch.cuda.empty_cache()
+        with core_storage.transient():
+            experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
+                target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
+                kernel_cache=config.kernel_cache, session=session,
+                host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
+                dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
+                inline_csf=config.sm103.inline_csf)
+            model.attach_experts(experts)
+        gc.collect()
+        release_unused()
+        torch.cuda.empty_cache()
+    weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
+
+    if progress is not None:
+        progress(f"Resident reference tensors: {weights_bytes / (1 << 30):.3f} GiB")
+    tier_bytes = config.sm103.expert_bytes(model_config, dspark=dspark_loaded)
+    return _assemble_reference_prepared_model(model, config=config, metadata_path=metadata_path,
+        snapshot_name=snapshot.name, identity=identity, session=session, core_storage=core_storage,
+        sequence=sequence, frame=frame, weights_bytes=weights_bytes, tier_bytes=tier_bytes,
+        has_vision=model_config.vision is not None, progress=progress,
+        compute_sm_count=compute_sm_count)
+
+
+def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot_name, identity,
+                                       session, core_storage, sequence, frame, weights_bytes,
+                                       tier_bytes, has_vision=True, progress=None,
+                                       compute_sm_count=0):
+    import inspect
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+    from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+    from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
+    from .reference_engram import ReferenceEngramHistory
+    from .reference_generation import ReferenceGeneration, ReferencePrefill
+    from .reference_model import _restore_reference_process_globals, declare_reference_weights
+    from .reference_resume import ReferenceResume
+    from .reference_speculation import ReferenceSpeculation
+    from .reference_vision import ReferenceVision
+
+    device = torch.device("cuda", config.devices[0])
+    shard = TensorParallelShard(0, 1)
+    experts, delivery = model.experts, model.delivery
+    if compute_sm_count == 0 and experts.mover is not None:
+        from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
+
+        _, compute_sm_count = query_green_context_compute_sms(
+            device.index, experts.mover.worker_sm_count
+        )
+    dspark_loaded = config.dspark and config.draft_tokens > 0
+    modes = serving_modes(config.dspark, config.mtp_only)
+
+    transient = contextlib.ExitStack()
+    transient.enter_context(core_storage.transient())
+    _bind_reference_draft_heads(model, config)
+    from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
+
+    target_small_rows = sorted({
+        *(r for r in config.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(b for b, _ in config.speculative_shapes if b <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(t for _, _, t in config.packed_speculative_depth_shapes if t <= LOW_LATENCY_FP8_MAX_ROWS),
+    })
+    draft_small_rows = sorted({
+        b * (w - 1) for b, w, _ in config.packed_speculative_depth_shapes
+        if 1 <= b * (w - 1) <= LOW_LATENCY_FP8_MAX_ROWS
+    })
+    _restore_reference_process_globals(compute_sm_count)
+    model.bind_low_latency_fp8_projections(
+        target_rows=target_small_rows, draft_rows=draft_small_rows,
+        session=session, kernel_cache=config.kernel_cache)
+    sm103_decode_resources = model.bind_sm103_decode_optimizations(
+        target_rows=target_small_rows, draft_rows=draft_small_rows,
+        kernel_cache=config.kernel_cache, session=session,
+        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count)
+    with phase(progress, "Allocate reference model state"):
+        verification_width = max(config.speculative_widths) if dspark_loaded else 1
+        geometry = ReferenceCacheLayout.from_config(model.cfg, verification_width=verification_width,
+            page_tokens=PAGE_TOKENS, dspark=dspark_loaded)
+        snapshots = geometry.continuation.snapshot_capacity(config.snapshot_budget_bytes)
+        if snapshots < 1:
+            raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
+        slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
+        execution_rows = slots
+        state_rows = snapshots + execution_rows
+        pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+        if config.kv_pages is not None:
+            pages = config.kv_pages
+        bytes_per_page = sum(shape[0] for _, shape in geometry.pages)
+        total_memory = virtual_device_memory(device, None, tuning_replica=config.tuning_replica)
+        max_row_bytes = min(total_memory, 64 << 30)
+        max_page_bytes = min(total_memory, 160 << 30)
+        pool = ReferenceCacheStorage.allocate(geometry, state_rows + 1, pages, device,
+            storage=core_storage,
+            maximum_pages=max(pages, max_page_bytes // bytes_per_page),
+            maximum_rows=max(state_rows + 1, max_row_bytes // geometry.continuation.row_bytes),
+            backed_slots=min(state_rows + 1, 1 + execution_rows + slots))
+        session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
+        arena = ScratchArena(device, overlap=config.stream_overlap)
+        session.register_scratch(arena)
+        history = ReferenceEngramHistory.from_config(pool.reserved_region("engram_history"), model.cfg)
+        requests = DeviceRequestState.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
+        inputs = BatchInputs.allocate(max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+        admission = AdmissionBuffers.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
+        commands = StateCommands.allocate(device, capacity=slots)
+        completion = CompletionOutputs.allocate(
+            (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+
+        vision_state = vision_inputs = vision_prefill = feature_pool = None
+        if has_vision and config.image_concurrency:
+            tuner = model.vision_language_tuner
+            vision_weights = {name: getattr(tuner.params, name)
+                              for name in ("image_start", "image_end", "image_newline")}
+            vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            feature_pool = core_storage.scratch_pool()
+            with feature_pool:
+                feature_arena = torch.zeros((config.image_concurrency, 4096,
+                    vision_weights["image_start"].numel()), dtype=torch.bfloat16, device=device)
+            vision_state = VisionState(vision_weights, inputs, vision_prefill, requests, features=4096,
+                token_base=model.cfg.vocab_size,
+                sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
+                feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
+
+        buffers = dict(inputs.buffers(), **delivery.buffers(), **commands.buffers(), **{
+            name: getattr(admission, name) for name in admission.__dataclass_fields__},
+            state_pool=pool.backing, memory_capacity=pool.memory_capacity,
+            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            submission_sequence=sequence, **completion.buffers())
+        if vision_state is not None:
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+
+        expert_stagers = {}
+        staging = None if config.sm103 is None else config.sm103.prefill_staging
+        if staging is not None:
+            from hyperflare_recipes.components.megamoe_staging import PreparedExpertStage
+
+            streams = ([torch.cuda.Stream(device=device, priority=-1) for _ in range(2)]
+                       if config.stream_overlap else [None, None])
+            placements = dict(config.sm103.placements)
+            stage_limit = (model.model.yoco_boundary_layer_idx
+                           if model.yoco_keep_tokens is not None and model.yoco_keep_tokens < staging.min_rows
+                           else len(model.model.layers))
+            mover_layer_indices = (
+                {tier: idx for idx, (tier, _) in enumerate(experts.mover.layers)}
+                if experts.mover is not None else {}
+            )
+            for index in range(stage_limit):
+                expert = experts.weights[f"layers.{index}.ffn"]
+                placement = placements[f"layers.{index}.ffn"]
+                host_experts = placement.host
+                is_indir = bool(expert.host_tier is not None and getattr(expert.host_tier, "indirection", False))
+                cold_budget = (placement.experts - len(placement.hbm)) if is_indir else (
+                    0 if expert.host_tier is None else expert.host_tier.rows
+                )
+                if expert.host_tier is not None and cold_budget >= staging.min_cold_experts:
+                    worker_mover = None
+                    mover_layer_idx = None
+                    if is_indir:
+                        stage_map = expert.host_tier.live_slot_map
+                        stage_ids = range(expert.host_tier.rows)
+                        max_cold_rows = cold_budget
+                        if expert.host_tier in mover_layer_indices:
+                            worker_mover = experts.mover
+                            mover_layer_idx = mover_layer_indices[expert.host_tier]
+                    else:
+                        stage_map = expert.expert_map
+                        stage_ids = host_experts
+                        max_cold_rows = None
+                    expert_stagers[index] = PreparedExpertStage(
+                        expert.host_tier, streams[len(expert_stagers) % 2],
+                        stage_map, stage_ids, session=session, workspace=arena,
+                        name=f"prefill-stage-{index}", min_cold=staging.min_cold_experts,
+                        worker_mover=worker_mover, layer_idx=mover_layer_idx,
+                        max_cold_rows=max_cold_rows)
+            if not expert_stagers:
+                raise ValueError("prefill staging requires eligible target host experts")
+        model.bind_prefill_staging(expert_stagers, min_rows=1024 if staging is None else staging.min_rows)
+
+    from ignition.preparation import runtime_core_pb2 as _pb2
+
+    reference_terminal_window = 256
+    has_terminal_prefill = (
+        hasattr(_pb2, "TERMINAL_PREFILL")
+        and model.yoco_keep_tokens is not None
+        and config.prefill_chunk_size > reference_terminal_window
+    )
+    terminal_prefill_count = (
+        sum(1 for capacity in config.prefill_capacities if capacity > reference_terminal_window)
+        if has_terminal_prefill else 0
+    )
+    forwards, signatures = {}, {}
+    count = (len(modes) * (len(config.prefill_capacities) + terminal_prefill_count + 4 * len(config.batch_capacities))
+             + len(config.speculative_shapes) + len(config.packed_speculative_depth_shapes)
+             + (len(config.batch_capacities) if False in modes else 0)
+             + (len(PATCH_CAPACITIES) if vision_state is not None else 0))
+    catalog_bytes = {}
+    catalog_previous = torch.cuda.memory_allocated(device)
+    confidence = rng = proposal_generation = proposal_offset = None
+    with phase(progress, "Construct graph catalog", total=count) as stage:
+        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None):
+            nonlocal catalog_previous
+            forwards[name] = forward
+            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields),
+                speculation_enabled=enabled, packed_token_capacity=packed_tokens,
+                draft_tokens=draft_tokens,
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
+            allocated = torch.cuda.memory_allocated(device)
+            catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
+            catalog_previous = allocated
+            stage.update(advance=1)
+
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        for enabled in modes:
+            suffix = "-no-mtp" if config.dspark and not enabled else ""
+            for kind, mode, capacities in prefill_modes(
+                    config.prefill_capacities, () if enabled else config.batch_capacities, None):
+                for capacity in capacities:
+                    variants = (
+                        (("prefill", False), ("terminal_prefill", True))
+                        if has_terminal_prefill and kind == "prefill" and capacity > reference_terminal_window
+                        else ((kind, True),)
+                    )
+                    for graph_kind, terminal in variants:
+                        rows = 1 if mode == "prefill" else capacity
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
+                            mode=mode, shard=shard, pool=pool,
+                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                            validate_prefill=vision_state.validate_prefill
+                                if vision_state is not None and mode == "prefill" else None)
+                        if terminal:
+                            forward = ReferenceGeneration(model, batch_op, history, completion, frame, sequence,
+                                session=session, vision=vision_state if mode == "prefill" else None,
+                                speculation_enabled=enabled, workspace=arena, name=name)
+                        else:
+                            forward = ReferencePrefill(model, batch_op, history, completion, frame, sequence,
+                                vision=vision_state)
+                        fields = ((*forward_inputs, "vision_token_indices", "vision_feature_slot")
+                                  if mode == "prefill" and vision_state is not None else forward_inputs)
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+
+        if config.dspark:
+            rng = SpeculativeRngState.allocate(device, capacity=slots)
+            proposal_generation = torch.zeros(slots, dtype=torch.int64, device=device)
+            proposal_offset = torch.zeros(slots, dtype=torch.int64, device=device)
+            for tensor in (rng.generation, rng.target_offset, proposal_generation, proposal_offset):
+                record_numeric_tensor(tensor)
+            shared_transaction = ReferenceCacheTransaction(pool) if config.draft_tokens else None
+            if config.draft_tokens:
+                confidence = core_storage.host_allocate(
+                    "proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
+                confidence.host_view.zero_()
+                buffers["proposal_confidence"] = confidence.device_view
+                prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
+                buffers["speculative_prefix_limits"] = prefix_limits
+                packed_inputs = tuple(field for field in forward_inputs if field != "query_lengths")
+                packed_inputs += ("speculative_prefix_limits",)
+            for batch, _ in reversed(config.speculative_shapes):
+                name = f"speculative{batch}x1"
+                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                    mode="decode", shard=shard, pool=pool, verification_width=1)
+                forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
+                    rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
+                    session=session, workspace=arena)
+                add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
+            for batch, logical_width, packed_tokens in sorted(config.packed_speculative_depth_shapes,
+                    key=lambda shape: (shape[2], shape[0], shape[1]), reverse=True):
+                depth = logical_width - 1
+                name = f"packed-speculative{batch}x{logical_width}-drafts{depth}-tokens{packed_tokens}"
+                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                    mode="decode", shard=shard, pool=pool, verification_width=logical_width)
+                forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
+                    rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
+                    session=session, prefix_limits=prefix_limits, confidence_output=confidence.device_view,
+                    target_token_capacity=packed_tokens, transaction=shared_transaction, workspace=arena)
+                add(name, forward, "speculative", batch, logical_width, packed_inputs,
+                    enabled=True, packed_tokens=packed_tokens, draft_tokens=depth)
+
+        if vision_state is not None:
+            for capacity in reversed(PATCH_CAPACITIES):
+                name = f"vision{capacity}"
+                encoder = ReferenceVision(
+                    model.vision_language_tuner, vision_inputs, capacity=capacity, compute_sm_count=compute_sm_count
+                )
+                add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
+                    "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
+
+        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        draft_excluded = (tuple(f"layer{model.cfg.num_hidden_layers + i}.window"
+                                for i in range(len(model.draft.layers)))
+                          if model.draft is not None else ())
+        for enabled in modes:
+            suffix = "-no-mtp" if config.dspark and not enabled else ""
+            for capacity in config.batch_capacities:
+                name = f"resume{capacity}" + suffix
+                forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
+                    rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                for mode in ("init", "restore", "snapshot"):
+                    name = f"{mode}{capacity}" + suffix
+                    forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
+                        runtime=None, coordinator=None, session=session, name=name,
+                        capacity=capacity, admission_buffers=admission, draft_state=enabled,
+                        excluded_regions=() if enabled else draft_excluded)
+                    fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                    add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
+
+    transient.close()
+    release_unused()
+    torch.cuda.empty_cache()
+    if progress is not None:
+        msg = (f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
+               f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
+               f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+        progress(msg)
+        progress(f"Graph operand allocation by operation: {catalog_bytes}")
+
+    unbacked_dynamic = []
+
+    def release_dynamic_regions():
+        # Dynamic KV and state regions are unbacked while CompilePool workers run because
+        # materialize() restores them before warmup and CUDA graph capture.
+        if not config.compile_decoder:
+            return
+        torch.cuda.synchronize(device)
+        _release_dynamic_regions(core_storage, unbacked_dynamic)
+
+    def restore_dynamic_regions():
+        _restore_dynamic_regions(unbacked_dynamic)
+
+    def materialize():
+        restore_dynamic_regions()
+        if feature_pool is not None:
+            feature_pool.materialize()
+        pool.clear_for_preparation()
+
+    if feature_pool is not None:
+        feature_pool.release_backing()
+    try:
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+        arena.release_preparation()
+        release_unused()
+        # Prefill cold-expert staging forks large staging planes onto auxiliary
+        # streams; disabling Inductor peak-memory reordering keeps the fork ahead
+        # of smaller main-stream work while retaining storage reuse.
+        compile_options = ({**_COMPILE_OPTIONS, "reorder_for_peak_memory": False}
+                           if expert_stagers else None)
+        # DeepGEMM lazily allocates per-stream barrier/workspace tensors on first use and
+        # asserts CaptureStatus::None. Because capture_forwards warms on a separate stream,
+        # seed the capture stream once here in persistent storage before graph capture.
+        import deep_gemm as _dg
+        _h = int(model.cfg.hidden_size)
+        _hc = int(getattr(model.cfg, "hc_mult", 4))
+        _e = 64
+        _k = 1
+        with core_storage.transient():
+            _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
+            _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
+            _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
+            _cm = torch.zeros((1, _hc, _hc), dtype=torch.float32, device=device)
+            _fn = torch.zeros((_hc * (_hc + 2), _hc * _h), dtype=torch.float32, device=device)
+            _ms = torch.zeros((3,), dtype=torch.float32, device=device)
+            _mb = torch.zeros((_hc * (_hc + 2),), dtype=torch.float32, device=device)
+            _nw = torch.ones((_h,), dtype=torch.bfloat16, device=device)
+            _nres = torch.empty_like(_res)
+            _npm = torch.empty_like(_pm)
+            _ncm = torch.empty_like(_cm)
+            _y = torch.empty_like(_x)
+            _gw = torch.zeros((_e, _h), dtype=torch.bfloat16, device=device)
+            _gids = torch.empty((1, _k), dtype=torch.int64, device=device)
+            _gprob = torch.empty((1, _k), dtype=torch.float32, device=device)
+            _ks = torch.zeros((1,), dtype=torch.int32, device=device)
+            _ke = torch.zeros((1,), dtype=torch.int32, device=device)
+            _sblk = torch.zeros((1, 4), dtype=torch.int32, device=device)
+            _cb = torch.zeros((32, _h), dtype=torch.bfloat16, device=device)
+            _cd = torch.empty((1, 32), dtype=torch.bfloat16, device=device)
+        from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_pools, _warmup_stream
+
+        warm_stream = _warmup_stream(device)
+        _seed_warmup_workspaces(warm_stream, device)
+        warm_pool = _warmup_pools[torch.cuda.current_device() if device.index is None else device.index]
+        mhc_streams = tuple(
+            s for s in (stream, getattr(model, "_sm103_aux_stream", None)) if s is not None
+        )
+        cublaslt_streams = tuple(
+            s for s in (getattr(model, "_sm103_aux_kv_stream", None),) if s is not None
+        )
+        for _seed_stream in (*mhc_streams, warm_stream):
+            pool_ctx = (
+                torch.cuda.use_mem_pool(warm_pool, device=device)
+                if _seed_stream is warm_stream
+                else contextlib.nullcontext()
+            )
+            with pool_ctx, torch.cuda.stream(_seed_stream):
+                if hasattr(_dg, "mega_mhc"):
+                    _dg.mega_mhc(
+                        _x, _res, None, _pm, _cm,
+                        fn=_fn, mix_scales=_ms, mix_bases=_mb, hc_mult=_hc,
+                        hc_norm_eps=1e-20, hc_pre_eps=1e-6, hc_post_scale=2.0,
+                        sinkhorn_eps=1e-6, num_sinkhorn_iters=20,
+                        rmsnorm_weight=_nw, rmsnorm_eps=1e-20, rmsnorm_scale=1.0,
+                        new_residual=_nres, new_prev_mix=None, new_post_mix=_npm,
+                        new_comb_res_mix=_ncm, y_bf16=_y,
+                    )
+                if _seed_stream in (stream, warm_stream):
+                    if hasattr(_dg, "bf16_mega_gate"):
+                        _dg.bf16_mega_gate(
+                            _x, _gw, num_topk=_k, use_shared_as_routed=False,
+                            num_shared_experts=0, routed_scaling_factor=1.0,
+                            ep_rank=0, scoring_func="sqrtsoftplus", out=(_gids, _gprob),
+                        )
+                    if hasattr(_dg, "get_sparse_mqa_logits_metadata"):
+                        _dg.get_sparse_mqa_logits_metadata(
+                            _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
+                        )
+            _seed_stream.synchronize()
+        for _seed_stream in cublaslt_streams:
+            with torch.cuda.stream(_seed_stream):
+                if hasattr(_dg, "cublaslt_gemm_nt"):
+                    _dg.cublaslt_gemm_nt(_x, _cb, _cd)
+            _seed_stream.synchronize()
+        del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
+             _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
+        torch.cuda.empty_cache()
+        release_dynamic_regions()
+        capture_kwargs = {}
+        if "compile_options" in inspect.signature(capture_forwards).parameters:
+            capture_kwargs["compile_options"] = compile_options
+        graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+            pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
+            progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+            materialize=materialize, warmup_storage=core_storage,
+            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"),
+            **capture_kwargs)
+        persistent_worker = None
+        if experts.mover is not None:
+            persistent_worker = experts.mover.capture_worker_graph(
+                name="sm103_expert_mover", retain_graphs=config.retain_graphs, stream=stream
+            )
+            buffers[experts.mover.control_buffer_name] = experts.mover.control_region.device_view
+    finally:
+        restore_dynamic_regions()
+        if feature_pool is not None:
+            feature_pool.materialize()
+    session.freeze()
+    pool.clear_for_preparation()
+    torch.cuda.synchronize(device)
+    for stager in expert_stagers.values():
+        stager.decision.zero_()
+    if experts.mover is not None:
+        experts.mover.reset_runtime_state()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    release_unused()
+    free, total = torch.cuda.mem_get_info(device)
+    assets = {role: {"path": str(path)}
+        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    buffers["request_pending_token"] = requests.pending_token
+    server_config = {"identity": identity, "model_id": snapshot_name,
+        "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
+        "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": PAGE_TOKENS,
+        "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
+            image_profile="deepseek_row_major" if vision_state is not None else None),
+        "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
+        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+            page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
+            embedding_tables=range(delivery.num_tables))}
+    staging_estimate = 0
+    if config.sm103 is not None and config.sm103.prefill_staging is not None:
+        from types import SimpleNamespace
+        geom = experts.weights["layers.0.ffn"].workspace.geometry
+        staging_model = SimpleNamespace(
+            text={"hidden_size": geom.hidden, "moe_intermediate_size": geom.intermediate}
+        )
+        staging_estimate = config.sm103.staging_bytes(staging_model)
+    workspace_bytes = sum(workspace.buffer.nbytes for workspace in {
+        id(w.workspace): w.workspace for w in experts.weights.values()}.values())
+    expert_host_bytes = sum(region.extent for w in experts.weights.values()
+                            if w.host_tier is not None for region in w.host_tier.regions)
+    offloaded_bytes = sum(weight_src.nbytes + scale_src.nbytes
+                          for weight_src, scale_src in delivery.sources.values())
+    memory = {"rank": 0, "world_size": 1, "device": config.devices[0],
+        "catalog_operand_bytes": catalog_bytes,
+        "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,
+        "expert_tier_bytes": tier_bytes,
+        "expert_staging_scratch_estimate": staging_estimate,
+        "megamoe_workspace_bytes": workspace_bytes,
+        "expert_scale_compression": None,
+        "sm103": config.sm103.to_dict(),
+        "mla_compute_mode": config.mla_compute_mode,
+        "draft_head_quantization": config.draft_head_quantization,
+        "markov_head_quantization": config.markov_head_quantization,
+        "vocabulary_parallel_sampling": False,
+        "target_logits_dtype": "bfloat16" if getattr(model, "target_head", None) is not None else "float32",
+        "draft_logits_dtype": ("bfloat16" if config.draft_head_quantization is not None else "float32") if config.dspark else None,
+        "offloaded_bytes": offloaded_bytes,
+        "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
+        "preparation_state_rows": int(pool.memory_capacity[0].item()),
+        "preparation_state_bytes": int(pool.memory_capacity[0].item()) * geometry.continuation.row_bytes,
+        "pages": pages, "page_bytes": bytes_per_page, "page_tokens": PAGE_TOKENS,
+        "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes,
+        "operator_scratch_bytes": arena.nbytes,
+        "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
+        "free_device_bytes": free, "total_device_bytes": total, "headroom_bytes": config.headroom_bytes,
+        "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
+        "tuning": tuning, "compiled_decoder": config.compile_decoder,
+        "draft_prefix_selection": config.draft_prefix_selection}
+    if config.dspark:
+        server_config.update(speculative_widths=config.speculative_widths,
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+            speculative_fixed_width=config.speculative_fixed_width)
+        memory.update(speculative_shapes=config.speculative_shapes,
+            packed_speculative_shapes=config.packed_speculative_shapes,
+            packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
+            speculative_graph_budget=config.speculative_graph_budget,
+            packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
+    disposable = [delivery.buffers()]
+    if vision_state is not None:
+        disposable.append(vision_state.arena)
+    worker_kwargs = {"persistent_workers": (persistent_worker,)} if persistent_worker is not None else {}
+    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model),
+        device=config.devices[0], graphs=graphs, buffers=buffers, signatures=signatures,
+        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
+        export_events=delivery.export_events(),
+        embedding_catalog=delivery.resident_catalog(),
+        core_data=delivery,
+        resources=(model, experts, experts.mover, delivery, history, pool, requests, inputs, admission, commands,
+            forwards, compiled, stream, graph_pool, session, rng, proposal_generation, proposal_offset,
+            confidence, vision_state, vision_inputs, vision_prefill, feature_pool,
+            *sm103_decode_resources),
+        close_resources=(),
+        **worker_kwargs)
+    if experts.mover is not None:
+        from hyperflare_recipes.components.sm103_expert_mover import attach_worker_metrics_to_export_manifest
+
+        attach_worker_metrics_to_export_manifest(
+            prepared, core_storage, control_buffer_name=experts.mover.control_buffer_name
+        )
+    if confidence is not None:
+        prepared.proposal_confidence = confidence.host_view
+    return prepared
+
+
 def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
     """Allocate a peer-to-peer KV gather channel for single-host row-sharded attention.
 
@@ -525,6 +1252,9 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    if config.sm103 is not None:
+        return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
+                                       progress=progress, core_storage=core_storage)
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()

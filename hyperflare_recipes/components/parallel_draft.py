@@ -839,12 +839,17 @@ class PreparedParallelDraftRound:
         else:
             target_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                               for name, (shape, dtype) in target.layout.items()}
-            verify_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
-                              for name, (shape, dtype) in verify.layout.items()}
+            consume_inputs = isinstance(verify, PreparedStochasticVerification)
+            verify_scratch = {
+                name: torch.empty(shape, dtype=dtype, device=logits.device)
+                for name, (shape, dtype) in verify.layout.items()
+                if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
+            }
             target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
+            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
-                **limit_kwargs)
+                **verify_kwargs, **limit_kwargs)
         if proposal_valid is not None:
             acceptance.valid.logical_and_(proposal_valid)
         if use_compact:

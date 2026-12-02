@@ -221,13 +221,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
+        sm103=getattr(plan, "sm103", None),
     )
+    if plan.world_size == 1:
+        return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
 def usage(prepared):
-    return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in prepared.memory_report["ranks"])
+    report = prepared.memory_report
+    return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
