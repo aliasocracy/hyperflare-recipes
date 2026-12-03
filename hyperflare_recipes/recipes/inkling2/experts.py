@@ -35,7 +35,7 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=64):
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compression=None, scale_scratch=None):
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
@@ -48,6 +48,8 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=64):
         intermediate_range=shard.partition(2304, alignment=64),
         format="nvfp4", activation_mode="a4", activation="situ", w13_layout="w13",
         a16_max_tokens=a16_max_tokens,
+        scale_compression=scale_compression,
+        scale_scratch=scale_scratch,
         scale_vectors=_expert_scale_vectors(loader._sources, prefixes),
         input_scale_name="input_scale",
     )

@@ -257,8 +257,6 @@ class PreparedResidualMix:
                 list(sources), self.queries, [], list(output), addend, float(self.eps), True
             )
             return output
-        if self.compiled is None:
-            self._prepare_triton_kernels(sources[0])
         arguments = (
             sources
             + (sources[0],) * (9 - self.sources)
@@ -267,6 +265,11 @@ class PreparedResidualMix:
             + (output[0],) * (3 - self.streams)
             + (sources[0] if addend is None else addend,)
         )
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            launch_triton(_mixture, None, arguments, (self.tokens, 1, 1), **self.options)
+            return output
+        if self.compiled is None:
+            self._prepare_triton_kernels(sources[0])
         launch_triton(_mixture, self.compiled, arguments, (self.tokens, 1, 1), **self.options)
         return output
 
@@ -284,8 +287,6 @@ class PreparedResidualMix:
                 list(sources), self.queries, list(self.norms), list(outputs), addend, float(self.eps), False
             )
             return outputs
-        if self.fused_compiled is None:
-            self._prepare_triton_kernels(sources[0])
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         arguments = (
@@ -298,6 +299,11 @@ class PreparedResidualMix:
         )
         fused_kernel = _mixture_norm_split if self.split_streams else _mixture_norm
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            launch_triton(fused_kernel, None, arguments, fused_grid, **self.options)
+            return outputs
+        if self.fused_compiled is None:
+            self._prepare_triton_kernels(sources[0])
         launch_triton(fused_kernel, self.fused_compiled, arguments, fused_grid, **self.options)
         return outputs
 

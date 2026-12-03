@@ -12,6 +12,38 @@ from hyperflare_recipes.components.collectives import PreparedAllGather
 from .linear import QuantizedProjection, UnquantizedProjection
 
 
+class WidenedQuantizedProjection:
+    """A b12x projection of BF16 rows by a packed weight, delivered as FP32 rows.
+
+    b12x's packed-weight kernels accumulate in FP32 and store BF16. This projection
+    widens that BF16 result, so a consumer of FP32 logits binds a quantized vocabulary
+    shard with the output layout it gives an unquantized one. `rounded` is the BF16
+    declaration storage of the kernel's output, `[rows, weight.out_features]`.
+    """
+
+    def __init__(self, source, weight, output, *, session, name, activation_mode="a16", workspace=None,
+                 rounded=None):
+        if output.dtype != torch.float32 or output.shape != (source.shape[0], weight.out_features):
+            raise ValueError("widened projection requires an FP32 [rows, out_features] output")
+        if rounded is None:
+            rounded = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
+        elif rounded.shape != output.shape or rounded.dtype != torch.bfloat16 or rounded.device != output.device:
+            raise ValueError("widened projection requires BF16 kernel output storage of the FP32 output's shape")
+        self.output = output
+        self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
+                                              activation_mode=activation_mode, workspace=workspace)
+
+    def functional(self, *, session):
+        """Allocate the kernel's BF16 output and the FP32 result inside each forward."""
+        self.projection.functional(session=session)
+        self.output = None
+        return self
+
+    def __call__(self, source):
+        projected = self.projection(source)
+        return projected.float() if self.output is None else self.output.copy_(projected)
+
+
 class PreparedVocabularyProjection:
     """Project replicated hidden rows with a contiguous vocabulary weight shard.
 
@@ -47,7 +79,8 @@ class PreparedVocabularyProjection:
             self.projection = TensorFP8Projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         else:
-            self.projection = QuantizedProjection(source, weight, local_output,
+            projection = WidenedQuantizedProjection if local_output.dtype == torch.float32 else QuantizedProjection
+            self.projection = projection(source, weight, local_output,
                 session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace)
         self.local_only = not gather
         if self.local_only:

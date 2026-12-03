@@ -33,10 +33,7 @@ from hyperflare_recipes.components.four_six_quantization import _quantize_block
 
 
 @triton.jit
-def _quantize(X, Q, S, Outer, K: tl.constexpr, FP4: tl.constexpr, B: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, B)
-    x = tl.load(X + row * K + cols, cols < K, 0).to(tl.float32)
+def _quantize_row(x, row, Q, S, Outer, K: tl.constexpr, FP4: tl.constexpr, B: tl.constexpr):
     if FP4:
         amax = tl.max(tl.abs(x), 0)
         encode = tl.minimum(tl.div_rn(1536., amax), 3.4028234663852886e38)
@@ -45,6 +42,7 @@ def _quantize(X, Q, S, Outer, K: tl.constexpr, FP4: tl.constexpr, B: tl.constexp
         tl.store(Q + row * (K // 2) + tl.arange(0, B // 2), q, tl.arange(0, B // 2) < K // 2)
         tl.store(S + row * (K // 16) + tl.arange(0, B // 16), s, tl.arange(0, B // 16) < K // 16)
     else:
+        cols = tl.arange(0, B)
         x = tl.reshape(x, (B // 32, 32))
         raw = tl.max(tl.abs(x), 1) * (1. / 448.)
         minimum = tl.full((), 2. ** -127, tl.float32)
@@ -61,12 +59,11 @@ def _quantize(X, Q, S, Outer, K: tl.constexpr, FP4: tl.constexpr, B: tl.constexp
 
 
 @triton.jit
-def _expand(scales):
-    r: tl.constexpr = scales.shape[0]
-    g: tl.constexpr = scales.shape[1]
-    exponents = scales.to(tl.uint32)
-    bits = tl.where(exponents == 0, 0x00400000, exponents << 23)
-    return tl.reshape(tl.broadcast_to(bits.to(tl.float32, bitcast=True)[:, :, None], (r, g, 32)), (r, g * 32))
+def _quantize(X, Q, S, Outer, K: tl.constexpr, FP4: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, B)
+    x = tl.load(X + row * K + cols, cols < K, 0).to(tl.float32)
+    _quantize_row(x, row, Q, S, Outer, K, FP4, B)
 
 
 @triton.jit
@@ -97,11 +94,9 @@ def _gemm(A, AS, AO, W, WS, WG, Rows, Counts, TaskExpert, TaskBegin, Y,
                 g = base * (BK // 32) + tl.arange(0, BK // 32)
                 a = tl.load(A + ar[:, None] * K + k[None, :], live[:, None] & (k[None, :] < K), 0.0)
                 sa = tl.load(AS + ar[:, None] * (K // 32) + g[None, :], live[:, None] & (g[None, :] < K // 32), 0)
-                w = tl.load(W + (expert * N + n[:, None]) * K + k[None, :], (n[:, None] < N) & (k[None, :] < K), 0.0)
+                w = tl.load(W + (expert * N + n[None, :]) * K + k[:, None], (n[None, :] < N) & (k[:, None] < K), 0.0)
                 sw = tl.load(WS + (expert * N + n[:, None]) * (K // 32) + g[None, :], (n[:, None] < N) & (g[None, :] < K // 32), 0)
-                a = (a.to(tl.float32) * _expand(sa)).to(tl.bfloat16)
-                w = (w.to(tl.float32) * _expand(sw)).to(tl.bfloat16)
-                acc = tl.dot(a, tl.trans(w), acc)
+                acc = tl.dot_scaled(a, sa, "e4m3", w, sw, "e4m3", acc)
         if FP4:
             gain = (tl.load(AO + ar, live, 0) * tl.load(WG + expert)) * libdevice.rcp_rn(1536. * tl.load(WG + E + expert))
             acc *= gain[:, None]
@@ -109,12 +104,14 @@ def _gemm(A, AS, AO, W, WS, WG, Rows, Counts, TaskExpert, TaskBegin, Y,
 
 
 @triton.jit
-def _activate(Pair, Weights, Ids, Y, I: tl.constexpr, B: tl.constexpr):
+def _activate_and_quantize(Pair, Weights, Ids, Q, S, Outer, I: tl.constexpr, FP4: tl.constexpr, B: tl.constexpr):
     route = tl.program_id(0).to(tl.int64)
+    if tl.load(Ids + route) < 0:
+        return
     cols = tl.arange(0, B)
-    live = (cols < I) & (tl.load(Ids + route) >= 0)
-    gate = tl.load(Pair + route * (2 * I) + 2 * cols, live, 0).to(tl.float32)
-    up = tl.load(Pair + route * (2 * I) + 2 * cols + 1, live, 0).to(tl.float32)
+    mask = cols < I
+    gate = tl.load(Pair + route * (2 * I) + 2 * cols, mask, 0).to(tl.float32)
+    up = tl.load(Pair + route * (2 * I) + 2 * cols + 1, mask, 0).to(tl.float32)
     sigmoid = tl.inline_asm_elementwise(
         "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
         "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
@@ -125,22 +122,41 @@ def _activate(Pair, Weights, Ids, Y, I: tl.constexpr, B: tl.constexpr):
         [tl.div_rn(up, 25.)], dtype=tl.float32, is_pure=True, pack=1)
     value = (gate * sigmoid) * up
     value *= tl.load(Weights + route)
-    tl.store(Y + route * I + cols, value, cols < I)
+    # Preserve the intermediate BF16 rounding boundary before block quantization.
+    x = tl.where(mask, value.to(tl.bfloat16).to(tl.float32), 0.0)
+    _quantize_row(x, route, Q, S, Outer, I, FP4, B)
+
+
+@triton.jit
+def _reduce_routes(Y, Ids, Out, H: tl.constexpr, TopK: tl.constexpr, BH: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BH + tl.arange(0, BH)
+    mask = cols < H
+    acc = tl.zeros((BH,), tl.float32)
+    for k in tl.static_range(TopK):
+        route = token * TopK + k
+        if tl.load(Ids + route) >= 0:
+            acc += tl.load(Y + route * H + cols, mask, 0).to(tl.float32)
+    tl.store(Out + token * H + cols, acc.to(tl.bfloat16), mask)
 
 
 def _gemm_tile(tokens, nvfp4):
     """Select bit-exact GEMM tile geometry (BM, BN, BK, num_warps) for token count and format."""
     if nvfp4:
-        if tokens >= 64:
+        if tokens >= 512:
             return 64, 128, 256, 8
+        if tokens >= 128:
+            return 32, 128, 256, 4
         if tokens >= 4:
             return 16, 128, 256, 4
         return 16, 64, 256, 4
-    if tokens >= 4096:
+    if tokens >= 512:
         return 64, 128, 128, 8
+    if tokens >= 128:
+        return 32, 128, 128, 4
     if tokens >= 4:
-        return 16, 128, 256, 4
-    return 16, 64, 256, 4
+        return 16, 128, 128, 4
+    return 16, 64, 128, 4
 
 
 class PreparedSiTUExperts:
@@ -183,30 +199,43 @@ class PreparedSiTUExperts:
                    E=self.experts, Capacity=r, B=256)
         self._call("tasks", _tasks, (counts, te, tb), (self.experts,), E=self.experts, BM=self.bm,
                    BE=triton.next_power_of_2(self.experts), BT=triton.next_power_of_2(triton.cdiv(r, self.bm)))
-        value = source
-        for first, n, k, matrix, scales, gain in ((True, 2*i, h, w.w13, w.s13, w.g13),
-                                                 (False, h, i, w.w2, w.s2, w.g2)):
-            label = "first" if first else "second"
-            m = self.tokens if first else r
-            q = empty((m, k // 2 if fp4 else k), torch.uint8 if fp4 else torch.float8_e4m3fn)
-            s = empty((m, k // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
-            outer = empty((m,), torch.float32)
-            self._call(label + "_quant", _quantize, (value, q, s, outer), (m,),
-                       K=k, FP4=fp4, B=triton.next_power_of_2(k), enable_fp_fusion=False)
-            output = empty((r, n), torch.bfloat16)
-            self._call(label + "_gemm", _gemm,
-                       (q, s, outer, matrix, scales, gain, rows, counts, te, tb, output),
-                       (self.tasks, triton.cdiv(n, self.bn)), K=k, N=n, TopK=self.top_k, Capacity=r,
-                       FIRST=first, FP4=fp4, E=self.experts, BM=self.bm, BN=self.bn, BK=self.bk,
-                       num_warps=self.num_warps, enable_fp_fusion=False)
-            if first:
-                value = empty((r, i), torch.bfloat16)
-                self._call("activate", _activate, (output, weights, ids, value), (r,),
-                           I=i, B=triton.next_power_of_2(i), enable_fp_fusion=False)
-        if mock:
-            return None
-        output = output.view(self.tokens, self.top_k, h).float()
-        return torch.where((ids >= 0)[:, :, None], output, 0).sum(1).to(torch.bfloat16)
+        q1 = empty((self.tokens, h // 2 if fp4 else h), torch.uint8 if fp4 else torch.float8_e4m3fn)
+        s1 = empty((self.tokens, h // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
+        outer1 = empty((self.tokens,), torch.float32)
+        self._call("first_quant", _quantize, (source, q1, s1, outer1), (self.tokens,),
+                   K=h, FP4=fp4, B=triton.next_power_of_2(h), enable_fp_fusion=False)
+        pair = empty((r, 2 * i), torch.bfloat16)
+        self._call("first_gemm", _gemm,
+                   (q1, s1, outer1, w.w13, w.s13, w.g13, rows, counts, te, tb, pair),
+                   (self.tasks, triton.cdiv(2 * i, self.bn)), K=h, N=2 * i, TopK=self.top_k, Capacity=r,
+                   FIRST=True, FP4=fp4, E=self.experts, BM=self.bm, BN=self.bn, BK=self.bk,
+                   num_warps=self.num_warps, enable_fp_fusion=False)
+        q2 = empty((r, i // 2 if fp4 else i), torch.uint8 if fp4 else torch.float8_e4m3fn)
+        s2 = empty((r, i // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
+        outer2 = empty((r,), torch.float32)
+        self._call("activate_quant", _activate_and_quantize,
+                   (pair, weights, ids, q2, s2, outer2), (r,),
+                   I=i, FP4=fp4, B=triton.next_power_of_2(i), enable_fp_fusion=False)
+        output = empty((r, h), torch.bfloat16)
+        self._call("second_gemm", _gemm,
+                   (q2, s2, outer2, w.w2, w.s2, w.g2, rows, counts, te, tb, output),
+                   (self.tasks, triton.cdiv(h, self.bn)), K=i, N=h, TopK=self.top_k, Capacity=r,
+                   FIRST=False, FP4=fp4, E=self.experts, BM=self.bm, BN=self.bn, BK=self.bk,
+                   num_warps=self.num_warps, enable_fp_fusion=False)
+        result = empty((self.tokens, h), torch.bfloat16)
+        bh = 256
+        self._call("reduce", _reduce_routes, (output, ids, result),
+                   (self.tokens, triton.cdiv(h, bh)), H=h, TopK=self.top_k, BH=bh,
+                   num_warps=4, enable_fp_fusion=False)
+        return None if mock else result
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["programs"] = {}
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
 
     def __call__(self, source, ids, weights):
         return self._execute(source, ids, weights)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, quantize_bf16_linear_as_mxfp8
 from ignition.preparation.checkpoint import IndexedCheckpoint, _read_header
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
@@ -120,11 +120,16 @@ class DraftWeights:
 
     @classmethod
     def load(cls, snapshot, config, device, shard, *, target_head, progress=None,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, markov_head_quantization=None,
+             draft_body_quantization=None, online_mxfp8=False):
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {draft_head_quantization!r}")
-        if markov_head_quantization not in (None, "nvfp4", "mxfp8"):
+        if markov_head_quantization not in (None, "nvfp4", "mxfp8", "fp8"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {markov_head_quantization!r}")
+        if draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError(f"unsupported DSpark draft body quantization: {draft_body_quantization!r}")
+        quantize_attention = bool(online_mxfp8) or draft_body_quantization == "mxfp8"
+        quantize_mlp = draft_body_quantization == "mxfp8"
         snapshot = Path(snapshot)
         sidecar, tensors = _read_header(snapshot / "mtp.safetensors", "mtp.safetensors")
         manifest = DraftCheckpoint(snapshot, tensors, (sidecar,))
@@ -142,18 +147,40 @@ class DraftWeights:
                     raise ValueError(f"{name} requires BF16 shape [{width}]")
                 return value
 
+            def maybe_mxfp8(weight, enabled):
+                if enabled and isinstance(weight, torch.Tensor) and weight.dtype == torch.bfloat16:
+                    return quantize_bf16_linear_as_mxfp8(weight)
+                return weight
+
             layers = []
             for index in range(d.layers):
                 prefix = f"layers.{index}"
                 attention = prefix + ".self_attn."
-                qkv = loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
-                    row_ranges=(q_rows, kv_rows, kv_rows))
+                qkv = maybe_mxfp8(
+                    loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
+                        row_ranges=(q_rows, kv_rows, kv_rows), temporary=quantize_attention),
+                    quantize_attention,
+                )
                 context = loader.load_linear_group(tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
                     row_ranges=(kv_rows, kv_rows))
-                output = loader.load_linear(attention + "o_proj", columns=q_rows)
-                mlp = MLPWeights(loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
-                    row_ranges=(intermediate, intermediate)),
-                    loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate))
+                output = maybe_mxfp8(
+                    loader.load_linear(attention + "o_proj", columns=q_rows, temporary=quantize_attention),
+                    quantize_attention,
+                )
+                gate_up_name = prefix + ".mlp.gate_proj"
+                mlp_is_bf16 = gate_up_name not in loader.quantization
+                q_mlp = quantize_mlp and mlp_is_bf16
+                mlp = MLPWeights(
+                    maybe_mxfp8(
+                        loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
+                            row_ranges=(intermediate, intermediate), temporary=q_mlp),
+                        q_mlp,
+                    ),
+                    maybe_mxfp8(
+                        loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate, temporary=q_mlp),
+                        q_mlp,
+                    ),
+                )
                 norms = [vector(attention + name + ".weight", d.head_dim)
                          for name in ("q_norm", "k_norm", "k_norm_ctx")]
                 norms += [vector(prefix + "." + name + ".weight", hidden)
@@ -175,11 +202,17 @@ class DraftWeights:
             head, head_bias = fold_recurrent_head(
                 target_head, hidden_out, hidden_bias, temporary=markov_head_quantization is not None
             )
-            if markov_head_quantization is not None:
+            if markov_head_quantization == "fp8":
+                from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+                head = fp8_markov_head(head)
+            elif markov_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
                 head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[markov_head_quantization](head)
+            context_weight = state[:, 2 * rank:].contiguous()
+            context_weight = (quantize_bf16_linear_as_mxfp8(context_weight)
+                              if quantize_attention else persistent_copy(context_weight))
             recurrent = RecurrentWeights(embedding, persistent_copy(state[:, :2 * rank].contiguous()),
-                persistent_copy(state[:, 2 * rank:].contiguous()), persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
+                context_weight, persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
                 head, head_bias, vector("markov_head.dflare_norm.weight", hidden))
             draft_head = None
             if draft_head_quantization is not None:

@@ -299,6 +299,9 @@ class PreparedRoutedExperts:
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=invocation,
         ) if experts.has_csf_blocks else None
+        if activation_mode is None and experts.plan.activation.a16_max_tokens:
+            cutoff = experts.plan.activation.a16_max_tokens
+            activation_mode = "a16" if source.shape[0] <= cutoff else experts.plan.activation.mode.value
         self.plan = fused_moe.plan_execution(
             experts=experts,
             capacity=fused_moe.ExecutionCapacity(

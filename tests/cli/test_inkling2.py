@@ -25,8 +25,8 @@ def test_mini_directory_resolves_loop_architecture(tmp_path):
     assert model.recipe.tensor_parallel == (1,)
     assert model.recipe.speculation.draft_tokens == 7
     assert model.recipe.max_images == 4
-    assert (model.recipe.max_concurrency, model.recipe.prefill_chunk,
-            model.recipe.speculation.token_capacity) == (8, 8192, 64)
+    assert (model.recipe.concurrency, model.recipe.max_concurrency, model.recipe.prefill_chunk,
+            model.recipe.speculation.token_capacity) == (8, 32, 8192, 64)
 
 
 def test_small_directory_retains_its_recipe(tmp_path):
@@ -123,12 +123,17 @@ def test_mini_rejects_undeclared_proposal_head_quantization():
     bad_markov = replace(
         MINI_RECIPE.parameters,
         max_concurrency=8,
-        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, markov_head_quantization="fp8"),
+        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, markov_head_quantization="int4"),
     )
     with pytest.raises(UsageError, match="markov-head-quantization"):
         derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=bad_markov)
-    with pytest.raises(UsageError, match="is not supported"):
-        parse_args(["export", RECIPE.checkpoints[0].alias, "--draft-head-quantization", "nvfp4"], recipes=recipes())
+    bad_small = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="int4"),
+    )
+    with pytest.raises(UsageError, match="draft-head-quantization"):
+        derive(model=RECIPE, gpus=tuple(gpu(i, 95) for i in range(4)), selected=(0, 1, 2, 3), parameters=bad_small)
     with pytest.raises(ValueError, match="requires drafting"):
         PreparationConfig(
             devices=(0,),

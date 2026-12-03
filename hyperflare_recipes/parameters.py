@@ -420,7 +420,8 @@ class DraftQuantizationParameters(ParameterGroup):
                 if label == "--draft-body-quantization":
                     raise UsageError("draft body quantization requires positive learned draft depth")
                 raise UsageError("draft head quantization requires positive learned draft depth")
-        if self.draft_body_quantization is not None and spec is not None and spec.method not in self.draft_body_methods:
+        if (self.draft_body_quantization is not None and spec is not None
+                and self.draft_body_methods and spec.method not in self.draft_body_methods):
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
 

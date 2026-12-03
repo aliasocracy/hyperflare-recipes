@@ -83,6 +83,7 @@ class PreparedContext:
 @dataclass(frozen=True)
 class DraftScratch:
     hidden: torch.Tensor
+    anchor: torch.Tensor
     accumulator: torch.Tensor
     qkv: torch.Tensor
     query: torch.Tensor
@@ -91,6 +92,7 @@ class DraftScratch:
     partial: torch.Tensor
     mlp: MLPScratch
     local_logits: torch.Tensor
+    block: int
 
     @classmethod
     def allocate(cls, config, shard, tokens, block, device):
@@ -99,17 +101,29 @@ class DraftScratch:
         start, end = shard.padded_partition(config.vocabulary, alignment=64)
         def empty(*shape, dtype=torch.bfloat16):
             return torch.empty(shape, dtype=dtype, device=device)
-        return cls(empty(tokens, hidden), empty(tokens, hidden, dtype=torch.float32),
+        return cls(empty(tokens, hidden), empty(tokens // block, hidden),
+            empty(tokens, hidden, dtype=torch.float32),
             empty(tokens, (q + 2 * kv) * d.head_dim), empty(tokens, q, d.head_dim),
             empty(tokens, kv, d.head_dim), empty(tokens, q, d.head_dim), empty(tokens, hidden),
             MLPScratch.allocate(tokens, hidden, d.text["intermediate_size"] // shard.world_size, device),
-            empty(tokens, end - start))
+            empty(tokens, end - start), block)
 
     def rows(self, tokens, samples):
         if samples != tokens:
             raise ValueError("Inkling2 DSpark projects every block position")
-        return type(self)(*(self.mlp.rows(tokens) if field == "mlp" else getattr(self, field)[:tokens]
-                           for field in self.__dataclass_fields__))
+        return type(self)(
+            self.hidden[:tokens],
+            self.anchor[:tokens // self.block],
+            self.accumulator[:tokens],
+            self.qkv[:tokens],
+            self.query[:tokens],
+            self.key[:tokens],
+            self.attended[:tokens],
+            self.partial[:tokens],
+            self.mlp.rows(tokens),
+            self.local_logits[:tokens],
+            self.block,
+        )
 
 
 class DraftAttention:
@@ -119,8 +133,9 @@ class DraftAttention:
         self.query_shape, self.key_shape = tuple(scratch.query.shape), tuple(scratch.key.shape)
         self.window, self.local = d.window, index in d.local_layers
         self.inverse = inverse_frequencies(d, scratch.hidden.device)
-        self.qkv = UnquantizedProjection(scratch.hidden, weights.qkv, scratch.qkv,
-            session=session, name=name + ".qkv").functional(session=session)
+        self.qkv = prepare_projection(scratch.hidden, weights.qkv, scratch.qkv,
+            session=session, name=name + ".qkv", workspace=workspace,
+            activation_mode="a16" if not isinstance(weights.qkv, torch.Tensor) else "auto").functional(session=session)
         self.query_norm = norm(scratch.query.flatten(0, 1), weights.query_norm, scratch.query.flatten(0, 1),
             eps=d.text["rms_norm_eps"], session=session, name=name + ".q_norm")
         self.key_norm = norm(scratch.key.flatten(0, 1), weights.key_norm, scratch.key.flatten(0, 1),
@@ -150,10 +165,11 @@ class DraftAttention:
                 session=session, k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None,
                 **({} if self.local else {"page_table": None, "tail_key": None, "tail_value": None}))
         heads = scratch.attended.flatten(1)
-        self.output = UnquantizedProjection(heads, weights.output, scratch.partial,
-            session=session, name=name + ".output").functional(session=session)
-        self.reduce = PreparedAllReduce(scratch.partial, scratch.hidden, runtime=runtime, coordinator=coordinator,
-            session=session, name=name + ".reduce").functional(session=session)
+        self.output = prepare_projection(heads, weights.output, scratch.partial,
+            session=session, name=name + ".output", workspace=workspace,
+            activation_mode="a16" if not isinstance(weights.output, torch.Tensor) else "auto").functional(session=session)
+        self.reduce = (None if runtime is None else PreparedAllReduce(scratch.partial, scratch.hidden, runtime=runtime,
+            coordinator=coordinator, session=session, name=name + ".reduce").functional(session=session))
 
     def __call__(self, hidden, metadata):
         m = metadata
@@ -176,7 +192,8 @@ class DraftAttention:
             lengths = torch.where(m.lengths > 0, m.starts.int() + m.lengths, 0)
         attended = self.attention(q, k_cache=key, v_cache=value, cache_seqlens=lengths,
             cu_seqlens_q=m.query_start_loc, **tail, **({} if self.local else {"page_table": m.page_table}))
-        return self.reduce(self.output(attended.flatten(1)))
+        projected = self.output(attended.flatten(1))
+        return projected if self.reduce is None else self.reduce(projected)
 
 
 class DraftLayer:
@@ -192,8 +209,8 @@ class DraftLayer:
         self.mlp = PreparedMLP(scratch.hidden, weights.mlp, s.gate_up, s.intermediate, s.output,
             session=session, name=name + ".mlp", workspace=workspace, activation_mode="quantized",
             round_silu=False).functional(session=session)
-        self.reduce = PreparedAllReduce(s.output, scratch.hidden, runtime=runtime, coordinator=coordinator,
-            session=session, name=name + ".mlp.reduce").functional(session=session)
+        self.reduce = (None if runtime is None else PreparedAllReduce(s.output, scratch.hidden, runtime=runtime,
+            coordinator=coordinator, session=session, name=name + ".mlp.reduce").functional(session=session))
 
     def __call__(self, hidden, residual, metadata):
         if residual is None:
@@ -204,29 +221,40 @@ class DraftLayer:
         attended = self.attention(self.input_norm(hidden), metadata)
         summed = attended.float() + residual.float()
         residual = summed.bfloat16()
-        return self.reduce(self.mlp(self.post_norm(summed))), residual
+        mlp_out = self.mlp(self.post_norm(summed))
+        return (mlp_out if self.reduce is None else self.reduce(mlp_out)), residual
 
 
 class PreparedDraft:
     """Predict positions one through seven from a normalized anchor and learned masks."""
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, coordinator, session, name, workspace,
-                 vocabulary_parallel=True, **kwargs):
+                 vocabulary_parallel=True, logit_slice=None, **kwargs):
         d, device = weights.config.draft, scratch.hidden.device
         self.pool, self.block = pool, d.block_size
         self.recurrent_context = pool.reserved_region("draft.rnn_context")
         self.mask = weights.draft.mask_embedding
-        self.local_logit_shape = self.logit_shape = tuple(scratch.local_logits.shape)
+        self.logit_slice = logit_slice
+        self.logit_pre_sliced = logit_slice is not None
+        if logit_slice is not None:
+            start, stop = logit_slice
+            head_rows = metadata.lengths.numel() * (stop - start)
+            head_source = scratch.hidden[:head_rows]
+            head_output = scratch.local_logits[:head_rows]
+        else:
+            head_source = scratch.hidden
+            head_output = scratch.local_logits
+        self.local_logit_shape = self.logit_shape = tuple(head_output.shape)
         self.local_logit_dtype = self.logit_dtype = torch.bfloat16
         first, _ = weights.shard.padded_partition(weights.config.vocabulary, alignment=64)
         self.vocabulary_start = persistent_copy(torch.tensor([first], dtype=torch.int64, device=device))
         self.embedding_weight = weights.embedding
-        ids = metadata.token_ids.clamp(0, weights.embedding.shape[0] - 1)
-        self.embedding = PreparedEmbedding(weights.embedding, ids, scratch.hidden, session=session,
+        ids = metadata.token_ids[::self.block].clamp(0, weights.embedding.shape[0] - 1)
+        self.embedding = PreparedEmbedding(weights.embedding, ids, scratch.anchor, session=session,
             name=name + ".embed").functional(session=session, dynamic_inputs=True)
-        self.embed_reduce = PreparedAllReduce(scratch.hidden, scratch.hidden, runtime=runtime,
-            coordinator=coordinator, session=session, name=name + ".embed.reduce").functional(session=session)
-        self.embed_norm = norm(scratch.hidden, weights.embedding_norm, scratch.hidden,
+        self.embed_reduce = (None if runtime is None else PreparedAllReduce(scratch.anchor, scratch.anchor,
+            runtime=runtime, coordinator=coordinator, session=session, name=name + ".embed.reduce").functional(session=session))
+        self.embed_norm = norm(scratch.anchor, weights.embedding_norm, scratch.anchor,
             eps=d.text["rms_norm_eps"], session=session, name=name + ".embed.norm")
         self.layers = [DraftLayer(i, layer, weights, scratch, metadata, pool,
             runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.{i}", workspace=workspace)
@@ -235,8 +263,9 @@ class PreparedDraft:
             eps=d.text["rms_norm_eps"], session=session, name=name + ".norm")
         draft_head = getattr(weights.draft, "draft_head", None)
         head_weight = draft_head if draft_head is not None else weights.head
-        self.head = prepare_projection(scratch.hidden, head_weight, scratch.local_logits,
-            session=session, name=name + ".head", workspace=workspace).functional(session=session)
+        self.head = prepare_projection(head_source, head_weight, head_output,
+            session=session, name=name + ".head", workspace=workspace,
+            activation_mode="a16" if not isinstance(head_weight, torch.Tensor) else "auto").functional(session=session)
         self.recurrent = PreparedRecurrentProposalHead(weights.draft.recurrent,
             torch.zeros(metadata.lengths.numel(), dtype=torch.int64, device=device),
             session=session, name=name + ".recurrent", workspace=workspace)
@@ -245,17 +274,27 @@ class PreparedDraft:
         return self
 
     def __call__(self, metadata):
-        ids = metadata.token_ids - self.vocabulary_start
+        ids = metadata.token_ids[::self.block] - self.vocabulary_start
         owned = (ids >= 0) & (ids < self.embedding_weight.shape[0])
         local = self.embedding(token_ids=ids.clamp(0, self.embedding_weight.shape[0] - 1))
-        hidden = self.embed_norm(self.embed_reduce(torch.where(owned[:, None], local, 0)))
-        positions = torch.arange(hidden.shape[0], device=hidden.device) % self.block
-        hidden = torch.where((positions == 0)[:, None], hidden, self.mask)
+        anchor = torch.where(owned[:, None], local, 0)
+        if self.embed_reduce is not None:
+            anchor = self.embed_reduce(anchor)
+        anchor = self.embed_norm(anchor)
+        b = anchor.shape[0]
+        hidden = self.mask.view(1, 1, -1).expand(b, self.block, -1).clone()
+        hidden[:, 0] = anchor
+        hidden = hidden.reshape(b * self.block, -1)
         residual = None
         for layer in self.layers:
             hidden, residual = layer(hidden, residual, metadata)
         hidden = self.norm(hidden.float() + residual.float())[metadata.sample_indices]
-        logits = self.head(hidden)
+        if self.logit_pre_sliced:
+            start, stop = self.logit_slice
+            head_in = hidden.view(b, self.block, -1)[:, start:stop].reshape(-1, hidden.shape[-1]).contiguous()
+            logits = self.head(head_in)
+        else:
+            logits = self.head(hidden)
         context = torch.empty((metadata.state_rows.numel(), self.recurrent_context.shape[1]),
             dtype=self.recurrent_context.dtype, device=hidden.device)
         gather_rows(self.recurrent_context, metadata.state_rows, context)
