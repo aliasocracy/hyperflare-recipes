@@ -1,6 +1,6 @@
 {# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0 #}
-{%- set ns = namespace(segments=[], calls=[], tool_index=0, next_message=0) -%}
+{%- set ns = namespace(segments=[], calls=[], tool_index=0, next_message=0, thinking=true) -%}
 {%- macro emit(text, special=false) -%}
     {%- if text | string -%}
         {%- set ns.segments = ns.segments + [{'text': text | string, 'allow_special': special}] -%}
@@ -53,10 +53,12 @@ SPDX-License-Identifier: Apache-2.0 #}
         {%- if m.role == 'assistant' -%}
             {%- set ns.calls = m.tool_calls | default([], true) -%}
             {%- set ns.tool_index = 0 -%}
-            {{- open('think') -}}
-            {%- set reasoning = m.reasoning_content or m.reasoning -%}
-            {%- if reasoning and reasoning | trim -%}{{- emit(reasoning) -}}{%- endif -%}
-            {{- close('think') -}}
+            {%- if ns.thinking -%}
+                {{- open('think') -}}
+                {%- set reasoning = m.reasoning_content or m.reasoning -%}
+                {%- if reasoning and reasoning | trim -%}{{- emit(reasoning) -}}{%- endif -%}
+                {{- close('think') -}}
+            {%- endif -%}
             {{- open('response') -}}{{- content(m.content) -}}{{- close('response') -}}
             {%- if ns.calls -%}
                 {{- open('tools') -}}
@@ -80,11 +82,15 @@ SPDX-License-Identifier: Apache-2.0 #}
     {%- endif -%}
 {%- endmacro -%}
 {%- if tools -%}{{- declare_tools(tools) -}}{%- endif -%}
-{%- set effort = reasoning_effort | default(thinking_effort | default('max')) -%}
-{%- if effort not in ['low', 'high', 'max'] -%}
-    {{- raise_exception('Kimi K3 reasoning effort must be low, high, or max') -}}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else (thinking_effort if thinking_effort is defined and thinking_effort is not none else none) -%}
+{%- set ns.thinking = not ((enable_thinking is defined and enable_thinking is false) or (thinking is defined and thinking is false) or effort == 'none') -%}
+{%- if ns.thinking -%}
+    {%- set effort = 'max' if effort is none else effort -%}
+    {%- if effort not in ['low', 'high', 'max'] -%}
+        {{- raise_exception('Kimi K3 reasoning effort must be none, low, high, or max') -}}
+    {%- endif -%}
+    {{- internal('thinking-effort', '`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=' + effort + '`.') -}}
 {%- endif -%}
-{{- internal('thinking-effort', '`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=' + effort + '`.') -}}
 {%- mark ns.segments | length -%}{%- for m in messages -%}
     {%- if loop.index0 >= ns.next_message -%}
         {%- if m.role == 'tool' -%}
@@ -124,6 +130,6 @@ SPDX-License-Identifier: Apache-2.0 #}
     {{- internal('response-format', body) -}}
 {%- endif -%}
 {%- mark ns.segments | length -%}{%- if add_generation_prompt -%}
-    {{- open('message', [('role', 'assistant')]) -}}{{- open('think') -}}
+    {{- open('message', [('role', 'assistant')]) -}}{{- open('think' if ns.thinking else 'response') -}}
 {%- endif -%}
 {{- ns.segments | tojson(ensure_ascii=false) -}}

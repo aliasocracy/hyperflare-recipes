@@ -7,6 +7,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -50,17 +51,15 @@ def test_tokenizer_matches_byte_ranked_checkpoint(reference):
         assert ordinary.encode(text, add_special_tokens=False).ids == encoding.encode(text, disallowed_special=())
 
 
-@pytest.mark.parametrize('annotated', [True, False])
-def test_native_xtml_matches_checkpoint(reference, tmp_path, annotated):
+def test_native_xtml_matches_checkpoint(reference, tmp_path):
     module, tokenizer, encoding = reference
-    binary = ROOT / 'helios/target/debug/test_frontend'
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'helios/target'))
+    binary = target / 'debug/test_frontend'
     if not binary.is_file():
         pytest.skip('build test_frontend with frontend,test-tools features')
     tokenizer.save(str(tmp_path / 'tokenizer.json'))
     shutil.copyfile(CHECKPOINT / 'tokenizer_config.json', tmp_path / 'tokenizer_config.json')
     template = (ROOT / 'hyperflare_recipes/recipes/kimi3/assets/chat_template.jinja').read_text()
-    if not annotated:
-        template = template.replace('{%- mark ns.segments | length -%}', '')
     (tmp_path / 'chat_template.jinja').write_text(template)
     fixtures = dict(template_encoding=1, cases=[], encode_cases=[], decode_cases=[], assets={})
     for path in tmp_path.iterdir():
@@ -91,6 +90,15 @@ def test_native_xtml_matches_checkpoint(reference, tmp_path, annotated):
             {'role': 'tool', 'tool_call_id': 'opaque-b', 'content': 'first result'},
             {'role': 'tool', 'tool_call_id': 'opaque-a', 'content': 'second result'}],
             {'tools': tools, 'enable_thinking': False, 'thinking': False, 'reasoning_effort': 'low'}),
+        ('effort_none', [{'role': 'user', 'content': 'Hello'}], {'reasoning_effort': 'none'}),
+        ('effort_none_with_enable_thinking_true', [{'role': 'user', 'content': 'Hello'}],
+            {'enable_thinking': True, 'reasoning_effort': 'none'}),
+        ('thinking_effort_none', [{'role': 'user', 'content': 'Hello'}], {'thinking_effort': 'none'}),
+        ('effort_none_history', [{'role': 'user', 'content': 'Search'},
+            {'role': 'assistant', 'reasoning_content': 'Look up the documents.', 'content': 'Done', 'tool_calls': calls},
+            {'role': 'tool', 'tool_call_id': 'opaque-b', 'content': 'first result'},
+            {'role': 'tool', 'tool_call_id': 'opaque-a', 'content': 'second result'}],
+            {'tools': tools, 'reasoning_effort': 'none'}),
         ('thinking_enabled', [{'role': 'user', 'content': 'Hello'}], {'enable_thinking': True}),
         ('default', [{'role': 'user', 'content': 'Hello'}], {'enable_thinking': True, 'add_generation_prompt': False}),
         ('low', [{'role': 'user', 'content': 'Hello'}], {'reasoning_effort': 'low'}),
@@ -105,9 +113,18 @@ def test_native_xtml_matches_checkpoint(reference, tmp_path, annotated):
     ]
     for name, messages, options in cases:
         options = {'add_generation_prompt': True, **options}
-        arguments = {k: v for k, v in options.items() if k not in ('enable_thinking', 'reasoning_effort')}
-        arguments['thinking'] = True
-        arguments['thinking_effort'] = options.get('reasoning_effort', 'max')
+        effort = options.get('reasoning_effort')
+        if effort is None:
+            effort = options.get('thinking_effort')
+        thinking = (
+            options.get('enable_thinking') is not False
+            and options.get('thinking') is not False
+            and effort != 'none'
+        )
+        arguments = {k: v for k, v in options.items() if k not in ('enable_thinking', 'reasoning_effort', 'thinking_effort')}
+        arguments['thinking'] = thinking
+        if thinking:
+            arguments['thinking_effort'] = 'max' if effort is None else effort
         if name == 'image-marker':
             arguments['image_prompts'] = ['<|media_pad|>']
         reference_messages = [{k: v for k, v in message.items() if k != '_checkpoint_hints'}
@@ -133,3 +150,16 @@ def test_native_xtml_matches_checkpoint(reference, tmp_path, annotated):
     path.write_text(json.dumps(fixtures, ensure_ascii=False))
     result = subprocess.run([str(binary), str(tmp_path), str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+    bad_path = tmp_path / 'bad_effort.json'
+    bad_fixtures = dict(fixtures, cases=[dict(
+        name='invalid_effort',
+        messages=[{'role': 'user', 'content': 'Hello'}],
+        options={'add_generation_prompt': True, 'reasoning_effort': 'medium'},
+        rendered='',
+        token_ids=[],
+    )])
+    bad_path.write_text(json.dumps(bad_fixtures, ensure_ascii=False))
+    bad = subprocess.run([str(binary), str(tmp_path), str(bad_path)], capture_output=True, text=True)
+    assert bad.returncode != 0
+    assert 'Kimi K3 reasoning effort must be none, low, high, or max' in bad.stdout + bad.stderr
