@@ -20,19 +20,13 @@ FRONTEND = c.frontend(tools=p.GLM_ARGUMENT_TAGS, assistant_marker="<|assistant|>
 
 
 def checkpoint_encoding(name, dtype, shape):
-    """Lossless KV codec encoding for one contiguous checkpoint field (0 stores it unencoded)."""
-    if name.endswith(".recurrent") and str(dtype) == "torch.float32" and tuple(shape[-2:]) == (128, 128):
-        return 1
-    if str(dtype) == "torch.bfloat16":
-        if name.endswith(".convolution") and shape[-1] in (10, 16):
-            return 2 * shape[-1]
-        return 2
+    """Lossless KV codec encoding for one contiguous checkpoint field."""
     if str(dtype) == "torch.uint8":
         if name.endswith((".latent", ".latent_page")) and tuple(shape[-2:]) == (64, 528):
-            return 40
+            return c.CodecEncoding.LATENT_528
         if name.endswith((".index", ".index_page")) and tuple(shape[-2:]) == (64, 132):
-            return 41
-    return 0
+            return c.CodecEncoding.INDEX_132
+    return c.default_field_encoding(name, dtype, shape)
 
 
 def prepare(signatures, buffers, pool, *, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(),

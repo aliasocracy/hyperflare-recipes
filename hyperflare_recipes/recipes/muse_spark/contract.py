@@ -3,11 +3,26 @@
 
 """Text graph bindings, complete continuation rows, and paged attention histories."""
 
+import math
+
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from .frontend import FRONTEND
 from .pool import PAGE_TOKENS
+
+
+def checkpoint_encoding(name, dtype, shape):
+    """Lossless KV codec encoding for one contiguous Muse Spark checkpoint field."""
+    base = name.removeprefix("cache.")
+    dtype_name = str(dtype)
+    dims = tuple(shape)
+    if dtype_name == "torch.uint8" and base.endswith((".key", ".value")) and dims == (PAGE_TOKENS * 512,):
+        return c.CodecEncoding.FP8_PAGE_512
+    if (dtype_name == "torch.float8_e4m3fn" and base.endswith((".key", ".value"))
+            and len(dims) >= 2 and dims[0] > 0 and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
+        return c.CodecEncoding.FP8_PAGE_512
+    return c.default_field_encoding(name, dtype, shape)
 
 
 def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None):
@@ -23,6 +38,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None):
                for name, tensor in pool.pages.items()]
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation,
                       tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,

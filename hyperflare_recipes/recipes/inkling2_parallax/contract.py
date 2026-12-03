@@ -44,6 +44,7 @@ def prepare(
         vocabulary=vocabulary,
         page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=c.default_field_encoding),
         regions=regions,
         graphs=c.graph_contracts(
             signatures,

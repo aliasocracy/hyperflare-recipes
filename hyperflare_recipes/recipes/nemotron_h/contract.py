@@ -3,6 +3,8 @@
 
 """ChatML frontend and shared continuation and paged key/value storage contracts."""
 
+import math
+
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -20,6 +22,19 @@ FRONTEND = c.frontend(tools=p.QWEN_CODER, terminal_markers=["<tool_call>"],
 FRONTEND["tools"]["wrapping_newlines"] = 1
 
 
+def checkpoint_encoding(name, dtype, shape):
+    """Lossless KV codec encoding for one contiguous Nemotron-H checkpoint field."""
+    base = name.removeprefix("cache.")
+    dtype_name = str(dtype)
+    dims = tuple(shape)
+    if dtype_name == "torch.uint8" and base.endswith((".key", ".value")) and dims == (PAGE_TOKENS * 512,):
+        return c.CodecEncoding.FP8_PAGE_512
+    if (dtype_name == "torch.float8_e4m3fn" and base.endswith((".key", ".value"))
+            and len(dims) >= 2 and dims[0] > 0 and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
+        return c.CodecEncoding.FP8_PAGE_512
+    return c.default_field_encoding(name, dtype, shape)
+
+
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, draft_lag=None):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
@@ -31,6 +46,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, draft_lag=N
                for name, tensor in pool.pages.items()]
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,
                                  pending=c.state_view("request_pending_token", 8), cursor=cursor), vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND)

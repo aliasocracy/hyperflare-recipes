@@ -30,6 +30,16 @@ FRONTEND["reasoning"] = dict(
 )
 
 
+def checkpoint_encoding(name, dtype, shape):
+    """Lossless KV codec encoding for one contiguous Gemma 4 checkpoint field."""
+    base = name.removeprefix("cache.")
+    if (str(dtype) == "torch.uint8"
+            and base.endswith((".key", ".value", ".value_lo", ".value_hi"))
+            and tuple(shape) == (PAGE_TOKENS * 512,)):
+        return c.CodecEncoding.FP8_PAGE_512
+    return c.default_field_encoding(name, dtype, shape)
+
+
 def prepare(signatures, buffers, pool, *, vocabulary, world_size: int = 1, mtp: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
     if world_size == 1 and "decode" in inputs:
@@ -55,6 +65,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, world_size: int = 1, mtp: 
         vocabulary=vocabulary,
         page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[
             dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0),
             *regions,

@@ -32,6 +32,24 @@ def frontend(vision=True):
 FRONTEND = frontend()
 
 
+def checkpoint_encoding(name, dtype, shape):
+    """Lossless KV codec encoding for one contiguous Kimi K3 / K3.1 checkpoint field."""
+    base = name.removeprefix("cache.")
+    dtype_name = str(dtype)
+    dims = tuple(shape)
+    if dtype_name == "torch.uint8":
+        if base.startswith("layer") and base.endswith(".latent") and dims == (PAGE_TOKENS * 576,):
+            return c.CodecEncoding.LATENT_576
+        if base.startswith("layer") and base.endswith(".indexer") and dims == (PAGE_TOKENS * 132,):
+            return c.CodecEncoding.INDEX_132
+        if base.startswith("draft") and base.endswith(".latent") and dims == (PAGE_TOKENS * 576 * 2,):
+            return c.CodecEncoding.BFLOAT16
+    if (dtype_name == "torch.float8_e4m3fn" and base.startswith("draft") and base.endswith(".latent")
+            and len(dims) == 2 and dims[1] == 576 and dims[0] > 0 and dims[0] % PAGE_TOKENS == 0):
+        return c.CodecEncoding.LATENT_576
+    return c.default_field_encoding(name, dtype, shape)
+
+
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None,
             vision=True):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
@@ -49,6 +67,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
                for name, tensor in pool.pages.items()]
     return c.model_contract(vocabulary=vocabulary, page_tokens=page_tokens,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor),
         vision={**VISION, "feature_slots": image_slots} if vision else None,

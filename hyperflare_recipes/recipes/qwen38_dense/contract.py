@@ -10,6 +10,14 @@ from hyperflare_recipes.recipes.qwen38.contract import PATCH_CAPACITIES, VISION,
 from .config import PAGE_TOKENS
 
 
+def checkpoint_encoding(name, dtype, shape):
+    """Lossless KV codec encoding for one contiguous Qwen3.8 Dense checkpoint field."""
+    base = name.removeprefix("cache.")
+    if str(dtype) == "torch.uint8" and base.endswith((".key", ".value")) and tuple(shape) == (PAGE_TOKENS * 512,):
+        return c.CodecEncoding.FP8_PAGE_512
+    return c.default_field_encoding(name, dtype, shape)
+
+
 def prepare(signatures, buffers, pool, *, vocabulary, image_slots=0):
     """Declare the text contract, or with ``image_slots`` the image front end and vision graphs."""
     vision = image_slots > 0
@@ -42,6 +50,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=0):
             raise ValueError("three-axis prefill graphs must bind prompt positions: " + ", ".join(missing))
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0),
                  *regions],
         graphs=graphs,
