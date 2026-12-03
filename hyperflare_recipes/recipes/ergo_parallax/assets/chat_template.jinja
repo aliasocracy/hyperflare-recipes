@@ -1,0 +1,129 @@
+{#- Ergo chat format for Helios Jinja VM; byte-identical to Amazon-FMR/Ergo chat_template.jinja. -#}
+{%- set labels = {'system': 'System', 'developer': 'System', 'user': 'User', 'assistant': 'Assistant', 'tool': 'CodeExecutor', 'function': 'CodeExecutor'} -%}
+{%- set default_system_prompt = 'You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.' -%}
+
+{%- macro text_of(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is defined and content is not none -%}
+        {%- for part in content -%}
+            {%- if part is string -%}
+                {{- part -}}
+            {%- elif part.type == 'text' -%}
+                {{- part.text -}}
+            {%- else -%}
+                {{- raise_exception('Ergo supports text content only, got ' ~ part.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_definitions(tools) -%}
+    {%- set out = namespace(definitions=[]) -%}
+    {%- for tool in tools -%}
+        {%- set function = tool.function -%}
+        {%- set parameters = function.get('parameters') -%}
+        {%- if parameters is none -%}
+            {%- set parameters = {} -%}
+        {%- endif -%}
+        {%- if parameters is not mapping -%}
+            {{- raise_exception('Tool parameters must be a JSON object') -}}
+        {%- endif -%}
+        {%- set parts = namespace(items=[]) -%}
+        {%- if 'type' not in parameters -%}
+            {%- set parts.items = parts.items + ['"type":"object"'] -%}
+            {%- if 'properties' not in parameters -%}
+                {%- set parts.items = parts.items + ['"properties":{}'] -%}
+            {%- endif -%}
+        {%- endif -%}
+        {%- for key, value in parameters.items() -%}
+            {%- set entry = (key | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false)) ~ ':' ~ (value | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false)) -%}
+            {%- set parts.items = parts.items + [entry] -%}
+            {%- if key == 'type' and 'properties' not in parameters -%}
+                {%- set parts.items = parts.items + ['"properties":{}'] -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- set schema_json = '{' ~ (parts.items | join(',')) ~ '}' -%}
+        {%- set desc = function.get('description') or '' -%}
+        {%- set definition = '{"type":"function","function":{"name":' ~ (function.name | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false)) ~ ',"description":' ~ (desc | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false)) ~ ',"parameters":' ~ schema_json ~ '}}' -%}
+        {%- set out.definitions = out.definitions + [definition] -%}
+    {%- endfor -%}
+    {{- '\nThe tool definition is:\n\n```json\n[' ~ (out.definitions | join(',')) ~ ']\n```' -}}
+{%- endmacro -%}
+
+{%- macro turn(message, state) -%}
+    {%- if message.role not in labels -%}
+        {{- raise_exception('Unsupported Ergo chat role: ' ~ message.role) -}}
+    {%- endif -%}
+    {{- ('\n' if state.started else '') ~ labels[message.role] ~ '<ctrl0>' -}}
+    {%- set state.started = true -%}
+    {%- if message.role == 'assistant' -%}
+        {{- '<ctrl1>' ~ text_of(message.reasoning_content) ~ '<ctrl2>' ~ text_of(message.content) -}}
+        {%- for call in message.tool_calls or [] -%}
+            {%- set arguments = call.function.arguments or {} -%}
+            {%- if arguments is string -%}
+                {{- '<ctrl3>{"name":' ~ (call.function.name | tojson) ~ ',"arguments":' ~ arguments ~ '}<ctrl4>' -}}
+            {%- else -%}
+                {{- '<ctrl3>' ~ ({'name': call.function.name, 'arguments': arguments} | tojson(separators=(',', ':'))) ~ '<ctrl4>' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- text_of(message.content) -}}
+        {%- if labels[message.role] == 'System' and state.tools -%}
+            {{- tool_definitions(state.tools) -}}
+            {%- set state.tools = none -%}
+        {%- endif -%}
+    {%- endif -%}
+    {{- '<ctrl100>' -}}
+{%- endmacro -%}
+
+{%- set state = namespace(started=false, tools=tools, answered=false, has_system=false) -%}
+{%- for message in messages -%}
+    {%- if message.role in ['system', 'developer'] -%}
+        {%- set state.has_system = true -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if not state.has_system -%}
+    {{- turn({'role': 'system', 'content': default_system_prompt}, state) -}}{%- mark -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role in ['tool', 'function'] and state.answered -%}
+        {%- continue -%}
+    {%- endif -%}
+    {%- set state.answered = false -%}
+    {{- turn(message, state) -}}{%- mark -%}
+    {%- if message.role == 'assistant' and message.tool_calls -%}
+        {%- set state.answered = true -%}
+        {%- set results = namespace(messages=[]) -%}
+        {%- for result in messages[loop.index:] -%}
+            {%- if result.role not in ['tool', 'function'] -%}
+                {%- break -%}
+            {%- endif -%}
+            {%- set results.messages = results.messages + [result] -%}
+        {%- endfor -%}
+        {%- set call_ids = namespace(items=[]) -%}
+        {%- for call in message.tool_calls -%}
+            {%- if call.id is defined and call.id not in call_ids.items -%}
+                {%- set call_ids.items = call_ids.items + [call.id] -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- for call_id in call_ids.items -%}
+            {%- for result in results.messages -%}
+                {%- if result.tool_call_id == call_id -%}
+                    {{- turn(result, state) -}}{%- mark -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endfor -%}
+        {%- for result in results.messages -%}
+            {%- if result.tool_call_id not in call_ids.items -%}
+                {{- turn(result, state) -}}{%- mark -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '\nAssistant<ctrl0><ctrl1>' -}}
+    {%- if enable_thinking is defined and not enable_thinking -%}
+        {{- '<ctrl2>' -}}
+    {%- endif -%}
+{%- endif -%}
