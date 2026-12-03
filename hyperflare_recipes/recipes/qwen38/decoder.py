@@ -75,7 +75,8 @@ class ModelWeights:
     def load(cls, manifest: CheckpointManifest, device: torch.device,
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False) -> ModelWeights:
+             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             tiered_packer=None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -87,9 +88,15 @@ class ModelWeights:
         free_bytes, _ = device_memory_info(device)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
                      if tensor.component not in ("mtp", "ple_tables"))
+        if tiered_packer is not None:
+            # Routed experts stream one layer at a time to external extent segments; only resident
+            # dense, attention, and embedding weights plus one layer of transient staging occupy VRAM.
+            required_bytes = 16 << 30
+        else:
+            required_bytes = stored // shard.world_size + (8 << 30)
         # Additional layouts, state, graph memory, and cache pages are planned separately.
-        if free_bytes < stored // shard.world_size + (8 << 30):
-            raise MemoryError(f"model weight loading requires at least {stored // shard.world_size + (8 << 30)} free CUDA bytes; found {free_bytes}")
+        if free_bytes < required_bytes:
+            raise MemoryError(f"model weight loading requires at least {required_bytes} free CUDA bytes; found {free_bytes}")
         tree = create_model_tree(manifest)
         before = allocated_tensor_bytes(device)
         layers = []
@@ -147,7 +154,7 @@ class ModelWeights:
                     module.num_v_heads //= shard.world_size
                     module.conv_dim //= shard.world_size
                 attention = load_projections(attention_prefix)
-                moe = QwenMoeWeights.load(loader, layer)
+                moe = QwenMoeWeights.load(loader, layer, tiered_packer=tiered_packer)
                 module = tree.get_submodule(f"{prefix}.mlp")
                 module.gate.weight = torch.nn.Parameter(moe.router, requires_grad=False)
                 module.shared_expert_gate.weight = torch.nn.Parameter(moe.shared.gate, requires_grad=False)
@@ -368,6 +375,9 @@ class PreparedDecoder:
         if verification and scratch.sample_hidden.shape == scratch.hidden.shape:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        self._tiered_moe = TieredMoeRuntime.from_weights(weights)
         self.record_layout = None if gdn_records is None else (
             gdn_records.layers, gdn_records.delta.shape[1], gdn_records.keys.shape[2],
             gdn_records.delta.shape[2], gdn_records.delta.shape[3])
@@ -740,6 +750,8 @@ class PreparedDecoder:
         self.ple.publish_lookahead(runtime.ple)
         self.ple.embedding_lookup.publish(runtime.ple)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
+        if self._tiered_moe is not None:
+            self._tiered_moe.embed_prefetch(embedding, runtime.gdn.num_tokens)
         if self.embedding_injection is not None:
             self.embedding_injection.inject(embedding, runtime.injection_errors)
         residual = torch.empty((embedding.shape[0], 10240), dtype=embedding.dtype, device=embedding.device)

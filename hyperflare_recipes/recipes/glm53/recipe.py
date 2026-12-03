@@ -28,6 +28,7 @@ from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
+    TieredMoeOffloadParameters,
 )
 
 # Each sparse-attention layer stores four latent blocks and one index block per
@@ -55,6 +56,10 @@ class Glm53Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
+    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+        offloaded_expert_bytes=171_231_969_280,
+        default_predictor_model="glm53",
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -120,10 +125,18 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from .bootstrap import PreparationConfig, prepare_rank
     from .frontend import chat_template_asset
 
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload, model_tag="glm53", hub_cache=plan.hub_cache,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
@@ -131,7 +144,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
         # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
         # 4.9 GB per rank at TP4, which GB10 holds beside its weights, but 9.7 GB at TP2, which it does not.
-        expand_expert_scales=plan.world_size >= 4,
+        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.enabled,
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.

@@ -301,6 +301,9 @@ class PreparedDecoder:
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM sample indices and hidden-output capacities differ")
         self.weights, self.scratch, self.state, self.metadata = weights, scratch, state, metadata
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        self._tiered_moe = TieredMoeRuntime.from_weights(weights)
         self.tokens, self.blocks, self.sample_rows = (scratch.embedding.shape[0],
             scratch.mla.index.page_table.shape[1], scratch.hidden.shape[0])
         self.mode = mode
@@ -582,6 +585,8 @@ class PreparedDecoder:
     def __call__(self, metadata, *, records=None):
         language = self.weights.tree.model.language_model
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
+        if self._tiered_moe is not None and self.mode == "decode":
+            self._tiered_moe.embed_prefetch(embedded, metadata.recurrent.num_tokens)
         if self.vision is not None:
             self.vision.inject(metadata, embedded)
         if self.pipelined:

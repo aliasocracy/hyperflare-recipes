@@ -457,3 +457,119 @@ class DraftQuantizationParameters(ParameterGroup):
         if self.markov_head_quantization is not None:
             parts.append(f"markov head {self.markov_head_quantization.upper()}")
         return [", ".join(parts)] if parts else []
+
+
+@dataclass(frozen=True)
+class TieredMoeOffloadParameters(ParameterGroup):
+    """3-tier (VRAM / Host RAM / NVMe) predictive MoE routed-expert offloading."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    enabled: bool = param(
+        False,
+        flag="--tiered-moe-offload",
+        manifest_key="tiered_moe_offload",
+        dict_key="tiered_moe_offload",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="disabled",
+        help="stream routed NVFP4 experts into 4 KiB-aligned external extent segments and serve through "
+             "Helios's runtime-sized DEVICE_POOL / HOST_POOL AsyncTransfer channel",
+        status_label=lambda v: "tiered MoE offload" if v else None,
+    )
+    predictor_mode: str = param(
+        "auto",
+        flag="--offload-predictor",
+        metavar="MODE",
+        choices=("auto", "learned", "direct", "none"),
+        manifest_key="offload_predictor",
+        dict_key="offload_predictor",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="auto",
+        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
+             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
+             "projection), or none (demand-only)",
+    )
+    predictor_weights: str | None = param(
+        None,
+        flag="--offload-predictor-weights",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="offload_predictor_weights",
+        dict_key="offload_predictor_weights",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="local safetensors path or hf://<repo>/<file>[@<rev>] URI for ShadowRecurDepthAttn weights and/or "
+             "knapsack priorities; omitted learned exports fetch the pinned checkpoint from "
+             "local-inference-lab/hyperflare-offload-predictors",
+    )
+    extents_dir: str | None = param(
+        None,
+        flag="--offload-extents-dir",
+        metavar="DIR",
+        value_type=str,
+        manifest_key="offload_extents_dir",
+        dict_key="offload_extents_dir",
+        scope=ParameterScope.NONE,
+        help="directory for packed 4 KiB-aligned external expert extent segments (reused across exports when matching)",
+    )
+    offloaded_expert_bytes: int = 0
+    default_predictor_model: str | None = None
+
+    def resolved_predictor_mode(self) -> str:
+        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+        if self.predictor_mode != "auto":
+            return self.predictor_mode
+        if self.predictor_weights is not None or self.default_predictor_model is not None:
+            return "learned"
+        return "none"
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            if (
+                self.predictor_mode != "auto"
+                or self.predictor_weights is not None
+                or self.extents_dir is not None
+            ):
+                raise UsageError(
+                    "--offload-predictor, --offload-predictor-weights, and --offload-extents-dir "
+                    "require --tiered-moe-offload"
+                )
+            return
+        if (
+            self.predictor_mode == "learned"
+            and self.predictor_weights is None
+            and self.default_predictor_model is None
+        ):
+            raise UsageError(
+                "--offload-predictor learned requires --offload-predictor-weights PATH "
+                "for models without a published predictor"
+            )
+        if context.world_size is not None and context.world_size != 1:
+            raise UsageError("--tiered-moe-offload requires single-GPU TP=1 preparation")
+        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--tiered-moe-offload requires SM120/SM121 packed NVFP4 experts")
+        root = context.root
+        if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
+            raise UsageError("--tiered-moe-offload cannot accompany --mixed-prefill; pass --no-mixed-prefill")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if not self.enabled or self.offloaded_expert_bytes <= 0:
+            return weights_bytes
+        return max(0, weights_bytes - self.offloaded_expert_bytes)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--tiered-moe-offload"]
+        if self.predictor_mode != "auto":
+            args.extend(["--offload-predictor", self.predictor_mode])
+        if self.predictor_weights is not None:
+            args.extend(["--offload-predictor-weights", self.predictor_weights])
+        if self.extents_dir is not None:
+            args.extend(["--offload-extents-dir", self.extents_dir])
+        return args
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        return [f"tiered MoE offload ({self.resolved_predictor_mode()})"]

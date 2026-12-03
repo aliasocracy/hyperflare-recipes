@@ -20,6 +20,7 @@ from ignition.preparation.rebuild_manifest import weight_container
 if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
 
 TEXT_PREFIX = "model.language_model"
 
@@ -29,7 +30,7 @@ TEXT_PREFIX = "model.language_model"
 class MoEWeights:
     router: torch.Tensor
     correction: torch.Tensor
-    experts: PreparedExperts
+    experts: PreparedExperts | OffloadedLayerScales
     shared: MLPWeights
     # A16 experts prepared with A4 capability: prefill may bind quantized activations.
     experts_a4_prefill: bool = False
@@ -74,7 +75,7 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
-             expand_expert_scales=False, language_model_only=False):
+             expand_expert_scales=False, language_model_only=False, tiered_packer=None):
         import torch
 
         from .model import create_model_tree
@@ -108,8 +109,11 @@ class ModelWeights:
                       or not loader.needs_expert_scale_scratch(len(tree.model.language_model.layers), mtp=mtp)
                       else loader.allocate_expert_scale_scratch())
             for index in range(len(tree.model.language_model.layers)):
-                layers.append(LayerWeights(loader.load_attention(index), loader.load_mlp(index, scale_scratch=scales),
-                                           loader.load_residual(index)))
+                layers.append(LayerWeights(
+                    loader.load_attention(index),
+                    loader.load_mlp(index, scale_scratch=scales, tiered_packer=tiered_packer),
+                    loader.load_residual(index),
+                ))
             draft = loader.load_mtp(scales) if mtp else None
             if draft is not None and isinstance(head, torch.Tensor):
                 from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
@@ -215,7 +219,7 @@ class GlmWeightLoader(DirectWeightLoader):
         ]).squeeze(1)
         return result
 
-    def load_mlp(self, layer, *, scale_scratch=None):
+    def load_mlp(self, layer, *, scale_scratch=None, tiered_packer=None):
         prefix = self._layer(layer) + ".mlp"
         if layer < 3:
             extent = self.shard.partition(12288)
@@ -233,10 +237,20 @@ class GlmWeightLoader(DirectWeightLoader):
         from ignition.preparation.quantization import expert_format
 
         csf = expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf"
+        router = self.load_tensor(f"{prefix}.gate.weight")
+        correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias")
+        experts = (
+            tiered_packer.load_or_ingest(
+                layer - 3, lambda: self.load_experts(layer, scale_scratch=scale_scratch), device=self.device,
+            )
+            if tiered_packer is not None and 3 <= layer < 45
+            else self.load_experts(layer, scale_scratch=scale_scratch)
+        )
         return MoEWeights(
-            self.load_tensor(f"{prefix}.gate.weight"),
-            self.load_tensor(f"{prefix}.gate.e_score_correction_bias"),
-            self.load_experts(layer, scale_scratch=scale_scratch), shared,
+            router,
+            correction,
+            experts,
+            shared,
             experts_a4_prefill=csf and self.expert_activation == "a16",
         )
 

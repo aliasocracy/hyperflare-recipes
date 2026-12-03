@@ -51,16 +51,24 @@ class SharedExpertWeights:
 @dataclass(frozen=True)
 class QwenMoeWeights:
     router: torch.Tensor
-    experts: fused_moe.PreparedExperts
+    experts: fused_moe.PreparedExperts | object
     shared: SharedExpertWeights
     experts_a4_prefill: bool = False
 
     @classmethod
-    def load(cls, loader: QwenWeightLoader, layer: int, *, scale_scratch=None) -> QwenMoeWeights:
+    def load(cls, loader: QwenWeightLoader, layer: int, *, scale_scratch=None, tiered_packer=None) -> QwenMoeWeights:
         shared = SharedExpertWeights.load(loader, layer)
+        router = loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight")
+        experts = (
+            tiered_packer.load_or_ingest(
+                layer, lambda: loader.load_experts(layer, scale_scratch=scale_scratch), device=loader.device,
+            )
+            if tiered_packer is not None
+            else loader.load_experts(layer, scale_scratch=scale_scratch)
+        )
         return cls(
-            loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight"),
-            loader.load_experts(layer, scale_scratch=scale_scratch),
+            router,
+            experts,
             shared,
             experts_a4_prefill=loader.force_moe_decode_a16,
         )
@@ -206,7 +214,7 @@ class PreparedQwenMoe:
 
             def finalize_overlap():
                 self.concurrent_shared.defer_launch = (
-                    source.shape[0] <= 2 and self.experts.binding.implementation == "micro")
+                    source.shape[0] <= 2 and getattr(self.experts.binding, "implementation", None) == "micro")
 
             register_finalizer(session, finalize_overlap, workspace=workspace)
 
@@ -237,7 +245,7 @@ class PreparedQwenMoe:
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights)
+        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate

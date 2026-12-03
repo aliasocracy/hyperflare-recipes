@@ -201,12 +201,24 @@ class PreparedRoutedExperts:
     """
 
     def __new__(cls, source=None, experts=None, *args, **kwargs):
-        # Experts loaded for SM103 execute through FlashInfer's native kernels. Unpickling, as compiler
-        # workers do with a forward's metadata, creates the instance without arguments.
+        # Experts loaded for SM103 execute through FlashInfer's native kernels, and
+        # offloaded NVFP4 scales execute through the shared tiered staging runtime.
+        # Unpickling, as compiler workers do with a forward's metadata, creates the
+        # instance without arguments.
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
+        if getattr(experts, "_is_offloaded_layer_scales", False):
+            from hyperflare_recipes.components.tiered_moe_offload import (
+                OffloadedLayerScales,
+                PreparedTieredRoutedExperts,
+            )
+
+            if isinstance(experts, OffloadedLayerScales):
+                return PreparedTieredRoutedExperts.from_offloaded_scales(
+                    source, experts, *args, **kwargs,
+                )
         return super().__new__(cls)
 
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,

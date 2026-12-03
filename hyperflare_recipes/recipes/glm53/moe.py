@@ -91,7 +91,7 @@ class PreparedGlmMoe:
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        routed = self.experts(source, routes.ids, routes.weights)
+        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
             return self.shared(source, residual=routed)
         shared = self.shared(source) if pending is None else self.concurrent_shared.finish(pending, routed)
