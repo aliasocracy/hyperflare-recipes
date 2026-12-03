@@ -376,6 +376,17 @@ def _cuda_quantizer(query):
     )
 
 
+def _pdl_quantizer(query):
+    return (
+        query.source_activation == "identity"
+        and query.mode == "quantized"
+        and query.recipe == "mxfp8"
+        and not _cuda_quantizer(query)
+        and query.in_features == query.padded_in_features
+        and query.in_features % 128 == 0
+    )
+
+
 @program_cache(scope="preparation")
 def compile_programs(query_payload, ordinal):
     """Compile the Triton packing programs; FlashInfer builds its GEMMs on first preparation use."""
@@ -527,6 +538,10 @@ class PreparedPackedProjection:
                 self.programs["quantize"].mxfp8_quantize(
                     source_2d, packed_values.view(rows, stored_k), packed_scales,
                     SfLayout.layout_128x4.value, 32, False)
+            elif "pdl_quantize" in self.programs:
+                self.programs["pdl_quantize"].launch_quantize_bf16_f8_128x4_pdl(
+                    source_2d, packed_values.view(rows, stored_k), packed_scales.view(torch.int32),
+                    rows, q.in_features)
             else:
                 self.programs["quantize"][_quantize_grid(q, rows)](
                     source, packed_values, packed_scales, alpha, alpha, alpha, rows, *_quantize_constants(q))
@@ -566,8 +581,8 @@ def query_for(
 
 
 def _triton_programs(query) -> bool:
-    """Whether the call launches Triton packing programs; FlashInfer's own kernels build on first use."""
-    return query.expanded or query.mode == "quantized" and not _cuda_quantizer(query)
+    """Whether the call launches Triton packing programs; FlashInfer/SM103 PDL kernels build on first use."""
+    return query.expanded or (query.mode == "quantized" and not _cuda_quantizer(query) and not _pdl_quantizer(query))
 
 
 def plan(query: PackedProjectionQuery, *, weight=None) -> Plan:
@@ -607,6 +622,10 @@ def plan(query: PackedProjectionQuery, *, weight=None) -> Plan:
         programs = {}
         if _triton_programs(query):
             programs = compile_programs(TUNING.encode_query(query), device.ordinal)
+        elif _pdl_quantizer(query):
+            from .sm103_swizzle_kernel import prepare as prepare_swizzle
+
+            programs = {"pdl_quantize": prepare_swizzle()}
         elif query.mode == "quantized":
             from flashinfer.quantization.fp8_quantization import gen_mxfp8_quantization_sm100_module
 
@@ -732,11 +751,14 @@ class PreparedDenseProjection:
 
 def _dense_backends(query):
     # CUTLASS's, cuDNN's, and CuTe-DSL's TMA GEMMs need 16-byte rows; cuBLASLt serves any shape.
+    # FlashInfer's CuTe-DSL low-M BF16 kernel only supports rows <= 32.
     output_bytes = 4 if query.out_dtype == "float32" else 2
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
     if not aligned:
         return _DENSE_BACKENDS[:1]
-    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
+    if query.out_dtype == "bfloat16" and query.rows <= 32:
+        return _DENSE_BF16_BACKENDS
+    return _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,

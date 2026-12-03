@@ -17,6 +17,10 @@ __device__ __forceinline__ float sqrt_softplus(float v) {
     return sqrtf(sp);
 }
 
+__device__ __forceinline__ float sigmoid_f32(float v) {
+    return 1.0f / (1.0f + expf(-v));
+}
+
 __device__ __forceinline__ float redux_max_f32(float v) {
     uint32_t u = __float_as_uint(v);
     if (u == 0x80000000u) u = 0u;
@@ -226,7 +230,7 @@ sm103_router_gemm_kernel(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-template <int E, int TOPK, int K_SPLIT>
+template <int E, int TOPK, int K_SPLIT, bool USE_SIGMOID = false>
 __global__ void __launch_bounds__((E / 128) * 32, 4)
 sm103_router_topk_kernel(
     const float* __restrict__ part_buf,
@@ -278,10 +282,18 @@ sm103_router_topk_kernel(
         acc4.z += pv.z;
         acc4.w += pv.w;
     }
-    float u0 = sqrt_softplus(acc4.x);
-    float u1 = sqrt_softplus(acc4.y);
-    float u2 = sqrt_softplus(acc4.z);
-    float u3 = sqrt_softplus(acc4.w);
+    float u0, u1, u2, u3;
+    if constexpr (USE_SIGMOID) {
+        u0 = sigmoid_f32(acc4.x);
+        u1 = sigmoid_f32(acc4.y);
+        u2 = sigmoid_f32(acc4.z);
+        u3 = sigmoid_f32(acc4.w);
+    } else {
+        u0 = sqrt_softplus(acc4.x);
+        u1 = sqrt_softplus(acc4.y);
+        u2 = sqrt_softplus(acc4.z);
+        u3 = sqrt_softplus(acc4.w);
+    }
     *reinterpret_cast<float4*>(s_u + base) = make_float4(u0, u1, u2, u3);
 
     float b0 = u0 + b_reg.x;
@@ -393,7 +405,7 @@ void configure_gemm() {
     }
 }
 
-template <int E, int K, int TOPK, int N_TILE, int K_SPLIT, int M_MAX_TILE>
+template <int E, int K, int TOPK, int N_TILE, int K_SPLIT, int M_MAX_TILE, bool USE_SIGMOID = false>
 void launch_router(
     const __nv_bfloat16* X, const __nv_bfloat16* W, const float* bias,
     const float* ib, const bool* im, const bool* valid, const int32_t* placement,
@@ -428,10 +440,38 @@ void launch_router(
     cfg2.attrs = attr;
     cfg2.numAttrs = 1;
     cudaError_t e2 = cudaLaunchKernelEx(
-        &cfg2, sm103_router_topk_kernel<E, TOPK, K_SPLIT>,
+        &cfg2, sm103_router_topk_kernel<E, TOPK, K_SPLIT, USE_SIGMOID>,
         part_buf, bias, ib, im, valid, placement, ids, probs, rt, M, scaling,
         w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine);
     TORCH_CHECK(e2 == cudaSuccess, "sm103 router top-k launch failed: ", cudaGetErrorString(e2));
+}
+
+template <int E, int K, int TOPK, int N_TILE, int K_SPLIT, bool USE_SIGMOID>
+void dispatch_router_m(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, const float* bias,
+    const float* ib, const bool* im, const bool* valid, const int32_t* placement,
+    float* part_buf, int64_t* ids, float* probs, int64_t* rt,
+    int M, float scaling,
+    uint32_t* w6c11_ptr, uint32_t* done_cnt_ptr, bool use_r1, bool set_skip_combine,
+    cudaStream_t stream
+) {
+    if (M <= 8) {
+        launch_router<E, K, TOPK, N_TILE, K_SPLIT, 8, USE_SIGMOID>(
+            X, W, bias, ib, im, valid, placement, part_buf, ids, probs, rt,
+            M, scaling, w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine, stream);
+    } else if (M <= 16) {
+        launch_router<E, K, TOPK, N_TILE, K_SPLIT, 16, USE_SIGMOID>(
+            X, W, bias, ib, im, valid, placement, part_buf, ids, probs, rt,
+            M, scaling, w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine, stream);
+    } else if (M <= 32) {
+        launch_router<E, K, TOPK, N_TILE, K_SPLIT, 32, USE_SIGMOID>(
+            X, W, bias, ib, im, valid, placement, part_buf, ids, probs, rt,
+            M, scaling, w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine, stream);
+    } else {
+        launch_router<E, K, TOPK, N_TILE, K_SPLIT, 64, USE_SIGMOID>(
+            X, W, bias, ib, im, valid, placement, part_buf, ids, probs, rt,
+            M, scaling, w6c11_ptr, done_cnt_ptr, use_r1, set_skip_combine, stream);
+    }
 }
 
 void sm103_router_prepare() {
@@ -443,6 +483,10 @@ void sm103_router_prepare() {
     configure_gemm<128, 5120, 16, 10, 16>();
     configure_gemm<128, 5120, 16, 10, 32>();
     configure_gemm<128, 5120, 16, 10, 64>();
+    configure_gemm<256, 8192, 32, 16, 8>();
+    configure_gemm<256, 8192, 32, 16, 16>();
+    configure_gemm<256, 8192, 32, 16, 32>();
+    configure_gemm<256, 8192, 32, 16, 64>();
 }
 
 void sm103_router_run(
@@ -455,19 +499,23 @@ void sm103_router_run(
     uint64_t w6c11_ptr = 0,
     c10::optional<torch::Tensor> done_cnt = c10::nullopt,
     bool use_r1 = false,
-    bool set_skip_combine = false
+    bool set_skip_combine = false,
+    bool use_sigmoid = false
 ) {
     const int M = static_cast<int>(x.size(0));
     const int K = static_cast<int>(x.size(1));
     const int E = static_cast<int>(w.size(0));
     const int TOPK = static_cast<int>(ids.size(1));
-    TORCH_CHECK(M >= 1 && M <= 64 && K == 5120, "sm103 router requires 1..64 rows and K=5120");
+    TORCH_CHECK(M >= 1 && M <= 64 && (K == 5120 || K == 8192),
+                "sm103 router requires 1..64 rows and K in {5120, 8192}");
+    const int64_t k_splits = K / 512;
     TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.is_contiguous());
     TORCH_CHECK(w.scalar_type() == torch::kBFloat16 && w.is_contiguous() && w.size(1) == K);
     TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() && bias.numel() == E);
     TORCH_CHECK(valid.scalar_type() == torch::kBool && valid.is_contiguous() && valid.numel() == M);
     TORCH_CHECK(placement.scalar_type() == torch::kInt32 && placement.is_contiguous() && placement.numel() == E);
-    TORCH_CHECK(part_buf.scalar_type() == torch::kFloat32 && part_buf.is_contiguous() && part_buf.numel() >= 10LL * M * E);
+    TORCH_CHECK(part_buf.scalar_type() == torch::kFloat32 && part_buf.is_contiguous()
+                && part_buf.numel() >= k_splits * M * E);
     TORCH_CHECK(ids.scalar_type() == torch::kInt64 && ids.is_contiguous() && ids.size(0) == M);
     TORCH_CHECK(probs.scalar_type() == torch::kFloat32 && probs.is_contiguous() && probs.size(0) == M && probs.size(1) == TOPK);
 
@@ -487,28 +535,32 @@ void sm103_router_run(
     uint32_t* c11p = (w6c11_ptr != 0ull) ? reinterpret_cast<uint32_t*>(w6c11_ptr) : nullptr;
     uint32_t* dcnt = done_cnt.has_value() ? reinterpret_cast<uint32_t*>(done_cnt->data_ptr()) : nullptr;
 
-    if (E == 384 && TOPK == 6) {
-        if (M <= 8) {
-            launch_router<384, 5120, 6, 32, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
-        } else if (M <= 16) {
-            launch_router<384, 5120, 6, 32, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
-        } else if (M <= 32) {
-            launch_router<384, 5120, 6, 32, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+    if (E == 384 && K == 5120 && TOPK == 6) {
+        if (use_sigmoid) {
+            dispatch_router_m<384, 5120, 6, 32, 10, true>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else {
-            launch_router<384, 5120, 6, 32, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+            dispatch_router_m<384, 5120, 6, 32, 10, false>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         }
-    } else if (E == 128 && TOPK == 3) {
-        if (M <= 8) {
-            launch_router<128, 5120, 3, 16, 10, 8>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
-        } else if (M <= 16) {
-            launch_router<128, 5120, 3, 16, 10, 16>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
-        } else if (M <= 32) {
-            launch_router<128, 5120, 3, 16, 10, 32>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+    } else if (E == 128 && K == 5120 && TOPK == 3) {
+        if (use_sigmoid) {
+            dispatch_router_m<128, 5120, 3, 16, 10, true>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         } else {
-            launch_router<128, 5120, 3, 16, 10, 64>(xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+            dispatch_router_m<128, 5120, 3, 16, 10, false>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+        }
+    } else if (E == 256 && K == 8192 && TOPK == 8) {
+        if (use_sigmoid) {
+            dispatch_router_m<256, 8192, 8, 32, 16, true>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
+        } else {
+            dispatch_router_m<256, 8192, 8, 32, 16, false>(
+                xp, wp, bp, ib, im, vp, pp, pb, ip, prp, rt, M, sc, c11p, dcnt, use_r1, set_skip_combine, stream);
         }
     } else {
-        TORCH_CHECK(false, "unsupported SM103 router geometry (E=", E, ", top_k=", TOPK, ")");
+        TORCH_CHECK(false, "unsupported SM103 router geometry (E=", E, ", K=", K, ", top_k=", TOPK, ")");
     }
 }
 
@@ -523,5 +575,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("ids"), py::arg("probs"), py::arg("routes") = c10::nullopt,
           py::arg("scaling"),
           py::arg("w6c11_ptr") = 0ULL, py::arg("done_cnt") = c10::nullopt,
-          py::arg("use_r1") = false, py::arg("set_skip_combine") = false);
+          py::arg("use_r1") = false, py::arg("set_skip_combine") = false,
+          py::arg("use_sigmoid") = false);
 }

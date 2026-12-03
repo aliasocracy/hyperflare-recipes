@@ -86,11 +86,14 @@ def test_megamoe_geometry_and_query_encoding():
         (4, 16, 5, 128, 128, 0),
         (4, 16, 2, 192, 128, 0),
         (4, 16, 2, 128, 64, 0),
-        (4, 16, 2, 128, 128, 2),
+        (4, 16, 2, 128, 128, 3),
         (4, 16, True, 128, 128, 0),
     ):
         with pytest.raises(ValueError, match="128-aligned widths"):
             MegaMoeGeometry(*args)
+
+    assert MegaMoeGeometry(4, 16, 2, 128, 128, 2).shared_experts == 2
+    assert MegaMoeGeometry(4, 16, 2, 128, 128, 0, activation="relu2", l1_only_sparse=True).l1_only_sparse is True
 
     query = MegaMoeQuery(
         rows=64,

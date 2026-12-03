@@ -18,7 +18,15 @@ from .native_operator import native_contract, native_plan
 
 SM103_ROUTER_MAX_ROWS = 64
 SM103_ROUTER_COMPONENT = "flare.sm103.bf16_router"
-SUPPORTED_ROUTER_GEOMETRIES = frozenset(((384, 5120, 6), (128, 5120, 3)))
+SUPPORTED_ROUTER_GEOMETRIES = frozenset(((384, 5120, 6), (128, 5120, 3), (256, 8192, 8)))
+SUPPORTED_ROUTER_SCORING = frozenset(("sqrt_softplus", "sigmoid"))
+
+
+def sm103_router_splits(hidden: int) -> int:
+    """Return the Split-K partition count required by the SM103 BF16 router."""
+    if type(hidden) is not int or hidden <= 0 or hidden % 512 != 0:
+        raise ValueError(f"SM103 router hidden dimension must be a positive multiple of 512, got {hidden!r}")
+    return hidden // 512
 
 
 def supports_sm103_router(experts: int, hidden: int, top_k: int) -> bool:
@@ -54,10 +62,12 @@ class SM103RouterQuery:
     experts: int
     hidden: int
     top_k: int
+    scoring: str = "sqrt_softplus"
 
     def __post_init__(self):
         if (type(self.rows) is not int or not 1 <= self.rows <= SM103_ROUTER_MAX_ROWS
-                or not supports_sm103_router(self.experts, self.hidden, self.top_k)):
+                or not supports_sm103_router(self.experts, self.hidden, self.top_k)
+                or self.scoring not in SUPPORTED_ROUTER_SCORING):
             raise ValueError("unsupported SM103 BF16 router query geometry")
 
 
@@ -74,12 +84,14 @@ class _PreparedSM103Router:
 
         self.query = query
         self.library = prepare(kernel_cache)
+        self.use_sigmoid = query.scoring == "sigmoid"
 
     def run(self, x, weight, bias, image_bias, image_mask, valid, placement,
             part_buf, ids, probs, routes, scaling: float):
         self.library.sm103_router_run(
             x, weight, bias, image_bias, image_mask, valid, placement,
             part_buf, ids, probs, routes, scaling,
+            use_sigmoid=self.use_sigmoid,
         )
 
 
@@ -132,15 +144,21 @@ def _sm103_router_traced_op_fake(
 
 def declare_sm103_router_plans(rows_list, *, experts: int, hidden: int, top_k: int,
                                workspace: SM103RouterWorkspace, kernel_cache: Path,
-                               device, session, name: str):
+                               device, session, name: str, scoring: str = "sqrt_softplus"):
     """Declare SM103 BF16 router plans for ``rows_list`` and return (plans, row_to_handle)."""
     resolved = torch.device(device)
     cache_path = Path(kernel_cache).resolve()
+    required_splits = sm103_router_splits(hidden)
     plans = []
     handles = {}
     requests = []
     for rows in sorted({int(r) for r in rows_list if 1 <= int(r) <= SM103_ROUTER_MAX_ROWS}):
-        query = SM103RouterQuery(rows, experts, hidden, top_k)
+        if workspace.part_buf.numel() < required_splits * rows * experts:
+            raise ValueError(
+                f"SM103 router workspace part_buf has {workspace.part_buf.numel()} floats, "
+                f"need at least {required_splits * rows * experts} for ({rows}, {experts}, splits={required_splits})"
+            )
+        query = SM103RouterQuery(rows, experts, hidden, top_k, scoring=scoring)
         plan = native_plan(
             contract=CONTRACT,
             query=query,

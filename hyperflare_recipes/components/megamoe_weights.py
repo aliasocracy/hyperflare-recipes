@@ -48,31 +48,40 @@ def _pack_scales(value, rows, columns, count):
     return deep_gemm.transform_sf_into_required_layout(fp32, rows, columns, (1, 32), count)
 
 
-def pack_mxfp4_planes(planes, *, temporary=False):
+def pack_mxfp4_planes(planes, *, temporary=False, gated=True):
     """Apply DeepGEMM's reference MXFP4 transform without requantizing weights.
 
     Matches vLLM's SM100 MegaMoE preparation: reinterpret native exponent bytes
-    as FP32 powers of two, pack the native scale layout, then interleave gate
-    and up rows. Call only during preparation. By default, returned planes use
-    persistent storage for capture and export. ``temporary=True`` leaves them
-    in disposable storage for copying into final tier rows.
+    as FP32 powers of two, pack the native scale layout, and for gated SwiGLU
+    interleave gate and up rows. Call only during preparation. By default,
+    returned planes use persistent storage for capture and export.
+    ``temporary=True`` leaves them in disposable storage for copying into final
+    tier rows.
     """
     import deep_gemm
     from ignition.preparation.persistent import persistent_copy
 
-    count, doubled, packed_hidden = planes.w13.shape
-    hidden, intermediate = packed_hidden * 2, doubled // 2
-    expected = ((count, doubled, hidden // 32), (count, hidden, intermediate // 2),
+    count, l1_rows, packed_hidden = planes.w13.shape
+    hidden = packed_hidden * 2
+    if gated:
+        if l1_rows % 2:
+            raise ValueError("MegaMoE packing requires matched contiguous MXFP4 planes and 128-aligned widths")
+        intermediate = l1_rows // 2
+    else:
+        intermediate = l1_rows
+    expected = ((count, l1_rows, hidden // 32), (count, hidden, intermediate // 2),
                 (count, hidden, intermediate // 32))
-    if (doubled % 2 or intermediate % 128 or hidden % 128
+    if (intermediate % 128 or hidden % 128
             or any(t.shape != shape for t, shape in zip((planes.s13, planes.w2, planes.s2), expected))
             or any(t.dtype != torch.uint8 or t.device != planes.w13.device or not t.is_contiguous()
                    for t in (planes.w13, planes.s13, planes.w2, planes.s2))):
         raise ValueError("MegaMoE packing requires matched contiguous MXFP4 planes and 128-aligned widths")
 
+    transform_kwargs = {} if gated else {"activation": "relu2"}
     gate_up, down = deep_gemm.transform_weights_for_mega_moe(
-        (planes.w13.view(torch.int8), _pack_scales(planes.s13, 2 * intermediate, hidden, count)),
+        (planes.w13.view(torch.int8), _pack_scales(planes.s13, l1_rows, hidden, count)),
         (planes.w2.view(torch.int8), _pack_scales(planes.s2, hidden, intermediate, count)),
+        **transform_kwargs,
     )
     if temporary:
         return MegaMoeWeights(gate_up, down)
@@ -194,14 +203,16 @@ def load_shared_fp8_planes(loader, prefix, *, hidden_size, intermediate_size,
     return SharedFp8Planes(torch.cat(weights[:2]), torch.cat(scales[:2]), weights[2], scales[2])
 
 
-def pack_shared_fp8_planes(planes):
+def pack_shared_fp8_planes(planes, *, gated=True):
     """Pack shared FP8 matrices for the same MegaMoE launch as routed MXFP4 experts."""
     import deep_gemm
     from ignition.preparation.persistent import persistent_copy
 
     rows, hidden = planes.w13.shape
-    intermediate = rows // 2
-    if (rows % 2 or intermediate % 128 or hidden % 128
+    if gated and rows % 2:
+        raise ValueError("gated shared MegaMoE packing requires even gate/up row count")
+    intermediate = rows // 2 if gated else rows
+    if (intermediate % 128 or hidden % 128
             or planes.w2.shape != (hidden, intermediate)
             or planes.s13.shape != (rows, hidden // 32) or planes.s2.shape != (hidden, intermediate // 32)
             or any(t.dtype != torch.float8_e4m3fn for t in (planes.w13, planes.w2))
@@ -212,18 +223,20 @@ def pack_shared_fp8_planes(planes):
     gate_up, down = deep_gemm.transform_weights_for_mega_moe(
         (planes.w13, _pack_scales(planes.s13[None], rows, hidden, 1).squeeze(0)),
         (planes.w2, _pack_scales(planes.s2[None], hidden, intermediate, 1).squeeze(0)),
+        activation="swiglu" if gated else "relu2",
     )
     return MegaMoeWeights(tuple(persistent_copy(t) for t in gate_up),
                           tuple(persistent_copy(t) for t in down))
 
 
-def mxfp4_weight_layouts(count, hidden, intermediate):
+def mxfp4_weight_layouts(count, hidden, intermediate, *, gated=True):
     """Physical value/scale layouts for transformed routed weights in either tier."""
     if (any(type(v) is not int or v <= 0 for v in (count, hidden, intermediate))
             or hidden % 128 or intermediate % 128):
         raise ValueError("MegaMoE weight storage requires positive rows and 128-aligned widths")
+    l1_rows = 2 * intermediate if gated else intermediate
     result = []
-    for rows, columns in ((2 * intermediate, hidden), (hidden, intermediate)):
+    for rows, columns in ((l1_rows, hidden), (hidden, intermediate)):
         result.append(((count, rows, columns // 2), torch.int8,
                        (rows * (columns // 2), columns // 2, 1)))
         result.append(((count, rows, columns // 128), torch.int32,
@@ -231,13 +244,13 @@ def mxfp4_weight_layouts(count, hidden, intermediate):
     return tuple(result)
 
 
-def allocate_mxfp4_weights(count, hidden, intermediate, *, device):
+def allocate_mxfp4_weights(count, hidden, intermediate, *, device, gated=True):
     """Allocate only the physical HBM expert rows, ready for bounded loading."""
     from ignition.preparation.persistent import persistent_empty
     from ignition.preparation.tensor_metadata import record_numeric_tensor
 
     values = tuple(persistent_empty(shape, dtype, device, stride=stride)
-                   for shape, dtype, stride in mxfp4_weight_layouts(count, hidden, intermediate))
+                   for shape, dtype, stride in mxfp4_weight_layouts(count, hidden, intermediate, gated=gated))
     for value in values:
         record_numeric_tensor(value)
     return MegaMoeWeights(values[:2], values[2:])
@@ -324,25 +337,86 @@ def has_mxfp4_csf_scales(loader, prefixes, *, projection_names=("w1", "w3", "w2"
     return True
 
 
-def mxfp4_weight_layouts_csf(count, hidden, intermediate):
+def mxfp4_weight_layouts_csf(count, hidden, intermediate, *, gated=True):
     """Physical value-only layouts for inline-CSF routed weights (scale planes are 0-element placeholders)."""
     if (any(type(v) is not int or v <= 0 for v in (count, hidden, intermediate))
             or hidden % 128 or intermediate % 128):
         raise ValueError("MegaMoE weight storage requires positive rows and 128-aligned widths")
+    l1_rows = 2 * intermediate if gated else intermediate
     return (
-        ((count, 2 * intermediate, hidden // 2), torch.int8, (2 * intermediate * (hidden // 2), hidden // 2, 1)),
+        ((count, l1_rows, hidden // 2), torch.int8, (l1_rows * (hidden // 2), hidden // 2, 1)),
         ((0,), torch.int32, (1,)),
         ((count, hidden, intermediate // 2), torch.int8, (hidden * (intermediate // 2), intermediate // 2, 1)),
         ((0,), torch.int32, (1,)),
     )
 
 
-def allocate_mxfp4_weights_csf(count, hidden, intermediate, *, device):
+def allocate_mxfp4_l1_weights(count, hidden, intermediate, *, device, gated=True, w2_placeholder=None):
+    """Allocate HBM L1-only payload and MN-major native UTCCP scale rows with minimal L2 placeholders."""
+    from ignition.preparation.persistent import persistent_empty, persistent_zeros
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    layouts = mxfp4_weight_layouts(count, hidden, intermediate, gated=gated)
+    w13 = persistent_empty(layouts[0][0], layouts[0][1], device, stride=layouts[0][2])
+    s13 = persistent_empty(layouts[1][0], layouts[1][1], device, stride=layouts[1][2])
+    # Minimal 1-row L2 placeholder satisfies TMA descriptor validation without allocating full L2 HBM.
+    if w2_placeholder is not None:
+        if w2_placeholder.shape != (1, hidden, intermediate // 2) or w2_placeholder.dtype != torch.int8:
+            raise ValueError(f"invalid w2_placeholder shape/dtype: {tuple(w2_placeholder.shape)} {w2_placeholder.dtype}")
+        w2 = w2_placeholder
+    else:
+        w2 = persistent_zeros((1, hidden, intermediate // 2), torch.int8, device)
+    s2 = persistent_zeros((0,), torch.int32, device)
+    for value in (w13, s13, w2):
+        record_numeric_tensor(value)
+    return MegaMoeWeights((w13, s13), (w2, s2))
+
+
+def pack_mxfp4_l1_scales_utccp(scales_u8: torch.Tensor) -> torch.Tensor:
+    """Pack native UE8M0 L1 scales [E, N, K//32] uint8 into MN-major UTCCP [E, N, K//128] int32."""
+    from deep_gemm.mega import _transpose_sf_for_utccp
+
+    if scales_u8.ndim != 3 or scales_u8.dtype != torch.uint8 or scales_u8.shape[2] % 4 != 0:
+        raise ValueError(f"pack_mxfp4_l1_scales_utccp expects [E, N, K//32] uint8, got {tuple(scales_u8.shape)} {scales_u8.dtype}")
+    count, rows, groups = scales_u8.shape
+    packed = scales_u8.contiguous().view(count, rows, groups // 4, 4)
+    words = (
+        packed[..., 0].to(torch.int32)
+        | (packed[..., 1].to(torch.int32) << 8)
+        | (packed[..., 2].to(torch.int32) << 16)
+        | (packed[..., 3].to(torch.int32) << 24)
+    )
+    transposed = _transpose_sf_for_utccp(words)
+    return transposed.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def allocate_mxfp4_l1_weights_csf(count, hidden, intermediate, *, device, gated=True, w2_placeholder=None):
+    """Allocate HBM L1-only payload rows with empty scale/L2 placeholders for split-tier sparse MoE."""
+    from ignition.preparation.persistent import persistent_empty, persistent_zeros
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    layouts = mxfp4_weight_layouts_csf(count, hidden, intermediate, gated=gated)
+    w13 = persistent_empty(layouts[0][0], layouts[0][1], device, stride=layouts[0][2])
+    s13 = persistent_zeros((0,), torch.int32, device)
+    # Minimal 1-row L2 placeholder satisfies TMA descriptor validation without allocating full L2 HBM.
+    if w2_placeholder is not None:
+        if w2_placeholder.shape != (1, hidden, intermediate // 2) or w2_placeholder.dtype != torch.int8:
+            raise ValueError(f"invalid w2_placeholder shape/dtype: {tuple(w2_placeholder.shape)} {w2_placeholder.dtype}")
+        w2 = w2_placeholder
+    else:
+        w2 = persistent_zeros((1, hidden, intermediate // 2), torch.int8, device)
+    s2 = persistent_zeros((0,), torch.int32, device)
+    for value in (w13, w2):
+        record_numeric_tensor(value)
+    return MegaMoeWeights((w13, s13), (w2, s2))
+
+
+def allocate_mxfp4_weights_csf(count, hidden, intermediate, *, device, gated=True):
     """Allocate HBM payload-only expert rows with empty scale placeholders for inline 1-bit CSF."""
     from ignition.preparation.persistent import persistent_empty, persistent_zeros
     from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-    layouts = mxfp4_weight_layouts_csf(count, hidden, intermediate)
+    layouts = mxfp4_weight_layouts_csf(count, hidden, intermediate, gated=gated)
     w13 = persistent_empty(layouts[0][0], layouts[0][1], device, stride=layouts[0][2])
     s13 = persistent_zeros((0,), torch.int32, device)
     w2 = persistent_empty(layouts[2][0], layouts[2][1], device, stride=layouts[2][2])
@@ -572,6 +646,195 @@ def pack_mxfp4_csf_layer_numpy(w1_fixed_list, w1_exc_list, w3_fixed_list, w3_exc
     )
 
     return l1_packets, l1_overflow, l2_packets, l2_overflow
+
+
+def _pack_1bit_csf_native_matrix_numpy(scales_u8):
+    """Compress raw [E, N, K // 32] uint8 UE8M0 scales into 16B-aligned per-N-tile 1-bit CSF packets + overflow."""
+    import numpy as np
+
+    arr = np.ascontiguousarray(scales_u8, dtype=np.uint8)
+    if arr.ndim != 3:
+        raise ValueError(f"native CSF scale packing expects 3D [E, N, K//32] uint8 tensor, got shape {arr.shape}")
+    experts, shape_n, k32 = arr.shape
+    if experts <= 0 or shape_n % 128 != 0 or k32 % 4 != 0:
+        raise ValueError(f"native CSF scale packing requires 128-aligned N and K, got shape {arr.shape}")
+    k_tiles = k32 // 4
+    if k_tiles > 64:
+        raise ValueError(f"Inline 1-bit CSF requires K/128 <= 64, got {k_tiles}")
+    n_tiles = shape_n // 128
+    total_ntiles = experts * n_tiles
+
+    hdr_off = 128 + k_tiles * 64
+    inline_cap = 64
+    pkt_bytes = hdr_off + 16 + inline_cap * 4
+    pkts = np.zeros((total_ntiles, pkt_bytes), dtype=np.uint8)
+
+    nt_chunks = []
+    kb_chunks = []
+    rec_chunks = []
+
+    for e in range(experts):
+        sub = arr[e]  # [N, K//32] uint8
+        min_v = int(sub.min())
+        max_v = int(sub.max())
+        best_cov = np.full((shape_n,), -1, dtype=np.int32)
+        best_base = np.zeros((shape_n,), dtype=np.uint8)
+        for b in range(min_v, max_v + 1):
+            if b < 255:
+                cov = ((sub == np.uint8(b)) | (sub == np.uint8(b + 1))).sum(axis=-1, dtype=np.int32)
+            else:
+                cov = (sub == np.uint8(255)).sum(axis=-1, dtype=np.int32)
+            better = cov > best_cov
+            best_cov = np.where(better, cov, best_cov)
+            best_base = np.where(better, np.uint8(b), best_base)
+
+        base_col = best_base[:, None]
+        is_base = sub == base_col
+        is_plus1 = (base_col < np.uint8(255)) & (sub == (base_col + np.uint8(1)))
+        sel_bit = is_plus1.astype(np.uint8)
+        is_exc = ~(is_base | is_plus1)
+
+        nt_start = e * n_tiles
+        nt_stop = nt_start + n_tiles
+        pkts[nt_start:nt_stop, :128] = (
+            best_base.reshape(n_tiles, 4, 32).transpose(0, 2, 1).reshape(n_tiles, 128)
+        )
+        sel_kb = sel_bit.reshape(n_tiles, 4, 32, k_tiles, 4).astype(np.uint16)
+        nibs = (
+            sel_kb[..., 0]
+            | (sel_kb[..., 1] << np.uint16(1))
+            | (sel_kb[..., 2] << np.uint16(2))
+            | (sel_kb[..., 3] << np.uint16(3))
+        )
+        bits16 = (
+            nibs[:, 0]
+            | (nibs[:, 1] << np.uint16(4))
+            | (nibs[:, 2] << np.uint16(8))
+            | (nibs[:, 3] << np.uint16(12))
+        )
+        pkts[nt_start:nt_stop, 128:hdr_off] = (
+            np.ascontiguousarray(bits16.transpose(0, 2, 1)).view(np.uint8).reshape(n_tiles, k_tiles * 64)
+        )
+
+        exc_row, exc_col = np.nonzero(is_exc)
+        if exc_row.size > 0:
+            ntile = nt_start + (exc_row // 128)
+            kb = exc_col // 4
+            local = ((exc_row & 31) << 4) | (((exc_row & 127) >> 5) << 2) | (exc_col & 3)
+            vals = sub[exc_row, exc_col].astype(np.uint32)
+            rec = (kb.astype(np.uint32) << np.uint32(24)) | (vals << np.uint32(16)) | local.astype(np.uint32)
+            nt_chunks.append(ntile)
+            kb_chunks.append(kb)
+            rec_chunks.append(rec)
+
+    if not rec_chunks:
+        return pkts, np.zeros(4, dtype=np.uint32)
+
+    all_nt = np.concatenate(nt_chunks).astype(np.int64)
+    all_kb = np.concatenate(kb_chunks).astype(np.int64)
+    all_rec = np.concatenate(rec_chunks).astype(np.uint32)
+    sort_key = all_nt * k_tiles + all_kb
+    order = np.argsort(sort_key, kind="stable")
+    all_nt = all_nt[order]
+    all_rec = all_rec[order]
+    sort_key = sort_key[order]
+
+    nt_counts = np.bincount(all_nt, minlength=total_ntiles)
+    nt_starts = np.empty(total_ntiles + 1, dtype=np.int64)
+    nt_starts[0] = 0
+    np.cumsum(nt_counts, out=nt_starts[1:])
+
+    tile_kb_counts = np.bincount(sort_key, minlength=total_ntiles * k_tiles)
+    nz = (tile_kb_counts.reshape(total_ntiles, k_tiles) > 0).astype(np.uint64)
+    exc_mask = (nz << np.arange(k_tiles, dtype=np.uint64)).sum(axis=-1, dtype=np.uint64)
+
+    ovf_chunks = []
+    ovf_cursor = 0
+    ovf_offs = np.zeros(total_ntiles, dtype=np.uint32)
+    inline_view = pkts[:, hdr_off + 16:pkt_bytes].view(np.uint32)
+    for nt in np.flatnonzero(nt_counts):
+        s = int(nt_starts[nt])
+        c = int(nt_counts[nt])
+        n_in = min(c, inline_cap)
+        inline_view[nt, :n_in] = all_rec[s:s + n_in]
+        if c > inline_cap:
+            ovf_offs[nt] = ovf_cursor
+            rem = all_rec[s + inline_cap:s + c]
+            pad = (-rem.size) & 3
+            if pad:
+                rem = np.pad(rem, (0, pad), mode="constant")
+            ovf_chunks.append(rem)
+            ovf_cursor += int(rem.size)
+
+    hdr_view = pkts[:, hdr_off:hdr_off + 16].view(np.uint32)
+    hdr_view[:, 0] = (exc_mask & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+    hdr_view[:, 1] = (exc_mask >> np.uint64(32)).astype(np.uint32)
+    hdr_view[:, 2] = nt_counts.astype(np.uint32)
+    hdr_view[:, 3] = ovf_offs
+
+    overflow = (
+        np.ascontiguousarray(np.concatenate(ovf_chunks), dtype=np.uint32)
+        if ovf_chunks
+        else np.zeros(4, dtype=np.uint32)
+    )
+    return pkts, overflow
+
+
+def pack_mxfp4_csf_native_numpy(l1_scales_u8, l2_scales_u8, *, hidden_size: int, intermediate_size: int,
+                                gated: bool = False):
+    """Pack native row-major [E, L1_N, H//32] and [E, H, I//32] UE8M0 scales into 1-bit MegaMoE CSF packets."""
+    import numpy as np
+
+    l1_arr = np.asarray(l1_scales_u8, dtype=np.uint8)
+    l2_arr = np.asarray(l2_scales_u8, dtype=np.uint8)
+    expected_l1_n = 2 * intermediate_size if gated else intermediate_size
+    if (hidden_size % 128 != 0 or intermediate_size % 128 != 0
+            or l1_arr.ndim != 3 or l2_arr.ndim != 3
+            or l1_arr.shape[0] != l2_arr.shape[0] or l1_arr.shape[0] <= 0
+            or l1_arr.shape[1:] != (expected_l1_n, hidden_size // 32)
+            or l2_arr.shape[1:] != (hidden_size, intermediate_size // 32)):
+        raise ValueError("native CSF layer packing requires matched [E, L1_N, H//32] and [E, H, I//32] uint8 arrays")
+    l1_packets, l1_overflow = _pack_1bit_csf_native_matrix_numpy(l1_arr)
+    l2_packets, l2_overflow = _pack_1bit_csf_native_matrix_numpy(l2_arr)
+    return l1_packets, l1_overflow, l2_packets, l2_overflow
+
+
+def build_mxfp4_csf_from_native(l1_scales_u8, l2_scales_u8, *, hidden_size: int, intermediate_size: int,
+                                device, gated: bool = False, l1_only: bool = False):
+    """Compress native UE8M0 scale arrays into persistent HBM 1-bit CSF packets plus a 64B descriptor."""
+    import numpy as np
+    from ignition.preparation.persistent import persistent_copy, persistent_zeros
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    if l1_only:
+        l1_arr = np.asarray(l1_scales_u8, dtype=np.uint8)
+        expected_l1_n = 2 * intermediate_size if gated else intermediate_size
+        if (hidden_size % 128 != 0 or intermediate_size % 128 != 0
+                or l1_arr.ndim != 3 or l1_arr.shape[0] <= 0
+                or l1_arr.shape[1:] != (expected_l1_n, hidden_size // 32)):
+            raise ValueError("native L1 CSF packing requires [E, L1_N, H//32] uint8 array")
+        l1_pkt, l1_ovf = _pack_1bit_csf_native_matrix_numpy(l1_arr)
+        csf = MegaMoeCsfScales(
+            l1_packets=persistent_copy(torch.from_numpy(l1_pkt).to(device)),
+            l1_overflow=persistent_copy(torch.from_numpy(l1_ovf.view(np.int32)).to(device).view(torch.uint32)),
+            l2_packets=persistent_zeros((16,), dtype=torch.uint8, device=device),
+            l2_overflow=persistent_zeros((4,), dtype=torch.uint32, device=device),
+        )
+    else:
+        l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_native_numpy(
+            l1_scales_u8, l2_scales_u8,
+            hidden_size=hidden_size, intermediate_size=intermediate_size, gated=gated,
+        )
+        csf = MegaMoeCsfScales(
+            l1_packets=persistent_copy(torch.from_numpy(l1_pkt).to(device)),
+            l1_overflow=persistent_copy(torch.from_numpy(l1_ovf.view(np.int32)).to(device).view(torch.uint32)),
+            l2_packets=persistent_copy(torch.from_numpy(l2_pkt).to(device)),
+            l2_overflow=persistent_copy(torch.from_numpy(l2_ovf.view(np.int32)).to(device).view(torch.uint32)),
+        )
+    for t in (csf.l1_packets, csf.l1_overflow, csf.l2_packets, csf.l2_overflow):
+        record_numeric_tensor(t)
+    desc = build_csf_descriptor(csf, device=device)
+    return csf, desc
 
 
 def load_mxfp4_csf_scales(loader, prefixes, *, hidden_size: int, intermediate_size: int, device,

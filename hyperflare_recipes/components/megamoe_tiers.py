@@ -13,7 +13,22 @@ from hyperflare_recipes.components.megamoe_weights import (
     load_shared_fp8_planes, mxfp4_weight_layouts, mxfp4_weight_layouts_csf, pack_shared_fp8_planes,
 )
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+@weight_container(("w_hbm", "w_host", "down_slot_map", "s_base", "s_delta", "post_norm_bf16"))
+@dataclass(frozen=True)
+class SplitTierDownWeights:
+    """Neuron-major MXFP4 down_proj split across HBM (hot T1) and Grace (T2/T3) with 4-bit delta scales."""
+
+    w_hbm: torch.Tensor
+    w_host: torch.Tensor
+    down_slot_map: torch.Tensor
+    s_base: torch.Tensor
+    s_delta: torch.Tensor
+    post_norm_bf16: torch.Tensor
+    host_region: object | None = None
 
 
 class CsfLayerHandle:
@@ -37,6 +52,7 @@ class MegaMoeLayerWeights:
     hbm_experts: tuple[int, ...] = ()
     csf_scales: MegaMoeCsfScales | None = None
     csf_handle: CsfLayerHandle | None = None
+    split_down: SplitTierDownWeights | None = None
 
 
 def make_hbm_csf_control(experts: int, csf_desc: torch.Tensor, *, device) -> torch.Tensor:
@@ -76,7 +92,9 @@ class MegaMoeLayerLayout:
                 or (shared_prefix is not None) != bool(g.shared_experts)
                 or loader.device != self.workspace.buffer.device):
             raise ValueError("MegaMoE placement must cover canonical experts with unique rows per tier and matching workspace")
-        routed = allocate_mxfp4_weights(len(self.hbm_experts), g.hidden, g.intermediate, device=loader.device)
+        routed = allocate_mxfp4_weights(
+            len(self.hbm_experts), g.hidden, g.intermediate, device=loader.device, gated=g.gated
+        )
         tier = (MegaMoeHostTier(g, rows=len(self.host_experts), storage=self.storage,
                                name=name, host_lane_clusters=self.host_lane_clusters)
                 if self.host_experts else None)
@@ -122,7 +140,7 @@ class MegaMoeHostTier:
         self.host_lane_clusters = host_lane_clusters
         self.regions, self.host_views, self.device_views = [], [], []
         labels = ("gate_up", "gate_up_scales", "down", "down_scales")
-        layouts = mxfp4_weight_layouts(rows, geometry.hidden, geometry.intermediate)
+        layouts = mxfp4_weight_layouts(rows, geometry.hidden, geometry.intermediate, gated=geometry.gated)
         for label, (shape, dtype, stride) in zip(labels, layouts):
             region = storage.host_allocate(f"{name}.{label}", (math.prod(shape),), dtype)
             self.regions.append(region)
@@ -151,6 +169,111 @@ class MegaMoeHostTier:
                 raise ValueError("MegaMoE host weight copy requires the prepared physical layout")
         for src, dst in zip(source, self.host_views):
             dst[start:start + count].copy_(src)
+
+
+class MegaMoeStaticL1HostTier:
+    """Static host-first mapped Grace storage for L1-only up_proj with native UTCCP scales ("DRPS")."""
+
+    MAGIC_STATIC = 0x53505244  # "DRPS"
+
+    def __init__(self, geometry, *, rows, storage, name, host_lane_clusters=6):
+        device = torch.device("cuda", storage.device)
+        if (type(rows) is not int or not 0 < rows < geometry.experts
+                or type(host_lane_clusters) is not int or host_lane_clusters < 0):
+            raise ValueError("static L1 MegaMoE host tier requires 0 < rows < experts and nonnegative lane clusters")
+        properties = torch.cuda.get_device_properties(device)
+        if (properties.major, properties.minor) != (10, 3):
+            raise ValueError("static L1 MegaMoE Grace tier requires SM103")
+        if host_lane_clusters >= properties.multi_processor_count // 2:
+            raise ValueError("MegaMoE host lane must leave at least one cluster for HBM work")
+        self.geometry = geometry
+        self.rows = rows
+        self.host_lane_clusters = host_lane_clusters
+        self.indirection = False
+        self.use_csf = False
+        self.regions, self.host_views, self.device_views = [], [], []
+        layouts = mxfp4_weight_layouts(rows, geometry.hidden, geometry.intermediate, gated=geometry.gated)[:2]
+        for label, (shape, dtype, stride) in zip(("gate_up", "gate_up_scales"), layouts):
+            region = storage.host_allocate(f"{name}.{label}", (math.prod(shape),), dtype)
+            self.regions.append(region)
+            self.host_views.append(region.host_view.as_strided(shape, stride))
+            self.device_views.append(region.device_view.as_strided(shape, stride))
+        empty_l2_cpu = torch.zeros((0,), dtype=torch.int8)
+        empty_l2_gpu = persistent_zeros((0,), torch.int8, device)
+        empty_i32_cpu = torch.zeros((0,), dtype=torch.int32)
+        empty_i32_gpu = persistent_zeros((0,), torch.int32, device)
+        self.host_views.extend((empty_l2_cpu, empty_i32_cpu))
+        self.device_views.extend((empty_l2_gpu, empty_i32_gpu))
+        self.weights = MegaMoeWeights(tuple(self.device_views[:2]), tuple(self.device_views[2:]))
+        self.cpu_weights = MegaMoeWeights(tuple(self.host_views[:2]), tuple(self.host_views[2:]))
+        for value in self.device_views[:2]:
+            record_numeric_tensor(value)
+        self.descriptors = persistent_zeros((160 * 4 * 128,), dtype=torch.uint8, device=device)
+        record_numeric_tensor(self.descriptors)
+        header = torch.zeros(16 + geometry.experts, dtype=torch.int32)
+        header[0] = self.MAGIC_STATIC
+        header[1] = rows
+        header[10] = host_lane_clusters
+        header[:16].view(torch.int64)[1] = int(self.device_views[0].data_ptr())
+        header[:16].view(torch.int64)[2] = int(self.device_views[1].data_ptr())
+        header[:16].view(torch.int64)[3] = 0
+        header[:16].view(torch.int64)[4] = 0
+        header[:16].view(torch.int64)[7] = int(self.descriptors.data_ptr())
+        # Omit self.control: holds 64-bit host/device pointers that export_core relocates.
+        self.control = persistent_copy(header.to(device))
+
+
+class MegaMoeStaticCsfHostTier:
+    """Static host-first mapped Grace storage for L1-only up_proj with inline 1-bit CSF scales ("DRSC")."""
+
+    MAGIC_STATIC_CSF = 0x43535244  # "DRSC"
+
+    def __init__(self, geometry, *, rows, storage, name, csf_desc, host_lane_clusters=12):
+        device = torch.device("cuda", storage.device)
+        if (type(rows) is not int or not 0 < rows < geometry.experts
+                or type(host_lane_clusters) is not int or host_lane_clusters < 0):
+            raise ValueError("static CSF MegaMoE host tier requires 0 < rows < experts and nonnegative lane clusters")
+        properties = torch.cuda.get_device_properties(device)
+        if (properties.major, properties.minor) != (10, 3):
+            raise ValueError("static CSF MegaMoE Grace tier requires SM103")
+        if host_lane_clusters >= properties.multi_processor_count // 2:
+            raise ValueError("MegaMoE host lane must leave at least one cluster for HBM work")
+        self.geometry = geometry
+        self.rows = rows
+        self.host_lane_clusters = host_lane_clusters
+        self.indirection = False
+        self.use_csf = True
+        self.csf_desc = csf_desc
+        self.regions, self.host_views, self.device_views = [], [], []
+        l1_shape, l1_dtype, l1_stride = mxfp4_weight_layouts_csf(
+            rows, geometry.hidden, geometry.intermediate, gated=geometry.gated
+        )[0]
+        region = storage.host_allocate(f"{name}.gate_up", (math.prod(l1_shape),), l1_dtype)
+        self.regions.append(region)
+        l1_host = region.host_view.as_strided(l1_shape, l1_stride)
+        l1_dev = region.device_view.as_strided(l1_shape, l1_stride)
+        empty_i32_cpu = torch.zeros((0,), dtype=torch.int32)
+        empty_i32_gpu = persistent_zeros((0,), torch.int32, device)
+        empty_l2_cpu = torch.zeros((0,), dtype=torch.int8)
+        empty_l2_gpu = persistent_zeros((0,), torch.int8, device)
+        self.host_views = [l1_host, empty_i32_cpu, empty_l2_cpu, empty_i32_cpu]
+        self.device_views = [l1_dev, empty_i32_gpu, empty_l2_gpu, empty_i32_gpu]
+        self.weights = MegaMoeWeights((l1_dev, empty_i32_gpu), (empty_l2_gpu, empty_i32_gpu))
+        self.cpu_weights = MegaMoeWeights((l1_host, empty_i32_cpu), (empty_l2_cpu, empty_i32_cpu))
+        record_numeric_tensor(l1_dev)
+        self.descriptors = persistent_zeros((160 * 4 * 128,), dtype=torch.uint8, device=device)
+        record_numeric_tensor(self.descriptors)
+        header = torch.zeros(16 + geometry.experts, dtype=torch.int32)
+        header[0] = self.MAGIC_STATIC_CSF
+        header[1] = rows
+        header[10] = host_lane_clusters
+        header[:16].view(torch.int64)[1] = int(l1_dev.data_ptr())
+        header[:16].view(torch.int64)[2] = int(csf_desc.data_ptr())
+        header[:16].view(torch.int64)[3] = 0
+        header[:16].view(torch.int64)[4] = 0
+        header[:16].view(torch.int64)[7] = int(self.descriptors.data_ptr())
+        # Omit self.control: holds 64-bit host/device pointers that export_core relocates.
+        self.control = persistent_copy(header.to(device))
 
 
 class MegaMoeDynamicHostTier:
@@ -202,9 +325,9 @@ class MegaMoeDynamicHostTier:
         self.regions, self.host_views, self.device_views = [], [], []
         self.plane_row_bytes = []
         labels = ("gate_up", "gate_up_scales", "down", "down_scales")
-        layouts = (mxfp4_weight_layouts_csf(host_count, geometry.hidden, geometry.intermediate)
+        layouts = (mxfp4_weight_layouts_csf(host_count, geometry.hidden, geometry.intermediate, gated=geometry.gated)
                    if self.use_csf
-                   else mxfp4_weight_layouts(host_count, geometry.hidden, geometry.intermediate))
+                   else mxfp4_weight_layouts(host_count, geometry.hidden, geometry.intermediate, gated=geometry.gated))
         for label, (shape, dtype, stride) in zip(labels, layouts):
             if math.prod(shape) == 0:
                 empty_cpu = torch.zeros((0,), dtype=dtype)
