@@ -235,6 +235,7 @@ def _ergo_prefill_down_op(
     y_out: torch.Tensor,
     block_m: int,
     eps: float,
+    v_buf: torch.Tensor | None = None,
 ) -> None:
     _require_module().run_prefill_down(
         w_hbm,
@@ -254,6 +255,7 @@ def _ergo_prefill_down_op(
         y_out,
         block_m,
         eps,
+        v_buf,
     )
 
 
@@ -328,8 +330,9 @@ def run_prefill_down(
     y_out: torch.Tensor,
     block_m: int,
     eps: float = 1e-12,
+    v_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute zero-skipped 1D-TMA down_proj + post-expert RMSNorm + weighted combine for prefill (T > 32)."""
+    """Execute Tensor Core down_proj + post-expert RMSNorm + weighted combine for prefill (T > 32)."""
     _ergo_prefill_down_op(
         w_hbm,
         w_host,
@@ -348,5 +351,6 @@ def run_prefill_down(
         y_out,
         int(block_m),
         float(eps),
+        v_buf,
     )
     return y_out

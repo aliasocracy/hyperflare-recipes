@@ -124,17 +124,20 @@ def test_stage_query_validation_and_encoding():
     encoded = STAGE_CONTRACT.encode_query(query)
     assert StageQuery(**dict(encoded)) == query
 
+    assert StageQuery(rows=4, words=(1024, 0, 512, 0), min_cold=1).words == (1024, 0, 512, 0)
+
     for args in (
         (0, (1, 1, 1, 1), 1),
         (True, (1, 1, 1, 1), 1),
         (4, (1, 1, 1), 1),
-        (4, (1, 0, 1, 1), 1),
+        (4, (0, 0, 0, 0), 1),
+        (4, (1, -1, 1, 1), 1),
         (4, (1, True, 1, 1), 1),
         (4, (1, 1, 1, 1), 0),
         (4, (1, 1, 1, 1), 5),
         (4, (1, 1, 1, 1), True),
     ):
-        with pytest.raises(ValueError, match="four positive row extents"):
+        with pytest.raises(ValueError, match="four nonnegative row extents"):
             StageQuery(*args)
 
 

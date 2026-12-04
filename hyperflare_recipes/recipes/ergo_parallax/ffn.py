@@ -9,7 +9,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-MOE_MAX_CHUNK_TOKENS = 512
+MOE_MAX_CHUNK_TOKENS = 4096
 
 from b12x.preparation.types import plan_from_handle, require_prepared
 

@@ -139,7 +139,9 @@ class MegaMoeWorkspace:
 
                 prepare_split_down(kernel_cache)
                 max_decode_blocks = 256
-                probe_ts = tuple(t for t in (64, 128, 256, 512, 1024, 1536, g.capacity) if t <= g.capacity)
+                probe_ts = tuple(
+                    t for t in (64, 128, 256, 512, 1024, 1536, 2048, 3072, 3584, g.capacity) if t <= g.capacity
+                )
                 max_prefill_blocks = max(
                     max_decode_blocks,
                     *(g.experts + triton.cdiv(t * g.top_k, _tiered_block_m(g.experts, t, g.top_k)) for t in probe_ts),
@@ -149,10 +151,30 @@ class MegaMoeWorkspace:
                     *((g.experts + triton.cdiv(t * g.top_k, _tiered_block_m(g.experts, t, g.top_k)))
                       * _tiered_block_m(g.experts, t, g.top_k) for t in probe_ts),
                 )
-                self.sparse_act_idx = persistent_zeros((max_decode_blocks, g.intermediate), dtype=torch.int16, device=device)
+                buf_base = self.buffer.data_ptr()
+                l2_acts, l2_acts_sf = self.views[10], self.views[11]
+                l2_off = l2_acts.data_ptr() - buf_base
+                l2_bytes = l2_acts.numel() * l2_acts.element_size()
+                l2_sf_end = (l2_acts_sf.data_ptr() - buf_base) + l2_acts_sf.numel() * l2_acts_sf.element_size()
+
+                v_bytes = max_decode_blocks * 16 * g.hidden * torch.float32.itemsize
+                sav_bytes = max_decode_blocks * g.intermediate * 16 * torch.bfloat16.itemsize
+                sai_bytes = max_decode_blocks * g.intermediate * torch.int16.itemsize
+                if l2_off >= 0 and l2_off % 16 == 0 and l2_bytes >= v_bytes + sav_bytes + sai_bytes:
+                    # l1_only_sparse never uses DeepGEMM's L2 ring; alias decode sparse buffers onto it.
+                    o0 = l2_off
+                    o1 = o0 + v_bytes
+                    o2 = o1 + sav_bytes
+                    o3 = o2 + sai_bytes
+                    self.v_buf = self.buffer[o0:o1].view(torch.float32).view(max_decode_blocks, 16, g.hidden)
+                    self.sparse_act_val = self.buffer[o1:o2].view(torch.bfloat16).view(max_decode_blocks, g.intermediate, 16)
+                    self.sparse_act_idx = self.buffer[o2:o3].view(torch.int16).view(max_decode_blocks, g.intermediate)
+                else:
+                    self.sparse_act_idx = persistent_zeros((max_decode_blocks, g.intermediate), dtype=torch.int16, device=device)
+                    self.sparse_act_val = persistent_zeros((max_decode_blocks, g.intermediate, 16), dtype=torch.bfloat16, device=device)
+                    self.v_buf = persistent_zeros((max_decode_blocks, 16, g.hidden), dtype=torch.float32, device=device)
+
                 self.sparse_act_cnt = persistent_zeros((max_decode_blocks,), dtype=torch.int32, device=device)
-                self.sparse_act_val = persistent_zeros((max_decode_blocks, g.intermediate, 16), dtype=torch.bfloat16, device=device)
-                self.v_buf = persistent_zeros((max_decode_blocks, 16, g.hidden), dtype=torch.float32, device=device)
                 self.dense_act_val = persistent_zeros((max_prefill_rows, g.intermediate), dtype=torch.bfloat16, device=device)
                 self.sparse_meta = persistent_zeros((max_prefill_blocks, 258), dtype=torch.int32, device=device)
                 self.sparse_num_blocks = persistent_zeros((1,), dtype=torch.int32, device=device)
@@ -161,7 +183,14 @@ class MegaMoeWorkspace:
                 self.sparse_ready_chunk_tail = persistent_zeros((1,), dtype=torch.int32, device=device)
                 self.sparse_published_blocks = persistent_zeros((1,), dtype=torch.int32, device=device)
                 self.sparse_task_cursor = persistent_zeros((1,), dtype=torch.int32, device=device)
-                self.slot_out = persistent_zeros((g.capacity, g.top_k, g.hidden), dtype=torch.bfloat16, device=device)
+
+                combine_bytes = g.capacity * g.top_k * g.hidden * torch.bfloat16.itemsize
+                if l2_sf_end >= 0 and l2_sf_end % 16 == 0 and l2_sf_end + combine_bytes == nbytes:
+                    # l1_only_sparse skips DeepGEMM's combine pass; alias slot_out onto combine_token_buffer.
+                    self.slot_out = self.buffer[l2_sf_end:nbytes].view(torch.bfloat16).view(g.capacity, g.top_k, g.hidden)
+                else:
+                    self.slot_out = persistent_zeros((g.capacity, g.top_k, g.hidden), dtype=torch.bfloat16, device=device)
+
                 self.sum_sq_buf = persistent_zeros((g.capacity, g.top_k), dtype=torch.float32, device=device)
                 self.w2_placeholder = persistent_zeros((1, g.hidden, g.intermediate // 2), dtype=torch.int8, device=device)
                 record_numeric_tensor(self.w2_placeholder)
@@ -461,6 +490,7 @@ class _State:
                     output,
                     q.prefill_block_m,
                     q.post_norm_eps,
+                    ws.v_buf,
                 )
 
 
