@@ -436,6 +436,7 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
     )
     assert on.resolved_predictor_mode() == "none"
     assert on.adjust_weights_bytes(100 << 30, SimpleNamespace()) == (50 << 30)
+    assert on.adjust_weights_bytes(100 << 30, ParameterContext(world_size=2, gpus=())) == (75 << 30)
     assert on.reproduction_args(SimpleNamespace()) == ["--tiered-moe-offload", "--offload-extents-dir", str(tmp_path)]
     assert on.status_parts(SimpleNamespace()) == ["tiered MoE offload (none)"]
 
@@ -452,13 +453,12 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
     with_mixed = SimpleNamespace(mixed_prefill=SimpleNamespace(enabled=True))
 
     on.validate(ParameterContext(world_size=1, gpus=sm120, root=no_mixed))
+    on.validate(ParameterContext(world_size=2, gpus=sm120 * 2, root=no_mixed))
     on_glm.validate(ParameterContext(world_size=1, gpus=sm120, root=no_mixed))
     with pytest.raises(UsageError, match="--offload-predictor learned requires --offload-predictor-weights"):
         TieredMoeOffloadParameters(enabled=True, predictor_mode="learned").validate(
             ParameterContext(world_size=1, gpus=sm120, root=no_mixed),
         )
-    with pytest.raises(UsageError, match="single-GPU TP=1"):
-        on.validate(ParameterContext(world_size=2, gpus=sm120, root=no_mixed))
     with pytest.raises(UsageError, match="SM120/SM121"):
         on.validate(ParameterContext(world_size=1, gpus=sm103, root=no_mixed))
     with pytest.raises(UsageError, match=r"^--tiered-moe-offload cannot accompany --mixed-prefill$"):
@@ -476,6 +476,57 @@ def test_tiered_moe_config_bounds(tmp_path):
         TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, predictor_mode="invalid")
     with pytest.raises(ValueError, match="predictor_mode='learned' requires predictor_weights_path"):
         TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, predictor_mode="learned")
+    with pytest.raises(ValueError, match="unsupported router_score_mode"):
+        TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, router_score_mode="bogus")
+    with pytest.raises(ValueError, match="invalid tensor-parallel rank/world_size"):
+        TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, rank=2, world_size=2)
+    cfg_sqrt = TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, router_score_mode="sqrtsoftplus", rank=1, world_size=2)
+    assert cfg_sqrt.router_score_code == 2
+
+
+def test_deepseek41_tp2_offload_planning_and_rank_extent_namespacing(tmp_path: Path):
+    from dataclasses import replace
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    import hyperflare_recipes.recipes.deepseek41.recipe as ds41_recipe
+
+    # Without --tiered-moe-offload, TP2 is excluded from candidate world sizes.
+    default_params = ds41_recipe.RECIPE.parameters
+    ctx = ParameterContext(
+        recipe=ds41_recipe.RECIPE,
+        checkpoint=ds41_recipe.RECIPE.checkpoints[0],
+        root=default_params,
+        defaults=default_params,
+        gpus=(SimpleNamespace(capability=(12, 0)),) * 2,
+    )
+    assert 2 not in default_params.filter_world_sizes((2, 3, 4, 6), ctx)
+
+    # With --tiered-moe-offload, TP2 is allowed and per-rank resident weight estimate fits on 96 GiB.
+    off_params = replace(
+        default_params,
+        tiered_moe_offload=replace(default_params.tiered_moe_offload, enabled=True),
+    )
+    ctx_off = replace(ctx, root=off_params, world_size=2)
+    assert 2 in off_params.filter_world_sizes((2, 3, 4, 6), ctx_off)
+    off_params.validate(ctx_off)
+    est_tp2 = ds41_recipe.RECIPE.weights_bytes(ds41_recipe.RECIPE.checkpoints[0], 2, off_params)
+    assert 5 << 30 < est_tp2 < 20 << 30
+
+    # TP2 ranks get distinct per-rank extent directories even when sharing --offload-extents-dir.
+    params_dir = replace(off_params.tiered_moe_offload, extents_dir=str(tmp_path / "ext"))
+    att0 = TieredMoeAttachment.configure(
+        params_dir, model_tag="deepseek41", num_layers=40, num_experts=384, hidden_size=5120,
+        intermediate_size=1152, top_k=6, kernel_cache=tmp_path, router_score_mode="sqrtsoftplus",
+        rank=0, world_size=2,
+    )
+    att1 = TieredMoeAttachment.configure(
+        params_dir, model_tag="deepseek41", num_layers=40, num_experts=384, hidden_size=5120,
+        intermediate_size=1152, top_k=6, kernel_cache=tmp_path, router_score_mode="sqrtsoftplus",
+        rank=1, world_size=2,
+    )
+    assert att0.config is not None and att1.config is not None
+    assert att0.config.extents_dir == tmp_path / "ext" / "tp2_rank0"
+    assert att1.config.extents_dir == tmp_path / "ext" / "tp2_rank1"
+    assert att0.config.router_score_code == 2
 
 
 def _build_synthetic_shadow_recur_ckpt(
@@ -666,6 +717,7 @@ def test_recipes_and_parameters_remain_lazy_without_torch_import():
         "import hyperflare_recipes.parameters; "
         "import hyperflare_recipes.recipes.glm53.recipe; "
         "import hyperflare_recipes.recipes.qwen38.recipe; "
+        "import hyperflare_recipes.recipes.deepseek41.recipe; "
         "bad = [m for m in ('torch', 'transformers', 'flare_heliopause', 'pynvml', 'huggingface_hub') if m in sys.modules]; "
         "assert not bad, f'eagerly imported: {bad}'"
     )
@@ -677,6 +729,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     from dataclasses import dataclass, replace
     from types import SimpleNamespace
     import hyperflare_recipes.components.tiered_moe_offload as offload_mod
+    import hyperflare_recipes.recipes.deepseek41.bootstrap as ds41_bootstrap
+    import hyperflare_recipes.recipes.deepseek41.recipe as ds41_recipe
     import hyperflare_recipes.recipes.glm53.bootstrap as glm53_bootstrap
     import hyperflare_recipes.recipes.glm53.frontend as glm53_frontend
     import hyperflare_recipes.recipes.glm53.recipe as glm53_recipe
@@ -695,6 +749,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         chat_template: object = None
         draft_snapshot: object = None
         geometry: object = None
+        draft_checkpoint: object = None
+        sm103: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
         assert mode == "learned"
@@ -769,3 +825,37 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "glm53_model.safetensors")
     assert glm_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+    # Exercise deepseek41.recipe.prepare with default --tiered-moe-offload (auto -> learned, TP2).
+    import ignition.preparation.rank_group as rank_group_mod
+
+    ds41_seen = {}
+    ds41_params = replace(
+        ds41_recipe.RECIPE.parameters,
+        tiered_moe_offload=replace(ds41_recipe.RECIPE.parameters.tiered_moe_offload, enabled=True),
+    )
+    ds41_plan = SimpleNamespace(
+        parameters=ds41_params,
+        speculation=None,
+        world_size=2,
+        gpus=(0, 1),
+        hub_cache=tmp_path,
+        checkpoint=ds41_recipe.RECIPE.checkpoints[0],
+        minimum_pages=0,
+    )
+    monkeypatch.setattr(
+        ds41_recipe,
+        "common_preparation_kwargs",
+        lambda plan, **kw: {"parameters": plan.parameters, "kernel_cache": kw["kernel_cache"]},
+    )
+    monkeypatch.setattr(ds41_bootstrap, "PreparationConfig", _StubConfig)
+    monkeypatch.setattr(
+        rank_group_mod,
+        "prepare_group",
+        lambda snapshot, config, fn, **kw: ds41_seen.setdefault("config", config),
+    )
+    ds41_recipe.prepare(tmp_path, ds41_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_mode == "learned"
+    assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
+    assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
+    assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None

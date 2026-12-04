@@ -1867,6 +1867,19 @@ __global__ void shadow_swiglu_down_res_kernel(
 }
 
 // Dual-horizon parallel scorer: blockIdx.y == 0 scores DMA horizon, blockIdx.y == 1 scores NVMe horizon SIMULTANEOUSLY!
+// Router scoring activation matching b12x/moe/_shared/routing.py:
+//   0 = softmax (raw logit), 1 = sigmoid + bias, 2 = sqrtsoftplus + bias.
+__device__ __forceinline__ float router_score_activate(float lg, float rb, int score_mode) {
+    if (score_mode == 1) {
+        return 1.0f / (1.0f + expf(-lg)) + rb;
+    }
+    if (score_mode == 2) {
+        float sp = fmaxf(lg, 0.0f) + log1pf(expf(-fabsf(lg)));
+        return sqrtf(sp) + rb;
+    }
+    return lg;
+}
+
 __global__ void score_horizons_dual_kernel(
     const uint8_t* control_raw,
     const int64_t* dir_meta,
@@ -1932,7 +1945,7 @@ __global__ void score_horizons_dual_kernel(
                 float sq = warp_sum(acc_q[k]);
                 if (lane == 0) {
                     float lg = gamma * sh + sq + qb;
-                    out_base[(t0 + k) * E + e] = is_sigmoid ? (1.0f / (1.0f + expf(-lg)) + rb) : lg;
+                    out_base[(t0 + k) * E + e] = router_score_activate(lg, rb, is_sigmoid);
                 }
             }
         }
@@ -2140,7 +2153,7 @@ __global__ void issue_prefetch_kernel(
 
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
-    const int eff_tok = min(n_tok, 6);
+    const int eff_tok = min(n_tok, 8);
     const int dyn_cap = is_nvme_warm
         ? max(4, eff_tok * 2)
         : (has_ram_tier ? (large_slab ? max(6, eff_tok * 2 + 4) : max(6, eff_tok * 3 + 3))
@@ -3051,6 +3064,19 @@ void tiered_moe_wait_and_gather(
     torch::Tensor layer_a1g, torch::Tensor layer_w1a, torch::Tensor layer_a2g, torch::Tensor layer_w2a,
     int layer, int E, int64_t slab_bytes, int64_t b_w1, int64_t b_w2, int64_t b_w1s, int64_t b_w2s
 ) {
+    // Materialize tiered_moe_gather_kernel before tiered_moe_wait_kernel launches so
+    // CUDA lazy module loading cannot serialize against the concurrent host DMA stream.
+    static uint64_t gather_loaded_mask = 0;
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
+        const uint64_t bit = uint64_t{1} << cur_dev;
+        if ((gather_loaded_mask & bit) == 0) {
+            cudaFuncAttributes gather_attr{};
+            if (cudaFuncGetAttributes(&gather_attr, tiered_moe_gather_kernel) == cudaSuccess) {
+                gather_loaded_mask |= bit;
+            }
+        }
+    }
     auto stream = c10::cuda::getCurrentCUDAStream();
     tiered_moe_wait_kernel<<<1, 128, 0, stream>>>(
         control.data_ptr<uint8_t>(),
@@ -3069,7 +3095,7 @@ void tiered_moe_wait_and_gather(
         device_pool.data_ptr<uint8_t>(),
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
         gather_src_slots.data_ptr<int32_t>(),
-        stg_w1.data_ptr<uint8_t>(), stg_w2.data_ptr<uint8_t>(),
+        reinterpret_cast<uint8_t*>(stg_w1.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2.data_ptr()),
         reinterpret_cast<uint8_t*>(stg_w1s.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2s.data_ptr()),
         stg_a1g.data_ptr<float>(), stg_w1a.data_ptr<float>(),
         stg_a2g.data_ptr<float>(), stg_w2a.data_ptr<float>(),

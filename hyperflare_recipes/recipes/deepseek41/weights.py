@@ -105,14 +105,15 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False):
+             row_shard_attention=False, tiered_packer=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
-                                 engram_full_projection=engram_full_projection) as loader:
+                                 engram_full_projection=engram_full_projection,
+                                 tiered_packer=tiered_packer) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -142,11 +143,12 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
-                 expert_scale_compression=None, engram_full_projection=None):
+                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
+        self.tiered_packer = tiered_packer
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
@@ -156,12 +158,13 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.shard = shard
         self._expert_scale_scratch = {}
 
-    def load_experts(self, prefixes, interval):
+    def load_experts(self, prefixes, interval, *, scale_compression=...):
         text = self.config.text
+        compression = self.expert_scale_compression if scale_compression is ... else scale_compression
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
-            scale_compression=self.expert_scale_compression, scale_scratch=self._expert_scale_scratch)
+            scale_compression=compression, scale_scratch=self._expert_scale_scratch)
 
     def _selected_names(self):
         return {name for name in super()._selected_names()
@@ -213,9 +216,20 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
-        experts = self.load_experts(
-            [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
-            interval)
+        if not draft and self.tiered_packer is not None:
+            experts = self.tiered_packer.load_or_ingest(
+                layer,
+                lambda: self.load_experts(
+                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
+                    interval,
+                    scale_compression=None,
+                ),
+                device=self.device,
+            )
+        else:
+            experts = self.load_experts(
+                [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
+                interval)
         shared_down = (
             self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
             if should_pack_unpadded_k64(interval[1] - interval[0], self.device)

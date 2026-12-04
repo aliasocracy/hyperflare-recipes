@@ -248,8 +248,13 @@ def _assert_gathered_matches(
 
 
 @pytest.fixture(scope="module")
-def kernel_mod(tmp_path_factory):
-    return init_tiered_kernel(tmp_path_factory.mktemp("tiered_moe_kernel_cache"))
+def kernel_cache_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("tiered_moe_kernel_cache")
+
+
+@pytest.fixture(scope="module")
+def kernel_mod(kernel_cache_dir):
+    return init_tiered_kernel(kernel_cache_dir)
 
 
 def test_tiered_moe_cuda_non_live_noop_and_undersized_pool_rejection(kernel_mod):
@@ -703,6 +708,188 @@ def test_tiered_moe_cuda_shadow_recur_embed_and_direct_prefetch(kernel_mod):
         worker.wait_idle()
         direct_cmds = worker.commands_seen[cmds_before:]
         assert any(op == OPCODE_HOST_TO_DEV and ext == 1 * E + 5 for op, ext, _, _ in direct_cmds)
+
+        # 4. sqrtsoftplus router scoring (mode=2, DeepSeek V4.1 Flash) computes sqrt(softplus(x)) + bias
+        #    and issues DMA prefetch for RAM-resident expert 3 on layer 4.
+        w_router_sp = torch.zeros((E, H), dtype=torch.bfloat16, device=device)
+        bias_sp = torch.full((E,), -2.0, dtype=torch.float32, device=device)
+        bias_sp[3] = 6.0  # in RAM -> triggers HOST_TO_DEV at layer 4
+        cmds_before = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                state[0], state[1], state[2],
+                state[3], state[4],
+                state[5], state[6], state[7], state[8],
+                state[9], state[10], state[11],
+                state[13], state[14], state[15], state[16], state[17],
+                state[18], state[19], state[20], state[21],
+                h_in, nv, logits_scratch,
+                w_router_sp, bias_sp, 4, 4,
+                None, None, -1, 0,
+                2, 2, 48,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        import math
+        expected_sp_3 = math.sqrt(math.log(2.0)) + 6.0
+        assert abs(float(logits_scratch[3].item()) - expected_sp_3) < 1e-4
+        sp_cmds = worker.commands_seen[cmds_before:]
+        assert any(op == OPCODE_HOST_TO_DEV and ext == 4 * E + 3 for op, ext, _, _ in sp_cmds)
     finally:
         worker.stop()
         control.close()
+
+
+def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cache_dir):
+    """Pack real b12x MXFP4 QMMA_REPACKED experts (DeepSeek V4.1 Flash layout) and verify exact numerical parity."""
+    from b12x.moe import fused_moe as moe
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+        TieredMoeRuntime,
+    )
+
+    device = torch.device("cuda:0")
+    L, E, H, I_local, top_k = 2, 16, 512, 256, 4
+    T = 4
+    torch.manual_seed(42)
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=10.0,
+        ),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
+    )
+
+    ref_experts = []
+    for _ in range(L):
+        packed = moe.PackedWeights(
+            w13=torch.randint(0, 256, (E, 2 * I_local, H // 2), dtype=torch.uint8, device=device),
+            w2=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, device=device),
+            w13_block_scales=torch.randint(120, 132, (E, 2 * I_local, H // 32), dtype=torch.uint8, device=device),
+            w2_block_scales=torch.randint(120, 132, (E, H, I_local // 32), dtype=torch.uint8, device=device),
+            w13_global_scales=torch.ones(E, dtype=torch.float32, device=device),
+            w2_global_scales=torch.ones(E, dtype=torch.float32, device=device),
+        )
+        ref_experts.append(moe.prepare_weights(plan=plan, weights=packed))
+
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
+        extents_dir=tmp_path / "mxfp4_ext", predictor_mode="none",
+        s_active_decode=16, s_active_prefill=16, router_score_mode="sqrtsoftplus",
+        rank=1, world_size=2,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    scales = [packer.ingest_layer(l, ref_experts[l], device=device) for l in range(L)]
+
+    routers = tuple(torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05 for _ in range(L))
+    biases = tuple(torch.zeros((E,), dtype=torch.float32, device=device) for _ in range(L))
+    rt = TieredMoeRuntime(
+        cfg, packer, router_weights=routers, router_biases=biases,
+        device=device, kernel_cache=kernel_cache_dir, core_storage=None,
+    )
+    # Build backing slab tensor from the serialized segments so _HostTransferWorker serves real packed slabs.
+    slab_bytes = rt.layout.slab_bytes
+    seg_raw = [p.read_bytes() for p in rt.seg_paths]
+    dir_raw = rt.dir_path.read_bytes()
+    disk_slabs = torch.empty((L * E, slab_bytes), dtype=torch.uint8)
+    for idx in range(L * E):
+        seg_idx, _rsv, off, nb = struct.unpack_from("<IIQQ", dir_raw, idx * 24)
+        disk_slabs[idx, :nb].copy_(torch.frombuffer(bytearray(seg_raw[seg_idx][off : off + nb]), dtype=torch.uint8))
+
+    # Populate control header for a 3-tier split (bypass=16 + 8 persistent VRAM slots, 16 RAM slots -> forces misses!).
+    vram_slots = min(rt.device_pool.shape[0], 24)
+    ram_slots = 16
+    worker = _HostTransferWorker(
+        control=rt.control_region,
+        device_pool=rt.device_pool[:vram_slots],
+        device_completions=rt.device_completions,
+        disk_slabs=disk_slabs,
+        host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=cfg.ring_capacity,
+        completion_slots=cfg.completion_slots,
+        use_device_completions=True,
+    )
+    compute_stream = torch.cuda.Stream(device=device)
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            rt.mod.tiered_moe_init(
+                rt.control_tensor, rt.device_completions, rt.dir_meta,
+                rt.layer_weights, rt.priority_order,
+                rt.vram_slot, rt.ram_slot,
+                rt.inflight_slot, rt.inflight_is_bypass, rt.inflight_comp, rt.inflight_cookie,
+                rt.ram_inflight_slot, rt.ram_inflight_comp, rt.ram_inflight_cookie,
+                rt.admit_score,
+                rt.vram_owner, rt.vram_last_use, rt.vram_pin_step, rt.vram_slot_comp, rt.vram_slot_cookie,
+                rt.ram_owner, rt.ram_last_use, rt.ram_slot_comp, rt.ram_slot_cookie,
+                rt.init_status,
+                L, E, slab_bytes, rt.max_vram_slots, rt.max_ram_slots, 16, 16,
+            )
+        compute_stream.synchronize()
+        assert int(rt.init_status.item()) == 0
+
+        x = torch.randn((T, H), dtype=torch.bfloat16, device=device)
+        ids = torch.tensor([[0, 3, 9, 15], [1, 4, 10, 14], [2, 5, 11, 13], [0, 7, 12, 15]], dtype=torch.int32, device=device)
+        wts = torch.full((T, top_k), 1.5 / top_k, dtype=torch.float32, device=device)
+        out_ref = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+        out_off = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="mxfp4-offload-parity",
+            workload_schema="mxfp4-offload",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            ref_ops = [
+                PreparedRoutedExperts(
+                    x, ref_experts[l], ids, wts, out_ref, session=session, name=f"ref_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            off_ops = [
+                PreparedRoutedExperts(
+                    x, scales[l], ids, wts, out_off, session=session, name=f"off_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            session.tune(show_progress=False)
+            session.freeze()
+
+            for l in range(L):
+                with torch.cuda.stream(compute_stream):
+                    y_ref = ref_ops[l](x, ids, wts)
+                    y_off = off_ops[l](x, ids, wts)
+                compute_stream.synchronize()
+                u = int(rt.active_count.item())
+                eids = rt.active_expert_ids[:u].cpu().tolist()
+                impl = ref_experts[l]._impl
+                # Verify bit-exact 3-tier slab gathering across VRAM, RAM, and Disk tiers.
+                for i, e in enumerate(eids):
+                    assert torch.equal(rt.stg_w1[i], impl.w1_fp4[e])
+                    assert torch.equal(rt.stg_w2[i], impl.w2_fp4[e])
+                    assert torch.equal(rt.stg_w1s[i], impl.w1_blockscale[e])
+                    assert torch.equal(rt.stg_w2s[i], impl.w2_blockscale[e])
+                # Single-slot routing isolates cross-expert atomicAdd order -> exact 0.0 bit-parity on all 4 slots.
+                for k in range(top_k):
+                    wts_single = torch.zeros_like(wts)
+                    wts_single[:, k] = wts[:, k]
+                    with torch.cuda.stream(compute_stream):
+                        y_ref_1 = ref_ops[l](x, ids, wts_single)
+                        y_off_1 = off_ops[l](x, ids, wts_single)
+                    compute_stream.synchronize()
+                    assert torch.equal(y_off_1, y_ref_1), f"layer {l} slot {k} single-expert MXFP4 mismatch"
+                # Full top_k=4 routing matches within BF16 cross-expert atomicAdd reduction order.
+                rel_l2 = (y_off.float() - y_ref.float()).norm() / y_ref.float().norm().clamp_min(1e-6)
+                assert float(rel_l2.item()) < 5e-3, f"layer {l} MXFP4 rel_l2={rel_l2.item():.6f}"
+                assert off_ops[l].accepts_prequant_mxfp8 == ref_ops[l].accepts_prequant_mxfp8
+    finally:
+        worker.stop()
+        rt.close()

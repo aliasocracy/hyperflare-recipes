@@ -31,6 +31,7 @@ from hyperflare_recipes.parameters import (
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
+    TieredMoeOffloadParameters,
 )
 from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
@@ -56,6 +57,10 @@ class DeepSeek41Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
+    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+        offloaded_expert_bytes=288_777_830_400,
+        default_predictor_model="deepseek41",
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_body_choices=("mxfp8",),
@@ -120,6 +125,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if not self.tiered_moe_offload.enabled:
+            sizes = tuple(size for size in sizes if size != 2)
         if self.vocabulary_parallel_sampling:
             sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
         if self.row_shard_prefill:
@@ -161,6 +168,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+        if self.tiered_moe_offload.enabled and self.row_shard_prefill:
+            raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -175,7 +184,20 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.tiered_moe_offload.enabled
+            and context.recipe is not None
+            and context.checkpoint is not None
+            and context.world_size is not None
+        ):
+            # Offloaded backbone routed experts bypass CSF scale compression; start from
+            # native device bytes to avoid double-subtracting CSF backbone scale savings.
+            base = context.recipe.base_weights_bytes(
+                context.checkpoint, context.world_size, self.speculation,
+            )
+            weights_bytes = self.tiered_moe_offload.adjust_weights_bytes(base, context)
+        else:
+            weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -213,10 +235,18 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if plan.speculation is not None and plan.speculation.method == "dfly2"
         else None
     )
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload, model_tag="deepseek41", hub_cache=plan.hub_cache,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
@@ -241,10 +271,10 @@ RECIPE = Recipe(
     usage=usage,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)
+            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
         }), draft_bytes=7_932_874_632),
         "dfly2": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (3, 4, 6)
+            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
         }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
     }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
@@ -285,6 +315,6 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (3, 4, 6)}),
+    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
 )

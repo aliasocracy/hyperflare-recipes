@@ -380,8 +380,8 @@ def _fake_embed_prefetch(
 # ==================== ShadowRecurDepthAttn Checkpoint Schema ====================
 
 DEFAULT_PREDICTOR_REPOSITORY = "local-inference-lab/hyperflare-offload-predictors"
-DEFAULT_PREDICTOR_REVISION = "dcde6ca1e9e0a598b4d9ab6b76b0b179a8d30fe0"
-DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({"glm53", "qwen38"})
+DEFAULT_PREDICTOR_REVISION = "1ce9d152dbce94db317fa7314e11530b0d27520d"
+DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({"glm53", "qwen38", "deepseek41"})
 
 MAX_SUPPORTED_EXPERTS = 1024
 MAX_SHADOW_LAYERS = 128
@@ -655,6 +655,13 @@ def validate_offload_checkpoint(
 # ==================== Configuration, Packer, Runtime, and Drop-in Module ====================
 
 
+ROUTER_SCORE_MODES: dict[str, int] = {
+    "softmax": 0,
+    "sigmoid": 1,
+    "sqrtsoftplus": 2,
+}
+
+
 @dataclass(frozen=True)
 class TieredMoeConfig:
     """Model-agnostic geometry and predictor configuration for 3-tier MoE offload."""
@@ -670,8 +677,11 @@ class TieredMoeConfig:
     s_active_decode: int = 96
     s_active_prefill: int = 128
     is_sigmoid_router: bool = False
+    router_score_mode: str | None = None  # "softmax", "sigmoid", or "sqrtsoftplus"
     k_dma: int = 2
     k_nvme: int = 4
+    rank: int = 0
+    world_size: int = 1
     ring_capacity: int = DEFAULT_RING_CAPACITY
     completion_slots: int = DEFAULT_COMPLETION_SLOTS
     max_host_pool_bytes: int = 0
@@ -683,6 +693,12 @@ class TieredMoeConfig:
             raise ValueError(f"unsupported predictor_mode {self.predictor_mode!r}")
         if self.predictor_mode == "learned" and self.predictor_weights_path is None:
             raise ValueError("predictor_mode='learned' requires predictor_weights_path")
+        if self.router_score_mode is None:
+            object.__setattr__(self, "router_score_mode", "sigmoid" if self.is_sigmoid_router else "softmax")
+        elif self.router_score_mode not in ROUTER_SCORE_MODES:
+            raise ValueError(f"unsupported router_score_mode {self.router_score_mode!r}")
+        if self.world_size <= 0 or not (0 <= self.rank < self.world_size):
+            raise ValueError(f"invalid tensor-parallel rank/world_size: rank={self.rank}, world_size={self.world_size}")
         if self.num_layers <= 0:
             raise ValueError("num_layers must be positive")
         if self.num_experts <= 0 or self.num_experts > MAX_SUPPORTED_EXPERTS:
@@ -693,13 +709,18 @@ class TieredMoeConfig:
             raise ValueError("staging capacity must not exceed 128")
 
     @property
+    def router_score_code(self) -> int:
+        assert self.router_score_mode is not None
+        return ROUTER_SCORE_MODES[self.router_score_mode]
+
+    @property
     def s_active_max(self) -> int:
         return max(self.s_active_decode, self.s_active_prefill)
 
 
 @dataclass(frozen=True)
 class ExpertSlabLayout:
-    """Byte geometry of one 4 KiB-aligned packed 4-tensor b12x NVFP4 expert slab."""
+    """Byte geometry of one 4 KiB-aligned packed 4-tensor b12x FP4 expert slab."""
 
     b_w1: int
     b_w2: int
@@ -717,6 +738,7 @@ class ExpertSlabLayout:
     template_outer_plan: Any
     template_impl_plan: Any
     template_impl_type: type
+    template_rep_spec: tuple[type, str, Any, type, dict[str, Any]] | None = None
 
 
 @weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
@@ -784,6 +806,9 @@ class TieredExpertExtentPacker:
         if (
             meta.get("num_layers") != self.config.num_layers
             or meta.get("num_experts") != self.config.num_experts
+            or meta.get("intermediate_size", self.config.intermediate_size) != self.config.intermediate_size
+            or meta.get("rank", 0) != self.config.rank
+            or meta.get("world_size", 1) != self.config.world_size
             or meta.get("slab_bytes") != layout.slab_bytes
             or meta.get("b_w1") != layout.b_w1
             or meta.get("b_w2") != layout.b_w2
@@ -873,8 +898,37 @@ class TieredExpertExtentPacker:
         if layer_idx != len(self.layer_scales):
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         impl = prepared._impl
-        if impl.nvfp4_csf is not None or impl.representation is not None:
-            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x NVFP4 PreparedExperts")
+        if (
+            impl.nvfp4_csf is not None
+            or getattr(impl, "mxfp4_csf", None) is not None
+            or getattr(impl, "mxfp4_csf_inline", None) is not None
+        ):
+            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+
+        rep_spec: tuple[type, str, Any, type, dict[str, Any]] | None = None
+        if impl.representation is not None:
+            rep = impl.representation
+            rep_val = getattr(rep, "value", None)
+            required_attrs = ("w13_rp", "w13_sfb", "w2_rp", "w2_sfb")
+            if rep_val is None or not all(hasattr(rep_val, attr) for attr in required_attrs):
+                raise ValueError(
+                    f"unsupported prepared expert representation {type(rep_val).__name__}; "
+                    "expected 4-tensor repacked weights aliasing w1_fp4/w2_fp4/w1_blockscale/w2_blockscale"
+                )
+            if (
+                rep_val.w13_rp.data_ptr() != impl.w1_fp4.data_ptr()
+                or rep_val.w2_rp.data_ptr() != impl.w2_fp4.data_ptr()
+                or rep_val.w13_sfb.data_ptr() != impl.w1_blockscale.data_ptr()
+                or rep_val.w2_sfb.data_ptr() != impl.w2_blockscale.data_ptr()
+            ):
+                raise ValueError(
+                    "repacked expert representation must alias w1_fp4, w2_fp4, w1_blockscale, and w2_blockscale"
+                )
+            scalar_meta = {
+                k: v for k, v in vars(rep_val).items()
+                if k not in (*required_attrs, "num_experts") and not isinstance(v, torch.Tensor)
+            }
+            rep_spec = (type(rep), rep.quant_mode, rep.layout, type(rep_val), scalar_meta)
 
         w1 = impl.w1_fp4.contiguous()
         w2 = impl.w2_fp4.contiguous()
@@ -900,6 +954,7 @@ class TieredExpertExtentPacker:
                 w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
                 w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
                 template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+                template_rep_spec=rep_spec,
             )
             self._reuse_existing = self._check_existing(self.layout)
 
@@ -929,10 +984,10 @@ class TieredExpertExtentPacker:
             if self._cur_seg_file is None or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0):
                 self._open_next_segment()
 
-            w1_cpu = w1.view(torch.uint8).reshape(E, b_w1).cpu()
-            w2_cpu = w2.view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.view(torch.uint8).reshape(E, b_w2s).cpu()
+            w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
+            w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
+            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             packed[:, 0:b_w1].copy_(w1_cpu)
             packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
@@ -964,6 +1019,9 @@ class TieredExpertExtentPacker:
             self._manifest_path.write_text(json.dumps({
                 "num_layers": self.config.num_layers,
                 "num_experts": self.config.num_experts,
+                "intermediate_size": self.config.intermediate_size,
+                "rank": self.config.rank,
+                "world_size": self.config.world_size,
                 "slab_bytes": self.layout.slab_bytes,
                 "b_w1": self.layout.b_w1,
                 "b_w2": self.layout.b_w2,
@@ -1175,10 +1233,26 @@ class TieredMoeRuntime:
             geometry=replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
             _impl=stg_impl_plan,
         )
+        stg_rep = None
+        if self.layout.template_rep_spec is not None:
+            rep_cls, rep_qmode, rep_layout, val_cls, scalar_meta = self.layout.template_rep_spec
+            stg_rep = rep_cls(
+                quant_mode=rep_qmode,
+                layout=rep_layout,
+                value=val_cls(
+                    w13_rp=self.stg_w1,
+                    w13_sfb=self.stg_w1s,
+                    w2_rp=self.stg_w2,
+                    w2_sfb=self.stg_w2s,
+                    num_experts=S_max,
+                    **scalar_meta,
+                ),
+            )
         stg_impl = self.layout.template_impl_type(
             plan=stg_impl_plan,
             a1_gscale=self.stg_a1g, w1_fp4=self.stg_w1, w1_blockscale=self.stg_w1s, w1_alphas=self.stg_w1a,
             a2_gscale=self.stg_a2g, w2_fp4=self.stg_w2, w2_blockscale=self.stg_w2s, w2_alphas=self.stg_w2a,
+            representation=stg_rep,
         )
         self.staged_experts_weights = fused_moe.PreparedExperts(plan=stg_outer_plan, _impl=stg_impl)
 
@@ -1376,7 +1450,7 @@ class TieredMoeRuntime:
             return
         if embedding.shape[0] > 8:
             return  # Decode / low-concurrency speculative path only
-        width = min(int(embedding.shape[0]), 6) if spec_width is None else spec_width
+        width = min(int(embedding.shape[0]), 8) if spec_width is None else spec_width
         m_dma = max(8, min(14, int(round(self.config.top_k * (0.85 + 0.30 * max(width - 1, 0))))))
         m_nvme = max(10, min(16, int(round(self.config.top_k * (1.00 + 0.30 * max(width - 1, 0))))))
         for el in sorted(self.embed_pred_weights):
@@ -1391,7 +1465,7 @@ class TieredMoeRuntime:
                 embedding, num_valid_tokens,
                 fc1_w, fc1_b, fc2_w, fc2_b,
                 self.router_weights[el], self.router_biases[el],
-                el, m_dma_el, m_nvme_el, width, int(self.config.is_sigmoid_router),
+                el, m_dma_el, m_nvme_el, width, self.config.router_score_code,
                 self.config.max_bg_inflight, gamma_e, cal_a, cal_b, use_cal, top_k_m, self.cache_dir,
             )
 
@@ -1500,8 +1574,11 @@ class TieredMoeAttachment:
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
         is_sigmoid_router: bool = False,
+        router_score_mode: str | None = None,
         k_dma: int = 2,
         k_nvme: int = 4,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> TieredMoeAttachment:
         if params is None or not params.enabled:
             return cls(params)
@@ -1513,11 +1590,12 @@ class TieredMoeAttachment:
             model_tag=default_tag,
             hub_cache=hub_cache,
         )
-        extents_dir = (
+        base_extents_dir = (
             Path(params.extents_dir)
             if params.extents_dir is not None
             else Path(kernel_cache) / "tiered-moe-extents" / model_tag
         )
+        extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if world_size > 1 else base_extents_dir
         cfg = TieredMoeConfig(
             num_layers=num_layers,
             num_experts=num_experts,
@@ -1530,8 +1608,11 @@ class TieredMoeAttachment:
             s_active_decode=s_active_decode,
             s_active_prefill=s_active_prefill,
             is_sigmoid_router=is_sigmoid_router,
+            router_score_mode=router_score_mode,
             k_dma=k_dma,
             k_nvme=k_nvme,
+            rank=rank,
+            world_size=world_size,
         )
         return cls(params, cfg, TieredExpertExtentPacker(cfg), kernel_cache=kernel_cache)
 
@@ -1711,7 +1792,7 @@ class PreparedTieredRoutedExperts:
             raise ValueError(
                 "tiered MoE offloading does not support custom routing specs or activation_mode overrides"
             )
-        effective_width = min(int(source.shape[0]), 6) if spec_width is None else spec_width
+        effective_width = min(int(source.shape[0]), 8) if spec_width is None else spec_width
         return cls(
             source,
             runtime,
@@ -1782,7 +1863,7 @@ class PreparedTieredRoutedExperts:
             self._pred_meta = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0)
             self._shadow_shared_weights = []
             self._inv_h_scale = 1.0
-        w_eff = min(max(self.spec_width, self.tokens), 6)
+        w_eff = min(max(self.spec_width, self.tokens), 8)
         self._w_eff = w_eff
         self._m_dma = max(8, min(16, int(round(self.top_k * (0.90 + 0.35 * (w_eff - 1))))))
         self._m_nvme = max(10, min(18, int(round(self.top_k * (1.05 + 0.35 * (w_eff - 1))))))
@@ -1807,6 +1888,10 @@ class PreparedTieredRoutedExperts:
     def binding(self):
         return getattr(self.staged, "binding", None)
 
+    @property
+    def accepts_prequant_mxfp8(self) -> bool:
+        return bool(getattr(self.staged, "accepts_prequant_mxfp8", False))
+
     def functional(self, *, session: PreparationSession):
         self.staged.functional(session=session)
         self._example_local_ids = None
@@ -1819,8 +1904,17 @@ class PreparedTieredRoutedExperts:
         ids: torch.Tensor,
         weights: torch.Tensor,
         *,
+        router_logits: torch.Tensor | None = None,
+        selected_logits: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
+        prequant_a_values: torch.Tensor | None = None,
+        prequant_a_scales: torch.Tensor | None = None,
+        a_scales: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del router_logits, selected_logits, image_mask
+        if a_scales is not None:
+            raise ValueError("tiered MoE offloading does not support prequantized a_scales inputs")
         rt = self.runtime
         E = rt.config.num_experts
 
@@ -1853,7 +1947,7 @@ class PreparedTieredRoutedExperts:
                         self._w_router_dma, self._bias_dma,
                         self._w_router_nvme, self._bias_nvme,
                         self.layer, self._tl_dma, self._m_dma, self._tl_nvme, self._m_nvme,
-                        self._w_eff, int(rt.config.is_sigmoid_router),
+                        self._w_eff, rt.config.router_score_code,
                         rt.config.max_bg_inflight,
                         self._inv_h_scale, gd, gn, cad, cbd, can, cbn, use_cal, self.top_k,
                         self.stream_handle, rt.cache_dir,
@@ -1865,7 +1959,7 @@ class PreparedTieredRoutedExperts:
                         self._w_router_dma, self._bias_dma,
                         self._w_router_nvme, self._bias_nvme,
                         self._tl_dma, self._m_dma, self._tl_nvme, self._m_nvme,
-                        self._w_eff, int(rt.config.is_sigmoid_router),
+                        self._w_eff, rt.config.router_score_code,
                         rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                     )
 
@@ -1878,7 +1972,13 @@ class PreparedTieredRoutedExperts:
             )
 
             # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
-            out = self.staged(source, local_ids, local_weights)
+            out = self.staged(
+                source,
+                local_ids,
+                local_weights,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+            )
 
             # 5. Join concurrent predictor stream before Layer l+1 begins.
             #    Pass source, ids, weights, and num_valid_tokens so Inductor keeps their
@@ -1909,7 +2009,13 @@ class PreparedTieredRoutedExperts:
                 local_ids, rt.pred_scratch,
                 self.layer, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
             )
-            part = self.staged(source, local_ids, local_weights)
+            part = self.staged(
+                source,
+                local_ids,
+                local_weights,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+            )
             if acc is None:
                 acc = part.float()
             else:

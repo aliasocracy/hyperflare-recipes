@@ -2500,7 +2500,7 @@ class PreparedLayer:
             route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
             routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                                   selected_logits=route.selected_logits, image_mask=image_mask,
-                                  prequant_a_values=prequant_v, prequant_a_scales=prequant_s)
+                                  prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **router_kwargs)
             if pending_ffn_hc is not None:
                 shared = (self.shared(normalized) if self.concurrent_shared is None
                           else self.concurrent_shared.finish(pending, routed))
@@ -2536,7 +2536,7 @@ class PreparedLayer:
                          if getattr(self, "has_valid_tokens", False) else {})
         route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
-                              selected_logits=route.selected_logits, image_mask=image_mask)
+                              selected_logits=route.selected_logits, image_mask=image_mask, **router_kwargs)
         if (self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
@@ -2560,6 +2560,15 @@ class PreparedDecoder:
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
+        self._offload_runtime = None
+        if weights.layers and getattr(
+            getattr(getattr(weights.layers[0], "experts", None), "experts", None),
+            "_is_offloaded_layer_scales",
+            False,
+        ):
+            from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+            self._offload_runtime = TieredMoeRuntime.from_weights(weights)
         self.mode = mode
         self.encoder_only = bool(encoder_only)
         self._compact_logits_requested = bool(compact_logits)
@@ -2691,6 +2700,7 @@ class PreparedDecoder:
         )
         layer_pipelined = [
             can_overlap
+            and self._offload_runtime is None
             and (
                 _is_dma_runtime(_layer_runtime(i))
                 or (self.row_shard_dma and i < decoder_start and _is_roce_overlap_runtime(_layer_runtime(i)))
@@ -3123,6 +3133,9 @@ class PreparedDecoder:
         embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
         if self.vision is not None:
             self.vision.inject(metadata, embedding)
+        offload_runtime = getattr(self, "_offload_runtime", None)
+        if offload_runtime is not None and self.mode in ("decode", "verify"):
+            offload_runtime.embed_prefetch(embedding, metadata.live_counts[:1])
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
             res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()

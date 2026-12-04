@@ -472,7 +472,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="tiered_moe_offload",
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="disabled",
-        help="stream routed NVFP4 experts into 4 KiB-aligned external extent segments and serve through "
+        help="stream routed FP4 experts into 4 KiB-aligned external extent segments and serve through "
              "Helios's runtime-sized DEVICE_POOL / HOST_POOL AsyncTransfer channel",
         status_label=lambda v: "tiered MoE offload" if v else None,
     )
@@ -544,10 +544,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "--offload-predictor learned requires --offload-predictor-weights PATH "
                 "for models without a published predictor"
             )
-        if context.world_size is not None and context.world_size != 1:
-            raise UsageError("--tiered-moe-offload requires single-GPU TP=1 preparation")
         if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
-            raise UsageError("--tiered-moe-offload requires SM120/SM121 packed NVFP4 experts")
+            raise UsageError("--tiered-moe-offload requires SM120/SM121 packed FP4 experts")
         root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--tiered-moe-offload cannot accompany --mixed-prefill")
@@ -555,7 +553,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if not self.enabled or self.offloaded_expert_bytes <= 0:
             return weights_bytes
-        return max(0, weights_bytes - self.offloaded_expert_bytes)
+        world = getattr(context, "world_size", None)
+        return max(0, weights_bytes - self.offloaded_expert_bytes // (1 if world is None else max(1, world)))
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
