@@ -99,6 +99,7 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
 
 def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
     """Validate exact checkpoint geometry without allocating its table."""
+    g = manifest.geometry
     config = json.loads((manifest.snapshot / "config.json").read_text())["text_config"]
     caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size)
     geometry = ple_embedding.compute_geometry(
@@ -108,12 +109,12 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
         multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
     )
     layout = ple_embedding.storage_layout(caps, geometry=geometry)
-    if layout.weight_shape != (TABLE_ROWS // world_size, 80) or layout.weight_scale_shape != (
-        TABLE_ROWS // world_size,
-        10,
+    if (
+        layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
+        or layout.weight_scale_shape != (g.ple_table_rows // world_size, g.ple_scale_width)
     ):
         raise ValueError(
-            "PLE checkpoint requires 128 packed planes totaling 320001536 rows"
+            f"PLE checkpoint requires {g.ple_table_planes} packed planes totaling {g.ple_table_rows} rows"
         )
     return config, layout
 
@@ -142,18 +143,22 @@ class PLETable:
         from ignition.preparation.persistent import persistent_empty
 
         device = torch.device(device)
+        g = manifest.geometry
         config, layout = table_layout(manifest, device)
         scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
         if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
             raise ValueError("PLE global scale must be a finite positive FP32 scalar")
         sources = []
         with phase(progress, "Prepare embedding tables") as stage:
-            for suffix, columns, dtype in (("weight", 80, "U8"), ("weight_scale", 10, "F8_E4M3")):
+            for suffix, columns, dtype in (
+                ("weight", g.ple_packed_width, "U8"),
+                ("weight_scale", g.ple_scale_width, "F8_E4M3"),
+            ):
                 plane = []
-                for shard in range(TABLE_ROWS // ROWS_PER_PLANE):
+                for shard in range(g.ple_table_planes):
                     name = f"{PLE_PREFIX}.ngram_embedding.shard_{shard}.{suffix}"
                     metadata = manifest.tensors[name]
-                    if metadata.shape != (ROWS_PER_PLANE, columns) or metadata.dtype != dtype:
+                    if metadata.shape != (g.ple_rows_per_plane, columns) or metadata.dtype != dtype:
                         raise ValueError(f"{name}: invalid PLE table geometry or dtype")
                     plane.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, metadata.nbytes))
                 sources.append(tuple(plane))
@@ -177,8 +182,8 @@ class PLETable:
                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
                     allocate=persistent_empty),
                     persistent_empty(scale.shape, scale.dtype, device).copy_(scale),
-                    torch.zeros((tokens * heads, 80), dtype=torch.uint8, device=device),
-                    torch.zeros((tokens * heads, 10), dtype=torch.uint8, device=device),
+                    torch.zeros((tokens * heads, g.ple_packed_width), dtype=torch.uint8, device=device),
+                    torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device),
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
                     float(scale.item()), prefetch_mailbox=prefetch_mailbox)
             except BaseException:
@@ -186,7 +191,7 @@ class PLETable:
                     prefetch_mailbox.close()
                 mailbox.close()
                 raise
-            stage.update(f"{TABLE_BYTES / (1 << 30):.1f} GiB table")
+            stage.update(f"{g.ple_table_bytes / (1 << 30):.1f} GiB table")
         return table
 
     def buffers(self):
@@ -205,7 +210,15 @@ class PLETable:
         for name in ("multipliers", "prime_sizes", "table_offsets"):
             target = {"prime_sizes": "primes", "table_offsets": "offsets"}.get(name, name)
             hashes[target] = list(getattr(self.layout.geometry, name))
-        table = dict(layer=1, rows=TABLE_ROWS, embedding_width=160, scale_block=16,
+        weight_shape = getattr(self.layout, "weight_shape", None)
+        caps = self.layout.caps
+        if weight_shape is not None:
+            table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
+            embedding_width = caps.embedding_dim // caps.head_count
+        else:
+            table_rows = TABLE_ROWS
+            embedding_width = 160
+        table = dict(layer=1, rows=table_rows, embedding_width=embedding_width, scale_block=16,
             encoding="NVFP4_E4M3_GLOBAL", weight_buffer="ple_weights", scale_buffer="ple_scales",
             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
             **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
@@ -270,19 +283,20 @@ class PLEScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device) -> PLEScratch:
+    def allocate(cls, tokens: int, device, *, hidden_size: int = 2560) -> PLEScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("PLE token capacity must be positive")
+        residual = 4 * hidden_size
         return cls(
             *(
                 torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-                for width in (2560, 10240, 2560, 10240, 10240, 10240, 10240)
+                for width in (hidden_size, residual, hidden_size, residual, residual, residual, residual)
             )
         )
 
 
 def allocate_convolution_state(
-    slots: int, device, *, speculative_tokens: int = 0
+    slots: int, device, *, speculative_tokens: int = 0, hidden_size: int = 2560
 ) -> torch.Tensor:
     if (
         type(slots) is not int
@@ -294,30 +308,32 @@ def allocate_convolution_state(
             "PLE needs positive state capacity and nonnegative speculative capacity"
         )
     return torch.zeros(
-        (slots, 10240, 9 + speculative_tokens), dtype=torch.bfloat16, device=device
+        (slots, 4 * hidden_size, 9 + speculative_tokens), dtype=torch.bfloat16, device=device
     )
 
 
 def _validate_geometry(module: torch.nn.Module) -> None:
-    if (module.hidden_size, module.hc_count, module.short_conv_state_len) != (
-        2560,
-        4,
-        9,
-    ):
-        raise ValueError("PLE geometry differs from Qwen3.8 Flash Next")
     if (
-        tuple(module.conv1d.weight.shape) != (10240, 1, 4)
+        module.hidden_size not in (2048, 2560)
+        or (module.hc_count, module.short_conv_state_len) != (4, 9)
+    ):
+        raise ValueError("PLE geometry requires four streams of width 2048 or 2560 and conv state length 9")
+    hidden = module.hidden_size
+    residual = 4 * hidden
+    if (
+        tuple(module.conv1d.weight.shape) != (residual, 1, 4)
         or module.conv1d.bias is not None
     ):
-        raise ValueError("PLE requires unbiased width-10240 kernel-4 convolution")
+        raise ValueError(f"PLE requires unbiased width-{residual} kernel-4 convolution")
+    allowed_dtypes = (torch.float32,) if hidden == 2560 else (torch.float32, torch.bfloat16)
     for name in ("norm_key", "norm_query", "norm_conv"):
         norm = getattr(module, name)
         if (
-            norm.weight.shape != (10240,)
-            or norm.weight.dtype != torch.float32
-            or norm.group_size != 2560
+            norm.weight.shape != (residual,)
+            or norm.weight.dtype not in allowed_dtypes
+            or norm.group_size != hidden
         ):
-            raise ValueError("PLE requires exact FP32 zero-centered group norm weights")
+            raise ValueError("PLE requires exact zero-centered group norm weights")
 
 
 class PreparedPLE:
@@ -349,19 +365,21 @@ class PreparedPLE:
         lookahead_inputs=None,
     ):
         _validate_geometry(module)
+        self.hidden_size = module.hidden_size
+        self.residual_width = 4 * self.hidden_size
         if mode not in ("decode", "prefill"):
             raise ValueError("PLE graph mode must be decode or prefill")
         if (
             source.ndim not in (2, 3)
-            or math.prod(source.shape[1:]) != 10240
+            or math.prod(source.shape[1:]) != self.residual_width
             or source.dtype != torch.bfloat16
             or not source.is_contiguous()
         ):
             raise ValueError(
-                "PLE source must be contiguous BF16 [tokens,10240] or [tokens,4,2560]"
+                f"PLE source must be contiguous BF16 [tokens,{self.residual_width}] or [tokens,4,{self.hidden_size}]"
             )
-        if source.ndim == 3 and tuple(source.shape[1:]) != (4, 2560):
-            raise ValueError("PLE residual streams must have shape [tokens,4,2560]")
+        if source.ndim == 3 and tuple(source.shape[1:]) != (4, self.hidden_size):
+            raise ValueError(f"PLE residual streams must have shape [tokens,4,{self.hidden_size}]")
         self.module, self.table, self.scratch, self.metadata = (
             module,
             table,
@@ -372,8 +390,9 @@ class PreparedPLE:
         self.tokens, self.device = source.shape[0], source.device
         if self.device != table.layout.caps.device or self.device.type != "cuda":
             raise ValueError("PLE table and graph operands must share a CUDA device")
+        h, r = self.hidden_size, self.residual_width
         for field, width in zip(
-            fields(scratch), (2560, 10240, 2560, 10240, 10240, 10240, 10240)
+            fields(scratch), (h, r, h, r, r, r, r)
         ):
             tensor = getattr(scratch, field.name)
             if (
@@ -385,10 +404,10 @@ class PreparedPLE:
                 raise ValueError(f"PLE scratch {field.name} has incompatible geometry")
         if (
             convolution_state.ndim != 3
-            or convolution_state.shape[1] != 10240
+            or convolution_state.shape[1] != r
             or convolution_state.shape[2] < 9
         ):
-            raise ValueError("PLE convolution history requires [slots,10240,9+drafts]")
+            raise ValueError(f"PLE convolution history requires [slots,{r},9+drafts]")
         if metadata.num_seqs.item() or metadata.num_tokens.item():
             raise ValueError("PLE preparation requires zero live counts")
         if set(projections) != {"key_proj", "value_proj"}:
@@ -449,7 +468,7 @@ class PreparedPLE:
                 short_conv.Caps(
                     device=self.device,
                     mode=mode,
-                    channels=10240,
+                    channels=self.residual_width,
                     kernel_size=4,
                     dilation=3,
                     max_tokens=self.tokens,
@@ -557,11 +576,12 @@ class PreparedPLE:
         )
 
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
+        h, r = self.hidden_size, self.residual_width
         embedding = self.embedding_lookup(source, metadata)
-        key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
+        key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, h)
         value = self.value_projection(embedding)
-        query = self.module.norm_query(source.view(self.tokens, 10240)).view(self.tokens, 4, 2560)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
+        query = self.module.norm_query(source.view(self.tokens, r)).view(self.tokens, 4, h)
+        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(h)
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated = (torch.sigmoid(gate) * value.unsqueeze(1)).flatten(1)
         normalized = self.module.norm_conv(gated)
@@ -596,7 +616,8 @@ class PreparedPLEConvolution:
     def __init__(self, module, scratch, state, metadata, *, mode, session, name, workspace):
         from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 
-        caps = short_conv.Caps(device=scratch.normalized.device, mode=mode, channels=10240,
+        caps = short_conv.Caps(device=scratch.normalized.device, mode=mode,
+            channels=scratch.normalized.shape[1],
             kernel_size=4, dilation=3, max_tokens=scratch.normalized.shape[0],
             max_seqs=metadata.query_start_loc.numel() - 1, max_state_slots=state.shape[0],
             max_speculative_tokens=state.shape[2] - 9)

@@ -11,6 +11,7 @@ from hyperflare_recipes.components.gated_delta import GDNScratch
 from hyperflare_recipes.components.recurrent import DeltaMetadata
 
 from .attention import QSAMetadata
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
 from .ple import PLEMetadata, PLEScratch
 
 
@@ -51,12 +52,21 @@ class MixedScratch:
     decode_residual: torch.Tensor
 
     @classmethod
-    def allocate(cls, prompt, decode, device, *, world_size):
-        return cls(GDNScratch.allocate(prompt, device, world_size=world_size),
-            GDNScratch.allocate(decode, device, world_size=world_size),
-            PLEScratch.allocate(prompt, device), PLEScratch.allocate(decode, device),
+    def allocate(cls, prompt, decode, device, *, world_size, geometry: QwenGeometry = QWEN38_GEOMETRY):
+        g = geometry
+        return cls(
+            GDNScratch.allocate(
+                prompt, device, world_size=world_size, hidden_size=g.hidden_size,
+                key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+            ),
+            GDNScratch.allocate(
+                decode, device, world_size=world_size, hidden_size=g.hidden_size,
+                key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+            ),
+            PLEScratch.allocate(prompt, device, hidden_size=g.hidden_size),
+            PLEScratch.allocate(decode, device, hidden_size=g.hidden_size),
             *(torch.zeros((n, width), dtype=torch.bfloat16, device=device)
-              for width in (2560, 10240) for n in (prompt, decode)))
+              for width in (g.hidden_size, g.residual_width) for n in (prompt, decode)))
 
 
 class MixedPacking:

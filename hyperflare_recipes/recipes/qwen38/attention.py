@@ -182,22 +182,32 @@ class QSAScratch:
     partial_lse: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device: torch.device, *, world_size=1, output=None) -> QSAScratch:
+    def allocate(
+        cls,
+        tokens: int,
+        device: torch.device,
+        *,
+        world_size: int = 1,
+        output=None,
+        q_heads: int = 24,
+        kv_heads: int = 2,
+        hidden_size: int = 2560,
+    ) -> QSAScratch:
         if tokens <= 0:
             raise ValueError("QSA token capacity must be positive")
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
-        q_heads, kv_heads = 24 // world_size, max(1, 2 // world_size)
-        q_width, kv_width = q_heads * 512, kv_heads * 256
+        local_q, local_kv = q_heads // world_size, max(1, kv_heads // world_size)
+        q_width, kv_width = local_q * 512, local_kv * 256
         qkv = zeros(tokens, q_width + 2 * kv_width)
         partial_rows = PARTIAL_ROWS if sm103.is_sm103(device) else 0
         return cls(qkv[:, :q_width], qkv[:, q_width:q_width + kv_width], qkv[:, q_width + kv_width:],
-                   zeros(tokens, 640), zeros(tokens, q_heads, 256), zeros(tokens, kv_heads, 256),
-                   zeros(tokens, q_heads, 256),
+                   zeros(tokens, 640), zeros(tokens, local_q, 256), zeros(tokens, local_kv, 256),
+                   zeros(tokens, local_q, 256),
                    zeros(tokens, 2051, dtype=torch.int32).fill_(-1),
-                   zeros(tokens, q_heads * 256), zeros(tokens, 2560) if output is None else output, qkv,
-                   zeros(partial_rows, q_heads, 256, dtype=torch.float32),
-                   zeros(partial_rows, q_heads, dtype=torch.float32))
+                   zeros(tokens, local_q * 256), zeros(tokens, hidden_size) if output is None else output, qkv,
+                   zeros(partial_rows, local_q, 256, dtype=torch.float32),
+                   zeros(partial_rows, local_q, dtype=torch.float32))
 
     def rows(self, tokens: int) -> QSAScratch:
         whole = ("partial", "partial_lse")
@@ -256,7 +266,7 @@ class PreparedAttention:
             )
         self._qk_norm_zero_centered = isinstance(q_norm, Qwen4ExpTextRMSNorm)
         if source.shape != scratch.output.shape or source.dtype != torch.bfloat16:
-            raise ValueError("QSA source must match BF16 [token_capacity, 2560] output")
+            raise ValueError(f"QSA source must match BF16 {tuple(scratch.output.shape)} output")
         if bool((metadata.request_ids != -1).any().item()) or bool((metadata.slot_mapping != -1).any().item()):
             raise ValueError("QSA preparation requires inactive request and cache-write rows")
         batch, table_width = metadata.main_block_table.shape

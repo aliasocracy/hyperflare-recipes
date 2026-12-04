@@ -99,17 +99,18 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
 @triton.jit
 def _commit_hidden(Hidden, Residual, SavedHidden, SavedResidual, Rope, SavedRope, Slots, Count,
                    PreviousAccepted, StateRows, WIDTH: tl.constexpr, HS: tl.constexpr, RS: tl.constexpr,
-                   RPS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                   RPS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
+                   HIDDEN: tl.constexpr = 2560, RESIDUAL: tl.constexpr = 10240):
     row, tile = tl.program_id(0), tl.program_id(1)
     slot, count = tl.load(Slots + row), tl.load(Count + row)
     state_row = tl.load(StateRows + slot * 8, (slot >= 0) & (slot < SLOTS), other=0)
     active = (count > 0) & (slot >= 0) & (slot < SLOTS)
     channel = tile * BLOCK + tl.arange(0, BLOCK)
     offset = row * WIDTH + count - 1
-    residual = tl.load(Residual + offset * 10240 + channel, active & (channel < 10240), other=0)
-    tl.store(SavedResidual + state_row * RS + channel, residual, active & (channel < 10240))
-    hidden = tl.load(Hidden + offset * 2560 + channel, active & (channel < 2560), other=0)
-    tl.store(SavedHidden + state_row * HS + channel, hidden, active & (channel < 2560))
+    residual = tl.load(Residual + offset * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
+    tl.store(SavedResidual + state_row * RS + channel, residual, active & (channel < RESIDUAL))
+    hidden = tl.load(Hidden + offset * HIDDEN + channel, active & (channel < HIDDEN), other=0)
+    tl.store(SavedHidden + state_row * HS + channel, hidden, active & (channel < HIDDEN))
     if tile == 0:
         tl.store(PreviousAccepted + slot, count, active)
         axes = tl.arange(0, 4)
@@ -249,11 +250,13 @@ class PreparedVerificationState:
 
     def prepare_commit(self, emitted_count, consumed_before, residual, hidden):
         pool, slots = self.pool, self.inputs.row_slot_ids
+        g = pool.layout.geometry
         self._commit = []
         saved_residual = pool.region("target_residual")
         saved_rope = pool.region("target_residual_position")
         self._commit.append(compile_kernel(_commit_hidden,
             (hidden, residual, pool.last_hidden, saved_residual, self.qsa.rope_positions, saved_rope, slots,
              emitted_count, self.previous_accepted, self.inputs.request_state_rows, self.width,
-             pool.last_hidden.stride(0), saved_residual.stride(0), saved_rope.stride(0), 1024, self.requests.capacity),
-            (self.rows, 10, 1)))
+             pool.last_hidden.stride(0), saved_residual.stride(0), saved_rope.stride(0), 1024, self.requests.capacity,
+             g.hidden_size, g.residual_width),
+            (self.rows, triton.cdiv(g.residual_width, 1024), 1)))

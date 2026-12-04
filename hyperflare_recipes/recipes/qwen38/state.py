@@ -18,6 +18,7 @@ import triton.language as tl
 from ignition.components.state import StateLayout, StateStorage
 
 from hyperflare_recipes.components.gated_delta import GDNState
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
 
 GDN_LAYERS = tuple(layer for layer in range(48) if layer % 4 != 3)
 QSA_LAYERS = tuple(range(3, 48, 4))
@@ -32,9 +33,17 @@ class HybridStateLayout(StateLayout):
 
     speculative_tokens: int = 0
     draft_ring_capacity: int = 0
+    geometry: QwenGeometry = QWEN38_GEOMETRY
 
     @classmethod
-    def build(cls, *, speculative_tokens: int = 0, world_size: int = 1, draft_config=None) -> HybridStateLayout:
+    def build(
+        cls,
+        *,
+        speculative_tokens: int = 0,
+        world_size: int = 1,
+        draft_config=None,
+        geometry: QwenGeometry = QWEN38_GEOMETRY,
+    ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -45,47 +54,50 @@ class HybridStateLayout(StateLayout):
         def add(name, shape, dtype):
             specifications.append((name, shape, dtype))
 
-        for layer in GDN_LAYERS:
-            add(f"gdn.{layer}.recurrent", (48 // world_size, 128, 128), torch.float32)
-            add(f"gdn.{layer}.convolution", (10240 // world_size, 3 + speculative_tokens), torch.bfloat16)
-        add("ple_convolution", (10240, 9 + speculative_tokens), torch.bfloat16)
-        add("last_hidden", (2560,), torch.bfloat16)
+        g = geometry
+        for layer in g.gdn_layers:
+            add(f"gdn.{layer}.recurrent", (g.linear_num_value_heads // world_size, 128, 128), torch.float32)
+            add(f"gdn.{layer}.convolution", (g.gdn_conv_dim // world_size, 3 + speculative_tokens), torch.bfloat16)
+        add("ple_convolution", (g.residual_width, 9 + speculative_tokens), torch.bfloat16)
+        add("last_hidden", (g.hidden_size,), torch.bfloat16)
         add("consumed_tokens", (1,), torch.int64)
         add("ple_history", (2,), torch.int64)
         add("rope_delta", (1,), torch.int64)
         from b12x.attention import qsa
 
-        geometry = qsa.cache_requirements(main_page_size=64, position_axes=3, kv_heads=max(1, 2 // world_size),
-                                         max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn)
-        for layer in QSA_LAYERS:
-            add(f"qsa.{layer}.raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
-            add(f"qsa.{layer}.raw_positions", geometry.raw_logical_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_rope", geometry.raw_rope_positions_shape, torch.int64)
+        qsa_geometry = qsa.cache_requirements(
+            main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
+            max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
+        )
+        for layer in g.qsa_layers:
+            add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
+            add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
+            add(f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
             add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-            add(f"qsa.{layer}.boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
+            add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+            add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         ring = 0
         if speculative_tokens and draft_config is None:
-            ring = geometry.raw_ring_capacity
-            add("target_residual", (10240,), torch.bfloat16)
+            ring = qsa_geometry.raw_ring_capacity
+            add("target_residual", (g.residual_width,), torch.bfloat16)
             add("target_residual_position", (3,), torch.int64)
-            add("draft_raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
-            add("draft_raw_positions", geometry.raw_logical_positions_shape, torch.int64)
-            add("draft_raw_rope", geometry.raw_rope_positions_shape, torch.int64)
+            add("draft_raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
+            add("draft_raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
+            add("draft_raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
             add("draft_raw_anchor", (1,), torch.int64)
-            add("draft_boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
-            add("draft_boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
-            add("draft_boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
-            add("draft_boundary_key_extra", geometry.main_k_page_shape, geometry.kv_dtype)
-            add("draft_boundary_value_extra", geometry.main_v_page_shape, geometry.kv_dtype)
-            add("draft_boundary_selector_extra", geometry.compressed_page_shape, torch.bfloat16)
+            add("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+            add("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+            add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+            add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
         if draft_config is not None:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
         layout = StateLayout.from_specs(specifications)
-        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring)
+        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g)
 
 
 @dataclass(frozen=True)
@@ -114,7 +126,8 @@ class HybridStatePool(StateStorage):
 
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
-                 storage=None, backed_slots: int | None = None, draft_config=None) -> HybridStatePool:
+                 storage=None, backed_slots: int | None = None, draft_config=None,
+                 geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -122,7 +135,10 @@ class HybridStatePool(StateStorage):
             raise ValueError("backed state slots must include null and live slots within the virtual extent")
         if backed_slots != slots and storage is None:
             raise ValueError("partial state backing requires core storage")
-        layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=world_size, draft_config=draft_config)
+        layout = HybridStateLayout.build(
+            speculative_tokens=speculative_tokens, world_size=world_size,
+            draft_config=draft_config, geometry=geometry,
+        )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate("continuations", (slots, layout.row_bytes), torch.uint8, group="STATE_ROWS",
                                     maximum=torch.cuda.mem_get_info(device)[1] // layout.row_bytes, units=backed_slots))
@@ -148,7 +164,7 @@ class HybridStatePool(StateStorage):
                 layer: GDNState(
                     view(f"gdn.{layer}.convolution"), view(f"gdn.{layer}.recurrent")
                 )
-                for layer in GDN_LAYERS
+                for layer in layout.geometry.gdn_layers
             }
         )
         history = view("ple_history")
@@ -656,9 +672,10 @@ class PreparedCheckpointCaches:
         from .decoder_state import compile_kernel
 
         slots = tables.shape[0]
+        g = pool.layout.geometry
         self.pool, self.metadata = pool, metadata
         self.states, self.tables = tuple(qsa_states), tables
-        self.draft = speculation.cache[48] if speculation is not None and speculation.draft_tables is not None else None
+        self.draft = speculation.cache[g.mtp_layer_idx] if speculation is not None and speculation.draft_tables is not None else None
         self.draft_tables = speculation.draft_tables if self.draft is not None else None
         self.previous_accepted = speculation.previous_accepted if speculation is not None else None
         self.state_rows = state_rows
@@ -669,8 +686,8 @@ class PreparedCheckpointCaches:
             if region.name.endswith((".recurrent", ".convolution")) or region.name == "ple_convolution":
                 self.copy_block = gcd(self.copy_block, region.offset, region.nbytes)
         self.copy_layout = checkpoint_copy_layout(pool.layout, self.copy_block).to(pool.backing.device)
-        if len(self.states) != len(QSA_LAYERS):
-            raise ValueError("exact checkpoints require all twelve target QSA states")
+        if len(self.states) != len(g.qsa_layers):
+            raise ValueError(f"exact checkpoints require all {len(g.qsa_layers)} target QSA states")
         if tables.ndim != 2 or slots <= 0 or tables.shape[1] == 0 or tables.dtype != torch.int32 or not tables.is_contiguous():
             raise ValueError("checkpoint page tables must be contiguous int32[capacity,pages]")
         if tables.device != pool.backing.device:
@@ -687,7 +704,7 @@ class PreparedCheckpointCaches:
                     or previous.device != pool.backing.device or not previous.is_contiguous()):
                 raise ValueError("speculative checkpoints require an accepted count per live slot")
         self.operations, self.pointers = [], []
-        groups = [(self.states, tuple(f"qsa.{layer}." for layer in QSA_LAYERS), False)]
+        groups = [(self.states, tuple(f"qsa.{layer}." for layer in g.qsa_layers), False)]
         if self.draft is not None:
             groups.append(((self.draft,), ("draft_",), True))
         for states, prefixes, draft in groups:

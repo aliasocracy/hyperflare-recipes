@@ -35,10 +35,11 @@ class SharedExpertWeights:
 
     @classmethod
     def load(cls, loader: QwenWeightLoader, layer: int) -> SharedExpertWeights:
-        if type(layer) is not int or not 0 <= layer < 48:
-            raise ValueError("decoder layer must be an integer in [0, 48)")
+        g = loader.geometry
+        if type(layer) is not int or not 0 <= layer < g.num_hidden_layers:
+            raise ValueError(f"decoder layer must be an integer in [0, {g.num_hidden_layers})")
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
-        extent = loader.shard.partition(640, alignment=32)
+        extent = loader.shard.partition(g.shared_expert_intermediate_size, alignment=32)
         return cls(
             loader.load_linear_group(tuple(f"{prefix}.shared_expert.{name}" for name in ("gate_proj", "up_proj")),
                                     row_ranges=(extent, extent)),
@@ -75,11 +76,11 @@ class SharedExpertScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device, *, intermediate=640) -> SharedExpertScratch:
+    def allocate(cls, tokens: int, device, *, intermediate=640, hidden_size=2560) -> SharedExpertScratch:
         if tokens <= 0:
             raise ValueError("shared expert capacity must be positive")
         return cls(*(torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-                     for width in (2 * intermediate, intermediate, 2560, 1, 2560)))
+                     for width in (2 * intermediate, intermediate, hidden_size, 1, hidden_size)))
 
     def rows(self, tokens: int) -> SharedExpertScratch:
         if not 0 < tokens <= self.gate_up.shape[0]:
@@ -98,14 +99,16 @@ class QwenMoeScratch:
     shared: SharedExpertScratch
 
     @classmethod
-    def allocate(cls, tokens: int, device, *, intermediate=640, output=None) -> QwenMoeScratch:
+    def allocate(
+        cls, tokens: int, device, *, intermediate=640, hidden_size=2560, num_experts=512, top_k=10, output=None
+    ) -> QwenMoeScratch:
         if tokens <= 0:
             raise ValueError("MoE capacity must be positive")
         def zeros(width):
             return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-        return cls(zeros(512), RouterScratch.allocate(tokens, device, experts=512, top_k=10),
-            zeros(2560), zeros(2560) if output is None else output,
-            SharedExpertScratch.allocate(tokens, device, intermediate=intermediate))
+        return cls(zeros(num_experts), RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
+            zeros(hidden_size), zeros(hidden_size) if output is None else output,
+            SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size))
 
     def rows(self, tokens: int) -> QwenMoeScratch:
         if not 0 < tokens <= self.router_logits.shape[0]:
@@ -119,21 +122,22 @@ class PreparedSharedExpert(PreparedMLP):
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None):
-        if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
-            raise ValueError("shared expert input must be BF16 [tokens, 2560]")
+        if source.ndim != 2 or source.shape[1] not in (2048, 2560) or source.dtype != torch.bfloat16:
+            raise ValueError("shared expert input must be BF16 [tokens, hidden_size]")
+        hidden_size = source.shape[1]
         def geometry(weight):
             return tuple(reversed(weight.shape)) if isinstance(weight, torch.Tensor) else (weight.in_features, weight.out_features)
 
         intermediate = geometry(weights.down)[0]
-        if geometry(weights.gate_up) != (2560, 2 * intermediate):
-            raise ValueError("shared gate/up projection must have geometry [2*intermediate,2560]")
-        if geometry(weights.down) != (intermediate, 2560):
-            raise ValueError("shared down projection must have geometry [2560,intermediate]")
-        if tuple(weights.gate.shape) != (1, 2560):
-            raise ValueError("shared expert gate must have geometry [1, 2560]")
+        if geometry(weights.gate_up) != (hidden_size, 2 * intermediate):
+            raise ValueError(f"shared gate/up projection must have geometry [2*intermediate,{hidden_size}]")
+        if geometry(weights.down) != (intermediate, hidden_size):
+            raise ValueError(f"shared down projection must have geometry [{hidden_size},intermediate]")
+        if tuple(weights.gate.shape) != (1, hidden_size):
+            raise ValueError(f"shared expert gate must have geometry [1, {hidden_size}]")
         tokens, device = source.shape[0], source.device
-        scratch = SharedExpertScratch.allocate(tokens, device, intermediate=intermediate) if scratch is None else scratch.rows(tokens)
-        for field, width in zip(scratch.__dataclass_fields__, (2 * intermediate, intermediate, 2560, 1, 2560), strict=True):
+        scratch = SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size) if scratch is None else scratch.rows(tokens)
+        for field, width in zip(scratch.__dataclass_fields__, (2 * intermediate, intermediate, hidden_size, 1, hidden_size), strict=True):
             tensor = getattr(scratch, field)
             if tensor.shape != (tokens, width) or tensor.dtype != torch.bfloat16 or tensor.device != device or not tensor.is_contiguous():
                 raise ValueError(f"shared expert {field} requires contiguous BF16 [{tokens}, {width}] on {device}")
@@ -173,15 +177,23 @@ class PreparedQwenMoe:
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
                  projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False,
                  num_valid_tokens: torch.Tensor | None = None, reserve_sms: int = 0):
-        if (weights.experts.num_experts, weights.experts.hidden_size) != (512, 2560):
-            raise ValueError("Qwen MoE requires all 512 experts with hidden size 2560")
-        if tuple(weights.router.shape) != (512, 2560):
-            raise ValueError("Qwen router weight must have geometry [512, 2560]")
-        if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
-            raise ValueError("Qwen MoE source must be BF16 [tokens, 2560]")
+        num_experts, hidden_size = weights.experts.num_experts, weights.experts.hidden_size
+        if (num_experts, hidden_size) not in ((512, 2560), (256, 2048)):
+            raise ValueError("Qwen MoE requires all 512 experts (hidden 2560) or all 256 experts (hidden 2048)")
+        top_k = 10 if num_experts == 512 else 8
+        if tuple(weights.router.shape) != (num_experts, hidden_size):
+            raise ValueError(f"Qwen router weight must have geometry [{num_experts}, {hidden_size}]")
+        if source.ndim != 2 or source.shape[1] != hidden_size or source.dtype != torch.bfloat16:
+            raise ValueError(f"Qwen MoE source must be BF16 [tokens, {hidden_size}]")
         self.source = source
-        scratch = QwenMoeScratch.allocate(source.shape[0], source.device, intermediate=weights.experts.intermediate_size) if scratch is None else scratch.rows(source.shape[0])
-        for tensor, width in ((scratch.router_logits, 512), (scratch.routed_output, 2560), (scratch.output, 2560)):
+        scratch = (
+            QwenMoeScratch.allocate(
+                source.shape[0], source.device, intermediate=weights.experts.intermediate_size,
+                hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
+            )
+            if scratch is None else scratch.rows(source.shape[0])
+        )
+        for tensor, width in ((scratch.router_logits, num_experts), (scratch.routed_output, hidden_size), (scratch.output, hidden_size)):
             if tensor.shape != (source.shape[0], width) or tensor.dtype != torch.bfloat16 or tensor.device != source.device or not tensor.is_contiguous():
                 raise ValueError("MoE scratch geometry, BF16 dtype and device must match source")
         self.scratch = scratch

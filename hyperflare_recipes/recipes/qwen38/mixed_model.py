@@ -162,7 +162,7 @@ class PreparedMixedRound:
             slots = packing.prompt.row_slot_ids[:1]
             safe = slots.long().clamp(0, o.requests.capacity - 1)
             before = o.requests.consumed_tokens[safe]
-            previous = torch.empty((1, 10240), dtype=torch.bfloat16, device=slots.device)
+            previous = torch.empty((1, o.pool.layout.geometry.residual_width), dtype=torch.bfloat16, device=slots.device)
             rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
             state_rows = packing.prompt.request_state_rows[safe, 0]
             gather_rows(o.pool.region("target_residual"), state_rows, previous)

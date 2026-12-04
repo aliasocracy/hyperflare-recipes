@@ -81,15 +81,18 @@ DRAFT_RAW_FIELDS = ("raw_k_ring", "raw_logical_positions", "raw_rope_positions",
 class DraftMetadata:
     """Caller-owned feedback rows and QSA metadata for one prepared MTP shape."""
 
-    def __init__(self, *, tokens, rows, context, device, hidden=None):
+    def __init__(self, *, tokens, rows, context, device, hidden=None, residual_width: int | None = None):
         self.tokens, self.rows, self.context, self.device = tokens, rows, context, device
+        self.residual_width = (
+            hidden.shape[1] if hidden is not None else (HIDDEN if residual_width is None else residual_width)
+        )
         self.qsa = QSAMetadata.allocate(tokens=tokens, batch=rows, context=context, device=device)
         self.token_ids = torch.zeros(tokens, dtype=torch.int64, device=device)
-        self.hidden = (torch.zeros((tokens, 10240), dtype=torch.bfloat16, device=device)
+        self.hidden = (torch.zeros((tokens, self.residual_width), dtype=torch.bfloat16, device=device)
                        if hidden is None else hidden)
-        if (self.hidden.shape != (tokens, HIDDEN) or self.hidden.dtype != torch.bfloat16
+        if (self.hidden.shape != (tokens, self.residual_width) or self.hidden.dtype != torch.bfloat16
                 or self.hidden.device != self.token_ids.device or not self.hidden.is_contiguous()):
-            raise ValueError("MTP feedback requires contiguous BF16 [tokens, 10240] storage on the model device")
+            raise ValueError(f"MTP feedback requires contiguous BF16 [tokens, {self.residual_width}] storage on the model device")
         self.output_indices = torch.zeros(rows, dtype=torch.int64, device=device)
         self.indices = torch.arange(tokens, device=device)
         self.row_indices = torch.arange(rows, device=device)
@@ -111,7 +114,7 @@ class DraftMetadata:
         active = (self.indices < ends[-1]) & (lengths[row] > 0)
         source = (row * capacity + local).clamp(0, token_ids.numel() - 1)
         self.token_ids.copy_(token_ids.reshape(-1)[source])
-        self.hidden.copy_(hidden.reshape(-1, 10240)[source])
+        self.hidden.copy_(hidden.reshape(-1, self.residual_width)[source])
         self.hidden.masked_fill_(~active[:, None], 0)
         logical = starts[row] + local
         m.request_ids.copy_(torch.where(active, row, -1))
@@ -132,7 +135,8 @@ class DraftMetadata:
     def set(self, slots, lengths, starts, token_ids, hidden, rope, tables, *, capacity):
         """Pack fixed-stride source rows into b12x's dense request intervals in one launch."""
         if self.token_ids is None:
-            local = DraftMetadata(tokens=self.tokens, rows=self.rows, context=self.context, device=self.device)
+            local = DraftMetadata(tokens=self.tokens, rows=self.rows, context=self.context, device=self.device,
+                                  residual_width=self.residual_width)
             local.set(slots, lengths, starts, token_ids, hidden, rope, tables, capacity=capacity)
             return local
         if not self.token_ids.is_cuda:
@@ -141,14 +145,15 @@ class DraftMetadata:
         pages = m.main_block_table.shape[1]
         if tables.shape[1] != pages or tables.stride(1) != 1 or self.rows > 64:
             raise ValueError("draft page tables must match QSA metadata and at most 64 rows")
-        token_ids, hidden, rope = token_ids.reshape(-1), hidden.reshape(-1, HIDDEN), rope.reshape(-1, 3)
-        chunks = triton.cdiv(HIDDEN, HIDDEN_CHUNK)
+        width = self.residual_width
+        token_ids, hidden, rope = token_ids.reshape(-1), hidden.reshape(-1, width), rope.reshape(-1, 3)
+        chunks = triton.cdiv(width, HIDDEN_CHUNK)
         args = (slots, lengths, starts, token_ids, token_ids.stride(0), hidden, hidden.stride(0), rope,
                 rope.stride(0), rope.stride(1), tables, self.token_ids, self.hidden, m.request_ids,
                 m.query_positions, m.rope_positions, m.raw_state_slot_ids, m.sequence_lengths, m.query_start_loc,
                 m.num_accepted_tokens, m.is_prefilling, m.main_block_table, m.compressed_block_table, m.slot_mapping,
                 self.output_indices, token_ids.numel(), tables.shape[0], tables.stride(0), self.rows,
-                triton.next_power_of_2(self.rows), capacity, pages, HIDDEN, HIDDEN_CHUNK,
+                triton.next_power_of_2(self.rows), capacity, pages, width, HIDDEN_CHUNK,
                 triton.next_power_of_2(triton.cdiv(pages, chunks)))
         grid = (self.tokens, chunks, 1)
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:

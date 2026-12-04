@@ -81,6 +81,9 @@ VISION_GEOMETRY = {
 }
 
 
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
+
+
 def require_transformers_version(purpose):
     """Reject an installed Transformers release other than the one that defines the Qwen3.8 module tree."""
     installed = importlib.metadata.version("transformers")
@@ -88,9 +91,9 @@ def require_transformers_version(purpose):
         raise RuntimeError(f"{purpose} requires Transformers {TRANSFORMERS_VERSION}, found {installed}")
 
 
-def expected_quantization():
+def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
     entries = {}
-    for i in range(48):
+    for i in range(geometry.num_hidden_layers):
         prefix = f"{TEXT_PREFIX}.layers.{i}"
         entries[f"{prefix}.mlp.experts"] = {
             "quant_algo": "NVFP4", "group_size": 16, "weight_scale_encoding": "csf_32x2_v1"
@@ -105,7 +108,7 @@ def expected_quantization():
         for proj in attention[1]:
             entries[f"{prefix}.{attention[0]}.{proj}"] = {"quant_algo": "MXFP8", "group_size": 32}
     entries[f"{PLE_PREFIX}.ngram_embedding"] = {"quant_algo": "NVFP4", "group_size": 16}
-    for prefix in ("mtp.layers.0.mlp.experts", EXCLUDED_QUANTIZATION_ALIAS):
+    for prefix in ("mtp.layers.0.mlp.experts", geometry.excluded_quantization_alias):
         entries[prefix] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
     for i in range(27):
         for proj in ("proj", "qkv"):
@@ -155,81 +158,105 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None):
         yield f"{prefix}.weight", "BF16", (rows, columns)
 
 
-def _hyperconnection(prefix, *, block=True, norm_dtype="F32"):
-    yield f"{prefix}.hc_norm.weight", norm_dtype, (10240,)
-    yield from _linear(f"{prefix}.input_mix_weight_down", 320, 10240)
-    yield from _linear(f"{prefix}.input_mix_weight_up", 10240, 320)
+def _hyperconnection(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, block=True, norm_dtype=None):
+    expected_norm = geometry.norm_weight_dtypes if norm_dtype is None else norm_dtype
+    if isinstance(expected_norm, tuple) and len(expected_norm) == 1:
+        expected_norm = expected_norm[0]
+    residual = geometry.residual_width
+    yield f"{prefix}.hc_norm.weight", expected_norm, (residual,)
+    yield from _linear(f"{prefix}.input_mix_weight_down", geometry.hc_lowrank, residual)
+    yield from _linear(f"{prefix}.input_mix_weight_up", residual, geometry.hc_lowrank)
     if block:
-        yield from _linear(f"{prefix}.block_inject_weight", 4, 10240)
+        yield from _linear(f"{prefix}.block_inject_weight", geometry.hc_count, residual)
 
 
-def _sparse_attention(prefix, quant, *, quantization=None):
+def _sparse_attention(prefix, quant, geometry: QwenGeometry = QWEN38_GEOMETRY, *, quantization=None):
+    hidden = geometry.hidden_size
     for proj, rows, cols in (
-        ("q_proj", 12288, 2560), ("k_proj", 512, 2560),
-        ("v_proj", 512, 2560), ("o_proj", 2560, 6144),
-        ("indexer.index_qk_proj", 640, 2560),
+        ("q_proj", geometry.qsa_q_proj_width, hidden),
+        ("k_proj", geometry.qsa_kv_proj_width, hidden),
+        ("v_proj", geometry.qsa_kv_proj_width, hidden),
+        ("o_proj", hidden, geometry.qsa_o_proj_width),
+        ("indexer.index_qk_proj", 640, hidden),
     ):
         yield from _linear(f"{prefix}.{proj}", rows, cols, quant, quantization=quantization)
     for norm in ("q_norm", "k_norm"):
-        yield f"{prefix}.{norm}.weight", "BF16", (256,)
+        yield f"{prefix}.{norm}.weight", "BF16", (geometry.head_dim,)
     for norm in ("q_layernorm", "k_layernorm"):
         yield f"{prefix}.indexer.{norm}.weight", "BF16", (128,)
 
 
-def _mlp(prefix, *, mtp=False, quantization=None):
-    yield from _linear(f"{prefix}.gate", 512, 2560)
-    yield from _linear(f"{prefix}.shared_expert_gate", 1, 2560)
+def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantization=None):
+    hidden = geometry.hidden_size
+    intermediate = geometry.moe_intermediate_size
+    shared_intermediate = geometry.shared_expert_intermediate_size
+    yield from _linear(f"{prefix}.gate", geometry.num_experts, hidden)
+    yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
     expert_quant = "W4A16_NVFP4" if mtp else "CSF"
     if quantization is not None:
         from ignition.preparation.quantization import expert_format
 
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
         expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
-    for proj, rows, columns in (("gate_proj", 640, 2560), ("up_proj", 640, 2560), ("down_proj", 2560, 640)):
+    for proj, rows, columns in (
+        ("gate_proj", shared_intermediate, hidden),
+        ("up_proj", shared_intermediate, hidden),
+        ("down_proj", hidden, shared_intermediate),
+    ):
         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
                            quantization=quantization)
-        for expert in range(512):
+    for proj, rows, columns in (
+        ("gate_proj", intermediate, hidden),
+        ("up_proj", intermediate, hidden),
+        ("down_proj", hidden, intermediate),
+    ):
+        for expert in range(geometry.num_experts):
             yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
 
 
-def expected_tensors(quantization=None):
+def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY):
     """Yield every required stored tensor; None marks the CSF exception count."""
-    yield from _linear("lm_head", 248320, 2560)
-    yield from _linear(f"{TEXT_PREFIX}.embed_tokens", 248320, 2560)
-    yield from _hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer", block=False)
-    for i in range(48):
+    hidden = geometry.hidden_size
+    residual = geometry.residual_width
+    yield from _linear("lm_head", geometry.vocab_size, hidden)
+    yield from _linear(f"{TEXT_PREFIX}.embed_tokens", geometry.vocab_size, hidden)
+    yield from _hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False)
+    for i in range(geometry.num_hidden_layers):
         prefix = f"{TEXT_PREFIX}.layers.{i}"
         for region in ("attn_hyper_connection", "mlp_hyper_connection"):
-            yield from _hyperconnection(f"{prefix}.{region}")
-        yield from _mlp(f"{prefix}.mlp", quantization=quantization)
+            yield from _hyperconnection(f"{prefix}.{region}", geometry)
+        yield from _mlp(f"{prefix}.mlp", geometry, quantization=quantization)
         if i % 4 == 3:
-            yield from _sparse_attention(f"{prefix}.self_attn", "MXFP8", quantization=quantization)
+            yield from _sparse_attention(f"{prefix}.self_attn", "MXFP8", geometry, quantization=quantization)
         else:
             prefix += ".linear_attn"
             for proj, rows, columns in (
-                ("in_proj_a", 48, 2560), ("in_proj_b", 48, 2560),
-                ("in_proj_qkv", 10240, 2560), ("in_proj_z", 6144, 2560),
-                ("out_proj", 2560, 6144),
+                ("in_proj_a", geometry.linear_num_value_heads, hidden),
+                ("in_proj_b", geometry.linear_num_value_heads, hidden),
+                ("in_proj_qkv", geometry.gdn_conv_dim, hidden),
+                ("in_proj_z", geometry.gdn_v_dim, hidden),
+                ("out_proj", hidden, geometry.gdn_v_dim),
             ):
                 yield from _linear(f"{prefix}.{proj}", rows, columns, "MXFP8", quantization=quantization)
             for name in ("A_log", "dt_bias"):
-                yield f"{prefix}.{name}", "BF16", (48,)
-            yield f"{prefix}.conv1d.weight", "BF16", (10240, 1, 4)
+                yield f"{prefix}.{name}", "BF16", (geometry.linear_num_value_heads,)
+            yield f"{prefix}.conv1d.weight", "BF16", (geometry.gdn_conv_dim, 1, 4)
             yield f"{prefix}.norm.weight", "BF16", (128,)
 
     ple = f"{TEXT_PREFIX}.layers.1.ple"
-    yield f"{ple}.conv1d.weight", "BF16", (10240, 1, 4)
-    yield from _linear(f"{ple}.key_proj", 10240, 2560)
-    yield from _linear(f"{ple}.value_proj", 2560, 2560)
+    ple_norm = geometry.norm_weight_dtypes[0] if len(geometry.norm_weight_dtypes) == 1 else geometry.norm_weight_dtypes
+    yield f"{ple}.conv1d.weight", "BF16", (residual, 1, 4)
+    yield from _linear(f"{ple}.key_proj", residual, geometry.ple_embed_dim)
+    yield from _linear(f"{ple}.value_proj", hidden, geometry.ple_embed_dim)
     for norm in ("norm_conv", "norm_key", "norm_query"):
-        yield f"{ple}.{norm}.weight", "F32", (10240,)
+        yield f"{ple}.{norm}.weight", ple_norm, (residual,)
     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
         yield f"{PLE_PREFIX}.{name}", "I64", shape
     yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
-    for i in range(128):
+    for i in range(geometry.ple_table_planes):
         prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
-        yield f"{prefix}.weight", "U8", (2500012, 80)
-        yield f"{prefix}.weight_scale", "F8_E4M3", (2500012, 10)
+        yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
+        yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
 
     for i in range(27):
         prefix = f"model.visual.blocks.{i}"
@@ -243,7 +270,7 @@ def expected_tensors(quantization=None):
         for norm in ("norm1", "norm2"):
             for field in ("weight", "bias"):
                 yield f"{prefix}.{norm}.{field}", "BF16", (1152,)
-    for name, rows in (("linear_fc1", 4608), ("linear_fc2", 2560)):
+    for name, rows in (("linear_fc1", 4608), ("linear_fc2", geometry.vision_out_hidden_size)):
         yield from _linear(f"model.visual.merger.{name}", rows, 4608, "W4A16_NVFP4", quantization=quantization)
         yield f"model.visual.merger.{name}.bias", "BF16", (rows,)
     for field in ("weight", "bias"):
@@ -253,11 +280,11 @@ def expected_tensors(quantization=None):
     yield "model.visual.pos_embed.weight", "BF16", (2304, 1152)
 
     for proj in ("fc_embedding", "fc_hidden"):
-        yield from _linear(f"mtp.{proj}", 2560, 2560)
-    yield "mtp.pre_fc_norm_embedding.weight", "BF16", (2560,)
-    yield "mtp.pre_fc_norm_hidden.weight", "BF16", (10240,)
-    yield from _hyperconnection("mtp.hyper_connection_mixer", block=False, norm_dtype="BF16")
+        yield from _linear(f"mtp.{proj}", hidden, hidden)
+    yield "mtp.pre_fc_norm_embedding.weight", "BF16", (hidden,)
+    yield "mtp.pre_fc_norm_hidden.weight", "BF16", (residual,)
+    yield from _hyperconnection("mtp.hyper_connection_mixer", geometry, block=False, norm_dtype="BF16")
     for region in ("attn_hyper_connection", "mlp_hyper_connection"):
-        yield from _hyperconnection(f"mtp.layers.0.{region}", norm_dtype="BF16")
-    yield from _sparse_attention("mtp.layers.0.self_attn", None)
-    yield from _mlp("mtp.layers.0.mlp", mtp=True, quantization=quantization)
+        yield from _hyperconnection(f"mtp.layers.0.{region}", geometry, norm_dtype="BF16")
+    yield from _sparse_attention("mtp.layers.0.self_attn", None, geometry)
+    yield from _mlp("mtp.layers.0.mlp", geometry, mtp=True, quantization=quantization)

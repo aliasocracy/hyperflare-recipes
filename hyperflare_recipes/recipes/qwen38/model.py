@@ -32,6 +32,7 @@ def create_model_tree(manifest: CheckpointManifest) -> Qwen4ExpForConditionalGen
     from transformers import Qwen4ExpConfig, Qwen4ExpForConditionalGeneration
 
     from hyperflare_recipes.components.model import canonical_tree
+    from .geometry import adapt_qwen4_config_dict
 
     return canonical_tree(Qwen4ExpForConditionalGeneration,
-                          Qwen4ExpConfig.from_dict(json.loads(raw)))
+                          Qwen4ExpConfig.from_dict(adapt_qwen4_config_dict(json.loads(raw))))
