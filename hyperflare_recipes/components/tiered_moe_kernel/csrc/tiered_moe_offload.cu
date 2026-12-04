@@ -315,10 +315,16 @@ __global__ void tiered_moe_init_kernel(
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
-    const bool live = (ld_acquire_sys_u32(&hdr->worker_state) == STATE_RUNNING && hdr->abi_version == ABI_VERSION);
-    if (!live) {
-        // Warmup/capture outside Helios: mark status OK without touching ring.
+    const uint32_t state = ld_acquire_sys_u32(&hdr->worker_state);
+    const uint32_t abi = ld_acquire_sys_u32(&hdr->abi_version);
+    if (abi == 0 && state == 0) {
+        // Warmup/capture outside Helios runs against a zeroed control region.
         *status_out = 0;
+        return;
+    }
+    if (abi != ABI_VERSION || state != STATE_RUNNING) {
+        // Non-zero control header with non-running worker or incompatible ABI must fail startup.
+        *status_out = 1;
         return;
     }
 

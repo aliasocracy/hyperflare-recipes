@@ -1756,7 +1756,7 @@ class PreparedTieredRoutedExperts:
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
-        self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_max) or (self.tokens > 8)
+        self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > 8)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
         self._example_local_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=source.device)
         self._example_local_weights = torch.full((self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device)

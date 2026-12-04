@@ -550,7 +550,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
             raise UsageError("--tiered-moe-offload requires SM120/SM121 packed NVFP4 experts")
         root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
-            raise UsageError("--tiered-moe-offload cannot accompany --mixed-prefill; pass --no-mixed-prefill")
+            raise UsageError("--tiered-moe-offload cannot accompany --mixed-prefill")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if not self.enabled or self.offloaded_expert_bytes <= 0:

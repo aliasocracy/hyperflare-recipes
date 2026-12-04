@@ -270,6 +270,31 @@ def test_tiered_moe_cuda_non_live_noop_and_undersized_pool_rejection(kernel_mod)
         assert status_out.item() == 0
         assert state[2][0].item() == 0
 
+        # Non-zero control headers with non-running worker states or incompatible ABI must fail
+        # startup instead of being masked as the zeroed warmup no-op.
+        for abi_val, worker_state in (
+            (ABI_VERSION, 0),                  # Live Idle header before the host worker reaches Running.
+            (ABI_VERSION, STATE_STOPPED),      # Live header after the host worker stops.
+            (ABI_VERSION + 1, STATE_RUNNING),  # Incompatible ABI version.
+            (0, STATE_RUNNING),                # Malformed zero ABI with non-zero state.
+        ):
+            status_out.fill_(-1)
+            struct.pack_into(
+                HEADER_FMT, control.host_view.numpy(), 0,
+                abi_val, 0, 64, 256, L * E, 4096,
+                device_pool.data_ptr(), L * E * slab_bytes, 0, 0, 0,
+            )
+            struct.pack_into("<QII", control.host_view.numpy(), 128, 0, worker_state, 0)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_init(
+                    state[0], state[1], state[2], layer_weights, priority_order,
+                    *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+                )
+            compute_stream.synchronize()
+            assert status_out.item() == 1
+            assert state[2][0].item() == 0
+
+        status_out.fill_(-1)
         struct.pack_into(
             HEADER_FMT, control.host_view.numpy(), 0,
             ABI_VERSION, 0, 64, 256, L * E, 4096,

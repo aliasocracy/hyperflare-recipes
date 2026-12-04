@@ -199,6 +199,65 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
     assert captured["kwargs"]["reserve_sms"] == 2
 
 
+def test_prepared_tiered_routed_experts_selects_tiled_prefill_against_s_active_decode(tmp_path, monkeypatch):
+    import hyperflare_recipes.components.tiered_moe_offload as offload_mod
+
+    monkeypatch.setattr(offload_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan="stub_plan"))
+
+    def _make_runtime(s_active_decode: int, s_active_prefill: int, top_k: int) -> SimpleNamespace:
+        cfg = TieredMoeConfig(
+            num_layers=2,
+            num_experts=64,
+            hidden_size=64,
+            intermediate_size=32,
+            top_k=top_k,
+            extents_dir=tmp_path / "extents",
+            predictor_mode="none",
+            s_active_decode=s_active_decode,
+            s_active_prefill=s_active_prefill,
+        )
+        return SimpleNamespace(
+            stream_handle=0,
+            layout=SimpleNamespace(slab_bytes=4096, b_w1=1024, b_w2=1024, b_w1s=512, b_w2s=512),
+            config=cfg,
+            layer_scales=(_dummy_scales(layer=0), _dummy_scales(layer=1)),
+            horizons_for_layer=lambda _layer: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            staged_experts_weights=object(),
+        )
+
+    def _build(rt: SimpleNamespace, tokens: int, top_k: int) -> PreparedTieredRoutedExperts:
+        src = torch.zeros((tokens, 64), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, top_k), dtype=torch.int32)
+        wts = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
+        out = torch.zeros((tokens, 64), dtype=torch.bfloat16)
+        return PreparedTieredRoutedExperts(src, rt, 0, ids, wts, out, session=None, name="l0.experts")
+
+    # Preset where s_active_decode < tokens * top_k <= s_active_max at tokens <= 8 must select tiled prefill.
+    rt_asym = _make_runtime(s_active_decode=32, s_active_prefill=64, top_k=8)
+    fit_decode = _build(rt_asym, tokens=4, top_k=8)
+    assert fit_decode.is_tiled_prefill is False
+    assert fit_decode.s_active == 32
+
+    exceed_decode = _build(rt_asym, tokens=6, top_k=8)  # 48 > 32, even though 48 <= 64 and 6 <= 8.
+    assert exceed_decode.is_tiled_prefill is True
+    assert exceed_decode.s_active == 64
+
+    exceed_tokens = _build(_make_runtime(s_active_decode=32, s_active_prefill=64, top_k=2), tokens=9, top_k=2)
+    assert exceed_tokens.is_tiled_prefill is True
+    assert exceed_tokens.s_active == 64
+
+    # Shipped qwen38 (96/128, top_k=10) and glm53 (64/64, top_k=8) presets stay on the decode path up to 8 tokens.
+    qwen_decode = _build(_make_runtime(s_active_decode=96, s_active_prefill=128, top_k=10), tokens=8, top_k=10)
+    assert qwen_decode.is_tiled_prefill is False
+    assert qwen_decode.s_active == 96
+
+    glm_decode = _build(_make_runtime(s_active_decode=64, s_active_prefill=64, top_k=8), tokens=8, top_k=8)
+    assert glm_decode.is_tiled_prefill is False
+    assert glm_decode.s_active == 64
+
+
 def test_tiered_moe_attachment_disabled_is_a_clean_noop(tmp_path):
     params = TieredMoeOffloadParameters(offloaded_expert_bytes=1234)
     att = TieredMoeAttachment.configure(
@@ -402,7 +461,7 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
         on.validate(ParameterContext(world_size=2, gpus=sm120, root=no_mixed))
     with pytest.raises(UsageError, match="SM120/SM121"):
         on.validate(ParameterContext(world_size=1, gpus=sm103, root=no_mixed))
-    with pytest.raises(UsageError, match="--mixed-prefill"):
+    with pytest.raises(UsageError, match=r"^--tiered-moe-offload cannot accompany --mixed-prefill$"):
         on.validate(ParameterContext(world_size=1, gpus=sm120, root=with_mixed))
 
 
