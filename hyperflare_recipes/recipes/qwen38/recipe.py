@@ -43,6 +43,7 @@ from hyperflare_recipes.parameters import (
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, REVISION, TEXT_GEOMETRY
 from .draft_config import WEIGHT_BYTES
+from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
 _TARGET_PAGE_LAYERS = 12
@@ -50,12 +51,20 @@ _TARGET_PAGE_LAYERS = 12
 # pages: prepared weight layouts, replicated tensors, operator scratch, graphs, and
 # the CUDA context. They serve every speculation setting.
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
+_GRAPH_BYTES_QWEN4_35B = {1: 5120 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
 
 
-def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating):
-    layers = _TARGET_PAGE_LAYERS + int(speculating)
+def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
+    layers = target_layers + int(speculating)
     return RankCosts(state_row_bytes, layers * page_layer_bytes, graph_bytes)
+
+
+def _geometry_for_context(context: ParameterContext):
+    if ((context.checkpoint is not None and context.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture)
+            or (context.recipe is not None and context.recipe.name == QWEN4_35B_GEOMETRY.name)):
+        return QWEN4_35B_GEOMETRY
+    return QWEN38_GEOMETRY
 
 
 @dataclass(frozen=True)
@@ -101,14 +110,15 @@ class Qwen38Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
-                and context.checkpoint.context > TEXT_GEOMETRY["max_position_embeddings"]
+                and context.checkpoint.context > geometry.max_position_embeddings
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
             raise UsageError("a rope-scaled context is not measured on SM103")
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
-            if context.world_size is not None and (_MOE_DECODE_A16_INTERMEDIATE_WIDTH // context.world_size) % 64:
+            if context.world_size is not None and (geometry.moe_intermediate_size // context.world_size) % 64:
                 raise UsageError(
                     "--force-moe-decode-a16 requires rank-local expert intermediate width divisible by 64"
                 )
@@ -151,6 +161,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         ))
+    geometry = (
+        QWEN4_35B_GEOMETRY
+        if plan.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture
+        else QWEN38_GEOMETRY
+    )
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -158,7 +173,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="qwen38", hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload, model_tag=geometry.name, hub_cache=plan.hub_cache,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
@@ -166,6 +181,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         draft_snapshot=draft_snapshot,
+        geometry=geometry,
     )
     if plan.world_size == 1:
         storage = {} if core_storage is None else {"core_storage": core_storage}
@@ -181,14 +197,16 @@ def inspect_replacement(metadata, replacement):
     """Serve the context the checkpoint directory's own rotary configuration declares."""
     from .checkpoint import CheckpointError, serving_context
 
-    text = json.loads((metadata / "config.json").read_text()).get("text_config")
+    raw = json.loads((metadata / "config.json").read_text())
+    text = raw.get("text_config")
     if not isinstance(text, dict) or "rope_parameters" not in text:
         return None  # Preparation validates the whole configuration.
+    geometry = geometry_for_config(raw) if "architectures" in raw or "model_type" in raw else QWEN38_GEOMETRY
     try:
-        context = serving_context(text)
+        context = serving_context(text, geometry=geometry)
     except CheckpointError as error:
         raise UsageError(str(error)) from error
-    if context == TEXT_GEOMETRY["max_position_embeddings"]:
+    if context == geometry.max_position_embeddings:
         return None
     values = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     values["context"] = context
@@ -259,6 +277,64 @@ RECIPE = Recipe(
             2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False),
             4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False),
         }), draft_bytes=WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
+    }),
+    max_images=4,
+    image_bytes=32 << 20,
+)
+
+QWEN4_35B_RECIPE = Recipe(
+    name="qwen4_35b",
+    served_model_name="Qwen4-35B-A3B",
+    prepare=prepare,
+    usage=usage,
+    inspect_replacement=inspect_replacement,
+    sampling_defaults=SamplingDefaults(
+        temperature=1., top_p=.95, top_k=20,
+        ranges={"temperature": SamplingRange(.7, 1.), "top_p": SamplingRange(.8, .95),
+                "presence_penalty": SamplingRange(0., 2.)},
+    ),
+    checkpoints=(
+        Checkpoint(
+            alias="qwen4-35b-a3b",
+            repository="/data/models/Qwen4-35B-A3B-NVFP4",
+            revision="local",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=34_996_217_972,
+            device_bytes=23_475_959_640,
+            draft_bytes=559_624_704,
+            expansion_bytes=904_761_704,
+        ),
+    ),
+    context=QWEN4_35B_GEOMETRY.max_position_embeddings,
+    page_tokens=64,
+    parameters=Qwen38Parameters(
+        max_concurrency=32,
+        max_concurrency_limit=64,
+        prefill_chunk=4096,
+        speculation=SpeculationParameters(
+            draft_tokens=5,
+            max_draft_tokens=7,
+            token_capacity=128,
+            method="mtp",
+            supported_methods=("mtp",),
+        ),
+        vision=VisionParameters(),
+        prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
+        tiered_moe_offload=TieredMoeOffloadParameters(
+            offloaded_expert_bytes=18_119_393_280,
+        ),
+    ),
+    verification_rows=0,
+    ranks=MappingProxyType({
+        1: _costs(69_005_312, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=True, target_layers=10),
+        2: _costs(34_697_216, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=True, target_layers=10),
+        4: _costs(17_739_776, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=True, target_layers=10),
+    }),
+    plain_ranks=MappingProxyType({
+        1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10),
+        2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10),
+        4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
     }),
     max_images=4,
     image_bytes=32 << 20,

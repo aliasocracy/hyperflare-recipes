@@ -38,19 +38,23 @@ class SpeculativePreparation:
         self.cache, self.table, self.session = cache, table, session
         self.completion, self.frame, self.sequence = completion, frame, sequence
         self.context, self.max_cache_pages = context, max_cache_pages
+        self.geometry = g = pool.layout.geometry
+        self.mtp_layer_idx = g.mtp_layer_idx
+        self.residual_width = g.residual_width
         device = pool.backing.device
         if type(verification_width) is not int or not 1 <= verification_width <= 8:
             raise ValueError("verification width must be between one and eight")
         self.verification_width = verification_width
         self.sampling_workspace = sampling_workspace
         b, w = requests.capacity, verification_width
-        self.verification_residual = torch.zeros((b * w, 10240), dtype=torch.bfloat16, device=device)
+        self.verification_residual = torch.zeros((b * w, g.residual_width), dtype=torch.bfloat16, device=device)
         self.mtp_scratch = MTPScratch.allocate(prefill_capacity, requests.capacity, device, world_size=weights.shard.world_size,
-            hyperconnection_lowrank=mtp_weights.module.hyper_connection_mixer.input_mix_weight_down.weight.shape[0])
+            hyperconnection_lowrank=mtp_weights.module.hyper_connection_mixer.input_mix_weight_down.weight.shape[0],
+            geometry=g)
         # Feedback is consumed before the MTP mixer writes normalized activations.
         self.feedback_hidden = self.mtp_scratch.hyperconnection.normalized
         self.prefill_residual = scratch.residual
-        self.raw_backup = {name: torch.empty_like(getattr(cache[48], name)) for name in DRAFT_RAW_FIELDS}
+        self.raw_backup = {name: torch.empty_like(getattr(cache[g.mtp_layer_idx], name)) for name in DRAFT_RAW_FIELDS}
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.candidates = torch.zeros((requests.capacity, 8), dtype=torch.int64, device=device)
         self.draft_tables = torch.full((requests.capacity, context // 64), -1, dtype=torch.int32, device=device)
@@ -59,8 +63,9 @@ class SpeculativePreparation:
         self.draft_rng_offset = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         # Verification records of every target GDN layer, indexed by model slot.
         heads = next(iter(pool.gdn.values())).recurrent.shape[1] if pool.gdn else 0
+        key_heads = g.linear_num_key_heads // weights.shard.world_size if pool.gdn else 0
         self.gdn_records = (GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-                                                     key_heads=heads // 3, value_heads=heads)
+                                                     key_heads=key_heads, value_heads=heads)
                             if pool.gdn else None)
         self.owners, self.decoders, self.mtp_modules = [], [], []
 
@@ -73,7 +78,7 @@ class SpeculativePreparation:
 
     def mtp(self, metadata, name, *, cache_only=False):
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
-            metadata.token_ids, metadata.hidden, self.cache[48], metadata.qsa, self.rotary,
+            metadata.token_ids, metadata.hidden, self.cache[self.mtp_layer_idx], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
             name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only, **self.collectives)
         self.mtp_modules.append(module)
@@ -95,7 +100,7 @@ class SpeculativePreparation:
     def rebind_pages_for_preparation(self, cache):
         self.cache = cache
         for module in self.mtp_modules:
-            module.rebind_pages_for_preparation(cache[48])
+            module.rebind_pages_for_preparation(cache[self.mtp_layer_idx])
 
     def release_examples(self):
         self.scratch = self.mtp_scratch = self.feedback_hidden = self.prefill_residual = None
@@ -114,7 +119,7 @@ class PreparedPrefillAbsorption:
         self.target_residual = (owner.prefill_residual[:tokens]
                                 if residual_output is None else residual_output)
         decoder.residual_output = self.target_residual
-        self.previous = torch.zeros((1, 10240), dtype=torch.bfloat16, device=device)
+        self.previous = torch.zeros((1, owner.residual_width), dtype=torch.bfloat16, device=device)
         self.previous_rope = torch.zeros((1, 3), dtype=torch.int64, device=device)
         self.before = torch.zeros(1, dtype=torch.int64, device=device)
         self.indices = torch.arange(tokens, device=device)
@@ -133,7 +138,7 @@ class PreparedPrefillAbsorption:
         slots = o.inputs.row_slot_ids[:1]
         safe = slots.long().clamp(0, o.requests.capacity - 1)
         before = o.requests.consumed_tokens[safe]
-        previous = torch.empty((1, 10240), dtype=torch.bfloat16, device=slots.device)
+        previous = torch.empty((1, o.residual_width), dtype=torch.bfloat16, device=slots.device)
         previous_rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
         state_rows = o.inputs.request_state_rows[safe, 0]
         gather_rows(o.pool.region("target_residual"), state_rows, previous)
@@ -199,7 +204,7 @@ class PreparedSpeculativeRound:
         self.absorb = owner.mtp(self.absorb_metadata, f"{name}.absorb", cache_only=True)
         self.before = torch.zeros(batch, dtype=torch.int64, device=device)
         self.pending = torch.zeros(batch, dtype=torch.int64, device=device)
-        self.previous = torch.zeros((batch, 10240), dtype=torch.bfloat16, device=device)
+        self.previous = torch.zeros((batch, owner.residual_width), dtype=torch.bfloat16, device=device)
         self.previous_rope = torch.zeros((batch, 3), dtype=torch.int64, device=device)
         self.rope_delta = torch.zeros(batch, dtype=torch.int64, device=device)
         self.active = torch.zeros(batch, dtype=torch.bool, device=device)
@@ -248,9 +253,10 @@ class PreparedSpeculativeRound:
         model_commit = tuple(self.state._commit)
         if o.gdn_records is not None and w > 1:
             heads = o.gdn_records.delta.shape[2]
+            key_heads = o.geometry.linear_num_key_heads // o.weights.shard.world_size
             model_commit += (PreparedGDNCommit(o.pool.backing,
                 {layer: state.recurrent for layer, state in o.pool.gdn.items()}, o.gdn_records, self.state.gdn,
-                commit.emitted_count, key_heads=heads // 3, value_heads=heads),)
+                commit.emitted_count, key_heads=key_heads, value_heads=heads),)
         self.operations = (target, proposals, verify, commit, model_commit)
 
     def functional(self, *, session, dynamic_inputs=False):
@@ -299,13 +305,15 @@ class PreparedSpeculativeRound:
         active = ((rows < inputs.live_rows[0]) & (slots >= 0) & (slots < o.requests.capacity)
             & (o.requests.generation[safe] == inputs.row_generations[:b]) & (o.requests.status[safe] == 1))
         before, pending = o.requests.consumed_tokens[safe], o.requests.pending_token[safe]
-        previous = torch.empty((b, 10240), dtype=torch.bfloat16, device=slots.device)
+        residual_width = getattr(o, "residual_width", 10240)
+        mtp_layer_idx = getattr(o, "mtp_layer_idx", 48)
+        previous = torch.empty((b, residual_width), dtype=torch.bfloat16, device=slots.device)
         previous_rope = torch.empty((b, 3), dtype=torch.int64, device=slots.device)
         rope_delta = torch.empty((b,), dtype=torch.int64, device=slots.device)
         gather_rows(o.pool.region("target_residual"), inputs.request_state_rows[safe, 0], previous)
         gather_rows(o.pool.region("target_residual_position"), inputs.request_state_rows[safe, 0], previous_rope)
         delta = gather_rows(o.pool.rope_delta, inputs.request_state_rows[safe, 0], rope_delta)
-        raw_backup = {name: getattr(o.cache[48], name).clone() for name in DRAFT_RAW_FIELDS}
+        raw_backup = {name: getattr(o.cache[mtp_layer_idx], name).clone() for name in DRAFT_RAW_FIELDS}
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
         draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
         draft_probabilities = torch.empty((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
@@ -362,8 +370,8 @@ class PreparedSpeculativeRound:
         if self.gdn_commit is not None:
             self.gdn_commit(committed.emitted_count, records=records, metadata=runtime.gdn)
         for name, backup in raw_backup.items():
-            getattr(o.cache[48], name).copy_(backup)
-        residual = auxiliary.residual.view(b, w, 10240)
+            getattr(o.cache[mtp_layer_idx], name).copy_(backup)
+        residual = auxiliary.residual.view(b, w, residual_width)
         hidden = torch.cat((previous[:, None, :], residual[:, :-1]), dim=1)
         rope = torch.cat((previous_rope[:, None, :], runtime.qsa.rope_positions.view(b, w, 3)[:, :-1]), dim=1)
         metadata = self.absorb_metadata.set(slots, committed.emitted_count.long(), before - 1,

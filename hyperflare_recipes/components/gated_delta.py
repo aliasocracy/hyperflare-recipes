@@ -87,9 +87,12 @@ class GDNState(DeltaState):
     @classmethod
     def allocate(
         cls, slots: int, device: torch.device, *, speculative_tokens: int = 0,
-        world_size: int = 1,
+        world_size: int = 1, key_heads: int = 16, value_heads: int = 48,
     ) -> GDNState:
-        return super().allocate(slots, device, heads=48 // world_size, channels=10240 // world_size,
+        if key_heads <= 0 or value_heads <= 0 or key_heads % world_size or value_heads % world_size:
+            raise ValueError("GDN head counts must be positive multiples of world_size")
+        local_k, local_v = key_heads // world_size, value_heads // world_size
+        return super().allocate(slots, device, heads=local_v, channels=(2 * local_k + local_v) * 128,
                                 speculative_tokens=speculative_tokens)
 
 
@@ -115,27 +118,34 @@ class GDNScratch:
     prefill_beta: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device: torch.device, *, world_size=1, hidden_size=2560, buffers=None,
-                 output=None, pack_ba=False) -> GDNScratch:
+    def allocate(cls, tokens: int, device: torch.device, *, world_size=1, hidden_size=2560,
+                 key_heads=16, value_heads=48, buffers=None, output=None, pack_ba=False) -> GDNScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GDN token capacity must be positive")
+        if key_heads <= 0 or value_heads <= 0 or key_heads % world_size or value_heads % world_size:
+            raise ValueError("GDN head counts must be positive multiples of world_size")
+        local_k, local_v = key_heads // world_size, value_heads // world_size
+        conv_dim = (2 * local_k + local_v) * 128
+        v_dim = local_v * 128
+        qkvz_dim = conv_dim + v_dim
+        ba_dim = 2 * local_v
         def zeros(width):
             return (torch.zeros((tokens, width), device=device, dtype=torch.bfloat16) if buffers is None
                     else buffers.zeros((tokens, width), torch.bfloat16))
         if pack_ba:
-            packed = zeros(16480 // world_size)
-            qkvz, ba = packed.split((16384 // world_size, 96 // world_size), dim=-1)
+            packed = zeros(qkvz_dim + ba_dim)
+            qkvz, ba = packed.split((qkvz_dim, ba_dim), dim=-1)
         else:
-            qkvz = zeros(16384 // world_size)
-            ba = zeros(96 // world_size)
+            qkvz = zeros(qkvz_dim)
+            ba = zeros(ba_dim)
         convolved, recurrence, gated = (
             zeros(width)
-            for width in (10240 // world_size, 6144 // world_size, 6144 // world_size))
+            for width in (conv_dim, v_dim, v_dim))
         output = zeros(hidden_size) if output is None else output
         prefill = PrefillBuffers.allocate(tokens if sm103.is_sm103(device) else 0, device,
-                                         key_heads=16 // world_size, value_heads=48 // world_size,
+                                         key_heads=local_k, value_heads=local_v,
                                          buffers=buffers)
-        return cls(qkvz[:, :10240 // world_size], convolved, qkvz[:, 10240 // world_size:], ba[:, 48 // world_size:], ba[:, :48 // world_size],
+        return cls(qkvz[:, :conv_dim], convolved, qkvz[:, conv_dim:], ba[:, local_v:], ba[:, :local_v],
                    recurrence, gated, output, qkvz, ba, prefill.query, prefill.key, prefill.value, prefill.decay,
                    prefill.beta)
 
@@ -163,17 +173,25 @@ class GDNScratch:
         )
 
 
-def _validate_geometry(module: torch.nn.Module, world_size=1) -> None:
+def _validate_geometry(module: torch.nn.Module) -> None:
+    key_heads = getattr(module, "num_k_heads", None)
+    value_heads = getattr(module, "num_v_heads", None)
+    if (
+        type(key_heads) is not int
+        or type(value_heads) is not int
+        or key_heads <= 0
+        or value_heads <= 0
+        or value_heads % key_heads != 0
+    ):
+        raise ValueError("GDN geometry requires positive key/value head counts with value_heads divisible by key_heads")
     required = {
-        "num_k_heads": 16 // world_size,
-        "num_v_heads": 48 // world_size,
         "head_k_dim": 128,
         "head_v_dim": 128,
-        "conv_dim": 10240 // world_size,
+        "conv_dim": (2 * key_heads + value_heads) * 128,
         "conv_kernel_size": 4,
     }
     if any(getattr(module, name, None) != value for name, value in required.items()):
-        raise ValueError("GDN geometry requires 16 key heads, 48 value heads, and 128-element head dimensions before sharding")
+        raise ValueError("GDN geometry requires 128-element head dimensions, kernel size 4, and matching conv_dim")
     if module.activation != "silu" or module.norm.activation not in ("silu", "sigmoid"):
         raise ValueError(
             "Qwen GDN requires SiLU convolution and SiLU/sigmoid output gating"
@@ -223,10 +241,13 @@ class PreparedGDN:
         prepare_projections: bool = True,
         gdn_buffers=None,
     ) -> None:
-        self.world_size = 48 // module.num_v_heads
+        _validate_geometry(module)
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
-        world_size = self.world_size
-        _validate_geometry(module, world_size)
+        self.conv_dim = (2 * self.key_heads + self.value_heads) * 128
+        self.v_dim = self.value_heads * 128
+        self.qkvz_dim = self.conv_dim + self.v_dim
+        self.ba_dim = 2 * self.value_heads
+        self.qkvzba_dim = self.qkvz_dim + self.ba_dim
         if mode not in ("decode", "prefill"):
             raise ValueError("GDN graph mode must be decode or prefill")
         self.module, self.scratch, self.state, self.metadata = (
@@ -246,13 +267,15 @@ class PreparedGDN:
             raise ValueError("GDN source must be BF16 with the module's hidden width")
         if self.device.type != "cuda":
             raise ValueError("prepared GDN requires CUDA")
-        widths = tuple(width if index == 7 else width // world_size for index, width in
-                       enumerate((10240, 10240, 6144, 48, 48, 6144, 6144, module.hidden_size, 16384, 96)))
+        widths = (
+            self.conv_dim, self.conv_dim, self.v_dim, self.value_heads, self.value_heads,
+            self.v_dim, self.v_dim, module.hidden_size, self.qkvz_dim, self.ba_dim,
+        )
         qkvz_stride, ba_stride = scratch.projected_qkvz.stride(0), scratch.projected_ba.stride(0)
-        if qkvz_stride < 16384 // world_size or ba_stride < 96 // world_size:
+        if qkvz_stride < self.qkvz_dim or ba_stride < self.ba_dim:
             raise ValueError("GDN projection row strides must cover their complete outputs")
-        strides = (qkvz_stride, 10240 // world_size, qkvz_stride, ba_stride, ba_stride,
-                   6144 // world_size, 6144 // world_size, module.hidden_size, qkvz_stride, ba_stride)
+        strides = (qkvz_stride, self.conv_dim, qkvz_stride, ba_stride, ba_stride,
+                   self.v_dim, self.v_dim, module.hidden_size, qkvz_stride, ba_stride)
         # Projection operands; the chunked-prefill buffers are validated where they are used.
         projected = [field for field in fields(scratch) if not field.name.startswith("prefill_")]
         for field, width, stride in zip(projected, widths, strides, strict=True):
@@ -340,9 +363,9 @@ class PreparedGDN:
 
         if prepare_projections:
             if self.fused_qkvzba:
-                width = 16480 // world_size
+                width = self.qkvzba_dim
                 if (qkvz_stride != width or ba_stride != width
-                        or scratch.projected_ba.data_ptr() != scratch.projected_qkvz.data_ptr() + 2 * 16384 // world_size):
+                        or scratch.projected_ba.data_ptr() != scratch.projected_qkvz.data_ptr() + 2 * self.qkvz_dim):
                     raise ValueError("combined GDN projection requires adjacent QKV/Z and B/A column views")
                 packed = scratch.projected_qkvz.as_strided((self.tokens, width), (width, 1))
                 inputs = (("in_proj_qkvzba", packed),)
@@ -572,7 +595,9 @@ class PreparedGDN:
                 null_state_index=0,
                 recurrence_policy="sequential_k1",
             )
-            q, k, v = scratch.convolved_qkv.split((2048 // world_size, 2048 // world_size, 6144 // world_size), dim=-1)
+            q, k, v = scratch.convolved_qkv.split(
+                (self.key_heads * 128, self.key_heads * 128, self.v_dim), dim=-1
+            )
             args = dict(
                 **common,
                 q=q.view(self.tokens, self.key_heads, 128),
@@ -789,12 +814,19 @@ class PreparedGDN:
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded
 
+    def _projection_widths(self):
+        if hasattr(self, "conv_dim"):
+            return self.conv_dim, self.v_dim, self.qkvz_dim, self.ba_dim
+        world_size = getattr(self, "world_size", 1)
+        return 10240 // world_size, 6144 // world_size, 16384 // world_size, 96 // world_size
+
     def _functional(self, source, *, records=None, metadata=None, partitions=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
+        conv_dim, v_dim, qkvz_dim, ba_dim = self._projection_widths()
         if self.fused_qkvzba:
             packed = self.projections["in_proj_qkvzba"](source)
-            qkvz, ba = packed.split((16384 // self.world_size, 96 // self.world_size), dim=-1)
+            qkvz, ba = packed.split((qkvz_dim, ba_dim), dim=-1)
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)
         else:
@@ -804,7 +836,7 @@ class PreparedGDN:
                 z = self.projections["in_proj_z"](source)
             ba = self.projections["in_proj_ba"](source)
         if qkvz is not None:
-            projected, z = qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
+            projected, z = qkvz.split((conv_dim, v_dim), dim=-1)
         b, a = ba.chunk(2, dim=-1)
         if not self._has_partitions:
             if metadata is None:
@@ -819,7 +851,7 @@ class PreparedGDN:
             outputs = []
             for part, sequence in zip(partitions.parts, self.sequences_by_role, strict=True):
                 packed_qkvz, packed_ba = part.gather(qkvz), part.gather(ba)
-                part_projected, part_z = packed_qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
+                part_projected, part_z = packed_qkvz.split((conv_dim, v_dim), dim=-1)
                 part_b, part_a = packed_ba.chunk(2, dim=-1)
                 values, _ = sequence._functional_sequence(part_projected, part_z, part_a, part_b,
                     records=records if part.mode == "decode" else None, metadata=part.metadata)

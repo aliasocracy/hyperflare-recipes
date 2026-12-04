@@ -24,6 +24,18 @@ from ignition.preparation.checkpoint import (
 from ignition.preparation.quantization import expert_format, linear_format, quantized_layers
 
 from . import checkpoint_schema as qwen38
+from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
+
+
+def frontend_asset_path(snapshot: Path, name: str) -> Path:
+    """Resolve a frontend asset from the snapshot root or its tokenizer-compat subdirectory."""
+    direct = snapshot / name
+    if direct.exists():
+        return direct
+    compat = snapshot / "tokenizer-compat" / name
+    if compat.exists():
+        return compat
+    return direct
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +43,10 @@ class CheckpointManifest(IndexedCheckpoint):
     metadata_sha256: Mapping[str, str]
     headers_sha256: str
     generation_config: Mapping
+    geometry: QwenGeometry = QWEN38_GEOMETRY
 
     def to_dict(self) -> dict:
+        geometry = self.geometry
         sizes = Counter()
         counts = Counter()
         csf_bytes = Counter()
@@ -43,9 +57,9 @@ class CheckpointManifest(IndexedCheckpoint):
                 csf_bytes[tensor.name.rsplit(".", 1)[1]] += tensor.nbytes
         gpu_bytes = sum(sizes[key] for key in ("decoder_experts", "decoder_other", "vision"))
         return {
-            "model_id": qwen38.MODEL_ID,
-            "reference_revision": qwen38.REVISION,
-            "architecture": qwen38.ARCHITECTURE,
+            "model_id": qwen38.MODEL_ID if geometry is QWEN38_GEOMETRY else geometry.name,
+            "reference_revision": qwen38.REVISION if geometry is QWEN38_GEOMETRY else None,
+            "architecture": geometry.architecture,
             "snapshot": str(self.snapshot),
             "validation": {
                 "tensor_payloads_read": False,
@@ -62,7 +76,7 @@ class CheckpointManifest(IndexedCheckpoint):
             },
             "metadata_sha256": dict(self.metadata_sha256),
             "frontend_assets": {
-                name: {"path": str(self.snapshot / name), "sha256": self.metadata_sha256[name]}
+                name: {"path": str(frontend_asset_path(self.snapshot, name)), "sha256": self.metadata_sha256[name]}
                 for name in qwen38.FRONTEND_SHA256
             },
             "headers_sha256": self.headers_sha256,
@@ -77,10 +91,10 @@ class CheckpointManifest(IndexedCheckpoint):
                 for key in sorted(sizes)
             },
             "geometry": {
-                "text": dict(qwen38.TEXT_GEOMETRY),
-                "vision": dict(qwen38.VISION_GEOMETRY),
-                "gdn_layers": [i for i in range(48) if i % 4 != 3],
-                "sparse_attention_layers": list(range(3, 48, 4)),
+                "text": dict(geometry.text_geometry),
+                "vision": dict(geometry.vision_geometry),
+                "gdn_layers": list(geometry.gdn_layers),
+                "sparse_attention_layers": list(geometry.qsa_layers),
             },
             "quantization": {
                 "module_counts": dict(Counter(
@@ -88,16 +102,16 @@ class CheckpointManifest(IndexedCheckpoint):
                         _parse_json((self.snapshot / "config.json").read_bytes(), "config.json")
                     ).values()
                 )),
-                "excluded_mtp_aliases": [qwen38.EXCLUDED_QUANTIZATION_ALIAS],
+                "excluded_mtp_aliases": [geometry.excluded_quantization_alias],
                 "csf_stored_bytes": dict(csf_bytes),
             },
             "ple": {
                 "prefix": qwen38.PLE_PREFIX,
-                "table_planes": 128,
-                "rows_per_plane": 2500012,
-                "packed_width": 80,
-                "scale_width": 10,
-                "logical_embedding_width": 160,
+                "table_planes": geometry.ple_table_planes,
+                "rows_per_plane": geometry.ple_rows_per_plane,
+                "packed_width": geometry.ple_packed_width,
+                "scale_width": geometry.ple_scale_width,
+                "logical_embedding_width": geometry.ple_embedding_width,
             },
             "generation_config": dict(self.generation_config),
             "shards": [
@@ -111,9 +125,9 @@ class CheckpointManifest(IndexedCheckpoint):
         }
 
 
-def serving_context(text: dict) -> int:
+def serving_context(text: dict, geometry: QwenGeometry = QWEN38_GEOMETRY) -> int:
     """The context a text configuration's rotary parameters serve: native, or YaRN `factor` times native."""
-    native = qwen38.TEXT_GEOMETRY["max_position_embeddings"]
+    native = geometry.max_position_embeddings
     rope = text.get("rope_parameters")
     if not isinstance(rope, dict):
         raise CheckpointError("text_config.rope_parameters: missing")
@@ -143,14 +157,13 @@ def serving_context(text: dict) -> int:
     return int(context)
 
 
-def _validate_config(config: dict) -> None:
-    if (
-        config.get("architectures") != [qwen38.ARCHITECTURE]
-        or config.get("model_type") != "qwen4_exp"
-    ):
-        raise CheckpointError(f"expected architecture {qwen38.ARCHITECTURE}")
+def _validate_config(config: dict) -> QwenGeometry:
+    try:
+        geometry = geometry_for_config(config)
+    except ValueError as exc:
+        raise CheckpointError(str(exc)) from exc
     for section, expected in (
-        ("text_config", qwen38.TEXT_GEOMETRY), ("vision_config", qwen38.VISION_GEOMETRY)
+        ("text_config", geometry.text_geometry), ("vision_config", geometry.vision_geometry)
     ):
         actual = config.get(section)
         if not isinstance(actual, dict):
@@ -160,16 +173,19 @@ def _validate_config(config: dict) -> None:
                 raise CheckpointError(
                     f"{section}.{field}: expected {value!r}, got {actual.get(field)!r}"
                 )
-    serving_context(config["text_config"])
-    expected_layers = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(48)]
+    serving_context(config["text_config"], geometry)
+    expected_layers = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(geometry.num_hidden_layers)]
     if config["text_config"].get("layer_types") != expected_layers:
         raise CheckpointError(
-            "text_config.layer_types: expected 36 GDN and 12 interleaved sparse-attention layers"
+            f"text_config.layer_types: expected {len(geometry.gdn_layers)} GDN and "
+            f"{len(geometry.qsa_layers)} interleaved sparse-attention layers"
         )
     try:
         actual = quantized_layers(config)
-        expected = qwen38.expected_quantization()
+        expected = qwen38.expected_quantization(geometry)
         for name, recipe in expected.items():
+            if name == geometry.excluded_quantization_alias and not geometry.strict_frontend_hashes and name not in actual:
+                continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
@@ -190,23 +206,30 @@ def _validate_config(config: dict) -> None:
     extra = actual.keys() - expected.keys()
     if extra:
         raise CheckpointError(f"unmapped quantization entry: {min(extra)}")
+    return geometry
 
 
-def _validate_tensors(tensors: Mapping[str, TensorMetadata], quantization=None) -> None:
+def _validate_tensors(
+    tensors: Mapping[str, TensorMetadata],
+    quantization=None,
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
+) -> None:
     unmatched = set(tensors)
-    for name, dtype, shape in qwen38.expected_tensors(quantization):
+    max_csf_elements = geometry.moe_intermediate_size * (geometry.hidden_size // 16)
+    for name, dtype, shape in qwen38.expected_tensors(quantization, geometry):
         tensor = tensors.get(name)
         if tensor is None:
             raise CheckpointError(f"missing required tensor: {name}")
+        dtype_ok = tensor.dtype in dtype if isinstance(dtype, tuple) else tensor.dtype == dtype
         if (
-            tensor.dtype != dtype or len(tensor.shape) != len(shape)
+            not dtype_ok or len(tensor.shape) != len(shape)
             or any(expected is not None and actual != expected
                    for actual, expected in zip(tensor.shape, shape))
         ):
             raise CheckpointError(
                 f"{name}: expected {dtype} {shape}, got {tensor.dtype} {tensor.shape}"
             )
-        if shape == (None,) and tensor.shape[0] > 102400:
+        if shape == (None,) and tensor.shape[0] > max_csf_elements:
             raise CheckpointError(f"{name}: CSF exception count exceeds the scale element count")
         unmatched.remove(name)
     for name in tuple(unmatched):
@@ -223,12 +246,16 @@ def _validate_tensors(tensors: Mapping[str, TensorMetadata], quantization=None) 
         raise CheckpointError(f"unmapped tensor: {min(unmatched)}")
 
 
-def _inspect_frontend_assets(snapshot: Path) -> dict[str, str]:
+def _inspect_frontend_assets(
+    snapshot: Path,
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
+) -> dict[str, str]:
     fingerprints = {}
     for name, expected in qwen38.FRONTEND_SHA256.items():
-        with (snapshot / name).open("rb") as source:
+        path = snapshot / name if geometry.strict_frontend_hashes else frontend_asset_path(snapshot, name)
+        with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if digest != expected:
+        if geometry.strict_frontend_hashes and digest != expected:
             raise CheckpointError(
                 f"{name}: SHA256 does not match reference revision {qwen38.REVISION}"
             )
@@ -245,7 +272,7 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
     loading. The loader must perform its own range and source-lifetime checks.
     """
     snapshot = Path(snapshot).expanduser().absolute()
-    metadata = _inspect_frontend_assets(snapshot)
+    metadata: dict[str, str] = {}
 
     def read_json(name):
         raw = (snapshot / name).read_bytes()
@@ -253,16 +280,17 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
         return _parse_json(raw, name)
 
     config = read_json("config.json")
-    _validate_config(config)
+    geometry = _validate_config(config)
+    metadata.update(_inspect_frontend_assets(snapshot, geometry))
     index = read_json("model.safetensors.index.json")
     generation = read_json("generation_config.json")
     indexed = _inspect_indexed_checkpoint(snapshot, index)
     tensors, shards = indexed.tensors, indexed.shards
-    _validate_tensors(tensors, quantized_layers(config))
+    _validate_tensors(tensors, quantized_layers(config), geometry)
     header_digest = hashlib.sha256()
     for shard in shards:
         header_digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))
     return CheckpointManifest(
         snapshot, MappingProxyType(tensors), tuple(shards), MappingProxyType(metadata),
-        header_digest.hexdigest(), MappingProxyType(generation),
+        header_digest.hexdigest(), MappingProxyType(generation), geometry,
     )

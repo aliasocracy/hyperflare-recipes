@@ -171,7 +171,11 @@ def _extract_qwen(_image, model):
     }
 
 
-def qwen_image_spec(model_type: str = "qwen4_exp") -> ImageProcessorSpec:
+def qwen_image_spec(
+    model_type: str = "qwen4_exp",
+    *,
+    processor_class: str = "Qwen3VLProcessor",
+) -> ImageProcessorSpec:
     """Build a recipe-owned Qwen VL ImageProcessorSpec requiring ``model_type``."""
     return ImageProcessorSpec(
         profile="qwen",
@@ -179,7 +183,7 @@ def qwen_image_spec(model_type: str = "qwen4_exp") -> ImageProcessorSpec:
         image_processor_fields={
             "image_mean": [0.5] * 3,
             "image_std": [0.5] * 3,
-            "processor_class": "Qwen3VLProcessor",
+            "processor_class": processor_class,
             "image_processor_type": "Qwen2VLImageProcessorFast",
             "patch_size": 16,
             "temporal_patch_size": 2,
@@ -200,6 +204,7 @@ def qwen_image_spec(model_type: str = "qwen4_exp") -> ImageProcessorSpec:
 
 
 QWEN38_IMAGE_SPEC = qwen_image_spec("qwen4_exp")
+QWEN4_IMAGE_SPEC = qwen_image_spec("qwen4_moe", processor_class="Qwen4VLProcessor")
 QWEN38_DENSE_IMAGE_SPEC = qwen_image_spec("qwen3_5")
 
 

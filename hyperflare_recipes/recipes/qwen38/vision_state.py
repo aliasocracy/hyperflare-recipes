@@ -41,12 +41,12 @@ class VisionFeatureState:
     feature_slot: torch.Tensor
 
     @classmethod
-    def allocate(cls, device, *, capacity=4, image_slots=None, feature_slot=None):
+    def allocate(cls, device, *, capacity=4, image_slots=None, feature_slot=None, width: int = WIDTH):
         from ignition.components.capacity import image_capacity
 
         slots = image_capacity(capacity, image_slots)
         return cls(
-            torch.empty((slots, FEATURES, WIDTH), dtype=torch.bfloat16, device=device),
+            torch.empty((slots, FEATURES, width), dtype=torch.bfloat16, device=device),
             torch.zeros(capacity, dtype=torch.int64, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
             torch.full((1,), -1, dtype=torch.int32, device=device) if feature_slot is None else feature_slot,
@@ -199,10 +199,11 @@ def _vision_sanitize(
 
 
 @triton.jit
-def _feature_validate(Output, Num, Errors, CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
+def _feature_validate(Output, Num, Errors, CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
+                      FEATURE_WIDTH: tl.constexpr = WIDTH):
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     count = tl.minimum(tl.maximum(tl.load(Num), 0), CAPACITY) // 4
-    valid = (tl.load(Errors) == 0) & (index < count * _JIT_WIDTH)
+    valid = (tl.load(Errors) == 0) & (index < count * FEATURE_WIDTH)
     value = tl.load(Output + index, valid, other=0.0).to(tl.float32)
     bad = valid & ~(tl.abs(value) < float("inf"))
     if tl.sum(bad.to(tl.int32), 0) > 0:
@@ -220,6 +221,7 @@ def _feature_copy(
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
     SLOTS: tl.constexpr = 4,
+    FEATURE_WIDTH: tl.constexpr = WIDTH,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     slot, count, offset = (
@@ -231,10 +233,10 @@ def _feature_copy(
         (tl.load(Errors) == 0)
         & (slot >= 0)
         & (slot < SLOTS)
-        & (index < count // 4 * _JIT_WIDTH)
+        & (index < count // 4 * FEATURE_WIDTH)
     )
     value = tl.load(Output + index, valid, other=0)
-    tl.store(Arena + (slot * _JIT_FEATURES + offset) * _JIT_WIDTH + index, value, valid)
+    tl.store(Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index, value, valid)
 
 
 @triton.jit
@@ -310,8 +312,9 @@ class PreparedVisionHandoff:
         pixels,
     ):
         device = features.arena.device
-        if device.type != "cuda" or output.ndim != 2 or output.shape[1] != WIDTH:
-            raise ValueError("vision handoff requires CUDA BF16 [features,2560] output")
+        width = features.arena.shape[2] if features.arena.ndim == 3 else WIDTH
+        if device.type != "cuda" or output.ndim != 2 or output.shape[1] != width:
+            raise ValueError(f"vision handoff requires CUDA BF16 [features,{width}] output")
         capacity = output.shape[0] * 4
         if capacity not in (256, 1024, 4096, PATCHES):
             raise ValueError(
@@ -319,7 +322,7 @@ class PreparedVisionHandoff:
             )
         _require(
             features.arena,
-            (features.arena.shape[0], FEATURES, WIDTH),
+            (features.arena.shape[0], FEATURES, width),
             torch.bfloat16,
             device,
             "feature arena",
@@ -330,7 +333,7 @@ class PreparedVisionHandoff:
         _require(features.generation, (requests.capacity,), torch.int64, device, "feature generation")
         _require(features.count, (requests.capacity,), torch.int32, device, "feature count")
         _require(
-            output, (capacity // 4, WIDTH), torch.bfloat16, device, "vision output"
+            output, (capacity // 4, width), torch.bfloat16, device, "vision output"
         )
         _require(pixels, (capacity, 1536), torch.bfloat16, device, "vision patch staging")
         shapes = (
@@ -365,6 +368,7 @@ class PreparedVisionHandoff:
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
         self.pixels = pixels
+        self.width = width
         self.errors = zeros((1,), torch.int32)
         self._prepared = False
         i, m, f, r = inputs, self.metadata, features, requests
@@ -415,8 +419,8 @@ class PreparedVisionHandoff:
             ),
             (
                 _feature_validate,
-                (output, i.vision_num_patches, self.errors, capacity, 1024),
-                (triton.cdiv(capacity // 4 * WIDTH, 1024), 1, 1),
+                (output, i.vision_num_patches, self.errors, capacity, 1024, width),
+                (triton.cdiv(capacity // 4 * width, 1024), 1, 1),
             ),
             (
                 _feature_copy,
@@ -430,7 +434,7 @@ class PreparedVisionHandoff:
                     capacity,
                     1024,
                 ),
-                (triton.cdiv(capacity // 4 * WIDTH, 1024), 1, 1),
+                (triton.cdiv(capacity // 4 * width, 1024), 1, 1),
             ),
             (
                 _vision_finish,
@@ -459,7 +463,7 @@ class PreparedVisionHandoff:
 
     def prepare(self):
         self._calls = tuple(_compile(kernel, (*args, self.requests.capacity, self.features.arena.shape[0]) if kernel is _vision_validate
-            else (*args, self.features.arena.shape[0]) if kernel is _feature_copy
+            else (*args, self.features.arena.shape[0], self.width) if kernel is _feature_copy
             else (*args, self.requests.capacity) if kernel is _vision_finish else args, grid)
             for kernel, args, grid in self._kernels)
         self._prepared = True
@@ -587,6 +591,7 @@ def _inject(
     BLOCK: tl.constexpr,
     SLOTS: tl.constexpr = 4,
     FEATURE_SLOTS: tl.constexpr = 4,
+    FEATURE_WIDTH: tl.constexpr = WIDTH,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     slot, epoch = tl.load(Slots), tl.load(Epochs)
@@ -611,13 +616,13 @@ def _inject(
     channel = tile * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(
         Arena
-        + (feature_slot.to(tl.int64) * _JIT_FEATURES + feature.to(tl.int64)) * _JIT_WIDTH
+        + (feature_slot.to(tl.int64) * _JIT_FEATURES + feature.to(tl.int64)) * FEATURE_WIDTH
         + channel,
-        valid & (channel < _JIT_WIDTH),
+        valid & (channel < FEATURE_WIDTH),
         other=0,
     )
     tl.store(
-        Embedding + row * _JIT_WIDTH + channel, value, valid & (channel < _JIT_WIDTH)
+        Embedding + row * FEATURE_WIDTH + channel, value, valid & (channel < FEATURE_WIDTH)
     )
 
 
@@ -646,11 +651,12 @@ class PreparedEmbeddingInjection:
         rows: int = 1,
     ):
         device = features.arena.device
+        width = features.arena.shape[2] if features.arena.ndim == 3 else WIDTH
         if (
             rows != 1
             or device.type != "cuda"
             or embedding.ndim != 2
-            or embedding.shape[1] != WIDTH
+            or embedding.shape[1] != width
         ):
             raise ValueError(
                 "vision embedding injection requires one CUDA prefill request"
@@ -658,7 +664,7 @@ class PreparedEmbeddingInjection:
         tokens = embedding.shape[0]
         if tokens <= 0:
             raise ValueError("vision embedding injection requires a positive prefill capacity")
-        _require(embedding, (tokens, WIDTH), torch.bfloat16, device, "embedding")
+        _require(embedding, (tokens, width), torch.bfloat16, device, "embedding")
         _require(
             vision_token_indices, (tokens,), torch.int32, device, "vision token indices"
         )
@@ -711,8 +717,9 @@ class PreparedEmbeddingInjection:
             512,
             requests.capacity,
             f.arena.shape[0],
+            width,
         )
-        self._grid = (tokens, triton.cdiv(WIDTH, 512), 1)
+        self._grid = (tokens, triton.cdiv(width, 512), 1)
 
     def prepare(self):
         self._validate = _compile(_injection_validate, self._validate_args, (1, 1, 1))

@@ -57,24 +57,27 @@ class MTPWeightLoader(QwenWeightLoader):
         """Prepare ordinary FP4 experts using their checkpoint quantization.
 
         Explicit expert subsets are component-test inputs. The executable MTP
-        layer requires all 512 experts in checkpoint order.
+        layer requires all experts in checkpoint order.
         """
         from ignition.preparation.quantization import expert_format
 
         self._require_open()
-        ids = _expert_ids(0, expert_ids)
+        g = self.geometry
+        ids = _expert_ids(0, expert_ids, geometry=g)
         prefix = "mtp.layers.0.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-        return self.load_fp4_experts(tuple(f"{prefix}.{expert}" for expert in ids),
-            hidden_size=2560, intermediate_size=640, format=fmt, activation_mode=mode,
-            intermediate_range=self.shard.partition(640, alignment=32 if fmt == "mxfp4" else 16),
+        return self.load_fp4_experts(
+            tuple(f"{prefix}.{expert}" for expert in ids),
+            hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
+            format=fmt, activation_mode=mode,
+            intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
             scale_vectors=_expert_scale_vectors(self._sources, 0, ids, prefix=prefix) if mode == "a4" else None)
 
     def load_shared(self):
         prefix = "mtp.layers.0.mlp"
-        first, last = self.shard.partition(640, alignment=16)
+        first, last = self.shard.partition(self.geometry.shared_expert_intermediate_size, alignment=16)
         gate_up = persistent_cat(self.load_tensors(tuple(f"{prefix}.shared_expert.{p}.weight"
             for p in ("gate_proj", "up_proj")), extents=(slice(first, last),) * 2, temporary=True))
         return SharedExpertWeights(gate_up,
@@ -92,22 +95,25 @@ def create_mtp_modules(manifest: CheckpointManifest):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import (
         Qwen4ExpTextAttention, Qwen4ExpTextGatedResidual, Qwen4ExpTextRMSNorm,
     )
+    from .geometry import adapt_qwen4_config_dict
 
-    config = Qwen4ExpConfig.from_dict(json.loads(raw)).text_config
-    if config.mtp_num_hidden_layers != 1 or config.hc_count != 4 or config.hidden_size != 2560:
-        raise ValueError("MTP requires one layer and four 2560-wide streams")
+    geometry = manifest.geometry
+    config = Qwen4ExpConfig.from_dict(adapt_qwen4_config_dict(json.loads(raw))).text_config
+    if config.mtp_num_hidden_layers != 1 or config.hc_count != geometry.hc_count or config.hidden_size != geometry.hidden_size:
+        raise ValueError(f"MTP requires one layer and {geometry.hc_count} streams of width {geometry.hidden_size}")
+    hidden, residual = geometry.hidden_size, geometry.residual_width
     with torch.device("meta"):
         module = torch.nn.Module()
         module.config = config
-        module.fc_embedding = torch.nn.Linear(2560, 2560, bias=False)
-        module.fc_hidden = torch.nn.Linear(2560, 2560, bias=False)
-        module.pre_fc_norm_embedding = Qwen4ExpTextRMSNorm(2560, eps=config.rms_norm_eps)
-        module.pre_fc_norm_hidden = Qwen4ExpTextRMSNorm(10240, eps=config.rms_norm_eps)
+        module.fc_embedding = torch.nn.Linear(hidden, hidden, bias=False)
+        module.fc_hidden = torch.nn.Linear(hidden, hidden, bias=False)
+        module.pre_fc_norm_embedding = Qwen4ExpTextRMSNorm(hidden, eps=config.rms_norm_eps)
+        module.pre_fc_norm_hidden = Qwen4ExpTextRMSNorm(residual, eps=config.rms_norm_eps)
         module.hyper_connection_mixer = Qwen4ExpTextGatedResidual(config, use_combine=False)
         layer = torch.nn.Module()
         layer.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         layer.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-        layer.self_attn = Qwen4ExpTextAttention(config, layer_idx=48)
+        layer.self_attn = Qwen4ExpTextAttention(config, layer_idx=geometry.mtp_layer_idx)
         module.layers = torch.nn.ModuleList([layer])
     module.eval().requires_grad_(False)
     return module
@@ -134,26 +140,27 @@ class MTPWeights:
         if device.type != "cuda":
             raise ValueError("MTP weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
+        g = manifest.geometry
         for label, tensor in (("embedding", embedding_weight), ("lm_head", lm_head_weight)):
-            rows = 248320 if label == "embedding" else 248320 // shard.world_size
-            if (tensor.shape != (rows, 2560) or tensor.dtype != torch.bfloat16
+            rows = g.vocab_size if label == "embedding" else g.vocab_size // shard.world_size
+            if (tensor.shape != (rows, g.hidden_size) or tensor.dtype != torch.bfloat16
                     or tensor.device != device or not tensor.is_contiguous()):
-                raise ValueError(f"shared MTP {label} must be contiguous BF16 [{rows},2560] on {device}")
+                raise ValueError(f"shared MTP {label} must be contiguous BF16 [{rows},{g.hidden_size}] on {device}")
         stored = sum(t.nbytes for t in manifest.tensors.values() if t.component == "mtp")
         module = create_mtp_modules(manifest)
         before = allocated_tensor_bytes(device)
         with MTPWeightLoader(manifest, device, progress=progress, progress_label="Load MTP weights", shard=shard) as loader:
             names = tuple(name for name, _ in module.named_parameters())
-            kv = tuple(head * 256 for head in shard.replicated_partition(2))
+            kv = tuple(head * g.head_dim for head in shard.replicated_partition(g.num_key_value_heads))
             extents = {
-                "layers.0.self_attn.q_proj.weight": slice(*shard.partition(12288)),
+                "layers.0.self_attn.q_proj.weight": slice(*shard.partition(g.qsa_q_proj_width)),
                 "layers.0.self_attn.k_proj.weight": slice(*kv),
                 "layers.0.self_attn.v_proj.weight": slice(*kv),
-                "layers.0.self_attn.o_proj.weight": (slice(None), slice(*shard.partition(6144))),
+                "layers.0.self_attn.o_proj.weight": (slice(None), slice(*shard.partition(g.qsa_o_proj_width))),
             }
             for prefix in ("layers.0.attn_hyper_connection", "layers.0.mlp_hyper_connection", "hyper_connection_mixer"):
                 extents.update({f"{prefix}.{name}": extent
-                                for name, extent in hyperconnection_extents(shard, shard_hyperconnections).items()})
+                                for name, extent in hyperconnection_extents(shard, shard_hyperconnections, full_lowrank=g.hc_lowrank).items()})
             temporary_names = {f"layers.0.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj")}
             temporary_names.update(f"layers.0.{mixer}.{name}.weight"
                 for mixer in ("attn_hyper_connection", "mlp_hyper_connection")
@@ -176,7 +183,9 @@ class MTPWeights:
         attention_module = module.layers[0].self_attn
         qkv = persistent_cat([attention_module.get_submodule(name).weight.detach()
                          for name in ("q_proj", "k_proj", "v_proj")])
-        for name, value in zip(("q_proj", "k_proj", "v_proj"), qkv.split((12288 // shard.world_size, max(1, 2 // shard.world_size) * 256, max(1, 2 // shard.world_size) * 256)), strict=True):
+        local_kv = max(1, g.num_key_value_heads // shard.world_size) * g.head_dim
+        for name, value in zip(("q_proj", "k_proj", "v_proj"),
+                               qkv.split((g.qsa_q_proj_width // shard.world_size, local_kv, local_kv)), strict=True):
             attention_module.get_submodule(name).weight = torch.nn.Parameter(value, requires_grad=False)
         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight

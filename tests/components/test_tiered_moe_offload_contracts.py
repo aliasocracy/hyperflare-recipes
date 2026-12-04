@@ -694,6 +694,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         expand_expert_scales: bool = False
         chat_template: object = None
         draft_snapshot: object = None
+        geometry: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
         assert mode == "learned"
@@ -733,6 +734,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert qwen_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "qwen38_model.safetensors")
     assert qwen_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert qwen_plan.parameters.tiered_moe_offload.predictor_weights is None
+    assert qwen38_recipe.QWEN4_35B_RECIPE.parameters.tiered_moe_offload.default_predictor_model is None
+    assert qwen38_recipe.QWEN4_35B_RECIPE.parameters.tiered_moe_offload.resolved_predictor_mode() == "none"
 
     # Exercise glm53.recipe.prepare with default --tiered-moe-offload (auto -> learned).
     glm_seen = {}

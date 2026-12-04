@@ -204,7 +204,7 @@ class PreparedMaintenance:
             qsa_states=self.qsa_states, exact=exact)
 
     def rebind_pages_for_preparation(self, cache):
-        self.qsa_states = tuple(cache[index] for index in range(3, 48, 4))
+        self.qsa_states = tuple(cache[index] for index in self.pool.layout.geometry.qsa_layers)
         self._bind_transfers()
         self.transfers.prepare()
 
