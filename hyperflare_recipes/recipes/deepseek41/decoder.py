@@ -1034,13 +1034,15 @@ class PreparedLayer:
             if (dev.type == "cuda" and st % 128 == 0 and h % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
+                from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
                 from hyperflare_recipes.components import sm103_projection
 
                 experts_plan = getattr(weights.experts.experts, "plan", None)
                 quant_modes = getattr(getattr(experts_plan, "_impl", None), "quant_modes", ())
                 if (not sm103_projection.is_sm103(dev)
                         and isinstance(weights.experts.shared.gate_up, MXFP8LinearWeight)
-                        and "w4a8_mx" in quant_modes):
+                        and "w4a8_mx" in quant_modes
+                        and trellismx_p8_attachment(weights.experts.experts) is None):
                     from b12x.quantization import mxfp8
 
                     local_shapes = mxfp8.dense_rows_storage_shapes(st, ffn_hc_scratch.normalized.shape[1])
@@ -1250,13 +1252,15 @@ class PreparedLayer:
             if (dev.type == "cuda" and st % 128 == 0 and tokens % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
+                from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
                 from hyperflare_recipes.components import sm103_projection
 
                 experts_plan = getattr(weights.experts.experts, "plan", None)
                 quant_modes = getattr(getattr(experts_plan, "_impl", None), "quant_modes", ())
                 if (not sm103_projection.is_sm103(dev)
                         and isinstance(weights.experts.shared.gate_up, MXFP8LinearWeight)
-                        and "w4a8_mx" in quant_modes):
+                        and "w4a8_mx" in quant_modes
+                        and trellismx_p8_attachment(weights.experts.experts) is None):
                     from b12x.quantization import mxfp8
 
                     local_shapes = mxfp8.dense_rows_storage_shapes(st, ffn_hc_scratch.normalized.shape[1])

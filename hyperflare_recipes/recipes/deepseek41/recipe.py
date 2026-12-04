@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -108,8 +109,8 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "row-sharded attention" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
-    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
+    row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
@@ -125,7 +126,7 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
-        if not self.tiered_moe_offload.enabled:
+        if not self.tiered_moe_offload.enabled and not os.environ.get("DS41_TRELLISMX_SIDECAR_DIR"):
             sizes = tuple(size for size in sizes if size != 2)
         if self.vocabulary_parallel_sampling:
             sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
@@ -235,9 +236,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if plan.speculation is not None and plan.speculation.method == "dfly2"
         else None
     )
+    from .trellismx import resolve_sidecar_dir
+
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
+    if plan.world_size == 2 and resolve_sidecar_dir(snapshot) is not None:
+        # TP=2 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES (1 GiB)
+        # already reserves 1 GiB of physical headroom so setting headroom_bytes=0 leaves ~928 MiB for scratch.
+        prep_kwargs["headroom_bytes"] = 0
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -259,6 +266,37 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from .trellismx import resolve_sidecar_dir
+
+    sidecar_dir = resolve_sidecar_dir(metadata)
+    if sidecar_dir is None:
+        return None
+    sidecar_bytes = sum(p.stat().st_size for p in sidecar_dir.glob("layer-*-rank-*.safetensors"))
+    # Total across 2 ranks: ~151.2 GiB routed MoE (inline CSF) + ~14.2 GiB non-MoE carrier + ~5.5 GiB DSpark draft
+    device_bytes = sidecar_bytes + 16_000_000_000
+    trellis_ranks = MappingProxyType({
+        2: RankCosts(3_043_840, 113_920, 4 << 30),
+        3: RankCosts(3_043_840, 113_920, 8 << 30),
+        4: RankCosts(3_043_840, 113_920, 8 << 30),
+        6: RankCosts(3_043_840, 113_920, 8 << 30),
+    })
+    trellis_plain_ranks = MappingProxyType({
+        2: RankCosts(2_841_088, 113_920, 4 << 30),
+        3: RankCosts(2_841_088, 113_920, 8 << 30),
+        4: RankCosts(2_841_088, 113_920, 8 << 30),
+        6: RankCosts(2_841_088, 113_920, 8 << 30),
+    })
+    return replace(
+        replacement,
+        device_bytes=device_bytes,
+        draft_bytes=5_500_000_000,
+        scale_compressed_device_bytes={"csf": device_bytes},
+        ranks=trellis_ranks,
+        plain_ranks=trellis_plain_ranks,
+    )
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -269,6 +307,7 @@ RECIPE = Recipe(
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
             world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
