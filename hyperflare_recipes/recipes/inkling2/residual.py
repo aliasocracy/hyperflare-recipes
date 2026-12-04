@@ -205,6 +205,7 @@ class PreparedResidualMix:
             self._sm103_ext = prepare_sm103_seams(kernel_cache, device=source.device)
             self.compiled = None
             self.fused_compiled = None
+            self.triton_prepared = False
         else:
             self._prepare_triton_kernels(source)
 
@@ -230,6 +231,7 @@ class PreparedResidualMix:
         fused_kernel = _mixture_norm_split if self.split_streams else _mixture_norm
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
         self.fused_compiled = prepare_triton(fused_kernel, fused_args, fused_grid, **self.options).compiled
+        self.triton_prepared = True
 
     def _can_use_sm103_cuda(self, sources, addend) -> bool:
         if not self.use_sm103_cuda or self._sm103_ext is None:
@@ -257,7 +259,7 @@ class PreparedResidualMix:
                 list(sources), self.queries, [], list(output), addend, float(self.eps), True
             )
             return output
-        if self.compiled is None:
+        if not self.triton_prepared:
             self._prepare_triton_kernels(sources[0])
         arguments = (
             sources
@@ -284,7 +286,7 @@ class PreparedResidualMix:
                 list(sources), self.queries, list(self.norms), list(outputs), addend, float(self.eps), False
             )
             return outputs
-        if self.fused_compiled is None:
+        if not self.triton_prepared:
             self._prepare_triton_kernels(sources[0])
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)

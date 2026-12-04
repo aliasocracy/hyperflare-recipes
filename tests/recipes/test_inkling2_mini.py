@@ -262,3 +262,75 @@ def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting):
             assert torch.equal(cache[2], tails[name])
         assert not cache[3:].count_nonzero()
     graph.reset()
+
+
+def test_prepared_residual_mix_tracks_triton_prepared_boolean(monkeypatch):
+    """PreparedResidualMix checks boolean triton_prepared rather than CompiledKernel attributes."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2 import residual
+
+    calls = []
+
+    def fake_launch(kernel, compiled, arguments, grid, **options):
+        calls.append((kernel, compiled))
+
+    monkeypatch.setattr(residual, "launch_triton", fake_launch)
+
+    mix = residual.PreparedResidualMix.__new__(residual.PreparedResidualMix)
+    mix.tokens = 2
+    mix.hidden = 4
+    mix.streams = 1
+    mix.sources = 1
+    mix.addend = False
+    mix.split_streams = False
+    mix.eps = 1e-6
+    mix.use_sm103_cuda = False
+    mix._sm103_ext = None
+    mix.options = {}
+    mix.queries = torch.zeros((1, 4), dtype=torch.bfloat16)
+    mix.norms = (torch.ones(4, dtype=torch.bfloat16),)
+    mix.triton_prepared = True
+    # Even if compiled handles are replaced with None or _Unavailable, triton_prepared
+    # prevents re-entering _prepare_triton_kernels and avoids Dynamo type guards on CompiledKernel.
+    mix.compiled = None
+    mix.fused_compiled = None
+    mix._prepare_triton_kernels = lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("_prepare_triton_kernels must not run when triton_prepared is True")
+    )
+
+    src = (torch.zeros((2, 4), dtype=torch.bfloat16),)
+    out_mix = mix.mix(src)
+    out_fused = mix(src)
+    assert len(out_mix) == 1 and out_mix[0].dtype == torch.float32
+    assert len(out_fused) == 1 and out_fused[0].dtype == torch.bfloat16
+    assert len(calls) == 2
+
+    # When triton_prepared is False, lazy preparation runs and sets triton_prepared = True.
+    prepared = []
+
+    def fake_prepare(kernel, args, grid, **opts):
+        token = SimpleNamespace(compiled=f"compiled:{kernel.__name__}")
+        prepared.append(token)
+        return token
+
+    monkeypatch.setattr(residual, "prepare_triton", fake_prepare)
+    mix2 = residual.PreparedResidualMix.__new__(residual.PreparedResidualMix)
+    mix2.tokens = 2
+    mix2.hidden = 4
+    mix2.streams = 1
+    mix2.sources = 1
+    mix2.addend = False
+    mix2.split_streams = False
+    mix2.eps = 1e-6
+    mix2.use_sm103_cuda = False
+    mix2._sm103_ext = None
+    mix2.options = {}
+    mix2._examples = {}
+    mix2.queries = torch.zeros((1, 4), dtype=torch.bfloat16)
+    mix2.norms = (torch.ones(4, dtype=torch.bfloat16),)
+    mix2.compiled = None
+    mix2.fused_compiled = None
+    mix2.triton_prepared = False
+    mix2.mix(src)
+    assert mix2.triton_prepared is True
+    assert len(prepared) == 2
