@@ -55,7 +55,7 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         values = concatenate([p[0] for p in parts], dim=dim) if len(parts) > 1 else parts[0][0]
         scales = concatenate(
             [
-                p[1].repeat_interleave(self.block_size, dim=0).repeat_interleave(self.block_size // 32, dim=1)
+                p[1].repeat_interleave(p[2], dim=0).repeat_interleave(p[3] // 32, dim=1)
                 for p in parts
             ], dim=dim,
         )
@@ -71,33 +71,42 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2:
             raise ValueError(f"{prefix}: expected native FP8 dense weights")
         n, k = weight.shape
-        if scale.dtype != torch.float8_e8m0fnu or scale.shape != (
-            (n + block - 1) // block,
-            (k + block - 1) // block,
-        ):
-            raise ValueError(f"{prefix}: expected UE8M0 scales for {block}-by-{block} blocks")
-        r0, r1 = _aligned_range(rows, max(n, rows[1]) if pad and rows else n, block)
-        c0, c1 = _aligned_range(columns, max(k, columns[1]) if pad and columns else k, block)
+        if scale.dtype != torch.float8_e8m0fnu:
+            raise ValueError(f"{prefix}: expected UE8M0 scales")
+        if scale.shape == ((n + block - 1) // block, (k + block - 1) // block):
+            rblk, cblk = block, block
+        elif scale.shape == (n, (k + 31) // 32):
+            rblk, cblk = 1, 32
+        else:
+            raise ValueError(
+                f"{prefix}: expected UE8M0 scales for ({block},{block}) or (1,32) blocks, got {scale.shape}"
+            )
+        r0, r1 = _aligned_range(rows, max(n, rows[1]) if pad and rows else n, rblk)
+        c0, c1 = _aligned_range(columns, max(k, columns[1]) if pad and columns else k, cblk)
         allocate = torch.empty if temporary or (c1 - c0) % k_alignment else persistent_empty
         values = allocate((r1 - r0, c1 - c0), dtype=weight.dtype, device=self.device)
-        scales = torch.empty(((r1 - r0) // block, (c1 - c0) // block), dtype=torch.uint8, device=self.device)
+        scales = torch.empty(((r1 - r0) // rblk, (c1 - c0) // cblk), dtype=torch.uint8, device=self.device)
         nr, nc = max(0, min(r1, n) - r0), max(0, min(c1, k) - c0)
         if nr != r1 - r0 or nc != c1 - c0:
             values.zero_()
             scales.fill_(127)
         if nr and nc:
-            sr, sc = -(-nr // block), -(-nc // block)
+            sr, sc = -(-nr // rblk), -(-nc // cblk)
             self._copy(values[:nr, :nc], weight[r0:r0 + nr, c0:c0 + nc])
-            self._copy(scales[:sr, :sc], scale[r0 // block:r0 // block + sr,
-                                             c0 // block:c0 // block + sc].view(torch.uint8))
-        return values, scales
+            self._copy(scales[:sr, :sc], scale[r0 // rblk:r0 // rblk + sr,
+                                             c0 // cblk:c0 // cblk + sc].view(torch.uint8))
+        return values, scales, rblk, cblk
 
     def load_attention_output(self, prefix, groups, *, pad=False):
         from b12x.gemm import wo_projection
 
-        a, sa = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
-        b, sb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
+        a, sa, ra, ca = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
+        b, sb, rb, cb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
         self._session.flush()
+        if (ra, ca) != (rb, cb):
+            sa = sa.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+            ra, ca = 1, 32
         c = self.config.text
         return wo_projection.pack_weights(
             a,
@@ -108,6 +117,6 @@ class BlockFP8WeightLoader(DirectWeightLoader):
             group_width=c["num_attention_heads"] * c["head_dim"] // c["o_groups"],
             rank=c["o_lora_rank"],
             hidden=c["hidden_size"],
-            block_size=(self.block_size, self.block_size),
+            block_size=(ra, ca),
             allocate=persistent_empty,
         )
