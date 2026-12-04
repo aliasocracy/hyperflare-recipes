@@ -149,6 +149,23 @@ def _roce(runtime):
     return isinstance(runtime, roce.AllReduce)
 
 
+def _roce_reserve_sms(runtime) -> int:
+    """SM count to reserve for concurrent RoCE pipelined kernels (gridX=pipe_blocks, default 4)."""
+    pipe_blocks = getattr(runtime, "pipe_blocks", None)
+    if pipe_blocks is None:
+        pipe_blocks = getattr(runtime, "_pipe_blocks", None)
+    if pipe_blocks is None:
+        return 4
+    if isinstance(pipe_blocks, bool) or not isinstance(pipe_blocks, int) or pipe_blocks <= 0:
+        raise ValueError(f"RoCE runtime pipe_blocks must be a positive integer, got {pipe_blocks!r}")
+    return pipe_blocks
+
+
+def _collective_reserve_sms(runtime) -> int:
+    """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
+    return _roce_reserve_sms(runtime) if _roce(runtime) else 2
+
+
 def _accepts_keyword(fn, name: str) -> bool:
     """True when ``fn`` declares an explicit parameter named ``name``."""
     if not callable(fn):
@@ -301,8 +318,9 @@ class ConcurrentAllReduce:
         self.reduce.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(reduce.runtime)
         for plan in plans:
-            workspace.register_parallel(reduce.plan, plan)
+            workspace.register_parallel(reduce.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -667,8 +685,9 @@ class ConcurrentReduceScatter:
         self.reduce.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(reduce_scatter.runtime)
         for plan in plans:
-            workspace.register_parallel(reduce_scatter.plan, plan)
+            workspace.register_parallel(reduce_scatter.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -904,8 +923,9 @@ class ConcurrentGatherShards:
         self.gather.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(gather.runtime)
         for plan in plans:
-            workspace.register_parallel(gather.plan, plan)
+            workspace.register_parallel(gather.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -1252,8 +1272,9 @@ class _ConcurrentAllToAll:
         self.all_to_all.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(all_to_all.runtime)
         for plan in plans:
-            workspace.register_parallel(all_to_all.plan, plan)
+            workspace.register_parallel(all_to_all.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -1852,8 +1873,9 @@ class ConcurrentAllGather:
         self.gather.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(gather.runtime)
         for plan in plans:
-            workspace.register_parallel(gather.plan, plan)
+            workspace.register_parallel(gather.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):

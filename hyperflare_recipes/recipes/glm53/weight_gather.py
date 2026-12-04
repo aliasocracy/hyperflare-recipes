@@ -22,6 +22,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedGatherShards,
     StreamEventSlot,
     _roce,
+    _roce_reserve_sms,
     _row_shard_capacity_bytes,
     dma_gather_enqueue,
     ordered_gather_shards,
@@ -257,10 +258,11 @@ class AttentionWeightGatherer:
     def register_parallel(self, workspace: ScratchArena, plans):
         if (not self.pipelined and not self.async_roce) or not isinstance(workspace, ScratchArena) or not workspace.overlap:
             return
+        required_sms = _roce_reserve_sms(self.runtime) if self.is_roce else 2
         for g in self._gathers:
             if not g.single:
                 for p in plans:
-                    workspace.register_parallel(g.plan, p)
+                    workspace.register_parallel(g.plan, p, reserve_sms=required_sms)
 
     def functional(self, *, session):
         for g in self._gathers:

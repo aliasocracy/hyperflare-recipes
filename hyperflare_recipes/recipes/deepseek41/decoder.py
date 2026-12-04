@@ -17,7 +17,8 @@ from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather, ConcurrentAllReduce, ConcurrentAllToAll, ConcurrentGatherShards,
     ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedAllToAll,
-    PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, row_shard_surfaces,
+    PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, _roce_reserve_sms,
+    row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
@@ -511,7 +512,11 @@ class PreparedDecoderBoundary:
                 **candidates,
             ).functional(session=session)
             if self.cr_val_gather_1 is not None and self.indexer.plan is not None:
-                workspace.register_parallel(self.val_gather_1.plan, self.indexer.plan)
+                workspace.register_parallel(
+                    self.val_gather_1.plan,
+                    self.indexer.plan,
+                    reserve_sms=collectives._collective_reserve_sms(getattr(self.val_gather_1, "runtime", None)),
+                )
 
     def __call__(self, incoming, pre_mix, metadata, indices, indexer=None):
         suffix = None if self.packing is None else self.packing.begin(metadata)
@@ -1128,7 +1133,7 @@ class PreparedLayer:
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids[:h], s.router.weights[:h], s.routed[:h], session=session, name=name + ".experts",
                 workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
-                reserve_sms=4 if collectives._roce(runtime) else 2)
+                reserve_sms=collectives._collective_reserve_sms(runtime))
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(s.ffn_hc.normalized[:h], weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -1308,9 +1313,11 @@ class PreparedLayer:
                 self.ffn_meta_gather = PreparedGatherShards(
                     local_meta, full_meta,
                     runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta")
+            roce_reserve_sms = _roce_reserve_sms(runtime) if workspace.overlap else 0
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids, s.router.weights, s.routed, session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales)
+                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
+                reserve_sms=roce_reserve_sms)
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared",
                 workspace=workspace, swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
@@ -1365,7 +1372,8 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan)
+                workspace=workspace, router_plan=self.router.plan,
+                reserve_sms=collectives._collective_reserve_sms(runtime))
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -2943,19 +2951,24 @@ class PreparedDecoder:
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None)
             if pipelined_attn_hc:
-                prev_plan = self.layers[index - 1].cr_mlp_1.reduce.plan
+                prev_reduce = self.layers[index - 1].cr_mlp_1.reduce
+                prev_plan = prev_reduce.plan
+                prev_reserve_sms = collectives._collective_reserve_sms(getattr(prev_reduce, "runtime", None))
                 if (prepared_layer.engram is not None
                         and getattr(prepared_layer.engram, "mix_plan", None) is not None):
-                    workspace.register_parallel(prev_plan, prepared_layer.engram.mix_plan)
+                    workspace.register_parallel(prev_plan, prepared_layer.engram.mix_plan,
+                                                reserve_sms=prev_reserve_sms)
                 if getattr(prepared_layer.attention_hc, "plan", None) is not None:
-                    workspace.register_parallel(prev_plan, prepared_layer.attention_hc.plan)
+                    workspace.register_parallel(prev_plan, prepared_layer.attention_hc.plan,
+                                                reserve_sms=prev_reserve_sms)
                 if pipelined_attn == "full" or getattr(prepared_layer, "row_shard_attention", False):
                     for plan in prepared_layer.attention.plans():
-                        workspace.register_parallel(prev_plan, plan)
+                        workspace.register_parallel(prev_plan, plan, reserve_sms=prev_reserve_sms)
                 if getattr(prepared_layer, "p2p_kv_gather", False):
-                    workspace.register_parallel(prev_plan, prepared_layer.kv_gather_0.plan)
+                    workspace.register_parallel(prev_plan, prepared_layer.kv_gather_0.plan,
+                                                reserve_sms=prev_reserve_sms)
                     for plan in getattr(prepared_layer, "shard_prep_plans", ()):
-                        workspace.register_parallel(prev_plan, plan)
+                        workspace.register_parallel(prev_plan, plan, reserve_sms=prev_reserve_sms)
             if overlap_engram and prepared_layer.engram is not None:
                 engram = prepared_layer.engram
                 if engram.use_all_gather:
@@ -3039,10 +3052,16 @@ class PreparedDecoder:
                         prev_layer = self.layers[index - 1]
                         if prev_layer.pipelined_ffn and prev_layer.post is not None:
                             self.engram_projects[index - 1] = (index, engram)
-                            workspace.register_parallel(prev_layer.cr_mlp_1.reduce.plan, engram.projection.plan)
+                            prev_reduce = prev_layer.cr_mlp_1.reduce
+                            prev_reserve_sms = collectives._collective_reserve_sms(
+                                getattr(prev_reduce, "runtime", None)
+                            )
+                            workspace.register_parallel(prev_reduce.plan, engram.projection.plan,
+                                                        reserve_sms=prev_reserve_sms)
                             if getattr(engram.projection, "quantizer_plan", None) is not None:
-                                workspace.register_parallel(prev_layer.cr_mlp_1.reduce.plan,
-                                                            engram.projection.quantizer_plan)
+                                workspace.register_parallel(prev_reduce.plan,
+                                                            engram.projection.quantizer_plan,
+                                                            reserve_sms=prev_reserve_sms)
                     else:
                         for part in parts:
                             part.functional(session=session)

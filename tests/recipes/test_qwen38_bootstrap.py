@@ -695,7 +695,7 @@ def test_qwen38_decoder_pipelined_prefill_gating(monkeypatch):
             self.overlap = overlap
             self.parallel_pairs = []
 
-        def register_parallel(self, a, b):
+        def register_parallel(self, a, b, *, reserve_sms=0):
             self.parallel_pairs.append((a, b))
 
     class FakeDMA:

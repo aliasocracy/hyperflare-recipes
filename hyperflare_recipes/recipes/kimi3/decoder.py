@@ -19,6 +19,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedGatherShards,
     PreparedReduceScatter,
     PreparedRowToColAllToAll,
+    _collective_reserve_sms,
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
@@ -488,13 +489,21 @@ class PreparedLatentMoE:
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
                     name=name + ".route",
                     num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
-        # Split MoE and tiered MoE offloading overlap the cooperative persistent W4A16 kernel with
-        # auxiliary-stream collectives or lookahead predictors; reserving 4 SMs keeps the cooperative
-        # grid below the full SM count so concurrent CTAs schedule without barrier deadlock.
+        # Pipelined, split, and tiered-offloaded MoE overlap the cooperative persistent W4A16
+        # kernel with auxiliary-stream collectives or lookahead predictors; reserving SMs keeps
+        # the cooperative grid below the active SM count so concurrent CTAs schedule without
+        # barrier deadlock.
         is_offloaded = getattr(weights["experts"], "_is_offloaded_layer_scales", False)
+        moe_reserve_sms = 4 if (self.split_moe or is_offloaded) else 0
+        if self.pipelined:
+            moe_reserve_sms = max(
+                moe_reserve_sms,
+                _collective_reserve_sms(rs_runtime),
+                _collective_reserve_sms(prefill_route_runtime),
+            )
         self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
             expert_output_full, workspace=workspace, session=session, name=name + ".experts",
-            reserve_sms=4 if (self.split_moe or is_offloaded) else 0).functional(session=session)
+            reserve_sms=moe_reserve_sms).functional(session=session)
         shared_parallel = ()
         if self.route_gather is not None or (self.prefill_route_gather is not None and not self.pipelined):
             shared_parallel = ((self.experts.plan, self.up.plan) if self.dual_down_router is not None
@@ -860,8 +869,9 @@ class PreparedDecoder:
                 )
                 if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
                     for item in mlp.prefill_route_gather.concurrent:
+                        required_sms = _collective_reserve_sms(getattr(item.gather, "runtime", None))
                         for local_plan in attn_plans:
-                            workspace.register_parallel(item.gather.plan, local_plan)
+                            workspace.register_parallel(item.gather.plan, local_plan, reserve_sms=required_sms)
                 row_shard_ops = (rs_parts, ag_parts, crs, cag, crs_sm, cag_sm)
             else:
                 reduce = PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
@@ -900,29 +910,36 @@ class PreparedDecoder:
                 _, _, prev_crs, _, prev_crs_sm, _ = prev_rs_ops
                 _, _, next_crs, next_cag, next_crs_sm, next_cag_sm = next_rs_ops
                 for crs in (*prev_crs, *prev_crs_sm):
+                    required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in next_in_plans:
-                        workspace.register_parallel(crs.reduce.plan, local_plan)
+                        workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
                 if isinstance(prev_mlp, PreparedLatentMoE) and prev_mlp.concurrent_expert_rs is not None:
+                    expert_rs = prev_mlp.concurrent_expert_rs.reduce
+                    required_sms = _collective_reserve_sms(getattr(expert_rs, "runtime", None))
                     for local_plan in next_in_plans:
-                        workspace.register_parallel(prev_mlp.concurrent_expert_rs.reduce.plan, local_plan)
+                        workspace.register_parallel(expert_rs.plan, local_plan, reserve_sms=required_sms)
                 for cag in (*next_cag, *next_cag_sm):
+                    required_sms = _collective_reserve_sms(getattr(cag.gather, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
-                        workspace.register_parallel(cag.gather.plan, local_plan)
+                        workspace.register_parallel(cag.gather.plan, local_plan, reserve_sms=required_sms)
                 for crs in (*next_crs, *next_crs_sm):
+                    required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
-                        workspace.register_parallel(crs.reduce.plan, local_plan)
+                        workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
                 continue
             if prev_cr is None or next_cr is None or not next_in_plans:
                 continue
             for cr in prev_cr:
+                required_sms = _collective_reserve_sms(getattr(cr.reduce, "runtime", None))
                 for local_plan in next_in_plans:
-                    workspace.register_parallel(cr.reduce.plan, local_plan)
+                    workspace.register_parallel(cr.reduce.plan, local_plan, reserve_sms=required_sms)
             if isinstance(prev_mlp, PreparedLatentMoE) and prev_mlp.concurrent_expert_reduce is not None:
                 prev_er = prev_mlp.concurrent_expert_reduce
-                er_plans = [p.reduce.plan for p in prev_er.parts] if hasattr(prev_er, "parts") else [prev_er.reduce.plan]
-                for er_plan in er_plans:
+                er_ops = [p.reduce for p in prev_er.parts] if hasattr(prev_er, "parts") else [prev_er.reduce]
+                for er_op in er_ops:
+                    required_sms = _collective_reserve_sms(getattr(er_op, "runtime", None))
                     for local_plan in next_in_plans:
-                        workspace.register_parallel(er_plan, local_plan)
+                        workspace.register_parallel(er_op.plan, local_plan, reserve_sms=required_sms)
         self.row_mixes = None
         if 1 <= tokens <= 64 and hidden == 7168 and buffers.row_tuning is not None:
             from .row_reductions import hidden_row_choices

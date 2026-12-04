@@ -269,6 +269,13 @@ class RoutedExpertsQuery:
     routed_inputs: bool = False
 
 
+@dataclass(frozen=True)
+class W4A16RoutedExpertsQuery(RoutedExpertsQuery):
+    """Exact CuTe-DSL W4A16 routed-expert invocation, including reserved overlap SMs."""
+
+    reserve_sms: int = 0
+
+
 @cache
 def _trtllm_tactics(query: RoutedExpertsQuery):
     from flashinfer.tllm_enums import ActivationType, DtypeTrtllmGen, Fp8QuantizationType, WeightLayout
@@ -310,8 +317,8 @@ TRTLLM_CONTRACT = native_contract(component_id="flare.moe.sm103_trtllm_nvfp4",
 # Bump a contract's semantic version whenever its tactic space or launch semantics change,
 # so cached selections from earlier spaces are never looked up.
 W4A16_CONTRACT = native_contract(component_id="flare.moe.sm103_cute_w4a16",
-                                 query_type=RoutedExpertsQuery, tactics=_w4a16_tactics,
-                                 semantic_version=3)
+                                 query_type=W4A16RoutedExpertsQuery, tactics=_w4a16_tactics,
+                                 semantic_version=4)
 
 
 def _aligned(nbytes):
@@ -550,7 +557,7 @@ class _CuteW4A16State:
 
     implementation = "cute_w4a16"
 
-    def __init__(self, experts: CuteW4A16Experts, query: RoutedExpertsQuery, tactic):
+    def __init__(self, experts: CuteW4A16Experts, query: W4A16RoutedExpertsQuery, tactic):
         from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import launch_w4a16_moe
         from flashinfer.tllm_enums import ActivationType
 
@@ -578,7 +585,8 @@ class _CuteW4A16State:
                                                   buffers[-2], buffers[-1])
         self.launch(a, topk_ids, topk_weights, e.w13, e.w13_scale, e.w13_alpha,
                     e.w2, e.w2_scale, e.w2_alpha, q.num_experts, q.num_experts, 0, output,
-                    use_fused_finalize=False, enable_pdl=True, tactic=self.tactic, **clamp, **options)
+                    use_fused_finalize=False, enable_pdl=True, tactic=self.tactic,
+                    reserve_sms=q.reserve_sms, **clamp, **options)
 
 
 def _state_type(experts):
@@ -589,12 +597,24 @@ def _state_type(experts):
     raise TypeError("SM103 routed experts require FlashInfer-prepared expert storage")
 
 
-def plan_routed_experts(experts: Sm103Experts, *, tokens: int, top_k: int):
+def plan_routed_experts(experts: Sm103Experts, *, tokens: int, top_k: int, reserve_sms: int = 0):
     """Declare one exact-shape native routed-expert operator for ``experts``."""
+    if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+        raise ValueError("reserve_sms must be a non-negative integer")
     contract, state_type = _state_type(experts)
-    query = RoutedExpertsQuery(experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
-                               experts.intermediate_size, int(top_k),
-                               isinstance(experts, TrtllmNvfp4Experts) and experts.input_global_scale.numel() > 1)
+    if state_type is _CuteW4A16State:
+        query = W4A16RoutedExpertsQuery(
+            experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
+            experts.intermediate_size, int(top_k), False, reserve_sms=reserve_sms,
+        )
+    else:
+        # trtllm-gen NVFP4 runs non-cooperative multi-tile routing and Static/CLC batched GEMMs
+        # without an SM-reservation knob, so TRTLLM_CONTRACT does not split cache keys on reserve_sms.
+        query = RoutedExpertsQuery(
+            experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
+            experts.intermediate_size, int(top_k),
+            isinstance(experts, TrtllmNvfp4Experts) and experts.input_global_scale.numel() > 1,
+        )
     jobs = ((lambda tactic, detected: (_route_reduction_job(query, detected.ordinal),))
             if state_type is _TrtllmNvfp4State else (lambda tactic, detected: ()))
     if query.routed_inputs:
@@ -792,6 +812,8 @@ class Sm103RoutedExperts:
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
             raise ValueError("reserve_sms must be a non-negative integer")
+        if isinstance(workspace, ScratchArena):
+            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
 
         if a4_prefill:
             raise ValueError("SM103 routed experts do not provide A4 prefill for A16 experts")
@@ -807,7 +829,14 @@ class Sm103RoutedExperts:
         self.preparation_arena = workspace
         self.source, self.output, self.scratch = source, output, None
         self.output_source = output
-        self.plan = plan_routed_experts(experts, tokens=source.shape[0], top_k=ids.shape[1])
+        self.plan = plan_routed_experts(
+            experts, tokens=source.shape[0], top_k=ids.shape[1], reserve_sms=reserve_sms
+        )
+        # CuTe-DSL W4A16 launches persistent grouped GEMMs sized by (active_sms - reserve_sms).
+        # trtllm-gen NVFP4 launches non-cooperative multi-tile routing and Static/CLC GEMMs
+        # without an SM-reservation parameter, so it does not register a cooperative SM budget.
+        if isinstance(workspace, ScratchArena) and isinstance(experts, CuteW4A16Experts):
+            workspace.register_cooperative_plan(self.plan, reserve_sms=reserve_sms)
         plan = self.plan
 
         def prepare_call(state):

@@ -948,15 +948,18 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces, prefill=False,
                     num_valid_tokens=None)
             else:
-                # Pipelined DMA prefill overlaps cooperative routed experts on the main
-                # stream with auxiliary-stream DMA flag kernels; reserving two SMs keeps
-                # the cooperative grid below the device SM count so concurrent flag
-                # publishers can dispatch without deadlocking the hardware scheduler.
+                # Pipelined prefill overlaps cooperative routed experts on the main
+                # stream with auxiliary-stream collectives; reserving SMs keeps the
+                # cooperative grid below the active SM count so concurrent collective
+                # CTAs can dispatch without deadlocking the hardware scheduler.
+                from hyperflare_recipes.components.collectives import _collective_reserve_sms
+
+                moe_reserve_sms = _collective_reserve_sms(runtime) if self.pipelined_prefill else 0
                 moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                     scratch=layer_scratch.moe, workspace=workspaces,
                     projection_workspace=workspaces, prefill=state.mode == "prefill",
                     num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
-                    reserve_sms=2 if self.pipelined_prefill else 0,
+                    reserve_sms=moe_reserve_sms,
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
                     local_shared_scratch=local_shared_scratch if layer_sharded else None)
@@ -1216,52 +1219,59 @@ class PreparedDecoder:
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm",
                     fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm,
                     allow_combine_mix=allow_combine_mix)
+        if self.row_shard_dma or self.pipelined_prefill:
+            from hyperflare_recipes.components.collectives import _collective_reserve_sms
+
+            def _register_collective_parallel(op, *plans):
+                required_sms = _collective_reserve_sms(getattr(op, "runtime", None))
+                for plan in plans:
+                    workspaces.register_parallel(op.plan, plan, reserve_sms=required_sms)
+
         if self.row_shard_dma:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 if index == 0:
                     _, cr_att_1, cr_mlp_0, _ = self.pipelined_reductions[0]
                     if mlp_hc is not None and "combine_norm" in attn_hc.plans:
                         attn_cn = attn_hc.plans["combine_norm"]
-                        workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                        _register_collective_parallel(cr_att_1.reduce, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
                     continue
                 (cr_ag_0, _, _, _, cr_ffn_0, cr_ffn_1, cr_mlp_0, cr_mlp_1) = self.pipelined_reductions[index]
                 if mlp_hc is not None and cr_mlp_0 is not None:
                     if "combine_norm" in attn_hc.plans:
                         attn_cn = attn_hc.plans["combine_norm"]
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_ffn_0.gather.plan, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
+                        _register_collective_parallel(cr_ffn_0.gather, attn_cn)
                     if "combine_norm" in mlp_hc.plans:
-                        workspaces.register_parallel(cr_ffn_1.gather.plan, mlp_hc.plans["combine_norm"])
-                        workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_ffn_1.gather, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_mlp_1.reduce, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_ffn_1 = self.pipelined_reductions[index - 1][5]
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][7]
                     prev_moe = self.layers[index - 1][3]
                     ba_shard_plan = getattr(getattr(attention, "ba_shard_projection", None), "plan", None)
-                    for plan in _hc_plans(attn_hc) + _non_none(ba_shard_plan):
-                        workspaces.register_parallel(prev_cr_ffn_1.gather.plan, plan)
-                    for plan in _moe_compute_plans(prev_moe):
-                        workspaces.register_parallel(cr_ag_0.gather.plan, plan)
-                    for plan in _attention_plans(attention, is_qsa=index % 4 == 3):
-                        workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+                    _register_collective_parallel(prev_cr_ffn_1.gather, *(_hc_plans(attn_hc) + _non_none(ba_shard_plan)))
+                    _register_collective_parallel(cr_ag_0.gather, *_moe_compute_plans(prev_moe))
+                    _register_collective_parallel(prev_cr_mlp_1.reduce, *_attention_plans(attention, is_qsa=index % 4 == 3))
         elif self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
                 if mlp_hc is not None and cr_att_1 is not None:
                     attn_cn = attn_hc.plans.get("combine_norm")
                     if attn_cn is not None:
-                        workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                        _register_collective_parallel(cr_att_1.reduce, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
                     if index > 0 and "combine_norm" in mlp_hc.plans:
-                        workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_mlp_1.reduce, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][3]
                     prev_mlp_cn = self.layers[index - 1][2].plans.get("combine_norm")
                     if cr_att_0 is not None and prev_mlp_cn is not None:
-                        workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_cn)
-                    for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
-                        workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+                        _register_collective_parallel(cr_att_0.reduce, prev_mlp_cn)
+                    _register_collective_parallel(
+                        prev_cr_mlp_1.reduce,
+                        *(_hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)),
+                    )
         if self.sample:
             if self._single_row_final_mixer:
                 state.prepare_hidden(scratch.hidden[:1], scratch.sample_hidden, single_row=True)
