@@ -24,14 +24,14 @@ _PAGE_RECORDS = 64
 _RECORD_BYTES = 132
 
 
-@torch.library.custom_op("flare::sm103_index_select", mutates_args=("output", "logits"))
+@torch.library.custom_op("flare::sm103_index_select", mutates_args=("output", "logits", "workspace"))
 def _select(query: torch.Tensor, weights: torch.Tensor, cache: torch.Tensor, page_table: torch.Tensor,
-            lengths: torch.Tensor, output: torch.Tensor, logits: torch.Tensor, handle: int) -> None:
-    _OWNERS[handle].run(query, weights, cache, page_table, lengths, output, logits)
+            lengths: torch.Tensor, output: torch.Tensor, logits: torch.Tensor, workspace: torch.Tensor, handle: int) -> None:
+    _OWNERS[handle].run(query, weights, cache, page_table, lengths, output, logits, workspace)
 
 
 @_select.register_fake
-def _fake_select(query, weights, cache, page_table, lengths, output, logits, handle) -> None:
+def _fake_select(query, weights, cache, page_table, lengths, output, logits, workspace, handle) -> None:
     pass
 
 
@@ -47,7 +47,9 @@ class Sm103SparseIndexer:
     def __init__(self, query, weights, cache, page_table, lengths, active_width, output, *,
                  caps, session, name, workspace, scores=None):
         from flashinfer.experimental.deepgemm_dense_mqa import paged_mqa
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
 
+        self.workspace_bytes = workspace_bytes()
         rows, heads, dim = query.shape
         if scores is not None:
             raise ValueError("SM103 index selection does not return scores for context-parallel ranks")
@@ -69,7 +71,7 @@ class Sm103SparseIndexer:
         self.width = page_table.shape[1] * _PAGE_RECORDS
         if paged_mqa.paged_logits_stride(self.width) != self.width:
             raise ValueError("SM103 index selection needs a page table whose record width is a multiple of 256")
-        self.logits = torch.empty((rows, self.width), dtype=torch.float32, device=query.device)
+        self.rows = rows
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
         self.rebind_cache(cache)
@@ -87,32 +89,30 @@ class Sm103SparseIndexer:
         # FlashInfer's admission rules mark where its route beats DeepGEMM's; correctness holds everywhere.
         self.plan = paged_mqa.PagedMqaPlan(self.query.view(rows, 1, -1, 128),
             cache.view(cache.shape[0], _PAGE_RECORDS, 1, _RECORD_BYTES), self.weights, self.lengths.view(rows, 1),
-            self.page_table, self.width, output=self.logits, enforce_admission=False)
+            self.page_table, self.width, enforce_admission=False)
+        self.plan.functional()
 
-    def run(self, query, weights, cache, page_table, lengths, output, logits):
+    def run(self, query, weights, cache, page_table, lengths, output, logits, workspace):
         import flashinfer
 
-        if self.query is None:
-            self.plan.run(query.view(query.shape[0], 1, -1, 128),
-                          cache.view(cache.shape[0], _PAGE_RECORDS, 1, _RECORD_BYTES), weights,
-                          lengths.view(-1, 1), page_table, output=logits)
-        else:
-            self.plan.run()
-        flashinfer.top_k_varlen(logits, lengths, self.topk, out_indices=output)
+        self.plan.run(query.view(query.shape[0], 1, -1, 128),
+                      cache.view(cache.shape[0], _PAGE_RECORDS, 1, _RECORD_BYTES), weights,
+                      lengths.view(-1, 1), page_table, output=logits)
+        flashinfer.top_k_varlen(logits, lengths, self.topk, out_indices=output, workspace={"gvr2_workspace": workspace})
 
     def functional(self, *, session):
-        self.rows = self.query.shape[0]
-        self.plan.functional()
-        self.query = self.weights = self.page_table = self.lengths = self.output = self.logits = None
+        self.query = self.weights = self.page_table = self.lengths = self.output = None
         return self
 
     def __call__(self, query=None, weights=None, page_table=None, lengths=None, active_width=None, *, cache=None):
+        device = self.cache.device if query is None else query.device
+        workspace = torch.zeros(self.workspace_bytes, dtype=torch.uint8, device=device)
+        logits = torch.empty((self.rows, self.width), dtype=torch.float32, device=device)
         if self.query is not None:
-            _select(self.query, self.weights, self.cache, self.page_table, self.lengths, self.output, self.logits,
-                    self.handle)
+            _select(self.query, self.weights, self.cache, self.page_table, self.lengths, self.output, logits,
+                    workspace, self.handle)
             return self.output
         output = torch.full((self.rows, self.topk), -1, dtype=torch.int32, device=query.device)
-        logits = torch.empty((self.rows, self.width), dtype=torch.float32, device=query.device)
         pages = page_table.expand(self.rows, -1) if page_table.shape[0] == 1 else page_table
-        _select(query, weights, self.cache if cache is None else cache, pages, lengths, output, logits, self.handle)
+        _select(query, weights, self.cache if cache is None else cache, pages, lengths, output, logits, workspace, self.handle)
         return output

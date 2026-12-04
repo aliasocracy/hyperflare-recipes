@@ -134,28 +134,33 @@ def test_overlap_pending_retains_branch_operands_until_join(monkeypatch):
     owner.output_layouts = tuple(((2, 8), (8, 1), torch.bfloat16) for _ in range(4))
     owner.workspace_nbytes = 256
     owner.encoded_layouts = [((2, 8), torch.float8_e4m3fn), ((2, 1), torch.float32)]
-    owner.weights, owner.scales, owner.gains, owner.scale_kinds = [], [], [], []
+    owner.weights, owner.scales, owner.gains, owner.activation_scales, owner.scale_kinds = [], [], [], [], []
     owner.plans, owner.encoding_offsets, owner.quantizers = [], [], []
     owner.activation, owner.limit, owner.round_silu = "swiglu", float("inf"), True
     owner.stream_handle, owner.launch_order = 1, 0
-    calls = []
-    monkeypatch.setattr(expert_overlap, "_start_shared_expert", lambda *args: calls.append(("start", args)))
-    monkeypatch.setattr(expert_overlap, "_join_shared_expert", lambda *args: calls.append(("join", args)))
+    def record_operands(op, captured):
+        names = [arg.name for arg in op.default._schema.arguments]
+        return lambda *args: captured.update(zip(names, args, strict=True))
+
+    start, join = {}, {}
+    monkeypatch.setattr(expert_overlap, "_start_shared_expert", record_operands(torch.ops.flare.start_shared_expert, start))
+    monkeypatch.setattr(expert_overlap, "_join_shared_expert", record_operands(torch.ops.flare.join_shared_expert, join))
     source = torch.ones((2, 8), dtype=torch.bfloat16)
     pending = owner.start(source)
     result = owner.finish(pending, torch.zeros_like(source))
     assert result is pending.outputs[2] and pending.gate is pending.outputs[3]
-    assert calls[0][1][0] is calls[1][1][0] is source
-    assert calls[0][1][5] is calls[1][1][6] is pending.outputs
-    assert calls[0][1][6] is calls[1][1][7] is pending.workspace
-    assert calls[0][1][-3] is calls[1][1][-3] is pending.encoded
+    assert start["source"] is join["source"] is source
+    assert start["activation_scales"] is join["activation_scales"] is owner.activation_scales
+    assert start["outputs"] is join["outputs"] is pending.outputs
+    assert start["workspace"] is join["workspace"] is pending.workspace
+    assert start["encoded"] is join["encoded"] is pending.encoded
     assert owner.outputs is None
 
 
 def test_sm103_staging_returns_explicit_rows_for_each_invocation(monkeypatch):
     owner = moe_sm103.Sm103RoutedExperts.__new__(moe_sm103.Sm103RoutedExperts)
     owner.output = None
-    owner.plan = SimpleNamespace(handle=1, query=SimpleNamespace(routed_inputs=False), contract=moe_sm103.TRTLLM_CONTRACT)
+    owner.plan = SimpleNamespace(handle=1, query=SimpleNamespace(routed_inputs=False, integrated_routing=False), contract=moe_sm103.TRTLLM_CONTRACT)
     owner.workspace_nbytes = 128
     owner.buffer_layouts = (((1,), torch.int32),) * 18
     layouts = list(owner.buffer_layouts)

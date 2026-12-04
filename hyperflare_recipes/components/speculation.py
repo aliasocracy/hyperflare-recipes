@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
@@ -34,6 +35,8 @@ from ignition.components.sampling import (
 from ignition.components.sampling import DeviceRequestState
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.scratch import bind_scratch
+
+from hyperflare_recipes.components import sm103_inkling2_seams_kernel as sm103_seams
 
 INVALID_SPECULATION = 6
 TARGET_RNG_DOMAIN = 0x4D54505F56455249
@@ -874,6 +877,10 @@ class PreparedSpeculativeStateCommit:
             raise ValueError("draft_context_lag must be a nonnegative token count or None")
         self.draft_context_lag = draft_context_lag
         self.history = getattr(requests, "ple_history", None)
+        self.sm103_commit = False
+        if (self.history is None and input_ids.is_cuda and batch <= 64 and width <= 16
+                and requests.capacity <= 64 and requests.rng_counter.view(torch.int64).numel() == requests.capacity):
+            self.sm103_commit = sm103_seams.loaded_if_ready(device) is not None
         if token_limits is not None:
             _tensor(token_limits, (batch,), torch.int32, device, "token_limits")
         self.token_limits = token_limits
@@ -961,7 +968,7 @@ class PreparedSpeculativeStateCommit:
     def _logprobs_requested(self, slots, live_rows) -> bool:
         if self.requested is None:
             return False
-        if torch.compiler.is_compiling():
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
             return True
         try:
             if torch.cuda.is_current_stream_capturing():
@@ -1012,71 +1019,60 @@ class PreparedSpeculativeStateCommit:
         consumed_after, history_after = scratch["consumed_after"], scratch["history_after"]
         record_output, survival_output = scratch.get("_records"), scratch.get("_survival")
         counter = state.rng_counter.view(torch.int64)
-        if (
-            self.history is None
-            and inputs.is_cuda
-            and inputs.shape[0] <= 64
-            and inputs.shape[1] <= 16
-            and state.capacity <= 64
-            and counter.numel() == state.capacity
-        ):
-            from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
-
-            seams = loaded_if_ready(inputs.device)
-            if seams is not None:
-                seams.launch_fused_speculative_commit_pdl(
-                    state.generation,
-                    state.status,
-                    state.error_code,
-                    state.consumed_tokens,
-                    state.generated_tokens,
-                    state.pending_token,
-                    state.max_new_tokens,
-                    state.eos_token_ids,
-                    state.eos_count,
-                    counter,
-                    state.histogram,
-                    None if self.rng is None else self.rng.generation,
-                    None if self.rng is None else self.rng.target_offset,
-                    slots.contiguous(),
-                    generations.contiguous(),
-                    live_rows.contiguous(),
-                    inputs.contiguous(),
-                    acceptance.token_ids.contiguous(),
-                    acceptance.proposed_count.contiguous(),
-                    acceptance.accepted_drafts.contiguous(),
-                    acceptance.offered_drafts.contiguous(),
-                    acceptance.valid.contiguous(),
-                    acceptance.rng_increment.contiguous(),
-                    None if self.survival is None else acceptance.survival.contiguous(),
-                    None if token_limits is None else token_limits.contiguous(),
-                    None,
-                    self.records,
-                    self.survival,
-                    self.frame,
-                    self.sequence,
-                    out.emitted_ids,
-                    out.committed_input_ids,
-                    out.emitted_count,
-                    out.accepted_count,
-                    out.accepted_drafts,
-                    out.commit_column,
-                    out.consumed_before,
-                    out.generated_before,
-                    out.history_before,
-                    int(state.vocab_size),
-                    int(self.token_capacity),
-                    -1 if self.draft_context_lag is None else int(self.draft_context_lag),
-                )
-                if self.records is not None and self._logprobs_requested(slots, live_rows):
-                    if logits is None:
-                        self.logprobs()
-                    elif sample_indices is not None:
-                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                                          sample_indices=sample_indices)
-                    else:
-                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
-                return out
+        if self.sm103_commit:
+            torch.ops.flare.sm103_speculative_commit.default(
+                state.generation,
+                state.status,
+                state.error_code,
+                state.consumed_tokens,
+                state.generated_tokens,
+                state.pending_token,
+                state.max_new_tokens,
+                state.eos_token_ids,
+                state.eos_count,
+                counter,
+                state.histogram,
+                None if self.rng is None else self.rng.generation,
+                None if self.rng is None else self.rng.target_offset,
+                slots.contiguous(),
+                generations.contiguous(),
+                live_rows.contiguous(),
+                inputs.contiguous(),
+                acceptance.token_ids.contiguous(),
+                acceptance.proposed_count.contiguous(),
+                acceptance.accepted_drafts.contiguous(),
+                acceptance.offered_drafts.contiguous(),
+                acceptance.valid.contiguous(),
+                acceptance.rng_increment.contiguous(),
+                None if self.survival is None else acceptance.survival.contiguous(),
+                None if token_limits is None else token_limits.contiguous(),
+                None,
+                self.records,
+                self.survival,
+                self.frame,
+                self.sequence,
+                out.emitted_ids,
+                out.committed_input_ids,
+                out.emitted_count,
+                out.accepted_count,
+                out.accepted_drafts,
+                out.commit_column,
+                out.consumed_before,
+                out.generated_before,
+                out.history_before,
+                int(state.vocab_size),
+                int(self.token_capacity),
+                -1 if self.draft_context_lag is None else int(self.draft_context_lag),
+            )
+            if self.records is not None and self._logprobs_requested(slots, live_rows):
+                if logits is None:
+                    self.logprobs()
+                elif sample_indices is not None:
+                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
+                                      sample_indices=sample_indices)
+                else:
+                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            return out
         width = columns.numel()
         safe = slots.long().clamp(0, state.capacity - 1)
         selected = ((rows < live_rows[0]) & (live_rows[0] >= 0) & (live_rows[0] <= rows.numel())

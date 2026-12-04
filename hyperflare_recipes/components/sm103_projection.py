@@ -736,7 +736,10 @@ def _dense_backends(query):
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
     if not aligned:
         return _DENSE_BACKENDS[:1]
-    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
+    # FlashInfer's CuTeDSL BF16 kernel handles up to 32 rows with 128-element K tiles.
+    if query.out_dtype == "bfloat16" and 1 <= query.rows <= 32 and query.in_features % 128 == 0:
+        return _DENSE_BF16_BACKENDS
+    return _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,

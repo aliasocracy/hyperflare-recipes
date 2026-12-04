@@ -8,6 +8,8 @@ import hashlib
 import os
 from pathlib import Path
 
+import torch
+
 from hyperflare_recipes.components.sm103 import is_sm103
 
 _LOADED_MODULE = None
@@ -95,3 +97,30 @@ def loaded_if_ready(device=None):
     except RuntimeError:
         return None
     return initialize(device=target)
+
+
+# The capture worker traces this operator with fake tensors. The preparing process
+# owns the loaded extension and launches it with the live request buffers.
+torch.library.define(
+    "flare::sm103_speculative_commit",
+    "(Tensor generation, Tensor(a!) status, Tensor(b!) error_code, Tensor(c!) consumed, "
+    "Tensor(d!) generated, Tensor(e!) pending, Tensor max_new, Tensor eos_ids, Tensor eos_count, "
+    "Tensor(f!) counter, Tensor(g!) histogram, Tensor(h!)? rng_generation, Tensor(i!)? rng_offset, "
+    "Tensor slots, Tensor generations, Tensor live_rows, Tensor inputs, Tensor tokens, Tensor proposed, "
+    "Tensor accepted, Tensor offered, Tensor valid, Tensor rng_increment, Tensor? accepted_survival, "
+    "Tensor? limits, Tensor? copy_offered_mask, Tensor(j!)? records, Tensor(k!)? survival, "
+    "Tensor? frame, Tensor? sequence, Tensor(l!) emitted_ids, Tensor(m!) committed_ids, "
+    "Tensor(n!) emitted_count, Tensor(o!) accepted_count, Tensor(p!) accepted_drafts, "
+    "Tensor(q!) column, Tensor(r!) consumed_before, Tensor(s!) generated_before, "
+    "Tensor(t!) history_before, int vocab_size, int token_capacity, int draft_context_lag) -> ()",
+)
+
+
+@torch.library.impl("flare::sm103_speculative_commit", "cuda")
+def _speculative_commit(generation, *args):
+    prepare(device=generation.device).launch_fused_speculative_commit_pdl(generation, *args)
+
+
+@torch.library.register_fake("flare::sm103_speculative_commit")
+def _speculative_commit_fake(*args):
+    return None

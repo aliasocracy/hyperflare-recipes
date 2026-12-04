@@ -199,11 +199,7 @@ def _pull_context(Records, Scales, Table, End, Slab, table_width, DIM: tl.conste
 @torch.library.custom_op("flare::sm103_cake_mla", mutates_args=("output", "scratch"))
 def _cake(query: torch.Tensor, records: torch.Tensor, reads: list[torch.Tensor], output: torch.Tensor,
           scratch: list[torch.Tensor], handle: int) -> None:
-    owner = _OWNERS[handle]
-    if owner.query is None:
-        owner.run_functional(query, records, reads, output, scratch)
-    else:
-        owner.run_cake()
+    _OWNERS[handle].run_functional(query, records, reads, output, scratch)
 
 
 @_cake.register_fake
@@ -269,17 +265,17 @@ class _CakeAttention:
     def bind(self):
         if self.query is None:
             return
-        from flashinfer.experimental.cake_dsa_train.cake_backend import prepare_dsa_train
+        from flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train import cake_backend
 
         self.latents, self.rope, lse, residual = self.views()
         self.lse, self.residual = lse, residual
-        self.runners = []
+        self.plans = []
         for start, end in self.slices:
             count = end - start
-            self.runners.append(prepare_dsa_train(self.query[start:end], self.rope[:count], self.latents,
+            self.plans.append(cake_backend._plan(self.query[start:end], self.rope[:count], self.latents,
                 self.latents[:, :_ROPE], self.slice_indices(start, end), topk_length=self.lengths[start:end],
-                softmax_scale=self.scale, out=self.output[start:end], lse=lse[:count], o_lo=residual[:count],
-                backward=False))
+                softmax_scale=self.scale, outputs=dict(out=self.output[start:end], lse=lse[:count], o_lo=residual[:count]),
+                backward=False, dout=None, dkv_fp32=False, key_passes=None))
 
     def functional(self, *, session):
         self.output_shape = tuple(self.output.shape)
@@ -289,7 +285,6 @@ class _CakeAttention:
     def _finalize_functional(self):
         if self.query is None:
             return
-        self.runners = [runner.functional() for runner in self.runners]
         self.query = self.lengths = self.output = self.workspace = None
         self.latents = self.rope = self.lse = self.residual = None
         self._private = None
@@ -301,10 +296,19 @@ class _CakeAttention:
     def local_scratch(self, device):
         return [torch.zeros(shape, dtype=dtype, device=device) for shape, dtype in self.specs]
 
-    def attend(self, runner):
-        # Other operators reuse the arena between calls, so the zero rope is rewritten every time.
-        self.rope.zero_()
-        runner.forward()
+    @staticmethod
+    def forward_out(plan, query, rope, latents, k_rope, indices, lengths, *, out, lse, o_lo):
+        from flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train import cake_backend
+
+        # A compiled forward can place the index matrix at a different offset in its graph pool.
+        aligned_indices, offset = cake_backend._pointer_operand(indices)
+        values = dict(plan.constants, q_latent=query, q_rope=rope, kv_latent=latents, k_rope=k_rope,
+                      indices=aligned_indices, indices_offset=offset, idx_stride=indices.stride(0),
+                      topk_length=lengths, out=out, lse=lse, o_lo=o_lo)
+        with cake_backend._ffi_stream_context(plan.device_index):
+            for stage in plan.forward_stages:
+                entry = plan.entries[stage]
+                entry.launcher(entry.run, values, entry.grid)
 
 
 class _GatheredCake(_CakeAttention):
@@ -336,23 +340,17 @@ class _GatheredCake(_CakeAttention):
     def rebind_records(self, records):
         self.records = records
 
-    def run_cake(self):
-        for (start, end), runner in zip(self.slices, self.runners, strict=True):
-            launch_triton(_gather_records, self.gather, self._gather_args(start, end), self._gather_grid(start, end),
-                          **self.gather_options)
-            self.attend(runner)
-
     def run_functional(self, query, records, reads, output, scratch):
         selected, lengths = reads
         latents, rope, lse, residual, local = scratch
         scales = records.view(torch.float32)
-        for (start, end), runner in zip(self.slices, self.runners, strict=True):
+        for (start, end), plan in zip(self.slices, self.plans, strict=True):
             launch_triton(_gather_records, self.gather,
                 (records, scales, selected[start:end], lengths[start:end], latents, local, selected.stride(0)),
                 self._gather_grid(start, end), **self.gather_options)
             rope.zero_()
             count = end - start
-            runner.forward_out(query[start:end], rope[:count], latents, latents[:, :_ROPE], local[:count],
+            self.forward_out(plan, query[start:end], rope[:count], latents, latents[:, :_ROPE], local[:count],
                                lengths[start:end], out=output[start:end], lse=lse[:count], o_lo=residual[:count])
 
 
@@ -494,11 +492,6 @@ class Sm103PrefillSparseMLA(_CakeAttention):
         """Bind replacement paged storage before capture."""
         self.records = _records(cache)
 
-    def run_cake(self):
-        launch_triton(_pull_context, self.pull, self._pull_args(), self.pull_grid, **self.pull_options)
-        for runner in self.runners:
-            self.attend(runner)
-
     def attend_in_scratch(self):
         """Attend into the caller's output, which no other operator shares; no LSE is produced."""
         return self(), None
@@ -509,10 +502,10 @@ class Sm103PrefillSparseMLA(_CakeAttention):
         launch_triton(_pull_context, self.pull,
             (records, records.view(torch.float32), table, end, latents, table.shape[0]),
             self.pull_grid, **self.pull_options)
-        for (start, stop), runner in zip(self.slices, self.runners, strict=True):
+        for (start, stop), plan in zip(self.slices, self.plans, strict=True):
             rope.zero_()
             count = stop - start
-            runner.forward_out(query[start:stop], rope[:count], latents, latents[:, :_ROPE],
+            self.forward_out(plan, query[start:stop], rope[:count], latents, latents[:, :_ROPE],
                                positions[start:stop], lengths[start:stop], out=output[start:stop],
                                lse=lse[:count], o_lo=residual[:count])
 

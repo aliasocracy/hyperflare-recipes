@@ -75,6 +75,33 @@ def test_decode_attention_matches_reference(cache, rows):
     assert _relative(output, _reference(query, cache, selected, counts)) < 6e-3
 
 
+def test_cake_graph_binds_live_decode_operands(cache):
+    from hyperflare_recipes.components.sparse_mla_sm103 import Sm103SparseMLA
+
+    rows = 8
+    query = torch.zeros((rows, HEADS, 512), dtype=torch.bfloat16, device="cuda")
+    selected = torch.zeros((rows, WIDTH), dtype=torch.int32, device="cuda")
+    counts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    attention = _prepared(lambda session: Sm103SparseMLA(query, cache, selected, None, counts, torch.zeros_like(query),
+        caps=types.SimpleNamespace(softmax_scale=SCALE), session=session, name="decode", workspace=None
+    ).functional(session=session))
+    live_query = torch.randn_like(query)
+    live_indices = torch.randint(0, PAGES * 256, selected.shape, dtype=torch.int32, device="cuda")
+    live_counts = torch.randint(0, WIDTH, (rows,), dtype=torch.int32, device="cuda")
+    live_counts[0] = 0
+    graph = torch.cuda.CUDAGraph()
+    attention(live_query, live_indices, None, live_counts)
+    with torch.cuda.graph(graph):
+        actual = attention(live_query, live_indices, None, live_counts)
+    for shift in (3, 7):
+        live_indices.add_(shift).remainder_(PAGES * 256)
+        live_query.neg_()
+        actual.fill_(float("nan"))
+        graph.replay()
+        assert torch.count_nonzero(actual[0]) == 0
+        assert _relative(actual, _reference(live_query, cache, live_indices, live_counts)) < 6e-3
+
+
 def test_prefill_slab_attention_matches_physical_selection(cache):
     from b12x.attention import sparse_mla
 
