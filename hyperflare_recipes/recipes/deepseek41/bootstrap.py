@@ -104,7 +104,7 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
     if coordinator.spans_hosts:
         return collective
     return create_all_gather_runtime(
-        group, device, max_rows=max(128, config.decode_tokens), columns=5120,
+        group, device, max_rows=max(128, config.decode_tokens, config.packed_prefill_max_tokens), columns=5120,
         ipc=core_storage.peer_storage)
 
 
@@ -197,6 +197,40 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
+
+    @property
+    def packed_prefill(self) -> bool:
+        return self.parameters.packed_prefill
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
+        if not self.packed_prefill or self.max_active < 2:
+            return ()
+        max_batch = min(self.max_active, self.request_capacity)
+        candidates = (
+            (4, 128, 512),
+            (4, 256, 1024),
+            (8, 128, 1024),
+            (8, 256, 2048),
+            (16, 128, 1024),
+            (16, 128, 2048),
+        )
+        if max_batch < 4:
+            candidates = ((2, 128, 256),)
+        return tuple(
+            (batch, width, packed)
+            for batch, width, packed in candidates
+            if batch <= max_batch and packed <= self.prefill_chunk_size
+        )
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return max((packed for _, _, packed in self.packed_prefill_shapes), default=0)
+
+    @property
+    def packed_prefill_max_batch(self) -> int:
+        return max((batch for batch, _, _ in self.packed_prefill_shapes), default=1)
 
     @property
     def packed_verification(self) -> bool:
@@ -488,6 +522,9 @@ def _prefill_dma_tokens(config) -> int:
             needed = max(needed, cap // 2)
         else:
             needed = max(needed, _full_tokens(cap))
+    for _, _, packed in getattr(config, "packed_prefill_shapes", ()):
+        if packed >= 512:
+            needed = max(needed, _full_tokens(packed))
     return needed or _full_tokens(config.prefill_chunk_size)
 
 
@@ -513,7 +550,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         result_bytes = max((packed_broadcast_layout(layout.values())[1] for layout in layouts), default=0)
         _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
         context_gather_bytes = (
-            max(128, config.decode_tokens) * (5120 // len(config.devices)) * 2
+            max(128, config.decode_tokens, config.packed_prefill_max_tokens) * (5120 // len(config.devices)) * 2
             if config.dspark and 5120 % (len(config.devices) * 64) == 0 else 0
         )
         gather_bytes = max(sample_rows * local_vocab * 4,
@@ -1414,9 +1451,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         candidate_tokens = config.prefill_chunk_size
         if (weights.config.decoder_start is not None
                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
-            candidate_tokens = min(candidate_tokens, 128)
-        prefill_storage = Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device,
-            candidate_tokens=candidate_tokens)
+            candidate_tokens = max(min(candidate_tokens, 128), config.packed_prefill_max_tokens)
+        prefill_storage = Scratch.allocate(config.prefill_chunk_size, config.packed_prefill_max_batch,
+            shard.world_size, device, candidate_tokens=candidate_tokens)
         scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device,
             candidate_tokens=config.prefill_chunk_size)
             if config.prompt_logprobs else None)
@@ -1497,6 +1534,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                            + len(terminal_capacities)
+                           + len(config.packed_prefill_shapes)
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
@@ -1564,6 +1602,39 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         if graph_kind == "prefill" and lookahead_inputs is not None:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+            for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
+                name = f"packed-terminal-prefill-b{batch_rows}-w{req_tokens}-p{packed_tokens}{suffix}"
+                metadata[name] = Metadata.allocate(
+                    packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
+                )
+                scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
+                decoder = decoder_factory(
+                    mode_weights, tables, scratch[name], metadata[name], pool,
+                    mode="prefill",
+                    scoring=None,
+                    runtime=prefill_collective if packed_tokens >= 512 else collective,
+                    suffix_runtime=None,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator, session=session, name=name, workspace=arena,
+                    encoder_only=False,
+                    lookahead_inputs=None,
+                )
+                batch = PreparedBatch(
+                    inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
+                    input_vocabulary=None,
+                    validate_prefill=None,
+                )
+                ctx_factory = _CONTEXT_DFLY2 if config.is_dfly2 else context_factory
+                forward = PreparedGeneration(
+                    decoder, batch, completion, frame, sequence, runtime=collective,
+                    coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                    context_factory=ctx_factory,
+                    sample=True,
+                )
+                add(
+                    name, forward, "terminal_prefill", batch_rows, req_tokens,
+                    forward_inputs, enabled=enabled, packed_tokens=packed_tokens,
+                )
         confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate, device=device)

@@ -2573,7 +2573,7 @@ class PreparedDecoder:
         self.encoder_only = bool(encoder_only)
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
-        self.vision = vision if mode == "prefill" else None
+        self.vision = vision if mode == "prefill" and metadata.starts.numel() == 1 else None
         self.table_requests = PreparedTableRequests(
             tables, metadata, pool, session=session, name=name + ".table_requests",
             lookahead_inputs=lookahead_inputs if mode == "prefill" else None,
@@ -2586,7 +2586,8 @@ class PreparedDecoder:
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("encoder-only prefill requires Engram and compressed KV sources before its boundary")
         self.packing = None
-        if (not self.encoder_only and mode == "prefill" and metadata.positions.numel() > 128
+        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() == 1
+                and metadata.positions.numel() > 128
                 and decoder_start is not None and scoring is None):
             if (any(layer.engram is not None for layer in weights.layers[decoder_start:])
                     or any(source.layer > decoder_start for source in weights.config.sources)):
@@ -2674,6 +2675,7 @@ class PreparedDecoder:
         self.row_shard_dma = (
             bool(row_shard_prefill)
             and mode == "prefill"
+            and (self.encoder_only or self.packing is not None)
             and scoring is None
             and can_overlap
             and (_is_dma_runtime(runtime) or roce_overlap)
@@ -2714,6 +2716,7 @@ class PreparedDecoder:
         self.row_shard_roce = (
             bool(row_shard_prefill)
             and mode == "prefill"
+            and (self.encoder_only or self.packing is not None)
             and scoring is None
             and not self.row_shard_dma
             and runtime is not None

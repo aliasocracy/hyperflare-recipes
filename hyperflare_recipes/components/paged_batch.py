@@ -311,8 +311,10 @@ class PreparedBatch:
         self.rows, self.tokens, self.mode = metadata.starts.numel(), metadata.token_ids.numel(), mode
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
-        if mode not in ("prefill", "decode") or mode == "prefill" and self.rows != 1:
-            raise ValueError("Paged prefill requires one packed sequence")
+        if mode not in ("prefill", "decode"):
+            raise ValueError("Paged batch requires prefill or decode mode")
+        if mode == "prefill" and self.rows != 1 and validate_prefill is not None:
+            raise ValueError("Packed multi-request prefill does not support vision prefill validation")
         self.pool = pool
         self.page_tokens = page_tokens
         self.verification_width = verification_width
@@ -362,11 +364,17 @@ class PreparedBatch:
         )
         position = r.consumed_tokens[safe]
         end = position + lengths
-        capacity = self.tokens if self.mode == "prefill" else self.verification_width
+        capacity = (
+            self.max_query_tokens
+            if self.mode == "prefill" and self.rows > 1
+            else (self.tokens if self.mode == "prefill" else self.verification_width)
+        )
         valid = ~duplicate & (b.live_rows <= self.rows) & (lengths > 0) & (lengths <= capacity)
+        offered = torch.where(resident & (r.status[safe] == RUNNING), lengths, 0)
         if self.mode == "decode":
-            offered = torch.where(resident & (r.status[safe] == RUNNING), lengths, 0)
             valid &= offered.sum() <= self.target_token_capacity
+        elif self.rows > 1:
+            valid &= offered.sum() <= self.tokens
         valid &= (position >= 0) & (end <= b.page_tables.shape[1] * self.page_tokens)
         pages = b.page_tables[safe]
         valid &= (
@@ -378,7 +386,8 @@ class PreparedBatch:
         pending, tokens = r.pending_token[safe], b.token_ids[: self.tokens]
         if self.mode == "prefill":
             offsets = torch.arange(self.tokens, device=device)
-            invalid = ((tokens < 0) | (tokens >= self.input_vocabulary)) & (offsets < lengths[0])
+            total_prefill = offered.sum() if self.rows > 1 else lengths[0]
+            invalid = ((tokens < 0) | (tokens >= self.input_vocabulary)) & (offsets < total_prefill)
             valid &= (pending < 0) & ~invalid.any()
             if self.validate_prefill is not None:
                 valid &= self.validate_prefill(tokens, lengths)
@@ -478,7 +487,16 @@ class RotaryBatch(PreparedBatch):
             raise ValueError("committing rotary offsets requires per-axis prompt positions")
         offsets = torch.arange(metadata.token_ids.numel(), device=metadata.starts.device)
         live = offsets < metadata.live_counts[0]
-        maximum = torch.where(live[:, None], metadata.rotary_positions, -1).max()
+        if metadata.starts.numel() == 1:
+            maximum = torch.where(live[:, None], metadata.rotary_positions, -1).max()
+        else:
+            row_max = torch.where(live[:, None], metadata.rotary_positions, -1).amax(dim=1)
+            row_ids = torch.arange(metadata.starts.numel(), device=metadata.starts.device)
+            maximum = torch.where(
+                live[:, None] & (metadata.requests[:, None] == row_ids[None, :]),
+                row_max[:, None],
+                -1,
+            ).amax(dim=0)
         previous = gather_rotary_offset(self.rotary_offset, metadata.state_rows)
         endpoint = metadata.starts + metadata.lengths
         delta = torch.maximum(metadata.starts + previous, maximum + 1) - endpoint

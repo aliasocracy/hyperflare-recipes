@@ -107,6 +107,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    packed_prefill: bool = param(
+        True,
+        flag="--packed-prefill",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="enabled",
+        help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
+             " short and prefix-warmed prompt bursts",
+        status_label=lambda v: None if v else "packed prefill disabled",
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
@@ -116,6 +127,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if type(self.packed_prefill) is not bool:
+            raise TypeError("packed_prefill must be a boolean")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
