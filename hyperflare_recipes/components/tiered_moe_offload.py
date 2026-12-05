@@ -25,6 +25,11 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
+from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+    compile_nvfp4_decode_tc,
+    nvfp4_decode_tc_scratch_layout,
+    nvfp4_decode_tc_supported,
+)
 from b12x.preparation import PreparationSession
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
@@ -408,6 +413,78 @@ def _op_wait_and_gather(
 def _fake_wait_and_gather(
     dir_meta, state_reads, device_pool, active_count, active_reads, staging, layer_scales, local_ids_dep, pred_order_dep,
     layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_wait_only",
+    mutates_args=("dir_meta", "local_ids_dep"),
+)
+def _op_wait_only(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    local_ids_dep: torch.Tensor,
+    pred_order_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+) -> None:
+    del local_ids_dep, pred_order_dep
+    _kernel_mod(cache_dir).tiered_moe_wait_only(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
+        state_reads[8], state_reads[9],
+        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
+        active_count, active_reads[0], active_reads[2], active_reads[3],
+        layer, num_experts,
+    )
+
+
+@_op_wait_only.register_fake
+def _fake_wait_only(
+    dir_meta, state_reads, active_count, active_reads, local_ids_dep, pred_order_dep,
+    layer, num_experts, cache_dir,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_prefill_prefetch_tile",
+    mutates_args=("dir_meta", "local_ids_dep"),
+)
+def _op_prefill_prefetch_tile(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    staging_dep: torch.Tensor,
+    local_ids_dep: torch.Tensor,
+    route_ids: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    layer: int,
+    num_experts: int,
+    next_tile_start: int,
+    next_tile_end: int,
+    cache_dir: str,
+) -> None:
+    del staging_dep, local_ids_dep
+    _kernel_mod(cache_dir).tiered_moe_prefill_prefetch_tile(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3],
+        state_reads[4], state_reads[5], state_reads[6], state_reads[7],
+        state_reads[8], state_reads[9], state_reads[10],
+        state_reads[12], state_reads[13], state_reads[14], state_reads[15], state_reads[16],
+        state_reads[17], state_reads[18], state_reads[19], state_reads[20],
+        route_ids, num_valid_tokens,
+        layer, num_experts, next_tile_start, next_tile_end,
+    )
+
+
+@_op_prefill_prefetch_tile.register_fake
+def _fake_prefill_prefetch_tile(
+    dir_meta, state_reads, staging_dep, local_ids_dep, route_ids, num_valid_tokens,
+    layer, num_experts, next_tile_start, next_tile_end, cache_dir,
 ) -> None:
     pass
 
@@ -1223,6 +1300,20 @@ class TieredMoeRuntime:
         for scales in self.layer_scales:
             scales.bind_runtime(self)
         self.router_weights = tuple(w.contiguous() for w in router_weights)
+        use_int8_router = (
+            config.predictor_mode in ("learned", "direct")
+            and config.hidden_size >= 64
+            and (config.hidden_size % 32) == 0
+            and all(w.ndim == 2 and w.dtype == torch.bfloat16 for w in self.router_weights)
+        )
+        if use_int8_router:
+            self.pred_router_weights = tuple(
+                persistent_copy(quantize_rowwise_int8_packed(w)) for w in self.router_weights
+            )
+            for t in self.pred_router_weights:
+                record_numeric_tensor(t)
+        else:
+            self.pred_router_weights = self.router_weights
         self.router_biases = (
             tuple(b.contiguous() if b is not None else None for b in router_biases)
             if router_biases is not None
@@ -1655,7 +1746,7 @@ class TieredMoeRuntime:
         """Pre-warm Layers 0..3 from token embeddings right after the embedding lookup."""
         if self.config.predictor_mode != "learned" or not self.embed_pred_weights:
             return
-        if embedding.shape[0] > 8:
+        if embedding.shape[0] > max(8, self.config.max_decode_tokens):
             return  # Decode / low-concurrency speculative path only
         width = min(int(embedding.shape[0]), 8) if spec_width is None else spec_width
         dma_hi = 36 if self.config.num_experts >= 512 else 14
@@ -1673,7 +1764,7 @@ class TieredMoeRuntime:
                 self.dir_meta, self._state_reads, self.feat_scratch, self._pred_reads,
                 embedding, num_valid_tokens,
                 fc1_w, fc1_b, fc2_w, fc2_b,
-                self.router_weights[el], self.router_biases[el],
+                self.pred_router_weights[el], self.router_biases[el],
                 el, m_dma_el, m_nvme_el, width, self.config.router_score_code,
                 self.config.max_bg_inflight, gamma_e, cal_a, cal_b, use_cal, top_k_m, self.cache_dir,
             )
@@ -2073,8 +2164,8 @@ class PreparedTieredRoutedExperts:
         ]
         self._tl_dma, self._tl_nvme = runtime.horizons_for_layer(layer)
         self._w_router_dma = (
-            runtime.router_weights[self._tl_dma]
-            if 0 <= self._tl_dma < len(runtime.router_weights)
+            runtime.pred_router_weights[self._tl_dma]
+            if 0 <= self._tl_dma < len(runtime.pred_router_weights)
             else None
         )
         self._bias_dma = (
@@ -2083,8 +2174,8 @@ class PreparedTieredRoutedExperts:
             else None
         )
         self._w_router_nvme = (
-            runtime.router_weights[self._tl_nvme]
-            if 0 <= self._tl_nvme < len(runtime.router_weights)
+            runtime.pred_router_weights[self._tl_nvme]
+            if 0 <= self._tl_nvme < len(runtime.pred_router_weights)
             else None
         )
         self._bias_nvme = (
@@ -2124,6 +2215,75 @@ class PreparedTieredRoutedExperts:
             reserve_sms=reserve_sms,
         )
         self.plan = self.staged.plan
+        self._supports_defer_join = True
+
+        # Zero-copy SM120 NVFP4 Tensor-Core direct-pool decode eligibility.
+        hidden = int(source.shape[1])
+        inter = int(runtime.config.intermediate_size)
+        impl_plan = getattr(runtime.layout, "template_impl_plan", None)
+        quant_modes = getattr(impl_plan, "quant_modes", ())
+        activation = str(getattr(impl_plan, "activation", "silu"))
+        w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+        swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
+        swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+        off_w1 = 0
+        off_w2 = self._b_w1
+        off_w1s = self._b_w1 + self._b_w2
+        off_w2s = self._b_w1 + self._b_w2 + self._b_w1s
+        self._direct_pool_inter = inter
+        self._direct_pool_hidden = hidden
+        self._direct_pool_w13_layout = w13_layout
+        self._direct_pool_swiglu_limit = 1.0e30 if swiglu_limit is None else float(swiglu_limit)
+        self._direct_pool_swiglu_clamp_after_silu = swiglu_clamp_after_silu
+        self._direct_pool_scratch_bytes = 0
+        self._use_direct_pool_decode = (
+            not self.is_tiled_prefill
+            and not a4_prefill
+            and not self.accepts_prequant_mxfp8
+            and source.device.type == "cuda"
+            and torch.cuda.get_device_capability(source.device)[0] >= 12
+            and source.dtype == torch.bfloat16
+            and ids.dtype in (torch.int32, torch.int64)
+            and weights.dtype in (torch.float32, torch.bfloat16)
+            and runtime.layout.template_rep_spec is None
+            and "nvfp4" in quant_modes
+            and runtime.layout.w1_dtype == torch.uint8
+            and runtime.layout.w2_dtype == torch.uint8
+            and self._b_w1 == 2 * inter * (hidden // 2)
+            and self._b_w2 == hidden * (inter // 2)
+            and self._b_w1s == 2 * inter * (hidden // 16)
+            and self._b_w2s == hidden * (inter // 16)
+            and self._slab_bytes % 256 == 0
+            and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+            and nvfp4_decode_tc_supported(
+                k=hidden,
+                inter=inter,
+                m=self.tokens,
+                top_k=self.top_k,
+                activation=activation,
+                w13_layout=w13_layout,
+            )
+        )
+        if self._use_direct_pool_decode:
+            _, req_bytes = nvfp4_decode_tc_scratch_layout(self.tokens, hidden, inter, self.top_k)
+            self._direct_pool_scratch_bytes = int(req_bytes)
+            compile_nvfp4_decode_tc(
+                m=self.tokens,
+                k=hidden,
+                inter=inter,
+                top_k=self.top_k,
+                num_experts=runtime.config.num_experts,
+                ids_dtype=ids.dtype,
+                weights_dtype=weights.dtype,
+                w13_layout=w13_layout,
+                per_expert_a1=int(lay.a1_gscale.numel()) > 1,
+                per_expert_a2=int(lay.a2_gscale.numel()) > 1,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=True,
+                use_slot_map=True,
+                device_ordinal=source.device.index,
+            )
 
     @property
     def binding(self):
@@ -2165,6 +2325,45 @@ class PreparedTieredRoutedExperts:
         if not self.is_tiled_prefill:
             local_ids = torch.empty_like(ids)
             local_weights = torch.empty_like(weights)
+            use_direct_pool = (
+                self._use_direct_pool_decode
+                and prequant_a_values is None
+                and prequant_a_scales is None
+            )
+
+            def _run_direct_pool() -> torch.Tensor:
+                scratch = torch.empty(
+                    (self._direct_pool_scratch_bytes,), dtype=torch.uint8, device=source.device
+                )
+                out_dp = torch.empty(
+                    (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
+                )
+                torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                    source,
+                    local_ids,
+                    local_weights,
+                    rt.device_pool,
+                    rt.active_count,
+                    rt._active_reads[0],
+                    rt._active_reads[1],
+                    self._layer_scales_list[0],
+                    self._layer_scales_list[1],
+                    self._layer_scales_list[2],
+                    self._layer_scales_list[3],
+                    scratch,
+                    out_dp,
+                    E,
+                    self._direct_pool_inter,
+                    self._slab_bytes,
+                    0,
+                    self._b_w1,
+                    self._b_w1 + self._b_w2,
+                    self._b_w1 + self._b_w2 + self._b_w1s,
+                    self._direct_pool_w13_layout,
+                    self._direct_pool_swiglu_limit,
+                    self._direct_pool_swiglu_clamp_after_silu,
+                )
+                return out_dp
 
             do_pred = (
                 rt.config.predictor_mode != "none"
@@ -2172,22 +2371,36 @@ class PreparedTieredRoutedExperts:
                 and self._w_router_dma is not None
             )
             if not do_pred:
-                _op_tile_prepare(
-                    rt.dir_meta, rt._state_reads, rt.device_pool,
-                    rt.active_count, rt._active_reads,
-                    rt.staging_tensors, self._layer_scales_list,
-                    ids, weights, num_valid_tokens,
-                    local_ids, local_weights,
-                    self.layer, E, self.s_active, -1, -1,
-                    self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
-                )
-                out = self.staged(
-                    source,
-                    local_ids,
-                    local_weights,
-                    prequant_a_values=prequant_a_values,
-                    prequant_a_scales=prequant_a_scales,
-                )
+                if use_direct_pool:
+                    _op_demand_and_remap(
+                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                        ids, weights, num_valid_tokens,
+                        local_ids, local_weights,
+                        self.layer, E, self.s_active, -1, -1, rt.cache_dir,
+                    )
+                    _op_wait_only(
+                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                        local_ids, rt.feat_scratch,
+                        self.layer, E, rt.cache_dir,
+                    )
+                    out = _run_direct_pool()
+                else:
+                    _op_tile_prepare(
+                        rt.dir_meta, rt._state_reads, rt.device_pool,
+                        rt.active_count, rt._active_reads,
+                        rt.staging_tensors, self._layer_scales_list,
+                        ids, weights, num_valid_tokens,
+                        local_ids, local_weights,
+                        self.layer, E, self.s_active, -1, -1,
+                        self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                    )
+                    out = self.staged(
+                        source,
+                        local_ids,
+                        local_weights,
+                        prequant_a_values=prequant_a_values,
+                        prequant_a_scales=prequant_a_scales,
+                    )
                 return (out, None) if defer_join else out
 
             # 1. Push DEMAND transfers for any Layer l misses immediately.
@@ -2199,7 +2412,7 @@ class PreparedTieredRoutedExperts:
             )
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
-            #    overlaps with Layer l's wait_and_gather + b12x Routed Experts compute (and optional
+            #    overlaps with Layer l's wait + Routed Experts compute (and optional
             #    post-MoE projections/collectives when defer_join is enabled).
             if rt.config.predictor_mode == "learned":
                 gd, gn, cad, cbd, can, cbn, use_cal = self._pred_meta
@@ -2226,22 +2439,32 @@ class PreparedTieredRoutedExperts:
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                 )
 
-            # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.
-            _op_wait_and_gather(
-                rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
-                rt.staging_tensors, self._layer_scales_list,
-                local_ids, rt.feat_scratch,
-                self.layer, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
-            )
+            if use_direct_pool:
+                # 3. Wait for any Layer l misses without copying slabs into staging.
+                _op_wait_only(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    local_ids, rt.feat_scratch,
+                    self.layer, E, rt.cache_dir,
+                )
+                # 4. Run zero-copy NVFP4 Tensor-Core decode MoE directly over device_pool.
+                out = _run_direct_pool()
+            else:
+                # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.
+                _op_wait_and_gather(
+                    rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
+                    rt.staging_tensors, self._layer_scales_list,
+                    local_ids, rt.feat_scratch,
+                    self.layer, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                )
 
-            # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
-            out = self.staged(
-                source,
-                local_ids,
-                local_weights,
-                prequant_a_values=prequant_a_values,
-                prequant_a_scales=prequant_a_scales,
-            )
+                # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
+                out = self.staged(
+                    source,
+                    local_ids,
+                    local_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
 
             pending = (pred_source, ids, weights, None)
             if defer_join:
@@ -2268,6 +2491,14 @@ class PreparedTieredRoutedExperts:
                 self.layer, E, self.s_active, tile_start, tile_end,
                 self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
             )
+            if tile_end < E:
+                _op_prefill_prefetch_tile(
+                    rt.dir_meta, rt._state_reads,
+                    rt.staging_tensors[0], local_ids,
+                    ids, num_valid_tokens,
+                    self.layer, E, tile_end, min(E, tile_end + self.s_active),
+                    rt.cache_dir,
+                )
             part = self.staged(
                 source,
                 local_ids,
