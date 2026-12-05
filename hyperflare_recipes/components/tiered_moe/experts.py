@@ -27,13 +27,14 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_demand_and_remap,
     _op_demand_and_wait,
     _op_fork_direct_prefetch,
-    _op_fork_predict_shadow_recur,
+    _op_fork_predict_shadow_recur_handle,
     _op_prefill_plan,
     _op_prefill_prefetch_tile,
     _op_prefill_wave_prepare,
     _op_tile_prepare,
     _op_wait_and_gather,
     _op_wait_only,
+    register_pred_params,
 )
 from hyperflare_recipes.components.tiered_moe.packer import OffloadedLayerScales
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
@@ -133,6 +134,7 @@ class PreparedTieredRoutedExperts:
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
+        self._layer_handle = int(layer)
         self._slab_bytes = runtime.layout.slab_bytes
         self._b_w1 = runtime.layout.b_w1
         self._b_w2 = runtime.layout.b_w2
@@ -153,6 +155,10 @@ class PreparedTieredRoutedExperts:
             lay.a1_gscale, lay.w1_alphas, lay.a2_gscale, lay.w2_alphas,
         ]
         self._tl_dma, self._tl_nvme = runtime.horizons_for_layer(layer)
+        # Dynamo unbacked SymInt guards assert 0 <= handle; map disabled (-1) horizons to 0 and
+        # let ops.py restore -1 when w_router_nvme is None.
+        self._tl_dma_handle = max(0, int(self._tl_dma))
+        self._tl_nvme_handle = max(0, int(self._tl_nvme))
         pred_routers = getattr(runtime, "pred_router_weights", runtime.router_weights)
         self._w_router_dma = (
             pred_routers[self._tl_dma]
@@ -174,16 +180,19 @@ class PreparedTieredRoutedExperts:
             if 0 <= self._tl_nvme < len(runtime.router_biases)
             else None
         )
+        self._has_tl_dma = bool(self._tl_dma >= 0 and self._w_router_dma is not None)
         if runtime.config.predictor_mode == "learned" and layer in runtime.layer_pred_weights:
             self._pred_weights_list: list[torch.Tensor | None] = runtime.layer_pred_weights[layer]
             self._pred_meta = runtime.layer_pred_meta.get(layer, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0))
             self._shadow_shared_weights: list[torch.Tensor] = runtime.shadow_shared_weights
             self._inv_h_scale = runtime.layer_inv_h_scale.get(layer, 1.0)
+            self._pred_params_handle = register_pred_params(self._inv_h_scale, *self._pred_meta)
         else:
             self._pred_weights_list = []
             self._pred_meta = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0)
             self._shadow_shared_weights = []
             self._inv_h_scale = 1.0
+            self._pred_params_handle = 0
         w_eff = min(max(self.spec_width, self.tokens), 8)
         self._w_eff = w_eff
         dma_hi = 40 if runtime.config.num_experts >= 512 else 16
@@ -477,8 +486,7 @@ class PreparedTieredRoutedExperts:
             do_pred = (
                 rt.config.predictor_mode != "none"
                 and not skip_single_tok_pred
-                and self._tl_dma >= 0
-                and self._w_router_dma is not None
+                and self._has_tl_dma
             )
             if not do_pred:
                 if use_direct_pool:
@@ -486,7 +494,7 @@ class PreparedTieredRoutedExperts:
                         rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                         ids, weights, num_valid_tokens,
                         local_ids, local_weights,
-                        self.layer, E, self.s_active, -1, -1, rt.cache_dir,
+                        self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
                     )
                     out = _run_direct_pool()
                 else:
@@ -497,7 +505,7 @@ class PreparedTieredRoutedExperts:
                         rt.staging_tensors, self._layer_scales_list,
                         ids, weights, num_valid_tokens,
                         local_ids, local_weights,
-                        self.layer, E, self.s_active, -1, -1,
+                        self._layer_handle, E, self.s_active, -1, -1,
                         self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
                     )
                     out = self.staged(
@@ -514,24 +522,23 @@ class PreparedTieredRoutedExperts:
                 rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                 ids, weights, num_valid_tokens,
                 local_ids, local_weights,
-                self.layer, E, self.s_active, -1, -1, rt.cache_dir,
+                self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
             )
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
             #    overlaps with Layer l's wait + Routed Experts compute (and optional
             #    post-MoE projections/collectives when defer_join is enabled).
             if rt.config.predictor_mode == "learned":
-                gd, gn, cad, cbd, can, cbn, use_cal = self._pred_meta
-                _op_fork_predict_shadow_recur(
+                _op_fork_predict_shadow_recur_handle(
                     rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
                     pred_source, ids, weights, num_valid_tokens,
                     local_ids, self._shadow_shared_weights, self._pred_weights_list,
                     self._w_router_dma, self._bias_dma,
                     self._w_router_nvme, self._bias_nvme,
-                    self.layer, self._tl_dma, self._m_dma, self._tl_nvme, self._m_nvme,
+                    self._layer_handle, self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
                     self._w_eff, rt.config.router_score_code,
                     rt.config.max_bg_inflight,
-                    self._inv_h_scale, gd, gn, cad, cbd, can, cbn, use_cal, self.top_k,
+                    self._pred_params_handle, self.top_k,
                     self.stream_handle, rt.cache_dir,
                 )
             else:
@@ -540,7 +547,7 @@ class PreparedTieredRoutedExperts:
                     pred_source, num_valid_tokens, local_ids,
                     self._w_router_dma, self._bias_dma,
                     self._w_router_nvme, self._bias_nvme,
-                    self._tl_dma, self._m_dma, self._tl_nvme, self._m_nvme,
+                    self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
                     self._w_eff, rt.config.router_score_code,
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                 )
@@ -550,7 +557,7 @@ class PreparedTieredRoutedExperts:
                 _op_wait_only(
                     rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                     local_ids, rt.feat_scratch,
-                    self.layer, E, rt.cache_dir,
+                    self._layer_handle, E, rt.cache_dir,
                 )
                 # 4. Run zero-copy NVFP4 Tensor-Core decode MoE directly over device_pool.
                 out = _run_direct_pool()
@@ -561,7 +568,7 @@ class PreparedTieredRoutedExperts:
                     rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
                     rt.staging_tensors, self._layer_scales_list,
                     local_ids, rt.feat_scratch,
-                    self.layer, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                    self._layer_handle, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
                 )
                 # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
                 out = self.staged(
@@ -619,7 +626,7 @@ class PreparedTieredRoutedExperts:
                 rt.prefill_wave_comp,
                 rt.prefill_wave_cookies,
                 rt.prefill_wave_rslots,
-                self.layer,
+                self._layer_handle,
                 E,
                 self._direct_pool_prefill_wave_cap,
                 rt.cache_dir,
@@ -665,7 +672,7 @@ class PreparedTieredRoutedExperts:
                     rt.prefill_wave_comp,
                     rt.prefill_wave_cookies,
                     rt.prefill_wave_rslots,
-                    self.layer,
+                    self._layer_handle,
                     E,
                     wave_idx,
                     self._direct_pool_prefill_wave_cap,
@@ -712,7 +719,7 @@ class PreparedTieredRoutedExperts:
                 rt.staging_tensors, self._layer_scales_list,
                 ids, weights, num_valid_tokens,
                 local_ids, local_weights,
-                self.layer, E, self.s_active, tile_start, tile_end,
+                self._layer_handle, E, self.s_active, tile_start, tile_end,
                 self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
             )
             if tile_end < E:
@@ -720,7 +727,7 @@ class PreparedTieredRoutedExperts:
                     rt.dir_meta, rt._state_reads,
                     rt.staging_tensors[0], local_ids,
                     ids, num_valid_tokens,
-                    self.layer, E, tile_end, min(E, tile_end + self.s_active),
+                    self._layer_handle, E, tile_end, min(E, tile_end + self.s_active),
                     rt.cache_dir,
                 )
             part = self.staged(

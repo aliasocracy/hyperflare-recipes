@@ -12,6 +12,8 @@ from ignition.preparation.persistent import persistent_copy
 
 
 class PreparedVisionGeneration:
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, encoder, state, completion, frame, sequence, *, feature_range):
         self.encoder, self.state = encoder, state
         self.feature_columns = persistent_copy(torch.arange(*feature_range, device=state.arena.device))

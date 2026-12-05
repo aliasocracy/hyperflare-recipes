@@ -701,6 +701,9 @@ class TieredMoeRuntime:
             self.control_region = None
 
 
+TIERED_MOE_NAMESPACE_KEYS = ("tiered_moe_offload", "tiered_moe_weights")
+
+
 class TieredMoeAttachment:
     """Recipe-agnostic preparation lifecycle wrapper for tiered MoE offloading.
 

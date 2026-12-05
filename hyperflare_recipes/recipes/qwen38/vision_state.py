@@ -511,6 +511,8 @@ class PreparedVisionHandoff:
 
 
 class PreparedVisionGeneration:
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, handoff, encoder):
         self.handoff, self.encoder = handoff, encoder
 

@@ -48,6 +48,18 @@ class PreparedDecoderForward:
     def __init__(self, decoder):
         self.decoder = decoder
 
+    def _compiled_stages_with_pre_begin(self, pre_begin=None):
+        from .staged import build_decoder_stages
+
+        return build_decoder_stages(
+            self.decoder,
+            pre_begin=pre_begin,
+            variant=getattr(self, "compilation_variant", "shared"),
+        )
+
+    def compiled_stages(self):
+        return self._compiled_stages_with_pre_begin()
+
     def __call__(self):
         decoder = self.decoder
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
