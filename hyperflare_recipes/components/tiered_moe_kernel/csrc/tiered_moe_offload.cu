@@ -337,6 +337,25 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 
 constexpr int META_HEADER = 16;
 constexpr int ADMIT_THRESHOLD = 2;
+constexpr int ADMIT_MAX_FREQ = 16;
+
+// Bounded frequency-shielded LRU score for resident VRAM victim selection:
+// - Empty slot (`own < 0`) -> 0 (always picked first, preserving Exclusive 2Q clean_ring).
+// - Cold unconsumed prefetch (`lu <= 1`) -> 1 (always evicted before any touched resident).
+// - Touched resident slot -> `lu + min(max(admit - ADMIT_THRESHOLD, 0), 14) * (2 * L_layers)`.
+//   Grants frequently-hit experts up to +28 decode steps of virtual recency shield against
+//   1-hit burst scans at C=4..16, while remaining strictly bounded so stale experts age out.
+__device__ __forceinline__ uint64_t vram_evict_score(
+    int32_t own, uint64_t lu, int32_t admit, int64_t L_layers
+) {
+    if (own < 0) return 0ULL;
+    if (lu <= 1ULL) return 1ULL;
+    int32_t extra = admit - ADMIT_THRESHOLD;
+    if (extra < 0) extra = 0;
+    if (extra > (ADMIT_MAX_FREQ - ADMIT_THRESHOLD)) extra = (ADMIT_MAX_FREQ - ADMIT_THRESHOLD);
+    uint64_t bonus = static_cast<uint64_t>(extra) * static_cast<uint64_t>(max(L_layers, int64_t{1})) * 2ULL;
+    return lu + bonus;
+}
 constexpr int MAX_RATES = 4;
 
 __device__ __forceinline__ int64_t& m_vram_base(int64_t* m, int l) { return m[META_HEADER + 4 * l + 0]; }
@@ -1408,7 +1427,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ int32_t s_U;
     __shared__ int32_t s_M;
     __shared__ uint64_t s_step_clock;
-    __shared__ int64_t s_vbase, s_vcap, s_rbase, s_rcap;
+    __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
     __shared__ uint64_t s_vscore[SMEM_CAP];
     __shared__ uint64_t s_rscore[SMEM_CAP];
     __shared__ uint64_t s_red_v[8];
@@ -1423,6 +1442,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     for (int e = tid; e < E; e += 256) s_exp_to_loc[e] = -1;
     if (tid == 0) {
         s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
+        s_L = dir_meta[0];
         s_vbase = m_vram_base(dir_meta, layer);
         s_vcap = m_vram_cap(dir_meta, layer);
         s_rbase = m_ram_base(dir_meta, layer);
@@ -1571,7 +1591,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             inflight_slot[idx] = -1;
             inflight_is_bypass[idx] = 0;
         }
-        admit_score[idx] += 1;
+        if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
         int32_t vs = vram_slot[idx];
         if (vs >= 0) {
             vram_pin_step[vs] = step_clock;
@@ -1640,7 +1660,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             }
             if (!busy) {
                 int32_t own = vram_owner[s];
-                sc = (own < 0) ? uint64_t{0} : (vram_last_use[s] > 1 ? vram_last_use[s] : uint64_t{1});
+                int32_t adm = (own >= 0) ? admit_score[layer * E + own] : 0;
+                sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
             }
         }
         s_vscore[i] = sc;
@@ -1783,9 +1804,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         int old_idx = layer * E + old_e;
                         if (vram_slot[old_idx] == dst_vram) vram_slot[old_idx] = -1;
                         if (inflight_slot[old_idx] == dst_vram) inflight_slot[old_idx] = -1;
-                        if (exclusive_ram) admit_score[old_idx] = 0;
+                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     vram_owner[dst_vram] = e;
+                    admit_score[idx] = ADMIT_THRESHOLD;
                 }
             }
             if (dst_vram < 0 && bypass_cap > 0) {
@@ -1841,9 +1863,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     int old_idx = layer * E + old_e;
                     if (vram_slot[old_idx] == dst_vram) vram_slot[old_idx] = -1;
                     if (inflight_slot[old_idx] == dst_vram) inflight_slot[old_idx] = -1;
-                    if (exclusive_ram) admit_score[old_idx] = 0;
+                    admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                 }
                 vram_owner[dst_vram] = e;
+                admit_score[idx] = ADMIT_THRESHOLD;
                 is_bypass = false;
             }
             if (dst_vram < 0 && vr_cap > 0) {
@@ -1859,9 +1882,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         int old_idx = layer * E + old_e;
                         if (vram_slot[old_idx] == s) vram_slot[old_idx] = -1;
                         if (inflight_slot[old_idx] == s) inflight_slot[old_idx] = -1;
-                        if (exclusive_ram) admit_score[old_idx] = 0;
+                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     vram_owner[s] = e;
+                    admit_score[idx] = ADMIT_THRESHOLD;
                     dst_vram = s;
                     is_bypass = false;
                     break;
@@ -5121,7 +5145,8 @@ __global__ void issue_prefetch_kernel(
                     }
                     if (!busy) {
                         int32_t own = vram_owner[s];
-                        sc = (own < 0) ? uint64_t{0} : (vram_last_use[s] > 1 ? vram_last_use[s] : uint64_t{1});
+                        int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
+                        sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
                     }
                 }
                 s_slot_scores[i] = sc;
@@ -5463,7 +5488,8 @@ __global__ void issue_prefetch_kernel(
                 }
                 if (!busy) {
                     int32_t own = vram_owner[s];
-                    sc = (own < 0) ? uint64_t{0} : (vram_last_use[s] > 1 ? vram_last_use[s] : uint64_t{1});
+                    int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
+                    sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
                 }
             }
             s_slot_scores[i] = sc;
@@ -5562,6 +5588,7 @@ __global__ void issue_prefetch_kernel(
                         int old_idx = target_layer * E + old_e;
                         if (vram_slot[old_idx] == dst) vram_slot[old_idx] = -1;
                         if (inflight_slot[old_idx] == dst) inflight_slot[old_idx] = -1;
+                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     if (rslot >= 0) {
                         ram_last_use[rslot] = step_clock + 3;
@@ -5572,6 +5599,7 @@ __global__ void issue_prefetch_kernel(
                     // so later picks/layers NEVER cannibalize this prefetch before target_layer runs
                     // (supporting k_dma up to 3), while false positives expire immediately after (last_use = 1).
                     vram_owner[dst] = best_e;
+                    admit_score[idx] = ADMIT_THRESHOLD;
                     vram_pin_step[dst] = step_clock + static_cast<uint64_t>(pin_horizon > 0 ? pin_horizon : 5);
                     vram_last_use[dst] = 1;
                     vram_slot_comp[dst] = static_cast<int32_t>(cslot);

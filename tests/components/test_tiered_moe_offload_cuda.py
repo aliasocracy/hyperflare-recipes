@@ -2346,3 +2346,160 @@ def test_tiered_moe_cuda_int8_mma_slot0_and_ram_far_dma(kernel_mod):
     finally:
         worker.stop()
         control.close()
+
+
+def test_tiered_moe_cuda_bounded_lfu_lru_scan_resistance(kernel_mod):
+    """Verify vram_evict_score shields multi-hit hot experts against 1-hit scans, ages out stale experts,
+    and keeps cold unconsumed prefetches (lu == 1) highest eviction priority."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E = 2, 8
+    b_w1, b_w2, b_w1s, b_w2s = 1024, 1024, 512, 512
+    slab_bytes = 4096
+    s_active = 4
+    vram_slots = 4 + L * 3  # bypass_cap=4, persist vcap=3/layer -> [0, 1, 2] initially resident at layer 0
+    ram_slots = L * E       # 100% RAM-resident -> all misses are inclusive RAM->VRAM
+
+    gen = torch.Generator().manual_seed(2027)
+    disk_slabs = torch.randint(0, 256, (L * E, slab_bytes), dtype=torch.uint8, generator=gen)
+    layer_scales = [
+        tuple(torch.arange(E, dtype=torch.float32, device=device) + 100.0 * l + 10.0 * k for k in range(4))
+        for l in range(L)
+    ]
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    staging = [
+        torch.zeros((s_active, b_w1), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w2), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w1s), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w2s), dtype=torch.uint8, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+    ]
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        def run_step(layer: int, experts: list[int]) -> None:
+            r_ids = torch.tensor([experts], dtype=torch.int32, device=device)
+            r_wts = torch.full_like(r_ids, 1.0 / len(experts), dtype=torch.float32)
+            nv = torch.tensor([1], dtype=torch.int32, device=device)
+            out_ids = torch.full_like(r_ids, -1)
+            out_wts = torch.full_like(r_wts, -1.0)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state, r_ids, r_wts, nv, out_ids, out_wts, *active, layer, E, s_active, -1, -1,
+                )
+                mod.tiered_moe_wait_and_gather(
+                    state[0], state[1], state[2], device_pool,
+                    state[3], state[4], state[5], state[6],
+                    state[9], state[10],
+                    state[13], state[16], state[18], state[20],
+                    *active, *staging, *layer_scales[layer],
+                    layer, E, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
+                )
+            compute_stream.synchronize()
+            u = active[0].item()
+            _assert_gathered_matches(
+                layer=layer, E=E, active_count=u, active_ids=active[1][:u].cpu().tolist(),
+                disk_slabs=disk_slabs, layer_scales=layer_scales[layer],
+                staging=staging, b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s,
+            )
+
+        # 1. Heat expert 0 (6 hits -> admit_score=8 -> +6*2*L = +24 virtual recency ticks),
+        #    then touch experts 1 and 2 more recently so vram_last_use[0] < vram_last_use[1] < vram_last_use[2].
+        for _ in range(6):
+            run_step(0, [0])
+        run_step(0, [1])
+        run_step(0, [2])
+        s0 = state[3][0].item()
+        s1 = state[3][1].item()
+        s2 = state[3][2].item()
+        assert s0 >= 0 and s1 >= 0 and s2 >= 0
+        assert state[14][s0].item() < state[14][s1].item() < state[14][s2].item()
+        assert state[12][0].item() == 8
+
+        # Promote expert 3 (2 demand hits): under pure LRU expert 0 (oldest lu=6) would evict first,
+        # but Bounded-LFU-LRU shields hot expert 0 (score=6+24=30) and evicts expert 1 (score=7+4=11).
+        run_step(0, [3])
+        run_step(0, [3])
+        assert state[3][0].item() >= 0 and state[3][2].item() >= 0 and state[3][3].item() >= 0
+        assert state[3][1].item() == -1
+        # Evicted inclusive expert resets to ADMIT_THRESHOLD (2) so stale frequency bonus is cleared.
+        assert state[12][1].item() == 2
+
+        # Promote expert 4 (2 demand hits): expert 3 entered probation (admit_score=2, bonus=0, score=10),
+        # so scan newcomer 3 evicts BEFORE both hot expert 0 (score=30) AND warmed expert 2 (score=12)!
+        run_step(0, [4])
+        run_step(0, [4])
+        assert state[3][0].item() >= 0 and state[3][2].item() >= 0 and state[3][4].item() >= 0
+        assert state[3][3].item() == -1
+        assert state[12][3].item() == 2
+
+        # 2. Bounded shield age-out: keep touching [2, 4] until step_clock overtakes expert 0's bonus (+24 ticks),
+        #    then promote expert 5 -> stale expert 0 MUST now cleanly evict and reset admit_score[0] == 2.
+        for _ in range(30):
+            run_step(0, [2, 4])
+        run_step(0, [5])
+        run_step(0, [5])
+        assert state[3][0].item() == -1, "Stale frequency-shielded expert failed to age out"
+        assert state[3][5].item() >= 0 and state[3][2].item() >= 0 and state[3][4].item() >= 0
+        assert state[12][0].item() == 2
+
+        # 3. Cold unconsumed prefetch (vram_last_use == 1) still evicts before any touched resident.
+        #    Prefetch expert 6 to layer 0, advance step_clock past pin_horizon on layer 1, then promote expert 7.
+        H = 32
+        h_in = torch.ones((1, H), dtype=torch.bfloat16, device=device)
+        nv1 = torch.tensor([1], dtype=torch.int32, device=device)
+        logits_scratch = torch.zeros((2 * 8 * E + 4 * 8 * 32 + 2 * 8 * 512,), dtype=torch.float32, device=device)
+        w_router = torch.full((E, H), -1.0, dtype=torch.bfloat16, device=device)
+        w_router[6, :] = 10.0
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                state[0], state[1], state[2],
+                state[3], state[4],
+                state[5], state[6], state[7], state[8],
+                state[9], state[10], state[11],
+                state[12],
+                state[13], state[14], state[15], state[16], state[17],
+                state[18], state[19], state[20], state[21],
+                h_in, nv1, logits_scratch,
+                w_router, None, 0, 1,
+                None, None, -1, 0,
+                1, 0, 48,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        # Expert 6 is now inflight/resident in persistent VRAM with vram_last_use == 1.
+        s6 = state[5][6].item()
+        assert s6 >= 0 and state[14][s6].item() == 1
+        # Advance step_clock past default pin_horizon (5) without touching layer 0.
+        for _ in range(7):
+            run_step(1, [0])
+        # Promote expert 7 (2 hits): cold unconsumed expert 6 (score == 1) must be the victim!
+        residents_before = {e for e in range(E) if state[3][e].item() >= 0}
+        run_step(0, [7])
+        run_step(0, [7])
+        assert state[3][7].item() >= 0
+        assert state[3][6].item() == -1 and state[5][6].item() == -1
+        for e in residents_before:
+            assert state[3][e].item() >= 0, f"Touched resident {e} was evicted before cold prefetch 6"
+    finally:
+        worker.stop()
+        control.close()
