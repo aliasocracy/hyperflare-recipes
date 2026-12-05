@@ -262,6 +262,8 @@ def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_path
         device=torch.device("cpu"),
     )
     arena = ScratchArena(torch.device("cpu"), overlap=False)
+    arena.reserve(q_norm_spec.nbytes)
+    arena.freeze()
 
     seen_bindings = []
 
@@ -275,51 +277,68 @@ def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_path
         lambda *args, **kwargs: _FakeFusedVerify(),
     )
 
-    owner = object.__new__(gated_delta.PreparedGDN)
-    owner.tokens = tokens
-    owner.value_heads = vh
-    owner.mode = "decode"
-    owner.partitions = owner.recovered = owner.chunked = None
-    owner.fused_verify_plan = SimpleNamespace(scratch_specs=lambda: (q_norm_spec,))
-    owner.fused_verify = None
-    owner._fused_verify_examples = (SimpleNamespace(), SimpleNamespace())
-    owner._fused_verify_q_norm_spec = None
-    owner._fused_verify_q_norm = None
-    owner._binding_workspace = arena
-    owner.module = SimpleNamespace(
-        A_log=torch.zeros(vh),
-        dt_bias=torch.zeros(vh),
-        norm=SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6),
-    )
-    owner.conv_weight = torch.zeros(((2 * kh + vh) * 128, 4), dtype=torch.bfloat16)
-    owner.state = SimpleNamespace(
-        recurrent=torch.zeros((4, vh, 128, 128)),
-        convolution=torch.zeros((4, (2 * kh + vh) * 128, 6), dtype=torch.bfloat16),
-    )
-    owner.metadata = SimpleNamespace(
-        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
-        convolution_slots=torch.ones((seqs,), dtype=torch.int64),
-        fresh=torch.zeros((seqs,), dtype=torch.bool),
-        accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
-        state_indices=torch.ones((seqs, window), dtype=torch.int64),
-        num_seqs=torch.tensor([seqs], dtype=torch.int32),
-        num_tokens=torch.tensor([tokens], dtype=torch.int32),
-    )
-    owner._bound_records = SimpleNamespace(
-        delta=torch.zeros((4, vh, window, 128)),
-        keys=torch.zeros((4, kh, window, 128)),
-        decay=torch.zeros((4, vh, window)),
-    )
-    owner.scratch = SimpleNamespace(
-        projected_qkv=torch.zeros((tokens, (2 * kh + vh) * 128), dtype=torch.bfloat16),
-        a=torch.zeros((tokens, vh), dtype=torch.bfloat16),
-        b=torch.zeros((tokens, vh), dtype=torch.bfloat16),
-        z=torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
-        gated=torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
-    )
-    owner.fused_handle = gated_delta._register_fused_verify(owner)
+    def _make_owner(*, specs, workspace, functional_requested=False):
+        owner = object.__new__(gated_delta.PreparedGDN)
+        owner.tokens = tokens
+        owner.value_heads = vh
+        owner.mode = "decode"
+        owner.partitions = owner.recovered = owner.chunked = None
+        owner.fused_verify_plan = SimpleNamespace(scratch_specs=lambda: specs)
+        owner.fused_verify = None
+        owner._fused_verify_examples = (SimpleNamespace(), SimpleNamespace())
+        owner._fused_verify_q_norm_spec = None
+        owner._fused_verify_q_norm = None
+        owner._binding_workspace = workspace
+        owner._functional_requested = functional_requested
+        owner.module = SimpleNamespace(
+            A_log=torch.zeros(vh),
+            dt_bias=torch.zeros(vh),
+            norm=SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6),
+        )
+        owner.conv_weight = torch.zeros(((2 * kh + vh) * 128, 4), dtype=torch.bfloat16)
+        owner.state = SimpleNamespace(
+            recurrent=torch.zeros((4, vh, 128, 128)),
+            convolution=torch.zeros((4, (2 * kh + vh) * 128, 6), dtype=torch.bfloat16),
+        )
+        owner.metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+            convolution_slots=torch.ones((seqs,), dtype=torch.int64),
+            fresh=torch.zeros((seqs,), dtype=torch.bool),
+            accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            state_indices=torch.ones((seqs, window), dtype=torch.int64),
+            num_seqs=torch.tensor([seqs], dtype=torch.int32),
+            num_tokens=torch.tensor([tokens], dtype=torch.int32),
+        )
+        owner._bound_records = SimpleNamespace(
+            delta=torch.zeros((4, vh, window, 128)),
+            keys=torch.zeros((4, kh, window, 128)),
+            decay=torch.zeros((4, vh, window)),
+        )
+        owner.scratch = SimpleNamespace(
+            projected_qkv=torch.zeros((tokens, (2 * kh + vh) * 128), dtype=torch.bfloat16),
+            a=torch.zeros((tokens, vh), dtype=torch.bfloat16),
+            b=torch.zeros((tokens, vh), dtype=torch.bfloat16),
+            z=torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
+            gated=torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
+        )
+        owner.fused_handle = gated_delta._register_fused_verify(owner)
+        return owner
 
-    # Non-functional finalization binds q_norm_scratch from the ScratchArena.
+    def _run_functional(owner):
+        return owner._functional_sequence(
+            torch.zeros((tokens, (2 * kh + vh) * 128), dtype=torch.bfloat16),
+            torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
+            torch.zeros((tokens, vh), dtype=torch.bfloat16),
+            torch.zeros((tokens, vh), dtype=torch.bfloat16),
+            records=SimpleNamespace(
+                delta=torch.zeros((4, vh, window, 128)),
+                keys=torch.zeros((4, kh, window, 128)),
+                decay=torch.zeros((4, vh, window)),
+            ),
+        )
+
+    # Non-functional finalization binds q_norm_scratch from the frozen pre-reserved ScratchArena.
+    owner = _make_owner(specs=(q_norm_spec,), workspace=arena)
     owner._finalize_fused_verify()
     assert owner._fused_verify_q_norm is not None
     assert tuple(owner._fused_verify_q_norm.shape) == q_norm_spec.shape
@@ -334,20 +353,31 @@ def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_path
     owner._finalize_functional()
     assert owner._fused_verify_q_norm is None
     assert owner._fused_verify_q_norm_spec == q_norm_spec
-    gated_out, encoded = owner._functional_sequence(
-        torch.zeros((tokens, (2 * kh + vh) * 128), dtype=torch.bfloat16),
-        torch.zeros((tokens, vh * 128), dtype=torch.bfloat16),
-        torch.zeros((tokens, vh), dtype=torch.bfloat16),
-        torch.zeros((tokens, vh), dtype=torch.bfloat16),
-        records=SimpleNamespace(
-            delta=torch.zeros((4, vh, window, 128)),
-            keys=torch.zeros((4, kh, window, 128)),
-            decay=torch.zeros((4, vh, window)),
-        ),
-    )
+    gated_out, encoded = _run_functional(owner)
     assert encoded is None
     assert tuple(gated_out.shape) == (tokens, vh * 128)
     assert len(seen_bindings) == 2
     assert tuple(seen_bindings[1][0].shape) == q_norm_spec.shape
     assert seen_bindings[1][0].dtype == torch.float32
     assert seen_bindings[1][0].untyped_storage().data_ptr() != arena.tensor.untyped_storage().data_ptr()
+
+    # Primary production order: functional() requested before _finalize_fused_verify() skips arena view.
+    prod_owner = _make_owner(specs=(q_norm_spec,), workspace=arena, functional_requested=True)
+    prod_owner._finalize_fused_verify()
+    assert prod_owner._fused_verify_q_norm is None
+    assert prod_owner._fused_verify_q_norm_spec == q_norm_spec
+    prod_owner._finalize_functional()
+    _run_functional(prod_owner)
+    assert len(seen_bindings) == 3
+    assert tuple(seen_bindings[2][0].shape) == q_norm_spec.shape
+    assert seen_bindings[2][0].dtype == torch.float32
+
+    # Non-parallel path (no q_norm_scratch spec) passes q_norm=None through flare::gdn_record_fused.
+    non_parallel = _make_owner(specs=(), workspace=arena, functional_requested=True)
+    non_parallel._finalize_fused_verify()
+    assert non_parallel._fused_verify_q_norm_spec is None
+    assert non_parallel._fused_verify_q_norm is None
+    non_parallel._finalize_functional()
+    _run_functional(non_parallel)
+    assert len(seen_bindings) == 4
+    assert seen_bindings[3][0] is None
