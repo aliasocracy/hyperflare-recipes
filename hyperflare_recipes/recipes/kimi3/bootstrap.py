@@ -560,13 +560,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         latent_runtimes = tuple(create_head_exchange(group, device, max_rows=rows, heads=shard.world_size,
                                                      head_dim=-(-latent // 8) * 8, ipc=core_storage.peer_storage)
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
+        tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
+            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             extra_fields=tiered.identity_fields())
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity,
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
             workload_schema="kimi3", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()

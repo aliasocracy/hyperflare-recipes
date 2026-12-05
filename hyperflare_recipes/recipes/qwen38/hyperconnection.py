@@ -391,26 +391,30 @@ class PreparedHyperconnection:
         combined = torch.empty_like(residual)
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
 
-    def combine_norm_runtime(self, residual, block_output, injection):
+    def combine_norm_runtime(self, residual, block_output, injection, *,
+                             out_combined=None, out_normalized=None):
         triton_cn = getattr(self, "_triton_combine_norm", None)
         if triton_cn is not None:
             grid, options = triton_cn
             return launch_combine_norm(
                 residual, block_output, injection, self.following.norm_gain,
                 grid=grid, options=options,
+                out_combined=out_combined, out_normalized=out_normalized,
             )
-        combined = torch.empty_like(residual)
-        normalized = torch.empty_like(residual)
+        combined = torch.empty_like(residual) if out_combined is None else out_combined
+        normalized = torch.empty_like(residual) if out_normalized is None else out_normalized
         return hc.run_combine_norm(residual, block_output, injection, self.following.norm_gain,
             eps=self.following.eps, zero_centered=False, plan=self.plans["combine_norm"],
             out=(combined, normalized))
 
-    def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+    def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection, *,
+                                 out_combined=None, out_normalized=None):
         grid, options = self._triton_combine_norm_mlp
         return launch_combine_norm(
             residual, routed, injection, self.following.norm_gain,
             grid=grid, options=options,
             shared_projected=shared_projected, shared_gate=shared_gate,
+            out_combined=out_combined, out_normalized=out_normalized,
         )
 
     @property

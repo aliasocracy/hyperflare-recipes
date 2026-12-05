@@ -437,6 +437,8 @@ class PreparedDecoderState:
 class PreparedResume:
     """Sample directly from an exact restored prefix's final hidden vector."""
 
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, inputs, requests, pool, sample_hidden, logits, lm_head_weight,
                  completion, frame_index, submission_sequence, *, session, name,
                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None, sampling_workspace=None):

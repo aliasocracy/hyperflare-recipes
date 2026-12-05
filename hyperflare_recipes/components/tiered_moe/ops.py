@@ -6,12 +6,41 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import itertools
 from pathlib import Path
 
 import torch
 
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 from ignition.preparation.persistent import _ACTIVE_STORAGE
+
+_PRED_PARAMS: dict[int, tuple[float, float, float, float, float, float, float, int]] = {}
+_PRED_PARAM_HANDLES = itertools.count(1)
+
+
+def register_pred_params(
+    inv_h_scale: float,
+    gamma_dma: float,
+    gamma_nvme: float,
+    cal_alpha_dma: float,
+    cal_beta_dma: float,
+    cal_alpha_nvme: float,
+    cal_beta_nvme: float,
+    use_calibrated: int,
+) -> int:
+    """Register per-layer learned predictor calibration scalars behind an unbacked integer handle."""
+    handle = next(_PRED_PARAM_HANDLES)
+    _PRED_PARAMS[handle] = (
+        float(inv_h_scale),
+        float(gamma_dma),
+        float(gamma_nvme),
+        float(cal_alpha_dma),
+        float(cal_beta_dma),
+        float(cal_alpha_nvme),
+        float(cal_beta_nvme),
+        int(use_calibrated),
+    )
+    return handle
 
 
 @contextmanager
@@ -249,7 +278,7 @@ def _op_fork_direct_prefetch(
             w_router_dma, bias_dma,
             tl_dma, m_dma,
             w_router_nvme, bias_nvme,
-            tl_nvme, m_nvme,
+            tl_nvme if w_router_nvme is not None else -1, m_nvme,
             spec_width, is_sigmoid, max_bg_inflight,
         )
 
@@ -334,7 +363,7 @@ def _op_fork_predict_shadow_recur(
             layer_weights[8], layer_weights[9],
             w_router_nvme, bias_nvme,
             layer_weights[10], layer_weights[11],
-            tl_nvme, m_nvme,
+            tl_nvme if w_router_nvme is not None else -1, m_nvme,
             spec_width, is_sigmoid, max_bg_inflight,
             inv_h_scale, gamma_dma, gamma_nvme,
             cal_alpha_dma, cal_beta_dma,
@@ -350,6 +379,96 @@ def _fake_fork_predict_shadow_recur(
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     inv_h_scale, gamma_dma, gamma_nvme, cal_alpha_dma, cal_beta_dma, cal_alpha_nvme, cal_beta_nvme,
     use_calibrated, top_k_margin, auxiliary_stream, cache_dir,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_fork_predict_shadow_recur_handle",
+    mutates_args=("dir_meta", "pred_tok"),
+)
+def _op_fork_predict_shadow_recur_handle(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    pred_tok: torch.Tensor,
+    pred_reads: list[torch.Tensor],
+    source: torch.Tensor,
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    order_dep: torch.Tensor,
+    shared_weights: list[torch.Tensor],
+    layer_weights: list[torch.Tensor | None],
+    w_router_dma: torch.Tensor,
+    bias_dma: torch.Tensor | None,
+    w_router_nvme: torch.Tensor | None,
+    bias_nvme: torch.Tensor | None,
+    layer: int,
+    tl_dma: int,
+    m_dma: int,
+    tl_nvme: int,
+    m_nvme: int,
+    spec_width: int,
+    is_sigmoid: int,
+    max_bg_inflight: int,
+    pred_params_handle: int,
+    top_k_margin: int,
+    auxiliary_stream: int,
+    cache_dir: str,
+) -> None:
+    (
+        inv_h_scale,
+        gamma_dma,
+        gamma_nvme,
+        cal_alpha_dma,
+        cal_beta_dma,
+        cal_alpha_nvme,
+        cal_beta_nvme,
+        use_calibrated,
+    ) = _PRED_PARAMS[int(pred_params_handle)]
+    del order_dep
+    main = torch.cuda.current_stream(source.device)
+    pred_nv: torch.Tensor | None = None
+    if num_valid_tokens is not None:
+        pred_nv = pred_reads[3]
+        pred_nv.copy_(num_valid_tokens.reshape(1), non_blocking=True)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
+    auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        _kernel_mod(cache_dir).tiered_moe_predict_shadow_recur_and_issue(
+            state_reads[0], state_reads[1], dir_meta,
+            state_reads[2], state_reads[3],
+            state_reads[4], state_reads[5], state_reads[6], state_reads[7],
+            state_reads[8], state_reads[9], state_reads[10],
+            state_reads[11],
+            state_reads[12], state_reads[13], state_reads[14], state_reads[15], state_reads[16],
+            state_reads[17], state_reads[18], state_reads[19], state_reads[20],
+            source, route_ids, route_weights, pred_nv,
+            pred_tok, pred_reads[0], pred_reads[1], pred_reads[2],
+            shared_weights,
+            layer_weights[0], layer_weights[1], layer_weights[2], layer_weights[3],
+            layer_weights[4], layer_weights[5],
+            w_router_dma, bias_dma,
+            layer_weights[6], layer_weights[7],
+            layer, tl_dma, m_dma,
+            layer_weights[8], layer_weights[9],
+            w_router_nvme, bias_nvme,
+            layer_weights[10], layer_weights[11],
+            tl_nvme if w_router_nvme is not None else -1, m_nvme,
+            spec_width, is_sigmoid, max_bg_inflight,
+            inv_h_scale, gamma_dma, gamma_nvme,
+            cal_alpha_dma, cal_beta_dma,
+            cal_alpha_nvme, cal_beta_nvme,
+            use_calibrated, top_k_margin,
+        )
+
+
+@_op_fork_predict_shadow_recur_handle.register_fake
+def _fake_fork_predict_shadow_recur_handle(
+    dir_meta, state_reads, pred_tok, pred_reads, source, route_ids, route_weights, num_valid_tokens,
+    order_dep, shared_weights, layer_weights, w_router_dma, bias_dma, w_router_nvme, bias_nvme,
+    layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
+    pred_params_handle, top_k_margin, auxiliary_stream, cache_dir,
 ) -> None:
     pass
 

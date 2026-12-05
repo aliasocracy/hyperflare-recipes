@@ -264,6 +264,8 @@ class VisionState:
 
 
 class PreparedVisionGeneration:
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, encoder, state, completion, frame, sequence):
         self.encoder, self.state = encoder, state
         self.publish = PreparedFeaturePublication(state, encoder.inputs, completion, frame, sequence)

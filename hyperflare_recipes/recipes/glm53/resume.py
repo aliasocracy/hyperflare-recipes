@@ -13,6 +13,8 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 
 
 class PreparedResume:
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, weights, requests, pool, inputs, records, frame, sequence, *, rows,
                  runtime, vocabulary_runtime, coordinator, session, name, workspace=None):
         self.state = PreparedResumeState(requests, pool.last_hidden, inputs.row_slot_ids[:rows],

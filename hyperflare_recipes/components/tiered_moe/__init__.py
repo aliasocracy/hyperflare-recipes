@@ -35,6 +35,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
+    TIERED_MOE_NAMESPACE_KEYS,
     TieredMoeAttachment,
     TieredMoeRuntime,
     supports_direct_pool_nvfp4,
@@ -61,6 +62,7 @@ __all__ = [
     "SHADOW_LAYER_QUANT_KEYS",
     "SHADOW_LAYER_REQUIRED_KEYS",
     "SHADOW_SHARED_KEYS",
+    "TIERED_MOE_NAMESPACE_KEYS",
     "TieredExpertExtentPacker",
     "TieredMoeAttachment",
     "TieredMoeConfig",
