@@ -1292,10 +1292,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .trellismx import resolve_sidecar_dir
 
+    offload_model_tag = (
+        "deepseek41-trellismx-2.35bpw"
+        if resolve_sidecar_dir(snapshot, world_size=shard.world_size) is not None
+        else "deepseek41"
+    )
+    offload_params = (
+        replace(config.tiered_moe_offload, default_predictor_model=offload_model_tag)
+        if config.tiered_moe_offload is not None and config.tiered_moe_offload.enabled
+        else config.tiered_moe_offload
+    )
     tiered = TieredMoeAttachment.configure(
-        config.tiered_moe_offload,
-        model_tag="deepseek41",
+        offload_params,
+        model_tag=offload_model_tag,
         num_layers=40,
         num_experts=384,
         hidden_size=5120,

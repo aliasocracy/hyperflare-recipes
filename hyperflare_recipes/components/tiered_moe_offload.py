@@ -632,8 +632,13 @@ def _fake_embed_prefetch(
 # ==================== ShadowRecurDepthAttn Checkpoint Schema ====================
 
 DEFAULT_PREDICTOR_REPOSITORY = "local-inference-lab/hyperflare-offload-predictors"
-DEFAULT_PREDICTOR_REVISION = "1ce9d152dbce94db317fa7314e11530b0d27520d"
-DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({"glm53", "qwen38", "deepseek41"})
+DEFAULT_PREDICTOR_REVISION = "b09964561d8f5cfdf5667c5bdd09733faa5db0c6"
+DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({
+    "glm53",
+    "qwen38",
+    "deepseek41",
+    "deepseek41-trellismx-2.35bpw",
+})
 
 MAX_SUPPORTED_EXPERTS = 1024
 MAX_SHADOW_LAYERS = 128

@@ -863,6 +863,32 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
 
+    # When a TrellisMX sidecar is present, deepseek41.recipe.prepare automatically selects the
+    # 2.35 bpw TrellisMX predictor tag (v3_full at DEFAULT_PREDICTOR_REVISION) for TP=1 offload.
+    import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
+
+    trellis_seen = {}
+    trellis_plan = SimpleNamespace(
+        parameters=ds41_params,
+        speculation=None,
+        world_size=1,
+        gpus=(0,),
+        hub_cache=tmp_path,
+        checkpoint=ds41_recipe.RECIPE.checkpoints[0],
+        minimum_pages=0,
+    )
+    monkeypatch.setattr(ds41_trellismx, "resolve_sidecar_dir", lambda snapshot, world_size=None: tmp_path / "sidecar")
+    monkeypatch.setattr(
+        ds41_bootstrap,
+        "prepare_rank",
+        lambda snapshot, config, **kw: trellis_seen.setdefault("config", config),
+    )
+    ds41_recipe.prepare(tmp_path, trellis_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert trellis_seen["config"].parameters.tiered_moe_offload.predictor_mode == "learned"
+    assert trellis_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(
+        tmp_path / "deepseek41-trellismx-2.35bpw_model.safetensors"
+    )
+
 
 def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_path):
     from dataclasses import replace

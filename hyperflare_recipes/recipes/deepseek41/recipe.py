@@ -250,15 +250,22 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
-    if plan.world_size == 2 and resolve_sidecar_dir(snapshot, world_size=2) is not None:
+    trellis_sidecar = resolve_sidecar_dir(snapshot, world_size=plan.world_size)
+    if plan.world_size == 2 and trellis_sidecar is not None:
         # TP=2 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES (1 GiB)
         # already reserves 1 GiB of physical headroom so setting headroom_bytes=0 leaves ~928 MiB for scratch.
         prep_kwargs["headroom_bytes"] = 0
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
+        offload_model_tag = (
+            "deepseek41-trellismx-2.35bpw" if trellis_sidecar is not None else "deepseek41"
+        )
+        offload_params = replace(
+            plan.parameters.tiered_moe_offload, default_predictor_model=offload_model_tag,
+        )
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="deepseek41", hub_cache=plan.hub_cache,
+            offload_params, model_tag=offload_model_tag, hub_cache=plan.hub_cache,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
