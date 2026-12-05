@@ -3,7 +3,10 @@ revision = 5
 requires-python = "==3.12.*"
 
 [manifest]
-overrides = [{ name = "flashinfer-python", extras = ["b12x"], git = "https://github.com/local-inference-lab/flashinfer.git?branch=main" }]
+overrides = [
+    { name = "flashinfer-python", extras = ["b12x"], git = "https://github.com/local-inference-lab/flashinfer.git?branch=main" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'", specifier = ">=13.6.1.10" },
+]
 
 [[package]]
 name = "accelerate"
@@ -398,7 +401,7 @@ wheels = [
 [[package]]
 name = "flare-heliopause"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#7e8da3b6503e103d7f388d4e15e7f0bd6e1fb91d" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#21a18ffb2ea8adff28a959a2c1f9054b59b1e345" }
 
 [[package]]
 name = "flashinfer-python"
@@ -558,7 +561,7 @@ wheels = [
 [[package]]
 name = "ignition"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#7e8da3b6503e103d7f388d4e15e7f0bd6e1fb91d" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#21a18ffb2ea8adff28a959a2c1f9054b59b1e345" }
 
 [package.optional-dependencies]
 prepare = [
@@ -766,14 +769,14 @@ wheels = [
 
 [[package]]
 name = "nvidia-cublas"
-version = "13.4.1.3"
+version = "13.10.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "nvidia-cuda-nvrtc" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/a0/5cd9d4b08a8320f7ca150ee0d66c97e98092922e338336cb4b62da7500c3/nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:4eb1472bf92b741e7cf24da7978dde251b58ddec2092d9f6a04f3623eb4e9a15", size = 513048232, upload-time = "2026-07-16T09:45:07.751Z" },
-    { url = "https://files.pythonhosted.org/packages/e1/97/d483a41da34df5c88727c57319576967f6d7befba5028d70928d2999635e/nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:a5917cb642cfb07f4a0231ee16aec7e2e0357d8cb8b1b78a0c9c68dba3e6afc7", size = 404870805, upload-time = "2026-07-16T09:46:05.62Z" },
+    { url = "https://files.pythonhosted.org/packages/27/11/db2c1a4321c2145928f87e0f647104d3a908f78d4d582908759ce81a0c17/nvidia_cublas-13.10.1.6-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:0f26cf49a81377fd96f519e28fd56c5f638a2581f303d531f60e633fb222e1ea", size = 444290004, upload-time = "2026-11-17T19:35:01.752Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/f6/d8932b1f203884d7b834d5710c7df15c838d496b067de529a117d64815b1/nvidia_cublas-13.10.1.6-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0052e19ce6afed797ee445c60463de2460e950d9bb16ceac1ddd2141f611fbc1", size = 560091907, upload-time = "2026-11-17T19:33:56.777Z" },
 ]
 
 [[package]]
@@ -849,7 +852,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.24.0.43"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas" },
+    { name = "nvidia-cublas", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ca/30/7c257e3d5cb4fecb147b93895c66e29c93f8e76d74b45bb418ff0587c4ec/nvidia_cudnn_cu13-9.24.0.43-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:a6812a554a1ff0413e9c52b84c26c050380649ab9615f9c16bded368ce9f421f", size = 650976863, upload-time = "2026-07-02T16:23:39.248Z" },

@@ -5,10 +5,12 @@
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.sm103 import is_sm103
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
 from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -17,6 +19,48 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import DraftConfig, ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
+
+if TYPE_CHECKING:
+    from b12x.moe.fused_moe import PreparedExperts
+
+
+def _read_positive_fp32_scalar(sources, name: str) -> float:
+    value = sources[name]
+    if (
+        value.device.type != "cpu"
+        or value.dtype != torch.float32
+        or value.numel() != 1
+        or not bool((torch.isfinite(value) & (value > 0)).all())
+    ):
+        raise ValueError(f"{name}: expected a finite positive FP32 scalar")
+    return value.item()
+
+
+def _gemma4_a4_scale_vectors(sources, prefixes, *, g_suffix: str, a_suffix: str, compressed: bool):
+    w13, w2, a1, a2 = [], [], [], []
+    for prefix in prefixes:
+        gate_g = _read_positive_fp32_scalar(sources, f"{prefix}.gate_proj.{g_suffix}")
+        up_g = _read_positive_fp32_scalar(sources, f"{prefix}.up_proj.{g_suffix}")
+        down_g = _read_positive_fp32_scalar(sources, f"{prefix}.down_proj.{g_suffix}")
+        gate_a = _read_positive_fp32_scalar(sources, f"{prefix}.gate_proj.{a_suffix}")
+        up_a = _read_positive_fp32_scalar(sources, f"{prefix}.up_proj.{a_suffix}")
+        down_a = _read_positive_fp32_scalar(sources, f"{prefix}.down_proj.{a_suffix}")
+        if compressed:
+            w13.append((1.0 / gate_g, 1.0 / up_g))
+            w2.append(1.0 / down_g)
+            a1.append(min(gate_a, up_a))
+            a2.append(down_a)
+        else:
+            w13.append((gate_g, up_g))
+            w2.append(down_g)
+            a1.append(1.0 / max(gate_a, up_a))
+            a2.append(1.0 / down_a)
+    return (
+        torch.tensor(w13, dtype=torch.float32),
+        torch.tensor(w2, dtype=torch.float32),
+        torch.tensor(a1, dtype=torch.float32),
+        torch.tensor(a2, dtype=torch.float32),
+    )
 
 
 def _linear_shape(weight) -> tuple[int, int]:
@@ -457,7 +501,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
             )
         return layer
 
-    def _load_experts(self, prefix: str) -> BF16ExpertsWeight | NVFP4ExpertsWeight:
+    def _load_experts(self, prefix: str) -> "BF16ExpertsWeight | NVFP4ExpertsWeight | PreparedExperts":
         self._require_open()
         c = self.config
         experts, inter, hidden = c.num_experts, c.moe_intermediate_size, c.hidden
@@ -490,16 +534,62 @@ class Gemma4WeightLoader(DirectWeightLoader):
             record_numeric_tensor(down_proj)
             return BF16ExpertsWeight(gate_up_proj=gate_up, down_proj=down_proj)
 
-        first_base = f"{prefix}.experts.0.gate_proj"
-        compressed = self.config.quantization.get(first_base, {}).get("quant_algo") == "COMPRESSED_NVFP4"
+        prefixes = tuple(f"{prefix}.experts.{expert}" for expert in range(experts))
+        compressed = self.config.quantization.get(f"{prefixes[0]}.gate_proj", {}).get("quant_algo") == "COMPRESSED_NVFP4"
         w_suffix = "weight_packed" if compressed else "weight"
         g_suffix = "weight_global_scale" if compressed else "weight_scale_2"
         a_suffix = "input_global_scale" if compressed else "input_scale"
         has_input_scales = all(
-            f"{prefix}.experts.0.{proj}.{a_suffix}" in self._sources
+            f"{prefixes[0]}.{proj}.{a_suffix}" in self._sources
             for proj in ("gate_proj", "up_proj", "down_proj")
         )
+        sm103 = is_sm103(self.device)
+        w4a16_aligned = (
+            hidden % 64 == 0
+            and (2 * local_inter) % 64 == 0
+            and local_inter % 16 == 0
+        )
+        use_b12x_a16 = (
+            not has_input_scales
+            and not sm103
+            and w4a16_aligned
+            and all(
+                _read_positive_fp32_scalar(self._sources, f"{p}.gate_proj.{g_suffix}")
+                == _read_positive_fp32_scalar(self._sources, f"{p}.up_proj.{g_suffix}")
+                for p in prefixes
+            )
+        )
+        if (has_input_scales and not sm103) or use_b12x_a16:
+            scale_vectors = (
+                _gemma4_a4_scale_vectors(
+                    self._sources,
+                    prefixes,
+                    g_suffix=g_suffix,
+                    a_suffix=a_suffix,
+                    compressed=compressed,
+                )
+                if has_input_scales
+                else None
+            )
+            return self.load_fp4_experts(
+                prefixes,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                intermediate_range=(r0, r1),
+                format="nvfp4",
+                activation_mode="a4" if has_input_scales else "a16",
+                activation="geglu",
+                projection_names=("gate_proj", "up_proj", "down_proj"),
+                w13_layout="w31",
+                weight_name=w_suffix,
+                global_scale_name=g_suffix,
+                global_scale_kind="reciprocal" if compressed else "multiplier",
+                input_scale_name=a_suffix if has_input_scales else None,
+                scale_vectors=scale_vectors,
+            )
 
+        # Paired distinct FC1 weight scales, unaligned TP shards with (2 * local_inter) % 64 != 0,
+        # or SM103 cannot use b12x GeGLU without rescaling; keep exact checkpoint storage.
         gate_up_weight = persistent_empty((experts, 2 * local_inter, hidden // 2),
                                           dtype=torch.uint8, device=self.device)
         gate_up_scale = persistent_empty((experts, 2 * local_inter, hidden // 16),
@@ -510,20 +600,13 @@ class Gemma4WeightLoader(DirectWeightLoader):
         down_scale = persistent_empty((experts, hidden, local_inter // 16),
                                       dtype=torch.float8_e4m3fn, device=self.device)
         down_scale_2 = persistent_empty((experts,), dtype=torch.float32, device=self.device)
-        a1_gate_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
-                         if has_input_scales else None)
-        a1_up_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
-                       if has_input_scales else None)
-        a2_scale = (torch.empty((experts,), dtype=torch.float32, device=self.device)
-                    if has_input_scales else None)
-        for expert in range(experts):
-            for proj, w_out, s_out, g_out, a_out, out_dim, in_dim, w_ext, s_ext in (
+        for expert, expert_prefix in enumerate(prefixes):
+            for proj, w_out, s_out, g_out, out_dim, in_dim, w_ext, s_ext in (
                 (
                     "gate_proj",
                     gate_up_weight[expert, :local_inter],
                     gate_up_scale[expert, :local_inter],
                     gate_up_scale_2[expert, :1],
-                    None if a1_gate_scale is None else a1_gate_scale[expert:expert + 1],
                     local_inter,
                     hidden,
                     (slice(r0, r1), slice(None)),
@@ -534,7 +617,6 @@ class Gemma4WeightLoader(DirectWeightLoader):
                     gate_up_weight[expert, local_inter:],
                     gate_up_scale[expert, local_inter:],
                     gate_up_scale_2[expert, 1:],
-                    None if a1_up_scale is None else a1_up_scale[expert:expert + 1],
                     local_inter,
                     hidden,
                     (slice(r0, r1), slice(None)),
@@ -545,14 +627,13 @@ class Gemma4WeightLoader(DirectWeightLoader):
                     down_weight[expert],
                     down_scale[expert],
                     down_scale_2[expert:expert + 1],
-                    None if a2_scale is None else a2_scale[expert:expert + 1],
                     hidden,
                     local_inter,
                     (slice(None), slice(r0 // 2, r1 // 2)),
                     (slice(None), slice(r0 // 16, r1 // 16)),
                 ),
             ):
-                base = f"{prefix}.experts.{expert}.{proj}"
+                base = f"{expert_prefix}.{proj}"
                 w = self._sources[f"{base}.{w_suffix}"][w_ext]
                 s = self._sources[f"{base}.weight_scale"][s_ext]
                 g = self._sources[f"{base}.{g_suffix}"]
@@ -568,55 +649,10 @@ class Gemma4WeightLoader(DirectWeightLoader):
                 self._copy(w_out, w)
                 self._copy(s_out, s)
                 self._copy(g_out, g.reshape(1))
-                if a_out is not None:
-                    a = self._sources[f"{base}.{a_suffix}"]
-                    if a.dtype != torch.float32 or a.numel() != 1:
-                        raise ValueError(f"{base}.{a_suffix}: expected FP32 scalar")
-                    self._copy(a_out, a.reshape(1))
         self._session.flush()
         if compressed:
             gate_up_scale_2.reciprocal_()
             down_scale_2.reciprocal_()
-        if has_input_scales:
-            from b12x.moe import fused_moe
-
-            if compressed:
-                a1_gscale = torch.minimum(a1_gate_scale, a1_up_scale)
-                a2_gscale = a2_scale
-            else:
-                a1_gscale = torch.maximum(a1_gate_scale, a1_up_scale).reciprocal()
-                a2_gscale = a2_scale.reciprocal()
-            plan = fused_moe.plan_weights(
-                source=fused_moe.PackedSource(
-                    format=fused_moe.PackedSourceFormat.MODELOPT_NVFP4,
-                    w13_layout=fused_moe.W13Layout.W31,
-                ),
-                activation=fused_moe.ActivationSpec(
-                    mode=fused_moe.ActivationMode.A4,
-                    nonlinearity="geglu",
-                    io_dtype=torch.bfloat16,
-                ),
-                geometry=fused_moe.MoEGeometry(
-                    num_experts=experts,
-                    hidden_size=hidden,
-                    intermediate_size=local_inter,
-                ),
-            )
-            return fused_moe.prepare_weights(
-                plan=plan,
-                weights=fused_moe.PackedWeights(
-                    w13=gate_up_weight,
-                    w2=down_weight,
-                    w13_block_scales=gate_up_scale,
-                    w2_block_scales=down_scale,
-                    w13_global_scales=gate_up_scale_2,
-                    w2_global_scales=down_scale_2,
-                    input_scale=a1_gscale,
-                    intermediate_scale=a2_gscale,
-                    immutable_input_scales=True,
-                ),
-                allocate=persistent_empty,
-            )
         for tensor in (gate_up_weight, gate_up_scale, gate_up_scale_2,
                        down_weight, down_scale, down_scale_2):
             record_numeric_tensor(tensor)

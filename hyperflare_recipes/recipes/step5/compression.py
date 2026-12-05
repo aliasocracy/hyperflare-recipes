@@ -29,8 +29,11 @@ def _compress(K, Z, HistoryK, HistoryZ, Requests, Positions, Starts, Begins, Row
         maximum = tl.max(tl.max(z, 0), 0)
         probability = tl.exp(z - maximum)
         summary = (tl.sum(k * probability, 0) / tl.sum(probability, 0)).to(tl.bfloat16)
+        if Output.dtype.element_ty == tl.float8e4nv:
+            summary = tl.minimum(tl.maximum(summary.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
         page = tl.load(Pages + request * PS + position // 128)
-        tl.store(Output + (page.to(tl.int64) * 16 + position % 128 // 8) * 256 + d, summary)
+        if page >= 0:
+            tl.store(Output + (page.to(tl.int64) * 16 + position % 128 // 8) * 256 + d, summary)
 
 
 def compress(key, gate, history_key, history_gate, metadata, output):

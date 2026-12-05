@@ -55,3 +55,30 @@ def test_region_compression_chunk_boundaries():
             torch.testing.assert_close(output[0, region].float(), expected.float(), rtol=0, atol=0)
     torch.testing.assert_close(hk[1, 0, 0], key[32], rtol=0, atol=0)
     assert not hk[0].any() and not hk[2].any()
+
+
+def test_region_compression_clamps_fp8_overflow_and_skips_negative_pages():
+    from hyperflare_recipes.recipes.step5.compression import compress
+
+    key = torch.empty(8, 256, dtype=torch.bfloat16, device="cuda")
+    key[:, :128] = 1000.0
+    key[:, 128:] = -1000.0
+    gate = torch.zeros_like(key)
+    hk, hz = (torch.zeros(3, 8, 1, 256, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    output = torch.zeros(4, 16, 256, dtype=torch.float8_e4m3fn, device="cuda")
+
+    valid_meta = metadata(range(8))
+    compress(key, gate, hk, hz, valid_meta, output)
+    torch.cuda.synchronize()
+    stored = output[0, 0].float()
+    assert torch.isfinite(stored).all()
+    torch.testing.assert_close(stored[:128], torch.full((128,), 448.0, device="cuda"), rtol=0, atol=0)
+    torch.testing.assert_close(stored[128:], torch.full((128,), -448.0, device="cuda"), rtol=0, atol=0)
+
+    sentinel = torch.full((4, 16, 256), 1.5, dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
+    neg_pages = torch.full((1, 64), -1, dtype=torch.int32, device="cuda")
+    neg_meta = metadata(range(8), pages=neg_pages)
+    compress(key, gate, hk, hz, neg_meta, sentinel)
+    torch.cuda.synchronize()
+    expected_sentinel = torch.full((4, 16, 256), 1.5, dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
+    assert torch.equal(sentinel.view(torch.uint8), expected_sentinel.view(torch.uint8))

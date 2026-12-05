@@ -88,6 +88,7 @@ jobs:
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -103,6 +104,10 @@ jobs:
           '
           }
 
+          read_upstream_sha() {
+            git ls-remote https://github.com/local-inference-lab/flashinfer.git refs/heads/main | awk '{print $1}'
+          }
+
           for attempt in 1 2 3; do
             if [[ "$attempt" -gt 1 ]]; then
               git fetch origin main
@@ -113,12 +118,27 @@ jobs:
             uv lock --upgrade-package flashinfer-python
             uv lock --check --offline
 
+            new_sha=$(read_locked_sha)
+            target_sha=${UPSTREAM_SHA}
+            if [[ "$new_sha" != "$target_sha" ]]; then
+              live_upstream=$(read_upstream_sha)
+              if [[ -n "$live_upstream" ]]; then
+                target_sha=$live_upstream
+              fi
+            fi
+            if [[ "$new_sha" != "$target_sha" ]]; then
+              echo "ERROR: uv.lock pinned flashinfer-python to ${new_sha}, expected upstream main ${target_sha}." >&2
+              if [[ "$attempt" -lt 3 ]]; then
+                continue
+              fi
+              exit 1
+            fi
+
             if git diff --quiet uv.lock; then
-              echo "uv.lock already matches upstream FlashInfer main."
+              echo "uv.lock already matches upstream FlashInfer main (${new_sha})."
               exit 0
             fi
 
-            new_sha=$(read_locked_sha)
             short_sha=${new_sha:0:8}
             git add uv.lock
             git commit -m "Update uv.lock to FlashInfer ${short_sha}" -m "Advance flashinfer-python in uv.lock along local-inference-lab/flashinfer main from ${old_sha} to ${new_sha}." -m "Validation: uv lock --check --offline."
