@@ -18,8 +18,8 @@ from ignition.preparation.persistent import active_core_storage, persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
-def resolve_sidecar_dir(snapshot: str | Path | None = None) -> Path | None:
-    """Resolve the DeepSeek-V4.1-Flash TP=2 TrellisMX sidecar directory, if configured."""
+def resolve_sidecar_dir(snapshot: str | Path | None = None, *, world_size: int | None = None) -> Path | None:
+    """Resolve the DeepSeek-V4.1-Flash TrellisMX sidecar directory, if configured."""
     env = os.environ.get("DS41_TRELLISMX_SIDECAR_DIR", "").strip()
     if env:
         p = Path(env).expanduser().resolve()
@@ -27,9 +27,17 @@ def resolve_sidecar_dir(snapshot: str | Path | None = None) -> Path | None:
             return p
         raise FileNotFoundError(f"DS41_TRELLISMX_SIDECAR_DIR does not exist: {p}")
     if snapshot is not None:
-        cand = Path(snapshot).expanduser().resolve() / "trellismx_tp2"
-        if cand.is_dir():
-            return cand
+        base = Path(snapshot).expanduser().resolve()
+        if world_size == 1:
+            candidates = ("trellismx_tp1",)
+        elif world_size == 2:
+            candidates = ("trellismx_tp2",)
+        else:
+            candidates = ("trellismx_tp2", "trellismx_tp1")
+        for name in candidates:
+            cand = base / name
+            if cand.is_dir():
+                return cand
     return None
 
 
@@ -178,8 +186,8 @@ def load_ds41_trellis_experts(
         in_tree_p8_backend,
     )
 
-    if world_size != 2:
-        raise ValueError(f"DS41 TrellisMX TP=2 sidecars require world_size=2, got {world_size}")
+    if world_size not in (1, 2):
+        raise ValueError(f"DS41 TrellisMX sidecars require world_size in (1, 2), got {world_size}")
     local_inter = global_intermediate_size // world_size
     sidecar_path = sidecar_dir / f"layer-{layer:03d}-rank-{rank}.safetensors"
     if not sidecar_path.is_file():

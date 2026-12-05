@@ -150,7 +150,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
-        self.trellismx_sidecar_dir = resolve_sidecar_dir(manifest.snapshot)
+        self.trellismx_sidecar_dir = resolve_sidecar_dir(manifest.snapshot, world_size=shard.world_size)
         self.tiered_packer = tiered_packer
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
@@ -237,15 +237,28 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
-            experts = self.tiered_packer.load_or_ingest(
-                layer,
-                lambda: self.load_experts(
-                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
-                    interval,
-                    scale_compression=None,
-                ),
-                device=self.device,
-            )
+            if self.trellismx_sidecar_dir is not None:
+                from .trellismx import ds41_inline_csf_options, sidecar_manifest_sha256
+
+                experts = self.tiered_packer.ingest_trellismx_layer(
+                    layer,
+                    self.trellismx_sidecar_dir,
+                    global_intermediate_size=text["moe_intermediate_size"],
+                    swiglu_limit=text["swiglu_limit"],
+                    device=self.device,
+                    manifest_sha256=sidecar_manifest_sha256(self.trellismx_sidecar_dir),
+                    options=ds41_inline_csf_options(),
+                )
+            else:
+                experts = self.tiered_packer.load_or_ingest(
+                    layer,
+                    lambda: self.load_experts(
+                        [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
+                        interval,
+                        scale_compression=None,
+                    ),
+                    device=self.device,
+                )
         else:
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],

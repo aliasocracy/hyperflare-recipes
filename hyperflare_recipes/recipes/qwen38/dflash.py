@@ -178,9 +178,42 @@ class PreparedTarget:
             self.replay.functional(session=self.session, dynamic_metadata=True)
         self.scratch = self.auxiliary = self.commit_counts = None
 
-    def __call__(self, metadata):
+    @property
+    def accepts_draft_ctx(self) -> bool:
+        return bool(getattr(self.forward, "accepts_draft_ctx", False))
+
+    @property
+    def supports_early_embed_prefetch(self) -> bool:
+        return bool(getattr(self.forward, "supports_early_embed_prefetch", False))
+
+    def prefetch_early_from_draft(
+        self,
+        token_ids: torch.Tensor,
+        draft_ctx: torch.Tensor,
+        *,
+        spec_width: int,
+    ) -> bool:
+        fn = getattr(self.forward, "prefetch_early_from_draft", None)
+        if fn is None:
+            return False
+        return bool(fn(token_ids, draft_ctx, spec_width=spec_width))
+
+    def __call__(
+        self,
+        metadata,
+        *,
+        draft_ctx: torch.Tensor | None = None,
+        skip_embed_prefetch: bool = False,
+    ):
         runtime = self.state.begin_runtime(metadata)
-        hidden, logits, auxiliary, records = self.forward(runtime)
+        if draft_ctx is not None or skip_embed_prefetch:
+            hidden, logits, auxiliary, records = self.forward(
+                runtime,
+                draft_ctx=draft_ctx,
+                skip_embed_prefetch=skip_embed_prefetch,
+            )
+        else:
+            hidden, logits, auxiliary, records = self.forward(runtime)
         return hidden, logits, auxiliary.draft_features, records
 
     def commit(self, counts, records=None, metadata=None):

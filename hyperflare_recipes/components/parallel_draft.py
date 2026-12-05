@@ -4,6 +4,7 @@
 
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 
@@ -35,6 +36,191 @@ def _draft_accepts_param(draft_factory, param_name: str) -> bool:
         return False
 
 
+_UNSET = object()
+
+
+def _decoder_accepts_draft_ctx(decoder) -> bool:
+    if decoder is None:
+        return False
+    flag = getattr(decoder, "accepts_draft_ctx", None)
+    if flag is not None:
+        return bool(flag)
+    try:
+        sig = inspect.signature(decoder)
+    except (TypeError, ValueError):
+        return False
+    return "draft_ctx" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _decoder_accepts_skip_embed_prefetch(decoder) -> bool:
+    if decoder is None:
+        return False
+    try:
+        sig = inspect.signature(decoder)
+    except (TypeError, ValueError):
+        return False
+    return "skip_embed_prefetch" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _decoder_accepts_draft_surv(decoder) -> bool:
+    if decoder is None:
+        return False
+    flag = getattr(decoder, "accepts_draft_surv", None)
+    if flag is not None:
+        return bool(flag)
+    try:
+        sig = inspect.signature(decoder)
+    except (TypeError, ValueError):
+        return False
+    return "draft_surv" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _early_target_accepts_draft_surv(target) -> bool:
+    if target is None:
+        return False
+    kind, obj = target
+    if kind == "decoder":
+        fn = getattr(obj, "prefetch_early_from_draft", None)
+        if fn is None:
+            return False
+        try:
+            return "draft_surv" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+    rt, _emb = obj
+    fn = getattr(rt, "prefetch_early_from_tokens", None)
+    if fn is None:
+        return False
+    try:
+        return "draft_surv" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def align_proposal_draft_surv(
+    confidence: torch.Tensor | None,
+    *,
+    batch: int,
+    width: int,
+    active: torch.Tensor | None = None,
+    query_lengths: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Build per-token confidence-prioritized survival weights for propose()-stage early prefetch.
+
+    Every admitted token executes in MoE verification (cannot be starved below threshold without
+    causing a synchronous demand stall), so admitted positions receive ``0.75 + 0.25 * cum_conf``
+    (exact ``1.0`` at position 0, priority-ordered by live DSpark confidence across draft depths)
+    while inactive or unadmitted positions receive ``0.0``.
+    """
+    if confidence is None or confidence.ndim != 2 or confidence.shape[0] != batch or width <= 1:
+        return None
+    if batch * width > 8:
+        return None
+    depth = min(width - 1, int(confidence.shape[1]))
+    ones = torch.ones((batch, 1), dtype=torch.float32, device=confidence.device)
+    cum = torch.cumprod(confidence[:, :depth].float().clamp(0.0, 1.0), dim=1)
+    weights = torch.cat((ones, 0.75 + 0.25 * cum), dim=1)
+    if weights.shape[1] < width:
+        weights = torch.nn.functional.pad(weights, (0, width - weights.shape[1]), value=0.0)
+    if active is not None:
+        weights = torch.where(active[:, None], weights, weights.new_zeros(()))
+    if query_lengths is not None:
+        cols = torch.arange(width, device=confidence.device, dtype=torch.int64)[None, :]
+        admitted_col = cols < query_lengths[:batch].to(torch.int64)[:, None]
+        weights = torch.where(admitted_col, weights, weights.new_zeros(()))
+    return weights.reshape(batch * width).contiguous()
+
+
+def gather_packed_draft_surv(
+    confidence: torch.Tensor | None,
+    metadata: Metadata,
+    *,
+    batch: int,
+) -> torch.Tensor | None:
+    """Gather packed per-token confidence-prioritized survival weights aligned with ``metadata``."""
+    if confidence is None or confidence.ndim != 2 or confidence.shape[0] != batch:
+        return None
+    t_pack = int(metadata.positions.shape[0])
+    if t_pack <= 0 or t_pack > 8:
+        return None
+    ones = torch.ones((batch, 1), dtype=torch.float32, device=confidence.device)
+    cum = torch.cumprod(confidence.float().clamp(0.0, 1.0), dim=1)
+    surv_table = torch.cat((ones, 0.75 + 0.25 * cum), dim=1)  # [batch, depth + 1]
+    req = metadata.requests.long().clamp(0, batch - 1)
+    col = (
+        torch.arange(t_pack, device=confidence.device, dtype=torch.int64)
+        - metadata.query_start_loc[req].long()
+    ).clamp(0, surv_table.shape[1] - 1)
+    gathered = surv_table[req, col]
+    valid = metadata.positions >= 0
+    return torch.where(valid, gathered, gathered.new_zeros(())).contiguous()
+
+
+def align_proposal_draft_ctx(
+    features: Mapping[str, torch.Tensor] | None,
+    *,
+    batch: int,
+    width: int,
+    logit_offset: int,
+    active: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Align proposal ``head_hidden`` to dense ``(batch * width, hidden)`` verification columns.
+
+    Matches :func:`gather_packed_draft_ctx` column indexing
+    ``src_col = (col - 1 + logit_offset).clamp(0, block - 1)`` for both DSpark
+    (``logit_offset=0``) and DFlash2 / DFly2 (``logit_offset=1``).
+    """
+    if not isinstance(features, Mapping):
+        return None
+    hh = features.get("head_hidden")
+    if hh is None:
+        return None
+    if hh.ndim == 2:
+        if hh.shape[0] % batch != 0:
+            return None
+        hh = hh.view(batch, -1, hh.shape[-1])
+    elif hh.ndim != 3 or hh.shape[0] != batch:
+        return None
+    cols = torch.arange(width, device=hh.device, dtype=torch.int64)
+    src_col = (cols - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
+    aligned = hh[:, src_col]
+    if active is not None:
+        aligned = torch.where(active[:, None, None], aligned, aligned.new_zeros(()))
+    return aligned.reshape(batch * width, hh.shape[-1]).contiguous()
+
+
+def gather_packed_draft_ctx(
+    features: Mapping[str, torch.Tensor] | None,
+    metadata: Metadata,
+    *,
+    batch: int,
+    logit_offset: int,
+) -> torch.Tensor | None:
+    """Gather packed verification draft context rows aligned with ``metadata``."""
+    if not isinstance(features, Mapping):
+        return None
+    hh = features.get("head_hidden")
+    if hh is None:
+        return None
+    if hh.ndim == 2:
+        hh = hh.view(batch, -1, hh.shape[-1])
+    elif hh.ndim != 3 or hh.shape[0] != batch:
+        return None
+    t_pack = int(metadata.positions.shape[0])
+    req = metadata.requests.long()
+    col = torch.arange(t_pack, device=hh.device, dtype=torch.int64) - metadata.query_start_loc[req].long()
+    src_col = (col - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
+    gathered = hh[req, src_col]
+    valid = metadata.positions >= 0
+    return torch.where(valid[:, None], gathered, gathered.new_zeros(()))
+
+
 def prepare_sampling_broadcasts(proposals, verification, *, collectives, session, name, result_runtime=None):
     """Synchronize proposals before dependent work and acceptance before state commits."""
     operations = [(f"proposal{index}", proposal) for index, proposal in enumerate(proposals)]
@@ -60,6 +246,7 @@ class DraftProposalState:
     rotary_offsets: torch.Tensor | None = None
     tile_masses: torch.Tensor | None = None
     confidence: torch.Tensor | None = None
+    early_embed_prefetched: bool = False
 
 
 class PreparedParallelDraftRound:
@@ -134,6 +321,15 @@ class PreparedParallelDraftRound:
             **o.collectives,
             **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
             **({"compact_logits": True} if self.use_compact_target_logits else {}),
+        )
+        self._decoder_accepts_draft_ctx = _decoder_accepts_draft_ctx(self.decoder)
+        self._decoder_accepts_draft_surv = _decoder_accepts_draft_surv(self.decoder)
+        self._decoder_accepts_skip_embed_prefetch = _decoder_accepts_skip_embed_prefetch(self.decoder)
+        self._early_embed_prefetch_target = (
+            None if (w <= 1 or b * w > 8) else self._resolve_early_embed_prefetch_target()
+        )
+        self._early_embed_accepts_draft_surv = _early_target_accepts_draft_surv(
+            self._early_embed_prefetch_target
         )
         self.context = None if proposal_only else forwards.context(
             o.weights,
@@ -484,6 +680,114 @@ class PreparedParallelDraftRound:
         self.decoder.release_outputs()
         self._release_examples()
 
+    def _resolve_early_embed_prefetch_target(self):
+        decoder = getattr(self, "decoder", None)
+        if decoder is not None:
+            fn = getattr(decoder, "prefetch_early_from_draft", None)
+            if callable(fn):
+                flag = getattr(decoder, "supports_early_embed_prefetch", None)
+                if flag is None or bool(flag):
+                    return ("decoder", decoder)
+            return None
+        if not getattr(self, "proposal_only", False):
+            return None
+        owner = getattr(self, "owner", None)
+        weights = getattr(owner, "target_weights", None)
+        if weights is None:
+            weights = getattr(owner, "weights", None)
+        if weights is None:
+            return None
+        emb_weight = getattr(weights, "embedding", None)
+        if not isinstance(emb_weight, torch.Tensor):
+            tree = getattr(weights, "tree", None)
+            embed_tokens = getattr(tree, "embed_tokens", None)
+            emb_weight = getattr(embed_tokens, "weight", None)
+        if not isinstance(emb_weight, torch.Tensor):
+            return None
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        rt = TieredMoeRuntime.from_weights(weights)
+        if rt is not None and getattr(rt, "supports_early_embed_prefetch", False):
+            return ("runtime", (rt, emb_weight))
+        return None
+
+    def _maybe_early_embed_prefetch(
+        self,
+        candidates: torch.Tensor,
+        features: Mapping[str, torch.Tensor] | None,
+        *,
+        active: torch.Tensor | None = None,
+        confidence: torch.Tensor | None = None,
+        query_lengths: torch.Tensor | None = None,
+    ) -> bool:
+        b, w = self.batch, self.width
+        if w <= 1 or b * w > 8 or features is None:
+            return False
+        target = getattr(self, "_early_embed_prefetch_target", _UNSET)
+        if target is _UNSET:
+            target = self._resolve_early_embed_prefetch_target()
+        if target is None:
+            return False
+        ctx_aligned = align_proposal_draft_ctx(
+            features,
+            batch=b,
+            width=w,
+            logit_offset=self.owner.logit_offset,
+            active=active,
+        )
+        if ctx_aligned is None:
+            return False
+        surv_aligned = align_proposal_draft_surv(
+            confidence,
+            batch=b,
+            width=w,
+            active=active,
+            query_lengths=query_lengths,
+        )
+        kind, obj = target
+        accepts_surv = getattr(self, "_early_embed_accepts_draft_surv", None)
+        if accepts_surv is None:
+            accepts_surv = _early_target_accepts_draft_surv(target)
+        if kind == "decoder":
+            if accepts_surv and surv_aligned is not None:
+                return bool(obj.prefetch_early_from_draft(candidates, ctx_aligned, spec_width=w, draft_surv=surv_aligned))
+            return bool(obj.prefetch_early_from_draft(candidates, ctx_aligned, spec_width=w))
+        rt, emb_weight = obj
+        if accepts_surv and surv_aligned is not None:
+            return bool(
+                rt.prefetch_early_from_tokens(
+                    candidates,
+                    emb_weight,
+                    draft_ctx=ctx_aligned,
+                    spec_width=w,
+                    draft_surv=surv_aligned,
+                )
+            )
+        return bool(
+            rt.prefetch_early_from_tokens(
+                candidates,
+                emb_weight,
+                draft_ctx=ctx_aligned,
+                spec_width=w,
+            )
+        )
+
+    def run_deferred_early_embed_prefetch(
+        self,
+        proposal: DraftProposalState,
+        *,
+        confidence: torch.Tensor | None = None,
+        query_lengths: torch.Tensor | None = None,
+    ) -> bool:
+        """Run deferred early ``embed_prefetch`` once live DSpark confidence & admitted lengths are known."""
+        return self._maybe_early_embed_prefetch(
+            proposal.candidates,
+            proposal.features,
+            active=proposal.active,
+            confidence=confidence,
+            query_lengths=query_lengths,
+        )
+
     def _round(self):
         probabilities = torch.empty(self.probability_shape, dtype=torch.float32,
                                     device=self.owner.requests.histogram.device)
@@ -510,7 +814,7 @@ class PreparedParallelDraftRound:
             values[f"commit.{field}"] = getattr(committed, field)
         return values
 
-    def propose(self, advance_rng=True, allowed=None, *, probabilities):
+    def propose(self, advance_rng=True, allowed=None, *, probabilities, defer_early_embed_prefetch=False):
         if not self.generate_proposals:
             raise RuntimeError("verification-only preparation cannot generate proposals")
         o, b, w = self.owner, self.batch, self.width
@@ -744,7 +1048,14 @@ class PreparedParallelDraftRound:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
                 else:
                     self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
-        if advance_rng and self.draft is not None and seams is not None and b <= 64 and o.requests.capacity <= 64:
+        fused_commit = (
+            advance_rng
+            and self.draft is not None
+            and seams is not None
+            and b <= 64
+            and o.requests.capacity <= 64
+        )
+        if fused_commit:
             seams.launch_fused_commit_draft_rng_pdl(
                 o.inputs.row_slot_ids[:b].contiguous(),
                 active.contiguous(),
@@ -756,13 +1067,19 @@ class PreparedParallelDraftRound:
                 candidates,
                 int(w - 1),
             )
-            proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-                offsets, draft_tile_masses, confidence=draft_confidence)
-            return proposal
-        candidates[:, 1:].copy_(drafts)
-        proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-            offsets, draft_tile_masses, confidence=draft_confidence)
-        if advance_rng and self.draft is not None:
+        else:
+            candidates[:, 1:].copy_(drafts)
+        early_embed_prefetched = (
+            False
+            if defer_early_embed_prefetch
+            else self._maybe_early_embed_prefetch(candidates, features, active=active, confidence=draft_confidence)
+        )
+        proposal = DraftProposalState(
+            before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
+            offsets, draft_tile_masses, confidence=draft_confidence,
+            early_embed_prefetched=early_embed_prefetched,
+        )
+        if advance_rng and self.draft is not None and not fused_commit:
             self.commit_draft_rng(proposal=proposal)
         return proposal
 
@@ -804,7 +1121,39 @@ class PreparedParallelDraftRound:
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets)
-        hidden, logits, auxiliary, records = self.decoder(metadata)
+        accepts_ctx = getattr(self, "_decoder_accepts_draft_ctx", None)
+        if accepts_ctx is None:
+            accepts_ctx = _decoder_accepts_draft_ctx(self.decoder)
+        draft_ctx = (
+            gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=o.logit_offset)
+            if accepts_ctx
+            else None
+        )
+        accepts_surv = getattr(self, "_decoder_accepts_draft_surv", None)
+        if accepts_surv is None:
+            accepts_surv = _decoder_accepts_draft_surv(self.decoder)
+        draft_surv = (
+            gather_packed_draft_surv(proposal.confidence, metadata, batch=b)
+            if accepts_surv
+            else None
+        )
+        skip_embed_prefetch = bool(getattr(proposal, "early_embed_prefetched", False))
+        if skip_embed_prefetch:
+            accepts_skip = getattr(self, "_decoder_accepts_skip_embed_prefetch", None)
+            if accepts_skip is None:
+                accepts_skip = _decoder_accepts_skip_embed_prefetch(self.decoder)
+            skip_embed_prefetch = bool(accepts_skip)
+        decoder_kw = {}
+        if draft_ctx is not None:
+            decoder_kw["draft_ctx"] = draft_ctx
+        if draft_surv is not None:
+            decoder_kw["draft_surv"] = draft_surv
+        if skip_embed_prefetch:
+            decoder_kw["skip_embed_prefetch"] = True
+        if decoder_kw:
+            hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
+        else:
+            hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
         if getattr(self, "overlap_context", False):

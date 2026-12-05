@@ -278,12 +278,18 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if (self.tiered_moe_offload.enabled or os.environ.get("DS41_TRELLISMX_SIDECAR_DIR")) else (3, 4, 6))
+        worlds = (
+            (1,) if self.sm103 is not None
+            else (
+                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                else ((2, 3, 4, 6) if os.environ.get("DS41_TRELLISMX_SIDECAR_DIR") else (3, 4, 6))
+            )
+        )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP1/TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -1241,7 +1247,8 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
     DcpAllToAll channel covers both full layers ([st, 512]) and mla_wo layers
     ([st, 2560] viewed as [5*st, 512]) without extra IPC handles.
     """
-    if (coordinator.spans_hosts
+    if (coordinator is None
+            or coordinator.spans_hosts
             or not config.row_shard_attention
             or len(config.devices) < 2
             or config.prefill_chunk_size < 1024):
@@ -1278,11 +1285,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     metadata_path = manifest.metadata_path
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
-    coordinator = CollectivePreparation(group)
+    coordinator = CollectivePreparation(group) if group is not None else None
     load_engram_full = (
         shard.world_size > 1
         and max(config.prefill_capacities, default=0) >= 512
-        and (not coordinator.spans_hosts or config.row_shard_prefill)
+        and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -1400,7 +1407,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1", **tiered.identity_fields()}
         from .trellismx import resolve_sidecar_dir, sidecar_manifest_sha256
-        _tmx_dir = resolve_sidecar_dir(manifest.snapshot)
+        _tmx_dir = resolve_sidecar_dir(manifest.snapshot, world_size=shard.world_size)
         if _tmx_dir is not None:
             identity_payload["trellismx_manifest_sha256"] = sidecar_manifest_sha256(_tmx_dir)
         if dfly_identity is not None:

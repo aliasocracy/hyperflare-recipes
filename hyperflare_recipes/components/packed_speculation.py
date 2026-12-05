@@ -72,6 +72,7 @@ class PreparedPackedSpeculativeRound:
             # Vocabulary-parallel distribution confidence is reduced identically on every rank
             # from the gathered softmax summary records, so no rank-0 broadcast is needed.
             self.broadcast = None
+        self._can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
 
     def __call__(self):
         s, t = self.source, self.target
@@ -83,7 +84,11 @@ class PreparedPackedSpeculativeRound:
         submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
         o.inputs.query_lengths[:batch].copy_(self.prefix_limits[:batch])
         probabilities = torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
-        proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        can_defer = bool(getattr(self, "_can_defer_early_prefetch", False))
+        if can_defer:
+            proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
+        else:
+            proposal = s.propose(advance_rng=False, probabilities=probabilities)
         s.commit_draft_rng(proposal=proposal)
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
         source_valid = (proposal.active & torch.isfinite(confidence).all(1)
@@ -96,6 +101,16 @@ class PreparedPackedSpeculativeRound:
                 0, self.confidence_output.shape[1] - batch)).unsqueeze(0))
         admitted = self.allocator(confidence, slots, submitted, source_valid,
             self.prefix_limits[:batch], o.inputs.query_lengths[:batch])
+        early_prefetched = bool(getattr(proposal, "early_embed_prefetched", False))
+        if can_defer:
+            admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)
+            early_prefetched = bool(
+                s.run_deferred_early_embed_prefetch(
+                    proposal,
+                    confidence=confidence,
+                    query_lengths=admitted_lengths,
+                )
+            )
         validation = torch.zeros(self.validation_shape, dtype=torch.bfloat16, device=slots.device)
         validation[0, :batch].copy_(admitted)
         agreement = self.validation(validation)
@@ -105,12 +120,20 @@ class PreparedPackedSpeculativeRound:
         if pad:
             tile_masses = (None if proposal.tile_masses is None
                            else torch.nn.functional.pad(proposal.tile_masses, (0, 0, 0, pad)))
+            conf_padded = torch.nn.functional.pad(confidence, (0, pad))
             proposal = replace(proposal, active=proposal.active & admitted,
                 candidates=torch.nn.functional.pad(proposal.candidates, (0, pad)),
                 drafts=torch.nn.functional.pad(proposal.drafts, (0, pad)),
                 valid=torch.nn.functional.pad(proposal.valid, (0, pad)),
-                tile_masses=tile_masses)
+                tile_masses=tile_masses,
+                confidence=conf_padded,
+                early_embed_prefetched=early_prefetched)
             probabilities = torch.nn.functional.pad(probabilities, (0, 0, 0, pad))
         else:
-            proposal = replace(proposal, active=proposal.active & admitted)
+            proposal = replace(
+                proposal,
+                active=proposal.active & admitted,
+                confidence=confidence,
+                early_embed_prefetched=early_prefetched,
+            )
         return t.verify(admitted, probabilities=probabilities, proposal=proposal)

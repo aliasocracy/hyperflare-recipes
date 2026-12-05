@@ -1793,7 +1793,46 @@ class PreparedDecoder:
                     self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
-    def __call__(self, runtime):
+    @property
+    def accepts_draft_ctx(self) -> bool:
+        rt = getattr(self, "_tiered_moe", None)
+        return bool(rt is not None and getattr(rt, "uses_draft_ctx", False))
+
+    @property
+    def supports_early_embed_prefetch(self) -> bool:
+        rt = getattr(self, "_tiered_moe", None)
+        emb_weight = getattr(getattr(self, "embedding", None), "weight", None)
+        return bool(
+            rt is not None
+            and getattr(rt, "supports_early_embed_prefetch", False)
+            and emb_weight is not None
+        )
+
+    def prefetch_early_from_draft(
+        self,
+        token_ids: torch.Tensor,
+        draft_ctx: torch.Tensor,
+        *,
+        spec_width: int,
+    ) -> bool:
+        if not self.supports_early_embed_prefetch:
+            return False
+        return bool(
+            self._tiered_moe.prefetch_early_from_tokens(
+                token_ids,
+                self.embedding.weight,
+                draft_ctx=draft_ctx,
+                spec_width=spec_width,
+            )
+        )
+
+    def __call__(
+        self,
+        runtime,
+        *,
+        draft_ctx: torch.Tensor | None = None,
+        skip_embed_prefetch: bool = False,
+    ):
         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
         hidden_size = self.geometry.hidden_size
         residual_width = self.geometry.residual_width
@@ -1801,7 +1840,13 @@ class PreparedDecoder:
         self.ple.embedding_lookup.publish(runtime.ple)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
         if self._tiered_moe is not None:
-            self._tiered_moe.embed_prefetch(embedding, runtime.gdn.num_tokens)
+            self._tiered_moe.prepare_step_context(
+                embedding,
+                runtime.gdn.num_tokens,
+                draft_ctx=draft_ctx,
+                skip_embed_prefetch=skip_embed_prefetch,
+            )
+        has_draft_ctx = draft_ctx is not None
         if self.embedding_injection is not None:
             self.embedding_injection.inject(embedding, runtime.injection_errors)
         residual = torch.empty((embedding.shape[0], residual_width), dtype=embedding.dtype, device=embedding.device)
@@ -1866,10 +1911,13 @@ class PreparedDecoder:
                 mlp_uses_combine_only = (
                     index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
                 )
+                moe_ctx_kw = {"has_draft_ctx": True} if has_draft_ctx else {}
                 if (not self.reductions
                         and not mlp_uses_combine_only
                         and mlp_hc.has_combine_mix_mlp):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, **moe_ctx_kw
+                    )
                     residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
@@ -1878,17 +1926,19 @@ class PreparedDecoder:
                 elif (not self.reductions
                         and not mlp_uses_combine_only
                         and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, **moe_ctx_kw
+                    )
                     residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
                 else:
                     if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                             and not getattr(moe.experts, "reduces_into_shared", False)):
-                        routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
+                        routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False, **moe_ctx_kw)
                         block = self.reductions[index][1](routed, addend=shared)
                     else:
-                        block = moe(mixed, num_valid_tokens=moe_valid)
+                        block = moe(mixed, num_valid_tokens=moe_valid, **moe_ctx_kw)
                         if self.reductions:
                             block = self.reductions[index][1](block)
                     if mlp_uses_combine_only:

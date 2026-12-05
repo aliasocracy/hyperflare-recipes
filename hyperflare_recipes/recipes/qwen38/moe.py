@@ -283,6 +283,7 @@ class PreparedQwenMoe:
         source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        has_draft_ctx: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
         if getattr(self.experts, "reduces_into_shared", False):
@@ -294,13 +295,16 @@ class PreparedQwenMoe:
         logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+        expert_kwargs = {"num_valid_tokens": num_valid_tokens}
+        if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
+            expert_kwargs["has_draft_ctx"] = True
+        routed = self.experts(source, routes.ids, routes.weights, **expert_kwargs)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
         return routed, projected, gate
 
-    def _functional(self, source, *, num_valid_tokens=None, combine_output=True):
+    def _functional(self, source, *, num_valid_tokens=None, combine_output=True, has_draft_ctx: bool = False):
         if self.concurrent_shared is None:
             projected, gate = self.shared.project_runtime(source)
         else:
@@ -315,7 +319,10 @@ class PreparedQwenMoe:
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+        expert_kwargs = {"num_valid_tokens": num_valid_tokens}
+        if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
+            expert_kwargs["has_draft_ctx"] = True
+        routed = self.experts(source, routes.ids, routes.weights, **expert_kwargs)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
@@ -323,5 +330,17 @@ class PreparedQwenMoe:
             return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def __call__(self, source: torch.Tensor, *, num_valid_tokens=None, combine_output=True) -> torch.Tensor:
-        return self._functional(source, num_valid_tokens=num_valid_tokens, combine_output=combine_output)
+    def __call__(
+        self,
+        source: torch.Tensor,
+        *,
+        num_valid_tokens=None,
+        combine_output=True,
+        has_draft_ctx: bool = False,
+    ) -> torch.Tensor:
+        return self._functional(
+            source,
+            num_valid_tokens=num_valid_tokens,
+            combine_output=combine_output,
+            has_draft_ctx=has_draft_ctx,
+        )

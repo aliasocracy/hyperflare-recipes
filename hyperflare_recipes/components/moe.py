@@ -212,10 +212,11 @@ class PreparedRoutedExperts:
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
+                OffloadedTrellisLayer,
                 PreparedTieredRoutedExperts,
             )
 
-            if isinstance(experts, OffloadedLayerScales):
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
                     source, experts, *args, **kwargs,
                 )
