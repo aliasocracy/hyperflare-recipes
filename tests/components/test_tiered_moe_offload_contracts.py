@@ -200,9 +200,9 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
 
 
 def test_prepared_tiered_routed_experts_selects_tiled_prefill_against_s_active_decode(tmp_path, monkeypatch):
-    import hyperflare_recipes.components.tiered_moe_offload as offload_mod
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
 
-    monkeypatch.setattr(offload_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan="stub_plan"))
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan="stub_plan"))
 
     def _make_runtime(s_active_decode: int, s_active_prefill: int, top_k: int) -> SimpleNamespace:
         cfg = TieredMoeConfig(
@@ -729,7 +729,7 @@ def test_recipes_and_parameters_remain_lazy_without_torch_import():
 def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tmp_path: Path, monkeypatch):
     from dataclasses import dataclass, replace
     from types import SimpleNamespace
-    import hyperflare_recipes.components.tiered_moe_offload as offload_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
     import hyperflare_recipes.recipes.deepseek41.bootstrap as ds41_bootstrap
     import hyperflare_recipes.recipes.deepseek41.recipe as ds41_recipe
     import hyperflare_recipes.recipes.glm53.bootstrap as glm53_bootstrap
@@ -758,7 +758,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         assert weights is None
         return tmp_path / f"{model_tag}_model.safetensors"
 
-    monkeypatch.setattr(offload_mod, "resolve_predictor_weights", _fake_resolve)
+    monkeypatch.setattr(runtime_mod, "resolve_predictor_weights", _fake_resolve)
 
     # Exercise qwen38.recipe.prepare with default --tiered-moe-offload (auto -> learned).
     qwen_seen = {}
