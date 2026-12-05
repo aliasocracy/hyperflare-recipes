@@ -432,3 +432,9 @@
     Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
     rejected by pre-sliced draft logit indexing until selector-aware slicing
     is implemented and qualified on MiniMax M3 checkpoints.
+
+[ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
+    at TP2/TP4 and on SM103 (including verifying calibrated FP8 KV scales on
+    SM103 where unit-scaled `PreparedSparseAttention` is bypassed). Only single-
+    GPU TP1 SM121 (DGX Spark) export, serving, and 64-window KLD confirmation
+    have been run so far.

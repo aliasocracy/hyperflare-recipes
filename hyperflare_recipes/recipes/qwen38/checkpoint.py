@@ -184,14 +184,21 @@ def _validate_config(config: dict) -> QwenGeometry:
         actual = quantized_layers(config)
         expected = qwen38.expected_quantization(geometry)
         for name, recipe in expected.items():
-            if name == geometry.excluded_quantization_alias and not geometry.strict_frontend_hashes and name not in actual:
+            if name not in actual:
+                always_required = (
+                    name == f"{qwen38.PLE_PREFIX}.ngram_embedding"
+                    or (name.endswith(".experts") and not name.startswith("mtp."))
+                )
+                if geometry.strict_frontend_hashes or always_required:
+                    raise CheckpointError(f"missing required quantization entry: {name}")
                 continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
             elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
-                if actual.get(name) != recipe:
+                mode = qwen38.ple_quant_mode(actual)
+                if geometry.strict_frontend_hashes and mode != "nvfp4_group16":
                     raise CheckpointError(
                         f"quantized_layers.{name}: expected {recipe!r}, got {actual.get(name)!r}"
                     )
@@ -232,7 +239,21 @@ def _validate_tensors(
         if shape == (None,) and tensor.shape[0] > max_csf_elements:
             raise CheckpointError(f"{name}: CSF exception count exceeds the scale element count")
         unmatched.remove(name)
+    optional_kv_scales = {
+        f"{qwen38.TEXT_PREFIX}.layers.{layer}.self_attn.{proj}.{scale}"
+        for layer in geometry.qsa_layers
+        for proj, scale in (("k_proj", "k_scale"), ("v_proj", "v_scale"))
+    } | {
+        f"mtp.layers.0.self_attn.{proj}.{scale}"
+        for proj, scale in (("k_proj", "k_scale"), ("v_proj", "v_scale"))
+    }
     for name in tuple(unmatched):
+        if name in optional_kv_scales:
+            tensor = tensors[name]
+            if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
+                raise CheckpointError(f"{name}: expected one F32 KV cache scale")
+            unmatched.remove(name)
+            continue
         if not name.endswith(".input_scale") or quantization is None:
             continue
         entry = quantization.get(name.removesuffix(".input_scale"), {})

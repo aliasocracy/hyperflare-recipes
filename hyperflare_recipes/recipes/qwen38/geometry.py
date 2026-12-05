@@ -44,6 +44,7 @@ class QwenGeometry:
     vision_out_hidden_size: int
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
+    ple_embedding_dtype: str | None = "nvfp4"
 
     @property
     def residual_width(self) -> int:
@@ -105,13 +106,13 @@ class QwenGeometry:
     def ple_table_rows(self) -> int:
         return self.ple_table_planes * self.ple_rows_per_plane
 
-    @property
-    def ple_row_bytes(self) -> int:
-        return self.ple_packed_width + self.ple_scale_width
+    def ple_row_bytes_for(self, quant_mode: str) -> int:
+        from .checkpoint_schema import ple_mode_spec
 
-    @property
-    def ple_table_bytes(self) -> int:
-        return self.ple_table_rows * self.ple_row_bytes
+        return ple_mode_spec(quant_mode).row_bytes(self)
+
+    def ple_table_bytes_for(self, quant_mode: str) -> int:
+        return self.ple_table_rows * self.ple_row_bytes_for(quant_mode)
 
     @property
     def valid_hc_lowranks(self) -> tuple[int, ...]:
@@ -155,7 +156,11 @@ class QwenGeometry:
             "ple_embed_dim": self.ple_embed_dim,
             "ple_conv_kernel_size": 4,
             "ple_layer_ids": [2],
-            "ple_embedding_dtype": "nvfp4",
+            **(
+                {"ple_embedding_dtype": self.ple_embedding_dtype}
+                if self.ple_embedding_dtype is not None
+                else {}
+            ),
             "mtp_num_hidden_layers": 1,
         }
 
@@ -241,6 +246,7 @@ QWEN4_35B_GEOMETRY = QwenGeometry(
     vision_out_hidden_size=2048,
     norm_weight_dtypes=("F32", "BF16"),
     strict_frontend_hashes=False,
+    ple_embedding_dtype=None,
 )
 
 GEOMETRIES = (QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY)

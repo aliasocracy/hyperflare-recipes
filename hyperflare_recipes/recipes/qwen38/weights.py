@@ -173,16 +173,30 @@ class QwenWeightLoader(DirectWeightLoader):
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
 
+    def load_qsa_kv_scales(self, prefix: str) -> dict[str, object]:
+        import torch
+
+        scales: dict[str, object] = {}
+        for key, path in (("k_scale", f"{prefix}.k_proj.k_scale"), ("v_scale", f"{prefix}.v_proj.v_scale")):
+            if path in self.manifest.tensors:
+                scale = self.load_tensor(path).reshape(1)
+                if scale.dtype != torch.float32 or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
+                    raise ValueError(f"{path} must be a finite positive FP32 scalar")
+                scales[key] = scale
+        return scales
+
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
-        return {
+        loaded = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
                 row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
         }
+        loaded.update(self.load_qsa_kv_scales(prefix))
+        return loaded
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
@@ -201,6 +215,13 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        if fmt == "mxfp8":
+            return self.load_mxfp8_experts(
+                tuple(f"{prefix}.{expert}" for expert in ids),
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
+            )
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf"):
                 raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")

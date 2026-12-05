@@ -443,9 +443,19 @@ class PreparedAttention:
                     "rope_positions": metadata.rope_positions, "index_query": self.index_query,
                     "raw_index_key": self.index_key}
         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
-        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
-            k_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)),
-            v_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)))
+        def _kv_descale(scale):
+            if scale is None:
+                return persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+            return persistent_copy(scale.detach().to(device=source.device, dtype=torch.float32).reshape(1))
+
+        k_scale = weights.get("k_scale")
+        v_scale = weights.get("v_scale")
+        self.binding_kwargs.update(
+            output=scratch.attended,
+            selected_positions=scratch.selected_positions,
+            k_descale=_kv_descale(k_scale),
+            v_descale=_kv_descale(v_scale),
+        )
         self.workspace = workspace
 
         def prepare(materialized):
@@ -484,11 +494,12 @@ class PreparedAttention:
                       and all(isinstance(self.projections[key], QuantizedProjection)
                               for key in ("qkv_proj", "indexer.index_qk_proj")))
         # SM103 attends QSA's selection with Triton kernels: prefill chunks in one pass and
-        # decode-sized rows split across programs. Rows between, and rows whose selection
-        # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
-        # run the same kernels serially.
+        # decode-sized rows split across programs. Rows between, rows whose selection
+        # overlaps QKV production, and checkpoints with calibrated FP8 KV scales keep
+        # b12x's attention (PreparedSparseAttention reads unit-scaled FP8 K/V).
         self.sparse = None
         if (not cache_only and (use_sharded or not concurrent) and sm103.is_sm103(source.device)
+                and k_scale is None and v_scale is None
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
                 scratch.selected_positions, metadata.main_block_table, metadata.request_ids,

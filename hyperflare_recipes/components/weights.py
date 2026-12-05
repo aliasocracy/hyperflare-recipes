@@ -663,8 +663,13 @@ class DirectWeightLoader:
         if prefix in self.quantization:
             return linear_format(self.quantization, prefix)
         weight = self._sources[f"{prefix}.weight"]
+        allowed_suffixes = {prefix + ".weight", prefix + ".bias"}
+        if prefix.endswith(".k_proj"):
+            allowed_suffixes.add(prefix + ".k_scale")
+        elif prefix.endswith(".v_proj"):
+            allowed_suffixes.add(prefix + ".v_scale")
         if (weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2
-                or any(name.startswith(prefix + ".") and name not in (prefix + ".weight", prefix + ".bias")
+                or any(name.startswith(prefix + ".") and name not in allowed_suffixes
                        for name in self._sources)):
             raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
         return str(weight.dtype).removeprefix("torch.")
@@ -1212,15 +1217,27 @@ class DirectWeightLoader:
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
-        sources = {}
-        for projection in ("up", "gate", "down"):
-            name = f"{prefix}.{projection}_proj.weight"
-            source = self._sources[name]
-            shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                     else (num_experts, intermediate_size, hidden_size))
-            if source.dtype != torch.bfloat16 or source.shape != shape:
-                raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
-            sources[projection] = source
+        fused_gate_up = f"{prefix}.gate_up_proj" in self._sources
+        if fused_gate_up:
+            gu_name, d_name = f"{prefix}.gate_up_proj", f"{prefix}.down_proj"
+            gu = self._sources[gu_name]
+            down_src = self._sources[d_name]
+            if gu.dtype != torch.bfloat16 or gu.shape != (num_experts, 2 * intermediate_size, hidden_size):
+                raise ValueError(f"{gu_name}: storage disagrees with fused BF16 expert geometry")
+            if down_src.dtype != torch.bfloat16 or down_src.shape != (num_experts, hidden_size, intermediate_size):
+                raise ValueError(f"{d_name}: storage disagrees with fused BF16 expert geometry")
+            gate_src, up_src = gu[:, :intermediate_size], gu[:, intermediate_size:]
+        else:
+            sources = {}
+            for projection in ("up", "gate", "down"):
+                name = f"{prefix}.{projection}_proj.weight"
+                source = self._sources[name]
+                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
+                         else (num_experts, intermediate_size, hidden_size))
+                if source.dtype != torch.bfloat16 or source.shape != shape:
+                    raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
+                sources[projection] = source
+            gate_src, up_src, down_src = sources["gate"], sources["up"], sources["down"]
         if hidden_size % 128:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
@@ -1247,9 +1264,9 @@ class DirectWeightLoader:
         stream = torch.cuda.current_stream(self.device)
         stream.synchronize()
         for expert in range(num_experts):
-            self._copy(up_gate[:local], sources["up"][expert, first:last])
-            self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
-            self._copy(down_stage, sources["down"][expert, :, first:last])
+            self._copy(up_gate[:local], up_src[expert, first:last])
+            self._copy(up_gate[padded:padded + local], gate_src[expert, first:last])
+            self._copy(down_stage, down_src[expert, :, first:last])
             self._session.flush()
             down[:, :local].copy_(down_stage)
             for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):

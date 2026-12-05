@@ -67,11 +67,14 @@ class QwenMoeWeights:
             if tiered_packer is not None
             else loader.load_experts(layer, scale_scratch=scale_scratch)
         )
+        from ignition.preparation.quantization import expert_format
+
+        fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
         return cls(
             router,
             experts,
             shared,
-            experts_a4_prefill=loader.force_moe_decode_a16,
+            experts_a4_prefill=loader.force_moe_decode_a16 and fmt in ("nvfp4", "nvfp4_csf"),
         )
 
 
