@@ -126,13 +126,12 @@ class DraftWeights:
             if torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
             replicate = markov_head_quantization == "fp8"
-            markov_embedding = matrix("markov_head.markov_w1", temporary=replicate)
+            markov_embedding = matrix("markov_head.markov_w1")
             markov_head = matrix("markov_head.markov_w2", rows=None if replicate else vocabulary, temporary=replicate)
             if markov_embedding.shape[1] != d.markov_rank or markov_head.shape[1] != d.markov_rank:
                 raise ValueError("DSpark Markov projections disagree with markov_rank")
             if replicate:
                 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-                markov_embedding = fp8_markov_head(markov_embedding)
                 markov_head = fp8_markov_head(markov_head)
         return cls(projection, hidden_norm, context_kv, norm, embedding, head, markov_embedding,
                    markov_head, tuple(layers))

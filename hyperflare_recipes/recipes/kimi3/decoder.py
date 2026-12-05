@@ -488,12 +488,13 @@ class PreparedLatentMoE:
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
                     name=name + ".route",
                     num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
-        # Split MoE overlaps the cooperative persistent W4A16 kernel with auxiliary-stream
-        # collectives; reserving 4 SMs keeps the cooperative grid below the full SM count so
-        # concurrent collective CTAs can always be scheduled without barrier deadlock.
+        # Split MoE and tiered MoE offloading overlap the cooperative persistent W4A16 kernel with
+        # auxiliary-stream collectives or lookahead predictors; reserving 4 SMs keeps the cooperative
+        # grid below the full SM count so concurrent CTAs schedule without barrier deadlock.
+        is_offloaded = getattr(weights["experts"], "_is_offloaded_layer_scales", False)
         self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
             expert_output_full, workspace=workspace, session=session, name=name + ".experts",
-            reserve_sms=4 if self.split_moe else 0).functional(session=session)
+            reserve_sms=4 if (self.split_moe or is_offloaded) else 0).functional(session=session)
         shared_parallel = ()
         if self.route_gather is not None or (self.prefill_route_gather is not None and not self.pipelined):
             shared_parallel = ((self.experts.plan, self.up.plan) if self.dual_down_router is not None
@@ -568,7 +569,7 @@ class PreparedLatentMoE:
         scale_columns(col_normed, self.latent_norm, up_input)
         return self.up(up_input) + shared
 
-    def __call__(self, source, *, fuse_add=False, num_valid_tokens=None):
+    def __call__(self, source, *, fuse_add=False, num_valid_tokens=None, pending_pred_out=None):
         dual = getattr(self, "dual_down_router", None)
         if dual is not None:
             from b12x.gemm.bf16_gemv import bf16_dual_gemv_out
@@ -599,7 +600,19 @@ class PreparedLatentMoE:
                 latent = self.down_reduce(self.down(source.index_select(1, self.hidden_columns)))
             routes = self.router(logits, num_valid_tokens=None if self.pipelined else num_valid_tokens)
             ids, route_weights = routes.ids, routes.weights
-        partial = self.experts(latent, ids, route_weights)
+        if getattr(self.experts, "_is_tiered_routed_experts", False):
+            if pending_pred_out is not None:
+                partial, pred_tok = self.experts(
+                    latent, ids, route_weights, num_valid_tokens=num_valid_tokens,
+                    predictor_hidden=source, defer_join=True,
+                )
+                pending_pred_out[0] = pred_tok
+            else:
+                partial = self.experts(
+                    latent, ids, route_weights, num_valid_tokens=num_valid_tokens, predictor_hidden=source,
+                )
+        else:
+            partial = self.experts(latent, ids, route_weights)
         if self.row_norm is None:
             latent_sum = self.expert_reduce(partial)
             up_input = torch.empty((source.shape[0], self.latent_width // self.world), dtype=source.dtype, device=source.device)
@@ -628,6 +641,11 @@ class PreparedDecoder:
         if not sample and mode != "prefill":
             raise ValueError("Kimi non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool = weights, scratch, pool
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        self._offload_runtime = TieredMoeRuntime.from_weights(weights)
+        if self._offload_runtime is not None and row_shard_prefill:
+            raise ValueError("tiered MoE offloading cannot accompany row-sharded prefill")
         self.mode = mode
         self.sample = bool(sample)
         self.vision_state = vision_state if mode == "prefill" else None
@@ -1002,8 +1020,12 @@ class PreparedDecoder:
             self.vision_state.inject(m, local)
         size, eps = c["attn_res_block_size"], c["rms_norm_eps"]
         delta, mode = self.embedding.gather(local), REPLACE
+        offload_rt = getattr(self, "_offload_runtime", None)
+        if offload_rt is not None and self.mode in ("decode", "verify"):
+            offload_rt.embed_prefetch(delta, m.live_counts[:1])
         preceding, preceding_addend = None, None
         pipelined_deltas, pending_tail = None, None
+        pending_pred = [None]
         sharded_deltas = None
         if self.row_shard_prefill:
             world = self.weights.shard.world_size
@@ -1643,6 +1665,11 @@ class PreparedDecoder:
                 score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                 mixture=captured if self.auxiliary_stream == "attn_res" else None, output=torch.empty_like(delta),
                 reduction_choice=preceding, addend=preceding_addend)
+            # Join the previous layer's asynchronous lookahead predictor after its post-MoE
+            # projections and residual reduction finish, before the next layer's attention runs.
+            if pending_pred[0] is not None:
+                offload_rt.join_pending_predict(pending_pred[0], hidden)
+                pending_pred[0] = None
             if captured is not None and self.auxiliary_stream == "prefix":
                 captured.copy_(residual.prefix)
             if self.weights.config.layers[index] == "kda":
@@ -1658,21 +1685,27 @@ class PreparedDecoder:
                 score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps,
                 output=torch.empty_like(delta), reduction_choice=after_attention)
             mlp_reduce = getattr(mlp, "fused_reduce", None)
+            mlp_kwargs = {"num_valid_tokens": m.live_counts[:1]}
+            if offload_rt is not None:
+                mlp_kwargs["pending_pred_out"] = pending_pred
             if preceding is not None and preceding.fused and isinstance(mlp, PreparedLatentMoE):
-                delta, preceding_addend = mlp(hidden, fuse_add=True, num_valid_tokens=m.live_counts[:1])
+                delta, preceding_addend = mlp(hidden, fuse_add=True, **mlp_kwargs)
             elif (preceding is None and isinstance(mlp, PreparedLatentMoE)
                   and mlp_reduce is not None and getattr(mlp_reduce, "fused_addend", False)):
-                delta, shared = mlp(hidden, fuse_add=True, num_valid_tokens=m.live_counts[:1])
+                delta, shared = mlp(hidden, fuse_add=True, **mlp_kwargs)
                 delta, preceding_addend = mlp_reduce(delta, addend=shared), None
                 mode = ADD
                 continue
             elif isinstance(mlp, PreparedLatentMoE):
-                delta, preceding_addend = mlp(hidden, num_valid_tokens=m.live_counts[:1]), None
+                delta, preceding_addend = mlp(hidden, **mlp_kwargs), None
             else:
                 delta, preceding_addend = mlp(hidden), None
             mode = ADD
             if preceding is None:
                 delta = reduce(delta)
+        if pending_pred[0] is not None:
+            offload_rt.join_pending_predict(pending_pred[0], delta)
+            pending_pred[0] = None
         if self.row_shard_prefill:
             world = self.weights.shard.world_size
             sub_st = self.reduce_step // world

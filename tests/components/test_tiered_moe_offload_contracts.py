@@ -471,7 +471,7 @@ def test_tiered_moe_config_bounds(tmp_path):
     with pytest.raises(ValueError, match="num_experts"):
         TieredMoeConfig(2, 1025, 64, 32, 2, tmp_path)
     with pytest.raises(ValueError, match="staging capacity"):
-        TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, s_active_prefill=129)
+        TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, s_active_prefill=257)
     with pytest.raises(ValueError, match="unsupported predictor_mode"):
         TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, predictor_mode="invalid")
     with pytest.raises(ValueError, match="predictor_mode='learned' requires predictor_weights_path"):
@@ -718,6 +718,7 @@ def test_recipes_and_parameters_remain_lazy_without_torch_import():
         "import hyperflare_recipes.recipes.glm53.recipe; "
         "import hyperflare_recipes.recipes.qwen38.recipe; "
         "import hyperflare_recipes.recipes.deepseek41.recipe; "
+        "import hyperflare_recipes.recipes.kimi31.recipe; "
         "bad = [m for m in ('torch', 'transformers', 'flare_heliopause', 'pynvml', 'huggingface_hub') if m in sys.modules]; "
         "assert not bad, f'eagerly imported: {bad}'"
     )
@@ -859,3 +860,53 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+
+def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    import hyperflare_recipes.recipes.kimi31.recipe as kimi31_recipe
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        OffloadedLayerScales,
+        TieredMoeAttachment,
+        TieredMoeRuntime,
+    )
+
+    sm120_tp8 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(8))
+    ckpt = kimi31_recipe.RECIPE.checkpoints[0]
+    p_def = kimi31_recipe.RECIPE.parameters
+    p_off = replace(p_def, tiered_moe_offload=replace(p_def.tiered_moe_offload, enabled=True))
+    ctx = ParameterContext(world_size=8, gpus=sm120_tp8, recipe=kimi31_recipe.RECIPE, checkpoint=ckpt, root=p_off)
+    p_off.validate(ctx)
+    assert 8 in p_off.filter_world_sizes((8, 16), ctx)
+    w_tp8 = kimi31_recipe.RECIPE.weights_bytes(ckpt, 8, p_off)
+    assert 10 << 30 < w_tp8 < 20 << 30
+
+    p_bad = replace(p_off, row_shard_prefill=True)
+    with pytest.raises(UsageError, match="row-shard-prefill"):
+        p_bad.validate(replace(ctx, root=p_bad))
+
+    params_dir = replace(p_off.tiered_moe_offload, extents_dir=str(tmp_path / "ext"))
+    att7 = TieredMoeAttachment.configure(
+        params_dir, model_tag="kimi31", num_layers=92, num_experts=896, hidden_size=7168,
+        intermediate_size=384, top_k=16, kernel_cache=tmp_path,
+        s_active_decode=128, s_active_prefill=128, router_score_mode="sigmoid",
+        rank=7, world_size=8,
+    )
+    assert att7.config is not None
+    assert att7.config.extents_dir == tmp_path / "ext" / "tp8_rank7"
+    assert att7.config.router_score_code == 1
+    assert att7.config.s_active_decode == 128
+
+    # Verify TieredMoeRuntime.from_weights recovers runtime from dict-valued Kimi layer maps.
+    sentinel_rt = SimpleNamespace(name="kimi_rt")
+    dummy_scales = OffloadedLayerScales(
+        a1_gscale=torch.ones(1), w1_alphas=torch.ones(1),
+        a2_gscale=torch.ones(1), w2_alphas=torch.ones(1),
+        num_experts=896, hidden_size=3584, intermediate_size=384, layer=0,
+    )
+    dummy_scales.bind_runtime(sentinel_rt)
+    fake_weights = SimpleNamespace(layers=({"mlp": {}}, {"experts": dummy_scales}))
+    assert TieredMoeRuntime.from_weights(fake_weights) is sentinel_rt

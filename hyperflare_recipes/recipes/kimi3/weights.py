@@ -14,7 +14,8 @@ import torch
 from hyperflare_recipes.components.weights import (DirectWeightLoader, SharedColumnReads, fp4_down_staging_bytes,
                                          quantize_bf16_linear_as_mxfp8)
 from ignition.preparation.host_memory import release_unused
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_empty
+from ignition.preparation.persistent import (allocated_tensor_bytes, persistent_cat, persistent_copy,
+                                             persistent_empty)
 
 from .config import DSparkConfig, ModelConfig
 
@@ -40,7 +41,8 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
-             draft_body_quantization=None, markov_head_quantization=None, speculative_method=None):
+             draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
+             offload_packer=None, replicate_routers=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -48,7 +50,8 @@ class ModelWeights:
         """
         before = allocated_tensor_bytes(device)
         with KimiWeightLoader(manifest, device, shard=shard, progress=progress, online_mxfp8=online_mxfp8,
-                              online_mxfp8_scope=online_mxfp8_scope, peers=peers) as loader:
+                              online_mxfp8_scope=online_mxfp8_scope, peers=peers,
+                              offload_packer=offload_packer, replicate_routers=replicate_routers) as loader:
             config = loader.config
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
@@ -119,11 +122,14 @@ class ModelWeights:
 
 class KimiWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False,
-                 online_mxfp8_scope="all", peers=None):
+                 online_mxfp8_scope="all", peers=None, offload_packer=None, replicate_routers=False):
         if online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
             raise ValueError("online MXFP8 scope must be all, kda-input, or kda-all")
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
         self.peers, self.shared_columns = peers, None
+        self.offload_packer = offload_packer
+        self.replicate_routers = bool(replicate_routers)
+        self._symmetric_expert_load = True
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         # Scope selects stored E4M3 weights with E8M0 block-32 scales; activations stay BF16.
         self.online_mxfp8 = online_mxfp8
@@ -286,6 +292,17 @@ class KimiWeightLoader(DirectWeightLoader):
         result["shared"] = self.mlp(m + ".shared_experts", c["num_shared_experts"] * c["moe_intermediate_size"],
                                     online_mxfp8=self.online_mxfp8 and self.online_mxfp8_scope == "all")
         result["router"] = self.linear(m + ".gate", rows=shard.partition(c["num_experts"], alignment=8))
+        if self.replicate_routers:
+            from hyperflare_recipes.components.tiered_moe_offload import quantize_rowwise_int8_packed
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+            raw_full_router = self.linear(m + ".gate", temporary=True)
+            if raw_full_router.ndim == 2 and raw_full_router.shape[1] >= 64 and (raw_full_router.shape[1] % 16) == 0:
+                full_router = persistent_copy(quantize_rowwise_int8_packed(raw_full_router))
+            else:
+                full_router = persistent_copy(raw_full_router)
+            record_numeric_tensor(full_router)
+            result["full_router"] = full_router
+            del raw_full_router
         result["correction"] = self.load_tensor(m + ".gate.e_score_correction_bias")
         convert_latent = self.online_mxfp8 and self.online_mxfp8_scope == "all"
         # Multi-rank graphs always gather row-sharded latent projections via route_runtime / prefill_route_runtime;
@@ -307,6 +324,43 @@ class KimiWeightLoader(DirectWeightLoader):
                                                  extent=slice(*shard.partition(c["routed_expert_hidden_size"])))
         prefixes = [f"{m}.experts.{i}" for i in range(c["num_experts"])]
         formats = {self.config.projection_format(f"{p}.{projection}") for p in prefixes for projection in ("w1", "w2", "w3")}
+        if self.offload_packer is not None:
+            if formats != {"mxfp4"}:
+                raise ValueError(
+                    f"{m}: tiered MoE offloading requires native uncompressed MXFP4 experts, got {sorted(formats)}"
+                )
+            moe_idx = index - c["first_k_dense_replace"]
+            hidden = c["routed_expert_hidden_size"]
+            if self.peers is not None and moe_idx == 1:
+                import torch.distributed as dist
+
+                local_reuse = 1 if self.offload_packer.can_reuse_cached_scales(1) else 0
+                mn = torch.tensor([local_reuse], dtype=torch.int32, device=self.device)
+                mx = mn.clone()
+                dist.all_reduce(mn, op=dist.ReduceOp.MIN, group=self.peers[0])
+                dist.all_reduce(mx, op=dist.ReduceOp.MAX, group=self.peers[0])
+                self._symmetric_expert_load = (int(mn.item()) == int(mx.item()))
+            use_shared = self._shared_reads() if self._symmetric_expert_load else None
+            result["experts"] = self.offload_packer.load_or_ingest(
+                moe_idx,
+                lambda: self.load_fp4_experts(
+                    prefixes,
+                    hidden_size=hidden,
+                    intermediate_size=c["moe_intermediate_size"],
+                    format="mxfp4",
+                    activation_mode=EXPERT_ACTIVATION,
+                    intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=32),
+                    projection_names=("w1", "w3", "w2"),
+                    weight_name="weight_packed",
+                    activation="situ",
+                    w13_layout="w31",
+                    scale_compression=None,
+                    scale_scratch=None,
+                    shared_columns=use_shared,
+                ),
+                device=self.device,
+            )
+            return result
         if formats == {"exl3"}:
             result["experts"], result["expert_trellis"] = self.load_exl3_experts(index,
                 num_experts=c["num_experts"], hidden_size=c["routed_expert_hidden_size"],

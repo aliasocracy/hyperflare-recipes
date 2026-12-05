@@ -30,6 +30,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
+    TieredMoeOffloadParameters,
 )
 
 
@@ -44,6 +45,11 @@ class Kimi3Parameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         default_scope="all",
         supported_scopes=("all", "kda-input", "kda-all"),
+    )
+    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+        # Resident CSF-compressed routed experts included in Kimi K3 / K3.1 device_bytes
+        # (92 MoE layers x 896 latent MXFP4 experts).
+        offloaded_expert_bytes=1_376_272_350_732,
     )
     row_shard_prefill: bool = param(
         False,
@@ -82,6 +88,8 @@ class Kimi3Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.tiered_moe_offload.enabled and self.row_shard_prefill:
+            raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -244,10 +252,18 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                 repository, revision=revision, cache_dir=plan.hub_cache,
                 allow_patterns=("config.json", "model.safetensors"),
             )
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload, model_tag=recipe.name, hub_cache=plan.hub_cache,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)),
         benchmark_selection=plan.benchmark_selection,
         draft_checkpoint=draft_checkpoint,

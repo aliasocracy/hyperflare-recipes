@@ -683,7 +683,6 @@ class PreparedMarkov:
     def __init__(self, weights, tokens, *, runtime, coordinator, session, name, examples=None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.markov_sampling import (
-            PreparedRowScaledFP8MarkovEmbedding,
             PreparedRowScaledFP8MarkovProjection,
             RowScaledFP8MarkovWeight,
         )
@@ -695,11 +694,8 @@ class PreparedMarkov:
             (rows, weights.config.draft.markov_rank), torch.bfloat16, device)
         self.local = declaration_tensor(examples, "dspark.markov.local",
             (rows, columns), torch.float32, device)
-        embed_type = (PreparedRowScaledFP8MarkovEmbedding
-                      if isinstance(draft.markov_embedding, RowScaledFP8MarkovWeight)
-                      else PreparedEmbedding)
-        self.embed = embed_type(draft.markov_embedding, tokens, self.embedding, session=session,
-                                name=name + ".embed").functional(session=session, dynamic_inputs=True)
+        self.embed = PreparedEmbedding(draft.markov_embedding, tokens, self.embedding, session=session,
+                                       name=name + ".embed").functional(session=session, dynamic_inputs=True)
         projection_type = (PreparedRowScaledFP8MarkovProjection if isinstance(draft.markov_head, RowScaledFP8MarkovWeight)
                            else UnquantizedProjection)
         self.projection = projection_type(self.embedding, draft.markov_head, self.local,
