@@ -56,7 +56,7 @@ def test_graph_budget_precedence_and_token_capacity_are_independent(tmp_path):
     )
 
 
-@pytest.mark.parametrize("alias", ["qwen3.8-flash", "glm-5.3-flash", "step5-preview-nvfp4"])
+@pytest.mark.parametrize("alias", ["glm-5.3-flash", "step5-preview-nvfp4"])
 def test_explicit_graph_budget_rejects_recipes_without_packed_rounds(alias):
     with pytest.raises(UsageError, match="--speculative-graph-budget"):
         selected("--speculative-graph-budget", "32", alias=alias)
@@ -92,14 +92,14 @@ def test_plan_serializes_graph_budget_only_for_applicable_speculation():
 def test_planning_rejects_graph_budget_below_required_endpoints():
     from tests.cli.test_planning import derive, gpu
 
-    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 18"):
-        selected("--speculative-graph-budget", "17")
-    settings = selected("--speculative-graph-budget", "18")
+    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 14"):
+        selected("--speculative-graph-budget", "13")
+    settings = selected("--speculative-graph-budget", "14")
     devices = (gpu(0, 95), gpu(1, 95))
-    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 18"):
-        derive(gpus=devices, concurrency=32, speculation=replace(settings, graph_budget=17))
+    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 14"):
+        derive(gpus=devices, concurrency=32, speculation=replace(settings, graph_budget=13))
     assert derive(gpus=devices, concurrency=32,
-                  speculation=settings).speculation.graph_budget == 18
+                  speculation=settings).speculation.graph_budget == 14
 
 
 @pytest.mark.parametrize("budget", [0, -1, True, 1.5])
@@ -124,7 +124,7 @@ def test_cpu_packed_recipe_accepts_fixed_width_and_explicit_graph_budget(alias):
     assert not value.adaptive and value.graph_budget == 32
 
 
-@pytest.mark.parametrize("budget", [18, 32, 48])
+@pytest.mark.parametrize("budget", [14, 32, 48])
 def test_rebuild_metadata_preserves_the_selected_physical_graph_catalog(monkeypatch, budget):
     from types import SimpleNamespace
     from google.protobuf.json_format import ParseDict
@@ -145,16 +145,22 @@ def test_rebuild_metadata_preserves_the_selected_physical_graph_catalog(monkeypa
     assert catalog != packed_speculative_shapes(*arguments, 64)
 
 
-def test_packed_rebuild_metadata_rejects_an_unresolved_graph_budget(monkeypatch):
+def test_packed_rebuild_metadata_resolves_default_graph_budget(monkeypatch):
     from types import SimpleNamespace
+    from google.protobuf.json_format import ParseDict
+    from ignition.components.capacity import default_packed_graph_budget
+    from ignition.preparation import runtime_core_pb2 as proto
     from ignition.preparation.rebuild_manifest import from_plan
     from tests.cli.test_planning import derive
 
     monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
     plan = derive(speculation=selected())
     plan = replace(plan, parameters=replace(plan.parameters, speculation=replace(plan.speculation, graph_budget=None)))
-    with pytest.raises(ValueError, match="explicit graph budget"):
-        from_plan(SimpleNamespace(directory=None), plan, compiled_forwards=True)
+    metadata = from_plan(SimpleNamespace(directory=None), plan, compiled_forwards=True)
+    decoded = proto.PreparationManifest.FromString(ParseDict(metadata, proto.PreparationManifest()).SerializeToString())
+    values = {p.key: p.value for p in decoded.parameters}
+    expected = default_packed_graph_budget(plan.concurrency, plan.speculation.draft_tokens + 1, plan.speculative_token_capacity)
+    assert values["speculation.graph_budget"].uint_value == expected
 
 
 def test_vocabulary_parallel_sampling_is_an_explicit_preparation_choice():

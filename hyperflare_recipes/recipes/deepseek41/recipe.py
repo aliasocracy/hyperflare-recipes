@@ -185,7 +185,7 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
-            raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
+            raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:

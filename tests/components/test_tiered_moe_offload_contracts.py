@@ -424,12 +424,21 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
     assert off.reproduction_args(SimpleNamespace()) == []
     assert off.status_parts(SimpleNamespace()) == []
 
-    bad_ext = TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path))
-    with pytest.raises(UsageError, match="require --tiered-moe-offload"):
-        bad_ext.validate(ParameterContext(world_size=1, gpus=()))
+    sm120 = (SimpleNamespace(capability=(12, 0)),)
+    sm103 = (SimpleNamespace(capability=(10, 3)),)
+
+    shared_ext = TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path))
+    shared_ext.validate(ParameterContext(world_size=1, gpus=sm120))
+    assert shared_ext.reproduction_args(SimpleNamespace()) == ["--offload-extents-dir", str(tmp_path)]
+    assert shared_ext.status_parts(SimpleNamespace()) == ["shared slab extents"]
+    with pytest.raises(UsageError, match="SM120/SM121"):
+        shared_ext.validate(ParameterContext(world_size=1, gpus=sm103))
     bad_mode = TieredMoeOffloadParameters(enabled=False, predictor_mode="direct")
-    with pytest.raises(UsageError, match="require --tiered-moe-offload"):
+    with pytest.raises(UsageError, match="require --enable-offload"):
         bad_mode.validate(ParameterContext(world_size=1, gpus=()))
+    bad_only = TieredMoeOffloadParameters(enabled=False, offload_only=True)
+    with pytest.raises(UsageError, match="--offload-only requires --enable-offload"):
+        bad_only.validate(ParameterContext(world_size=1, gpus=()))
 
     on = TieredMoeOffloadParameters(
         enabled=True, extents_dir=str(tmp_path), offloaded_expert_bytes=50 << 30,
@@ -437,18 +446,16 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
     assert on.resolved_predictor_mode() == "none"
     assert on.adjust_weights_bytes(100 << 30, SimpleNamespace()) == (50 << 30)
     assert on.adjust_weights_bytes(100 << 30, ParameterContext(world_size=2, gpus=())) == (75 << 30)
-    assert on.reproduction_args(SimpleNamespace()) == ["--tiered-moe-offload", "--offload-extents-dir", str(tmp_path)]
+    assert on.reproduction_args(SimpleNamespace()) == ["--enable-offload", "--offload-extents-dir", str(tmp_path)]
     assert on.status_parts(SimpleNamespace()) == ["tiered MoE offload (none)"]
 
     on_glm = TieredMoeOffloadParameters(
         enabled=True, offloaded_expert_bytes=50 << 30, default_predictor_model="glm53",
     )
     assert on_glm.resolved_predictor_mode() == "learned"
-    assert on_glm.reproduction_args(SimpleNamespace()) == ["--tiered-moe-offload"]
+    assert on_glm.reproduction_args(SimpleNamespace()) == ["--enable-offload"]
     assert on_glm.status_parts(SimpleNamespace()) == ["tiered MoE offload (learned)"]
 
-    sm120 = (SimpleNamespace(capability=(12, 0)),)
-    sm103 = (SimpleNamespace(capability=(10, 3)),)
     no_mixed = SimpleNamespace(mixed_prefill=SimpleNamespace(enabled=False))
     with_mixed = SimpleNamespace(mixed_prefill=SimpleNamespace(enabled=True))
 
@@ -461,7 +468,7 @@ def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path
         )
     with pytest.raises(UsageError, match="SM120/SM121"):
         on.validate(ParameterContext(world_size=1, gpus=sm103, root=no_mixed))
-    with pytest.raises(UsageError, match=r"^--tiered-moe-offload cannot accompany --mixed-prefill$"):
+    with pytest.raises(UsageError, match=r"^--enable-offload cannot accompany --mixed-prefill$"):
         on.validate(ParameterContext(world_size=1, gpus=sm120, root=with_mixed))
 
 
@@ -910,3 +917,199 @@ def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_pa
     dummy_scales.bind_runtime(sentinel_rt)
     fake_weights = SimpleNamespace(layers=({"mlp": {}}, {"experts": dummy_scales}))
     assert TieredMoeRuntime.from_weights(fake_weights) is sentinel_rt
+
+
+def test_tiered_moe_offload_deployment_scope_and_shared_resident_slabs(tmp_path):
+    from dataclasses import fields
+    from ignition.parameters import ParameterScope
+
+    # Both enabled and predictor_weights are deployment-scoped so resident and offloaded
+    # exports pass combine compatibility checks.
+    by_name = {
+        f.name: f.metadata["ignition_param_spec"]
+        for f in fields(TieredMoeOffloadParameters)
+        if "ignition_param_spec" in f.metadata
+    }
+    assert by_name["enabled"].scope is ParameterScope.DEPLOYMENT
+    assert by_name["predictor_mode"].scope is ParameterScope.DEPLOYMENT
+    assert by_name["predictor_weights"].scope is ParameterScope.DEPLOYMENT
+    assert by_name["extents_dir"].scope is ParameterScope.NONE
+
+    # Create two synthetic unpacked 4-tensor PreparedExperts layers matching b12x layout.
+    E = 4
+    def fake_layer(seed: int):
+        g = torch.Generator().manual_seed(seed)
+        impl = SimpleNamespace(
+            nvfp4_csf=None,
+            representation=None,
+            plan="impl-plan",
+            w1_fp4=torch.randint(0, 256, (E, 32), dtype=torch.uint8, generator=g),
+            w2_fp4=torch.randint(0, 256, (E, 16), dtype=torch.uint8, generator=g),
+            w1_blockscale=torch.randint(0, 256, (E, 16), dtype=torch.uint8, generator=g),
+            w2_blockscale=torch.randint(0, 256, (E, 16), dtype=torch.uint8, generator=g),
+            a1_gscale=torch.ones(E, dtype=torch.float32),
+            w1_alphas=torch.ones(E, dtype=torch.float32),
+            a2_gscale=torch.ones(E, dtype=torch.float32),
+            w2_alphas=torch.ones(E, dtype=torch.float32),
+        )
+        return SimpleNamespace(_impl=impl, plan="outer-plan", num_experts=E, hidden_size=64, intermediate_size=32)
+
+    layers = [fake_layer(101), fake_layer(202)]
+
+    # 1. Pack via offload ingest_layer, then attach resident layers reusing those exact segments.
+    ext_a = tmp_path / "ext_a"
+    cfg_a = TieredMoeConfig(2, E, 64, 32, 2, ext_a, s_active_decode=4, s_active_prefill=4)
+    offload_packer = TieredExpertExtentPacker(cfg_a)
+    for idx, layer in enumerate(layers):
+        offload_packer.ingest_layer(idx, layer, device=torch.device("cpu"))
+    dir_off, segs_off, layout_off = offload_packer.finalize()
+    assert layout_off.slab_bytes == 4096
+
+    resident_packer = TieredExpertExtentPacker(cfg_a)
+    for idx, layer in enumerate(layers):
+        seg_idx, base_off = resident_packer.attach_resident_layer(idx, layer)
+        assert seg_idx == 0
+        assert base_off == idx * E * 4096
+    specs = resident_packer.build_strided_initializers()
+    assert len(specs) == 2
+    assert specs[0].source_path == str(segs_off[0].resolve())
+    assert specs[0].source_offset == 0
+    assert specs[1].source_offset == E * 4096
+    assert specs[0].record_stride == 4096
+    assert specs[0].record_count == E
+    assert specs[0].payload_name == "extents-tiered_moe-seg-0"
+    assert [f.nbytes for f in specs[0].fields] == [32, 16, 16, 16]
+    assert [f.source_offset for f in specs[0].fields] == [0, 32, 48, 64]
+    assert [f.address for f in specs[0].fields] == [
+        layers[0]._impl.w1_fp4.data_ptr(),
+        layers[0]._impl.w2_fp4.data_ptr(),
+        layers[0]._impl.w1_blockscale.data_ptr(),
+        layers[0]._impl.w2_blockscale.data_ptr(),
+    ]
+
+    # 2. Packing freshly from resident layers produces byte-for-byte identical segments and directory.
+    ext_b = tmp_path / "ext_b"
+    cfg_b = TieredMoeConfig(2, E, 64, 32, 2, ext_b, s_active_decode=4, s_active_prefill=4)
+    fresh_resident = TieredExpertExtentPacker(cfg_b)
+    for idx, layer in enumerate(layers):
+        fresh_resident.attach_resident_layer(idx, layer)
+    dir_res, segs_res, _ = fresh_resident.finalize()
+    assert dir_res.read_bytes() == dir_off.read_bytes()
+    assert len(segs_res) == len(segs_off)
+    assert segs_res[0].read_bytes() == segs_off[0].read_bytes()
+
+    # 3. Spot-check rejects a modified segment file.
+    tampered = bytearray(segs_off[0].read_bytes())
+    tampered[0] ^= 0xFF
+    segs_off[0].write_bytes(bytes(tampered))
+    bad_packer = TieredExpertExtentPacker(cfg_a)
+    with pytest.raises(ValueError, match="does not match resident weights"):
+        bad_packer.attach_resident_layer(0, layers[0])
+
+
+def test_enable_offload_single_switch_validation_and_unified_plan(tmp_path):
+    from dataclasses import replace
+    from hyperflare_recipes.recipes.qwen38.recipe import RECIPE
+
+    sm120 = (SimpleNamespace(capability=(12, 0)),)
+    sm103 = (SimpleNamespace(capability=(10, 3)),)
+    no_mixed = SimpleNamespace(mixed_prefill=SimpleNamespace(enabled=False))
+    with_mixed = SimpleNamespace(mixed_prefill=SimpleNamespace(enabled=True))
+
+    combo = TieredMoeOffloadParameters(
+        enabled=True,
+        offload_only=False,
+        offloaded_expert_bytes=50 << 30,
+        default_predictor_model="qwen38",
+    )
+    offload_only = replace(combo, offload_only=True)
+    ctx_export = ParameterContext(
+        recipe=RECIPE, world_size=1, gpus=sm120, root=no_mixed, command="export",
+    )
+    ctx_serve = ParameterContext(
+        recipe=RECIPE, world_size=1, gpus=sm120, root=no_mixed, command="debug-serve",
+    )
+    combo.validate(ctx_export)
+    combo.validate(ctx_serve)
+    offload_only.validate(ctx_export)
+    # Combo export plans full resident weights; --offload-only and debug-serve subtract offloaded bytes.
+    assert combo.adjust_weights_bytes(100 << 30, ctx_export) == (100 << 30)
+    assert offload_only.adjust_weights_bytes(100 << 30, ctx_export) == (50 << 30)
+    assert combo.adjust_weights_bytes(100 << 30, ctx_serve) == (50 << 30)
+    assert combo.status_parts(ctx_export) == ["unified resident + tiered MoE offload (learned)"]
+    assert offload_only.status_parts(ctx_export) == ["tiered MoE offload (learned)"]
+    assert combo.reproduction_args(ctx_export) == ["--enable-offload"]
+    assert offload_only.reproduction_args(ctx_export) == ["--enable-offload", "--offload-only"]
+
+    # Rejects --offload-only without --enable-offload, non-export --offload-only, SM103, and --mixed-prefill.
+    with pytest.raises(UsageError, match="--offload-only requires --enable-offload"):
+        TieredMoeOffloadParameters(enabled=False, offload_only=True).validate(ctx_export)
+    with pytest.raises(UsageError, match="ignition export only"):
+        offload_only.validate(ctx_serve)
+    with pytest.raises(UsageError, match="SM120/SM121"):
+        combo.validate(ParameterContext(recipe=RECIPE, world_size=1, gpus=sm103, root=no_mixed, command="export"))
+    with pytest.raises(UsageError, match="--mixed-prefill"):
+        combo.validate(ParameterContext(recipe=RECIPE, world_size=1, gpus=sm120, root=with_mixed, command="export"))
+
+    # --enable-offload produces ordered (resident, offload) child specs; --offload-only returns None.
+    root_combo = replace(RECIPE.parameters, tiered_moe_offload=combo)
+    root_only = replace(RECIPE.parameters, tiered_moe_offload=offload_only)
+    assert root_only.unified_export_plan(ctx_export, kernel_cache=tmp_path / "kernels") is None
+    plan = root_combo.unified_export_plan(ctx_export, kernel_cache=tmp_path / "kernels")
+    assert plan is not None
+    assert [label for label, _, _, _ in plan] == ["resident", "offload"]
+    _res_label, res_params, res_strip, res_extra = plan[0]
+    _off_label, off_params, off_strip, off_extra = plan[1]
+    expected_dir = str(tmp_path / "kernels" / "tiered-moe-extents" / "qwen38")
+    assert res_params.tiered_moe_offload.enabled is False
+    assert res_params.tiered_moe_offload.offload_only is False
+    assert res_params.tiered_moe_offload.extents_dir == expected_dir
+    assert off_params.tiered_moe_offload.enabled is True
+    assert off_params.tiered_moe_offload.offload_only is True
+    assert off_params.tiered_moe_offload.extents_dir == expected_dir
+    assert "--enable-offload" in res_strip and "--offload-predictor" in res_strip
+    assert res_extra == ("--offload-extents-dir", expected_dir)
+    assert "--enable-offload" in off_strip and "--offload-predictor" not in off_strip
+    assert off_extra == ("--enable-offload", "--offload-only", "--offload-extents-dir", expected_dir)
+
+
+def test_offload_defaults_clamp_concurrency_and_speculation_when_omitted(tmp_path):
+    from ignition.cli import parse_args, preparation
+    from hyperflare_recipes.recipes import recipes, resolve
+
+    model = resolve("qwen3.8-flash")
+    # 1. --offload-only with omitted flags clamps to c=4, D=3, cap=8, graph_budget=None.
+    args_only = parse_args(["export", "qwen3.8-flash", "--enable-offload", "--offload-only"], recipes=recipes())
+    resolved_only = preparation.resolve_parameters(model, args_only, None)
+    assert resolved_only.max_concurrency == 4
+    assert resolved_only.speculation.draft_tokens == 3
+    assert resolved_only.speculation.token_capacity == 8
+    assert resolved_only.speculation.graph_budget is None
+
+    # 2. Explicit flags win over offload defaults.
+    args_explicit = parse_args(
+        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only",
+         "--max-concurrency", "8", "--mtp-draft-tokens", "5", "--speculative-token-capacity", "16"],
+        recipes=recipes(),
+    )
+    resolved_explicit = preparation.resolve_parameters(model, args_explicit, None)
+    assert resolved_explicit.max_concurrency == 8
+    assert resolved_explicit.speculation.draft_tokens == 5
+    assert resolved_explicit.speculation.token_capacity == 16
+
+    # 3. Unified --enable-offload keeps full resident defaults (c=32, D=5, cap=128)
+    #    while clamping the offload child deployment (c=4, D=3, cap=8).
+    args_combo = parse_args(["export", "qwen3.8-flash", "--enable-offload"], recipes=recipes())
+    resolved_combo = preparation.resolve_parameters(model, args_combo, None)
+    assert resolved_combo.max_concurrency == 32
+    assert resolved_combo.speculation.draft_tokens == 5
+    assert resolved_combo.speculation.token_capacity == 128
+    ctx = ParameterContext(
+        recipe=model.recipe, world_size=1, gpus=(SimpleNamespace(capability=(12, 0)),),
+        root=resolved_combo, command="export",
+    )
+    plan = resolved_combo.unified_export_plan(ctx, kernel_cache=tmp_path / "kernels")
+    assert plan is not None
+    (_, res_p, _, _), (_, off_p, _, _) = plan
+    assert (res_p.max_concurrency, res_p.speculation.draft_tokens, res_p.speculation.token_capacity) == (32, 5, 128)
+    assert (off_p.max_concurrency, off_p.speculation.draft_tokens, off_p.speculation.token_capacity) == (4, 3, 8)

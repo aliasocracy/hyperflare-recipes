@@ -42,20 +42,20 @@ from ignition.preparation.execution import GraphSignature
 
 
 @pytest.mark.parametrize("chunk", [256, 512, 4096, 8192])
-def test_prefill_variants_and_graph_count_bound_terminal_window_to_128(chunk):
+def test_prefill_variants_and_graph_count_bound_terminal_window_to_256(chunk):
     prefills = prefill_capacities(chunk)
     terminal = set(terminal_prefill_capacities(prefills, has_terminal_op=True))
-    assert terminal == {c for c in prefills if c > 128}
+    assert terminal == {c for c in prefills if c > 256}
     inferred_window = max(c for c in prefills if c not in terminal)
-    assert inferred_window == 128
+    assert inferred_window == 256
 
     expanded = [
         (capacity, variant)
         for capacity in prefills
         for variant in prefill_variants("prefill", capacity, terminal)
     ]
-    assert (128, ("prefill", True)) in expanded
-    assert (128, ("terminal_prefill", True)) not in expanded
+    assert (256, ("prefill", True)) in expanded
+    assert (256, ("terminal_prefill", True)) not in expanded
     for capacity in terminal:
         assert (capacity, ("prefill", False)) in expanded
         assert (capacity, ("terminal_prefill", True)) in expanded

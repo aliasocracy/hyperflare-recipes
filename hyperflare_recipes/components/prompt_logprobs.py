@@ -342,16 +342,16 @@ def terminal_prefill_capacities(
     *,
     has_terminal_op: bool,
 ) -> tuple[int, ...]:
-    """Select chunk capacities above 128 that split into non-terminal and terminal_prefill graphs.
+    """Select chunk capacities above 256 that split into non-terminal and terminal_prefill graphs.
 
-    Keeping every capacity above 128 in the terminal catalog bounds Helios's inferred
-    tail-protection window to 128 tokens, preserving non-terminal prefill optimization
-    (such as PLE lookahead) until the final 128-token tail and avoiding multi-fold tail
-    padding after a deferred non-terminal chunk.
+    Keeping every capacity above 256 in the terminal catalog bounds Helios's inferred
+    tail-protection window to 256 tokens, preserving non-terminal prefill optimization
+    (such as PLE lookahead) until the final 256-token tail while keeping the smallest
+    prefill bucket as one always-sampling graph.
     """
     if not has_terminal_op or not prefill_capacities:
         return ()
-    return tuple(capacity for capacity in prefill_capacities if capacity > 128)
+    return tuple(capacity for capacity in prefill_capacities if capacity > 256)
 
 
 @triton.jit

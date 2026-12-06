@@ -165,6 +165,7 @@ class TieredMoeRuntime:
                 group="DEVICE_POOL",
                 maximum=total_experts,
                 units=prep_slots,
+                minimum=prep_slots,
             )
             self.control_region = core_storage.host_allocate(
                 "tiered_moe_control",
@@ -718,17 +719,23 @@ class TieredMoeAttachment:
         config: TieredMoeConfig | None = None,
         packer: TieredExpertExtentPacker | None = None,
         *,
+        slab_packer: TieredExpertExtentPacker | None = None,
         kernel_cache: Path | None = None,
     ) -> None:
         self.params = params
         self.config = config
         self.packer = packer
+        self.slab_packer = slab_packer
         self.kernel_cache = kernel_cache
         self.runtime: TieredMoeRuntime | None = None
 
     @property
     def enabled(self) -> bool:
         return self.packer is not None
+
+    @property
+    def shares_resident_slabs(self) -> bool:
+        return self.slab_packer is not None
 
     @classmethod
     def resolve_parameters(
@@ -779,6 +786,29 @@ class TieredMoeAttachment:
         world_size: int = 1,
     ) -> TieredMoeAttachment:
         if params is None or not params.enabled:
+            if params is not None and getattr(params, "extents_dir", None) is not None:
+                base_extents_dir = Path(params.extents_dir)
+                extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if world_size > 1 else base_extents_dir
+                cfg = TieredMoeConfig(
+                    num_layers=num_layers,
+                    num_experts=num_experts,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    top_k=top_k,
+                    extents_dir=extents_dir,
+                    predictor_mode="none",
+                    predictor_weights_path=None,
+                    s_active_decode=s_active_decode,
+                    s_active_prefill=s_active_prefill,
+                    max_decode_tokens=max_decode_tokens,
+                    is_sigmoid_router=is_sigmoid_router,
+                    router_score_mode=router_score_mode,
+                    k_dma=k_dma,
+                    k_nvme=k_nvme,
+                    rank=rank,
+                    world_size=world_size,
+                )
+                return cls(params, cfg, packer=None, slab_packer=TieredExpertExtentPacker(cfg), kernel_cache=kernel_cache)
             return cls(params)
         mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
         default_tag = getattr(params, "default_predictor_model", None) or model_tag
@@ -849,6 +879,24 @@ class TieredMoeAttachment:
         No-op when offloading is disabled (never inspects ``weights``).
         """
         if not self.enabled:
+            if self.slab_packer is not None:
+                from b12x.moe import fused_moe
+
+                resident: list[fused_moe.PreparedExperts] = []
+                for layer in getattr(weights, "layers", ()):
+                    children = vars(layer).values() if hasattr(layer, "__dict__") else ()
+                    for child in children:
+                        experts = getattr(child, "experts", None)
+                        if isinstance(experts, fused_moe.PreparedExperts):
+                            resident.append(experts)
+                assert self.config is not None
+                if len(resident) != self.config.num_layers:
+                    raise ValueError(
+                        f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
+                    )
+                for layer_idx, experts in enumerate(resident):
+                    self.slab_packer.attach_resident_layer(layer_idx, experts)
+                self.slab_packer.finalize()
             return None
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
         for layer in getattr(weights, "layers", ()):
@@ -889,6 +937,24 @@ class TieredMoeAttachment:
     ) -> TieredMoeRuntime | None:
         """Finalize packed extents, allocate runtime pools, and bind scales to the runtime."""
         if not self.enabled:
+            if self.slab_packer is not None:
+                from b12x.moe import fused_moe
+
+                resident: list[fused_moe.PreparedExperts] = []
+                for layer in getattr(weights, "layers", ()):
+                    children = vars(layer).values() if hasattr(layer, "__dict__") else ()
+                    for child in children:
+                        experts = getattr(child, "experts", None)
+                        if isinstance(experts, fused_moe.PreparedExperts):
+                            resident.append(experts)
+                assert self.config is not None
+                if len(resident) != self.config.num_layers:
+                    raise ValueError(
+                        f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
+                    )
+                for layer_idx, experts in enumerate(resident):
+                    self.slab_packer.attach_resident_layer(layer_idx, experts)
+                self.slab_packer.finalize()
             return None
         assert self.config is not None and self.packer is not None and self.kernel_cache is not None
         self.runtime = TieredMoeRuntime(
@@ -932,11 +998,14 @@ class TieredMoeAttachment:
             for name, bindings in new_bindings.items():
                 merged_bindings[name] = (*merged_bindings.get(name, ()), *bindings)
             merged_channels = (*merged_channels, self.runtime.async_transfer_channel())
-        return {
+        result: dict[str, Any] = {
             "tuning_graphs": merged_graphs,
             "tuned_bindings": merged_bindings,
             "async_transfers": merged_channels,
         }
+        if self.slab_packer is not None:
+            result["strided_initializers"] = self.slab_packer.build_strided_initializers()
+        return result
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         return () if self.runtime is None else self.runtime.zero_ranges()

@@ -196,10 +196,13 @@ def test_recursive_draft_reorders_residuals_and_tokens(temperature):
 
     verification, commit = Verify(), Commit()
     operation.draft = Draft()
+    operation.target_token_capacity = batch * width
     operation.absorb = lambda *args: None
     operation.operations = (Target(), (Proposal(),) * 3, verification, commit)
     operation.state = SimpleNamespace(
-        begin_runtime=lambda candidates, inputs: SimpleNamespace(ple=SimpleNamespace(token_ids=candidates[:, :width].reshape(-1)),
+        begin_runtime=lambda candidates, inputs: SimpleNamespace(
+            gdn=SimpleNamespace(query_start_loc=torch.arange(batch + 1, dtype=torch.int32) * width),
+            ple=SimpleNamespace(token_ids=candidates[:, :width].reshape(-1)),
             qsa=SimpleNamespace(rope_positions=torch.zeros((batch * width, 3), dtype=torch.int64))),
         commit_runtime=lambda *args: None)
     operation.decoder = lambda runtime: (torch.zeros((batch * width, 2560), dtype=torch.bfloat16),
@@ -243,9 +246,9 @@ def test_fixed_verification_masks_context_tail_without_changing_shape():
     state.functional()
     runtime = state.begin_runtime(candidates)
     assert requests.status.tolist() == [1] * 4
-    assert runtime.qsa.query_positions.reshape(4, 4).tolist() == [
-        [62, 63, -1, -1], [60, 61, 62, 63], [63, -1, -1, -1], [61, 62, 63, -1]]
+    assert runtime.qsa.query_positions.tolist() == [
+        62, 63, 60, 61, 62, 63, 63, 61, 62, 63, -1, -1, -1, -1, -1, -1]
     assert runtime.qsa.sequence_lengths.tolist() == [64] * 4
-    assert runtime.gdn.query_start_loc.tolist() == [0, 4, 8, 12, 16]
-    assert runtime.qsa.slot_mapping.reshape(4, 4).tolist() == [
-        [62, 63, -1, -1], [60, 61, 62, 63], [63, -1, -1, -1], [61, 62, 63, -1]]
+    assert runtime.gdn.query_start_loc.tolist() == [0, 2, 6, 7, 10]
+    assert runtime.qsa.slot_mapping.tolist() == [
+        62, 63, 60, 61, 62, 63, 63, 61, 62, 63, -1, -1, -1, -1, -1, -1]

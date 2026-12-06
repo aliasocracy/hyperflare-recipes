@@ -2032,11 +2032,12 @@ Select a subset of a core's captured execution capacities:
 
 `--mtp-draft-tokens N` limits each round to N drafts plus its pending input.
 `--mtp-draft-tokens 0` selects ordinary prefill, decode, and prefix-cache graphs
-without draft execution or draft-state updates. Speculative exports contain
-these ordinary graphs by default. Ignition's `--mtp-only` omits their construction,
-tuning, compilation, and capture, reducing preparation resources and core graph
-count. It requires positive draft depth and rejects `--no-mtp`; cores exported
-with it reject native `--mtp-draft-tokens 0`. Adaptive width-one rounds retain draft state so
+without draft execution or draft-state updates. Speculative exports omit these
+ordinary graphs by default to reduce preparation resources and core graph count;
+cores exported without `--include-no-mtp` reject native `--mtp-draft-tokens 0`.
+Ignition's `--include-no-mtp` additionally constructs, tunes, compiles, and
+captures the MTP-disabled execution mode; it requires positive draft depth and
+rejects `--no-mtp`. Adaptive width-one rounds retain draft state so
 later rounds can resume speculation. Ignition's `--no-mtp` excludes the draft model
 during preparation. `--mtp-adaptive-verification` selects among the loaded
 widths; `--no-mtp-adaptive-verification` selects the fixed width where captured,
