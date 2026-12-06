@@ -23,9 +23,8 @@ GLM = resolve("glm-5.3-flash")
 
 
 @pytest.mark.parametrize("alias,drafts,graphs", [
-    ("qwen3.8-flash", 5, 34),
-    ("glm-5.3-flash", 5, 34),
-    ("step5-preview-nvfp4", 3, 24),
+    ("glm-5.3-flash", 5, 27),
+    ("step5-preview-nvfp4", 3, 21),
 ])
 def test_rectangular_recipe_defaults_prepare_bounded_speculative_coverage(alias, drafts, graphs):
     from importlib import import_module
@@ -41,7 +40,7 @@ def test_rectangular_recipe_defaults_prepare_bounded_speculative_coverage(alias,
     assert len(shapes) == graphs
     assert {(batch, 1) for batch in (1, 2, 4, 8, 16, 32)} <= shapes
     assert {(batch, drafts + 1) for batch in (1, 2, 4, 8, 16)} <= shapes
-    assert {(32, width) for width in range(1, 5)} <= shapes
+    assert {(32, width) for width in config.speculative_widths if 32 * width <= 128} <= shapes
     assert all(batch * width <= 128 for batch, width in shapes)
 
 
@@ -54,7 +53,8 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
     recipe = QWEN.recipe
     assert recipe.speculation == SpeculationParameters(
-        draft_tokens=5, max_draft_tokens=7, token_capacity=128, method="mtp", supported_methods=("mtp", "dflash2"),
+        draft_tokens=5, max_draft_tokens=7, token_capacity=128, packed_verification=True,
+        method="mtp", supported_methods=("mtp", "dflash2"),
     ) and recipe.max_draft_tokens == 7
     assert recipe.speculation.adaptive
 
@@ -233,7 +233,8 @@ def test_qwen_adapter_configures_the_bootstrap_from_a_plan(monkeypatch, tmp_path
     assert config.speculative_token_capacity == 128
     assert (min(config.request_capacity, 16), 6) in config.speculative_shapes
     if concurrency >= 32:
-        assert (32, 4) in config.speculative_shapes and (32, 5) not in config.speculative_shapes
+        assert (32, 6) in config.speculative_shapes
+        assert (32, 6, 128) in config.speculative_round_shapes
     assert config.pages is None and config.context == plan.recipe.context
     assert config.preparation_pages == plan.prefill_chunk // 64 + 2 * config.request_capacity
     assert config.prefill_chunk_size == plan.prefill_chunk == 4096 and config.kernel_cache == tmp_path / "kernels"
@@ -351,7 +352,7 @@ def test_tensor_parallel_adapters_prepare_a_rank_group(monkeypatch, tmp_path, gl
     assert config.compile_decoder is False and config.kernel_cache == tmp_path and config.context_parallel
     assert config.page_tokens == plan.page_tokens == 1024 and config.context % config.page_tokens == 0
     assert config.page_capacity == plan.minimum_pages and config.prefill_chunk_size == 2048
-    assert config.mtp and (config.speculative_widths, config.speculative_fixed_width) == ((1, 2, 3, 4, 5, 6), None)
+    assert config.mtp and (config.speculative_widths, config.speculative_fixed_width) == ((1, 2, 4, 6), None)
 
     plan = fitted(GLM, 4, speculation=SpeculationParameters(2, max_draft_tokens=7, adaptive=False))
     GLM.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)

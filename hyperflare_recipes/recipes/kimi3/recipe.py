@@ -89,7 +89,7 @@ class Kimi3Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
-            raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
+            raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:

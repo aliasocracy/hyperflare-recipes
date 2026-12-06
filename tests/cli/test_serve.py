@@ -39,6 +39,11 @@ class Prepared:
             "model_contract": {"graphs": [{"state_rows_per_request": plan.live_rows // plan.concurrency}]}}
         self.buffers = {"memory_capacity": types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(
             tolist=lambda: [plan.live_rows + plan.snapshots + 1, pages or plan.pages]))}
+        packed = bool(plan.speculation is not None and plan.speculation.packed_verification)
+        self.signatures = (
+            {"speculative1x2p2": types.SimpleNamespace(packed_token_capacity=2)}
+            if packed else {}
+        )
 
     def __enter__(self):
         return self
@@ -342,13 +347,16 @@ def test_mixed_prefill_opt_in_reaches_export(host, capsys, overlap):
     assert export("qwen3.8-flash", "--mixed-prefill", *options) == 0
     assert host["exports"] == 2
     assert host["plan"].concurrency == 32 and host["plan"].speculative_token_capacity == 128
-    assert host["plan"].mixed_prefill and len(host["plan"].mixed_shapes) == 197
+    assert host["plan"].mixed_prefill and len(host["plan"].mixed_shapes) == 64
     assert host["plan"].parameters.stream_overlap.enabled == overlap
     assert "mixed prefill on" in capsys.readouterr().err
+    assert export("qwen3.8-flash", "--mixed-prefill", "--include-no-mtp", *options) == 0
+    assert host["exports"] == 3 and len(host["plan"].mixed_shapes) == 100
+    assert any(not enabled for enabled, _, _, _ in host["plan"].mixed_shapes)
     assert export("qwen3.8-flash", "--mixed-prefill", "--no-mtp", *options) == 0
-    assert host["exports"] == 3 and host["plan"].speculation is None
+    assert host["exports"] == 4 and host["plan"].speculation is None
     assert host["plan"].parameters.stream_overlap.enabled == overlap
-    assert len(host["plan"].mixed_shapes) == 80
+    assert len(host["plan"].mixed_shapes) == 36
     assert all(not enabled for enabled, _, _, _ in host["plan"].mixed_shapes)
 
 

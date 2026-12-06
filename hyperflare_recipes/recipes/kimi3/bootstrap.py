@@ -364,6 +364,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         intermediate_size=int(text_cfg["moe_intermediate_size"]) // shard.world_size,
         top_k=int(text_cfg["num_experts_per_token"]),
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=128,
         s_active_prefill=128,
         max_decode_tokens=16,
@@ -384,6 +385,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
                                     offload_packer=tiered.packer,
+                                    share_expert_slabs=tiered.shares_resident_slabs,
                                     replicate_routers=replicate_routers)
         del manifest
         release_unused()
@@ -399,6 +401,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             )
         else:
             tiered.bind_routers((), router_biases=None, device=device, core_storage=core_storage)
+    elif tiered.shares_resident_slabs:
+        tiered.bind_weights(weights, device=device, core_storage=core_storage)
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens)

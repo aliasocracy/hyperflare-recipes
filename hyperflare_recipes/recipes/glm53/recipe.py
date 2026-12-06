@@ -144,7 +144,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
         # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
         # 4.9 GB per rank at TP4, which GB10 holds beside its weights, but 9.7 GB at TP2, which it does not.
-        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.enabled,
+        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.uses_shared_extents,
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.

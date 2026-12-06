@@ -185,7 +185,7 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
-            raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
+            raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -202,13 +202,13 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if (
-            self.tiered_moe_offload.enabled
+            self.tiered_moe_offload.uses_shared_extents
             and context.recipe is not None
             and context.checkpoint is not None
             and context.world_size is not None
         ):
-            # Offloaded backbone routed experts bypass CSF scale compression; start from
-            # native device bytes to avoid double-subtracting CSF backbone scale savings.
+            # Shared-slab and offloaded backbone routed experts bypass CSF scale compression;
+            # start from native device bytes so CSF backbone scale savings are not subtracted.
             base = context.recipe.base_weights_bytes(
                 context.checkpoint, context.world_size, self.speculation,
             )

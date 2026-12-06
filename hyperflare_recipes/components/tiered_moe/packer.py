@@ -479,6 +479,8 @@ class TieredExpertExtentPacker:
         self._cur_seg_idx = -1
         self._cur_seg_offset = 0
         self._dir_entries: list[tuple[int, int, int]] = []
+        self._existing_dir_entries: list[tuple[int, int, int]] | None = None
+        self._resident_layers: list[tuple[fused_moe.PreparedExperts, int, int]] = []
         self._finalized = False
 
     def _check_existing(self, layout: ExpertSlabLayout) -> bool:
@@ -515,6 +517,11 @@ class TieredExpertExtentPacker:
             except Exception:
                 self._cached_scales_cpu = None
         self._seg_paths = segs
+        raw_dir = self._dir_path.read_bytes()
+        self._existing_dir_entries = [
+            (seg_idx, rel_off, nbytes)
+            for seg_idx, _pad, rel_off, nbytes in struct.iter_unpack("<IIQQ", raw_dir)
+        ]
         return True
 
     def can_reuse_cached_scales(self, layer_idx: int) -> bool:
@@ -708,13 +715,187 @@ class TieredExpertExtentPacker:
 
         return scales
 
+    def attach_resident_layer(
+        self, layer_idx: int, prepared: fused_moe.PreparedExperts,
+    ) -> tuple[int, int]:
+        """Bind one resident MoE layer to 4 KiB-aligned slab segments for strided initialization.
+
+        Reuses and spot-verifies existing segments in ``extents_dir`` when ``extents_manifest.json``
+        matches; otherwise packs the resident layer into the same 4 KiB-aligned slab format produced
+        by :meth:`ingest_layer` so resident and offloaded exports share one set of slab payloads.
+        """
+        if layer_idx != len(self._resident_layers):
+            raise ValueError(
+                f"resident layers must be attached in order: expected {len(self._resident_layers)}, got {layer_idx}"
+            )
+        impl = prepared._impl
+        if (
+            impl.nvfp4_csf is not None
+            or getattr(impl, "mxfp4_csf", None) is not None
+            or getattr(impl, "mxfp4_csf_inline", None) is not None
+        ):
+            raise ValueError("shared slab extents require unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+
+        w1 = impl.w1_fp4
+        w2 = impl.w2_fp4
+        w1s = impl.w1_blockscale
+        w2s = impl.w2_blockscale
+        if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+            raise ValueError(f"resident routed expert tensors at layer {layer_idx} must be contiguous for strided init")
+        E = int(w1.shape[0])
+        if E != self.config.num_experts:
+            raise ValueError(f"expert count mismatch at layer {layer_idx}: expected {self.config.num_experts}, got {E}")
+
+        b_w1 = w1[0].numel() * w1.element_size()
+        b_w2 = w2[0].numel() * w2.element_size()
+        b_w1s = w1s[0].numel() * w1s.element_size()
+        b_w2s = w2s[0].numel() * w2s.element_size()
+        if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
+            raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
+        raw_total = b_w1 + b_w2 + b_w1s + b_w2s
+        slab_bytes = _round_up(raw_total, ALIGN_4K)
+
+        if self.layout is None:
+            self.layout = ExpertSlabLayout(
+                b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
+                w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
+                w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
+                w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+                template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+            )
+            self._reuse_existing = self._check_existing(self.layout)
+        elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
+            self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
+        ):
+            raise ValueError(
+                f"layer {layer_idx} slab geometry {(b_w1, b_w2, b_w1s, b_w2s, slab_bytes)} "
+                f"differs from layer 0 {(self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes)}"
+            )
+
+        if not self._reuse_existing or self._cached_scales_cpu is None:
+            self._scales_to_save.append({
+                "a1_gscale": impl.a1_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+                "w1_alphas": impl.w1_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+                "a2_gscale": impl.a2_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+                "w2_alphas": impl.w2_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+            })
+
+        if self._reuse_existing:
+            assert self._existing_dir_entries is not None
+            base_idx = layer_idx * E
+            seg_idx, base_offset, first_nbytes = self._existing_dir_entries[base_idx]
+            if first_nbytes != slab_bytes or seg_idx >= len(self._seg_paths):
+                raise ValueError(f"existing directory entry for layer {layer_idx} has incompatible slab size or segment")
+            for e in range(E):
+                entry_seg, entry_off, entry_len = self._existing_dir_entries[base_idx + e]
+                if entry_seg != seg_idx or entry_off != base_offset + e * slab_bytes or entry_len != slab_bytes:
+                    raise ValueError(
+                        f"existing slab directory at layer {layer_idx} expert {e} is not contiguous in segment {seg_idx}"
+                    )
+            seg_path = self._seg_paths[seg_idx]
+            check_experts = (0, E - 1) if E > 1 else (0,)
+            with seg_path.open("rb") as sf:
+                for e in check_experts:
+                    sf.seek(base_offset + e * slab_bytes)
+                    disk_slab = sf.read(raw_total)
+                    if len(disk_slab) != raw_total:
+                        raise ValueError(
+                            f"existing slab segment {seg_path} truncated at layer {layer_idx} expert {e}"
+                        )
+                    expected = torch.empty((raw_total,), dtype=torch.uint8)
+                    expected[0:b_w1].copy_(w1[e].reshape(-1).view(torch.uint8).cpu())
+                    expected[b_w1 : b_w1 + b_w2].copy_(w2[e].reshape(-1).view(torch.uint8).cpu())
+                    expected[b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s[e].reshape(-1).view(torch.uint8).cpu())
+                    expected[b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s[e].reshape(-1).view(torch.uint8).cpu())
+                    if bytes(expected.numpy()) != disk_slab:
+                        raise ValueError(
+                            f"existing slab segment {seg_path} does not match resident weights at "
+                            f"layer {layer_idx} expert {e}; use a fresh --offload-extents-dir"
+                        )
+        else:
+            if (
+                self._cur_seg_file is None
+                or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0)
+            ):
+                self._open_next_segment()
+            seg_idx = self._cur_seg_idx
+            base_offset = self._cur_seg_offset
+            w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
+            w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
+            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+            packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
+            packed[:, 0:b_w1].copy_(w1_cpu)
+            packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
+            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            self._cur_seg_file.write(memoryview(packed.numpy()))
+            for e in range(E):
+                self._dir_entries.append((seg_idx, base_offset + e * slab_bytes, slab_bytes))
+            self._cur_seg_offset += E * slab_bytes
+
+        self._resident_layers.append((prepared, seg_idx, base_offset))
+        return seg_idx, base_offset
+
+    def build_strided_initializers(self, *, channel_name: str = "tiered_moe") -> tuple[Any, ...]:
+        """Build one StridedInitializerSpec per attached resident layer referencing finalized slab files."""
+        from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
+
+        if not self._resident_layers:
+            return ()
+        _dir_path, seg_paths, layout = self.finalize()
+        E = self.config.num_experts
+        b_w1, b_w2, b_w1s, b_w2s = layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s
+        specs: list[StridedInitializerSpec] = []
+        for layer_idx, (prepared, seg_idx, base_offset) in enumerate(self._resident_layers):
+            impl = prepared._impl
+            w1, w2, w1s, w2s = impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale
+            if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+                raise ValueError(f"resident layer {layer_idx} expert tensors became non-contiguous before export")
+            if (
+                int(w1.shape[0]) != E
+                or w1[0].numel() * w1.element_size() != b_w1
+                or w2[0].numel() * w2.element_size() != b_w2
+                or w1s[0].numel() * w1s.element_size() != b_w1s
+                or w2s[0].numel() * w2s.element_size() != b_w2s
+            ):
+                raise ValueError(f"resident layer {layer_idx} expert tensor geometry changed before export")
+            fields = (
+                StridedFieldSpec(address=int(w1.data_ptr()), destination_stride=b_w1, source_offset=0, nbytes=b_w1),
+                StridedFieldSpec(address=int(w2.data_ptr()), destination_stride=b_w2, source_offset=b_w1, nbytes=b_w2),
+                StridedFieldSpec(
+                    address=int(w1s.data_ptr()),
+                    destination_stride=b_w1s,
+                    source_offset=b_w1 + b_w2,
+                    nbytes=b_w1s,
+                ),
+                StridedFieldSpec(
+                    address=int(w2s.data_ptr()),
+                    destination_stride=b_w2s,
+                    source_offset=b_w1 + b_w2 + b_w1s,
+                    nbytes=b_w2s,
+                ),
+            )
+            specs.append(
+                StridedInitializerSpec(
+                    source_path=str(seg_paths[seg_idx].resolve()),
+                    source_offset=base_offset,
+                    record_stride=layout.slab_bytes,
+                    record_count=E,
+                    fields=fields,
+                    payload_name=f"extents-{channel_name}-seg-{seg_idx}",
+                )
+            )
+        return tuple(specs)
+
     def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout]:
         """Flush segment files and write the packed 24-byte little-endian directory."""
         if self._finalized:
             assert self.layout is not None
             return self._dir_path, tuple(self._seg_paths), self.layout
-        if self.layout is None or len(self.layer_scales) != self.config.num_layers:
-            raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {len(self.layer_scales)}")
+        attached = max(len(self.layer_scales), len(self._resident_layers))
+        if self.layout is None or attached != self.config.num_layers:
+            raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {attached}")
         if not self._reuse_existing:
             if self._cur_seg_file is not None:
                 self._cur_seg_file.flush()
