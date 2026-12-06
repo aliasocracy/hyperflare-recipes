@@ -225,7 +225,8 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     cuda_dev = torch.device("cuda:0")
     cpu_dev = torch.device("cpu")
 
-    # Non-SM120 GPUs must opt out across every kernel.
+    # Non-SM12x GPUs opt out across every kernel; SM121 opts into the Triton gate
+    # while keeping combine_norm, tiled_combine_down, and fused PLE SM120-only.
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
         assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=False) is False
@@ -233,7 +234,9 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         assert supports_tiled_combine_down(
             8192, 8192, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
         ) is False
-        assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is False
+        assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is (cap == (12, 1))
+        assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
+        assert supports_triton_gate(64, 256, 2048, 4, cuda_dev, allow_triton_gate=False) is False
         assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
@@ -1084,3 +1087,75 @@ def test_qwen4_prepared_ple_fused_cuda():
     _assert_close_rel("ple", got_ple, canon_ple)
     _assert_close_rel("residual", got_res, canon_res)
     _assert_close_rel("next_norm", got_next, canon_next)
+
+
+def test_sm121_rank256_triton_gate_options_and_mxfp8_rejection(monkeypatch):
+    from hyperflare_recipes.components import hyperconnection_gate as gate_mod
+
+    warmed = []
+
+    def fake_warmup(fn, args, grid, **options):
+        warmed.append((grid, dict(options)))
+
+    monkeypatch.setattr(gate_mod, "warmup_triton", fake_warmup)
+
+    class _FakeCudaTensor:
+        def __init__(self, shape):
+            self.shape = tuple(shape)
+            self.dtype = torch.bfloat16
+            self.device = torch.device("cuda:0")
+
+        def is_contiguous(self):
+            return True
+
+    # SM121 rank=256 uses BM=64 and EVICT_NORM=(rows >= 256) while keeping emit_mxfp8 SM120-only.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    for rows in (64, 128, 256, 512, 4096):
+        warmed.clear()
+        gate = gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((rows, 256)),
+            _FakeCudaTensor((4 * 2048, 256)),
+            _FakeCudaTensor((rows, 4 * 2048)),
+            _FakeCudaTensor((rows, 2048)),
+            workspace=None,
+            session=None,
+            name=f"sm121_r256_{rows}",
+            allow_triton_gate=True,
+        )
+        assert gate.implementation == "triton_bptr_4acc"
+        assert gate._options["BM"] == 64
+        assert gate._options["EVICT_NORM"] is (rows >= 256)
+        assert gate._grid == (((rows + 63) // 64) * (2048 // 32), 1, 1)
+        assert len(warmed) == 1
+
+    with pytest.raises(ValueError, match="SM120"):
+        gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((128, 256)),
+            _FakeCudaTensor((4 * 2048, 256)),
+            _FakeCudaTensor((128, 4 * 2048)),
+            _FakeCudaTensor((128, 2048)),
+            workspace=None,
+            session=None,
+            name="sm121_mxfp8_reject",
+            allow_triton_gate=True,
+            emit_mxfp8=True,
+            mxfp8_pack_bf16_cols=2048,
+        )
+
+    # SM120 retains BM=128 for rows>=512 and EVICT_NORM=(rows>=4096).
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    for rows, exp_bm, exp_evict in ((128, 64, False), (512, 128, False), (4096, 128, True)):
+        warmed.clear()
+        gate = gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((rows, 256)),
+            _FakeCudaTensor((4 * 2048, 256)),
+            _FakeCudaTensor((rows, 4 * 2048)),
+            _FakeCudaTensor((rows, 2048)),
+            workspace=None,
+            session=None,
+            name=f"sm120_r256_{rows}",
+            allow_triton_gate=True,
+        )
+        assert gate.implementation == "triton_bptr_4acc"
+        assert gate._options["BM"] == exp_bm
+        assert gate._options["EVICT_NORM"] is exp_evict

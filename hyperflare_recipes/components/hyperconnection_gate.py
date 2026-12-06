@@ -286,14 +286,21 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def _is_sm121(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
+
+
 def _supports_triton_gate_geometry(
     rank: int,
     hidden: int,
     streams: int,
     device: torch.device,
+    *,
+    allow_sm121: bool = True,
 ) -> bool:
+    arch_ok = _is_sm120(device) or (allow_sm121 and _is_sm121(device))
     return (
-        _is_sm120(device)
+        arch_ok
         and streams == 4
         and rank > 0
         and rank % 32 == 0
@@ -360,7 +367,7 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and rows >= 1):
+            if not (triton_base and _is_sm120(source.device) and rows >= 1):
                 raise ValueError(
                     "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
@@ -373,7 +380,12 @@ class PreparedHyperconnectionGate:
         triton_eligible = allow_triton_gate and rows >= 64 and triton_base
         if triton_eligible:
             self.implementation = "triton_bptr_4acc"
-            bm = 128 if rows >= 512 else 64
+            if _is_sm121(source.device) and rank == 256:
+                bm = 64
+                evict_norm = rows >= 256
+            else:
+                bm = 128 if rows >= 512 else 64
+                evict_norm = rows >= 4096
             bh, bk = 32, 32
             self._grid = (triton.cdiv(rows, bm) * triton.cdiv(hidden, bh), 1, 1)
             self._options = {
@@ -384,7 +396,7 @@ class PreparedHyperconnectionGate:
                 "BH": bh,
                 "BK": bk,
                 "CHECK_M": rows % bm != 0,
-                "EVICT_NORM": rows >= 4096,
+                "EVICT_NORM": evict_norm,
             }
             warmup_triton(
                 _hc_gate_bptr_4acc.fn,
