@@ -1466,7 +1466,11 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                 assert decode1_dec.last_layer_single_row_tail is False
                 assert decode1_dec._single_row_final_mixer is False
                 assert decode1_dec.final_mixer.tokens == 1
-                assert "combine_norm" in decode1_dec.layers[-1][2].plans
+                assert (
+                    "combine_norm" in decode1_dec.layers[-1][2].plans
+                    or decode1_dec.layers[-1][2].has_combine_mix_mlp
+                    or decode1_dec.layers[-1][2].has_combine_mix
+                )
                 decode1_dec.functional(session=session)
                 decode1_dec.release_outputs()
 

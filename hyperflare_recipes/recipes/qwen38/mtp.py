@@ -217,7 +217,8 @@ class PreparedMTP:
             priming_state=scratch.residual, session=session, name=f"{name}.final_mixer",
             runtime=runtime, coordinator=coordinator)
         self.attn_hc.prepare_combine_norm(self.mlp_hc, priming_state=scratch.residual,
-            session=session, name=f"{name}.attn_combine_norm")
+            session=session, name=f"{name}.attn_combine_norm",
+            allow_combine_mix=scratch.residual.shape[0] <= 32)
         self.reductions = ()
         if runtime is not None:
             from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -279,8 +280,11 @@ class PreparedMTP:
             return None
         if self.reductions:
             block = self.reductions[0](block)
-        residual, normalized = self.attn_hc.combine_norm_runtime(residual, block, injection)
-        mixed, injection = self.mlp_hc.mix_runtime(residual, normalized)
+        if getattr(self.attn_hc, "has_combine_mix", False):
+            residual, mixed, injection = self.attn_hc.combine_mix_runtime(residual, block, injection)
+        else:
+            residual, normalized = self.attn_hc.combine_norm_runtime(residual, block, injection)
+            mixed, injection = self.mlp_hc.mix_runtime(residual, normalized)
         if (self.reductions and getattr(self.reductions[1], "fused_addend", False)
                 and not getattr(self.moe.experts, "reduces_into_shared", False)):
             routed, shared = self.moe(mixed, combine_output=False)

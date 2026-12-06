@@ -138,7 +138,7 @@ class ModelWeights:
                              "indexer.k_layernorm.weight")
                 else:
                     attention_prefix = f"{prefix}.linear_attn"
-                    load_projections = loader.load_gdn_projections
+                    load_projections = lambda p: loader.load_gdn_projections(p, pack_ba=True)
                     names = ("A_log", "dt_bias", "conv1d.weight", "norm.weight")
                 if layer % 4 == 3:
                     parameters(tuple(f"{attention_prefix}.{name}" for name in names))
@@ -192,7 +192,8 @@ class DecoderScratch:
     @classmethod
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
-                 geometry: QwenGeometry = QWEN38_GEOMETRY):
+                 geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 pack_gdn_ba: bool = False):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -220,6 +221,7 @@ class DecoderScratch:
         gdn = GDNScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
             hidden_size=g.hidden_size, key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+            pack_ba=pack_gdn_ba,
         )
         qsa = QSAScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
@@ -933,7 +935,17 @@ class PreparedDecoder:
                     shard_scratch.residual, layer_scratch.residual, runtime=runtime, session=session,
                     coordinator=coordinator, name=f"{name}.final_res_gather.b")
         allow_triton_combine_norm = state.mode == "prefill" and not verification
-        allow_combine_mix = allow_triton_combine_norm and not self.pipelined_prefill and not self.row_shard_dma
+        allow_decode_combine_mix = (
+            state.mode == "decode"
+            and not self.pipelined_prefill
+            and not self.row_shard_dma
+            and self.tokens <= 32
+        )
+        allow_combine_mix = (
+            (allow_triton_combine_norm or allow_decode_combine_mix)
+            and not self.pipelined_prefill
+            and not self.row_shard_dma
+        )
         for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
@@ -950,7 +962,7 @@ class PreparedDecoder:
             if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                 fuse_mlp = (
-                    allow_triton_combine_norm
+                    (allow_triton_combine_norm or allow_decode_combine_mix)
                     and not self.pipelined_prefill
                     and not self.row_shard_dma
                     and not self.reductions
@@ -1823,6 +1835,8 @@ class PreparedDecoder:
         else:
             normalized = None
             prefetched_mix = None
+            pending_pred = [None]
+            defer_pred = pending_pred if self._tiered_moe is not None else None
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
                     if hasattr(self.ple, "add_to_residual"):
@@ -1839,6 +1853,9 @@ class PreparedDecoder:
                 else:
                     mixed, injection = attn_hc.mix_runtime(residual, normalized)
                 if mlp_hc is None:
+                    if pending_pred[0] is not None:
+                        self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
+                        pending_pred[0] = None
                     attention(mixed, runtime.qsa)
                     normalized = None
                     break
@@ -1862,6 +1879,9 @@ class PreparedDecoder:
                 else:
                     residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                     mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+                if pending_pred[0] is not None:
+                    self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
+                    pending_pred[0] = None
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
                 mlp_uses_combine_only = (
                     index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
@@ -1869,7 +1889,9 @@ class PreparedDecoder:
                 if (not self.reductions
                         and not mlp_uses_combine_only
                         and mlp_hc.has_combine_mix_mlp):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+                    )
                     residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
@@ -1878,17 +1900,22 @@ class PreparedDecoder:
                 elif (not self.reductions
                         and not mlp_uses_combine_only
                         and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+                    )
                     residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
                 else:
                     if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                             and not getattr(moe.experts, "reduces_into_shared", False)):
-                        routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
+                        routed, shared = moe(
+                            mixed, num_valid_tokens=moe_valid, combine_output=False,
+                            pending_pred_out=defer_pred,
+                        )
                         block = self.reductions[index][1](routed, addend=shared)
                     else:
-                        block = moe(mixed, num_valid_tokens=moe_valid)
+                        block = moe(mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred)
                         if self.reductions:
                             block = self.reductions[index][1](block)
                     if mlp_uses_combine_only:
@@ -1904,6 +1931,9 @@ class PreparedDecoder:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
+            if pending_pred[0] is not None:
+                self._tiered_moe.join_pending_predict(pending_pred[0], residual)
+                pending_pred[0] = None
         if not self.sample:
             self.state.finish_runtime(runtime, None, residual)
             if self.completion_recorder is not None:

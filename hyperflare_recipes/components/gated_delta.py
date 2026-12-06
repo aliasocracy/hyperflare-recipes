@@ -42,7 +42,7 @@ _FUSED_HANDLES = itertools.count()
 
 @torch.library.custom_op(
     "flare::gdn_record_fused",
-    mutates_args=("output", "delta", "keys", "decay", "convolution_state"),
+    mutates_args=("output", "delta", "keys", "decay", "convolution_state", "q_norm"),
 )
 def _record_gdn_fused(
     reads: list[torch.Tensor],
@@ -52,17 +52,18 @@ def _record_gdn_fused(
     keys: torch.Tensor,
     decay: torch.Tensor,
     convolution_state: torch.Tensor,
+    q_norm: torch.Tensor,
     handle: int,
 ) -> None:
     """Run short convolution, scalar-GDN recovery verification, and gated RMSNorm in one launch."""
     _FUSED_OWNERS[handle].run_fused_verify(
-        reads, recurrent_state, output, delta, keys, decay, convolution_state
+        reads, recurrent_state, output, delta, keys, decay, convolution_state, q_norm=q_norm
     )
 
 
 @_record_gdn_fused.register_fake
 def _fake_record_gdn_fused(
-    reads, recurrent_state, output, delta, keys, decay, convolution_state, handle
+    reads, recurrent_state, output, delta, keys, decay, convolution_state, q_norm, handle
 ):
     pass
 
@@ -677,6 +678,13 @@ class PreparedGDN:
     def _finalize_fused_verify(self):
         if self.fused_verify_plan is not None and self._fused_verify_examples is not None:
             binding_ns, conv_ns = self._fused_verify_examples
+            # Supply a temporary q_norm_scratch sentinel during preparation so
+            # retain_examples=False does not allocate a persistent fallback buffer per layer.
+            binding_ns.q_norm_scratch = torch.empty(
+                (self.sequences, self.key_heads, binding_ns.keys_cache.shape[2], 128),
+                dtype=torch.float32,
+                device=self.device,
+            )
             self.fused_verify = gdn_decode.prepare_kda_fused_verify(
                 binding_ns,
                 conv_ns,
@@ -687,9 +695,17 @@ class PreparedGDN:
             )
             self._fused_verify_examples = None
 
-    def run_fused_verify(self, reads, recurrent_state, output, delta, keys, decay, convolution_state):
+    def run_fused_verify(
+        self, reads, recurrent_state, output, delta, keys, decay, convolution_state, *, q_norm=None
+    ):
         (projected, a, b, z, A_log, dt_bias, norm_weight, conv_weight, query_start_loc,
          convolution_slots, fresh, accepted_tokens, state_indices, num_seqs, num_tokens) = reads
+        if q_norm is None:
+            q_norm = torch.empty(
+                (self.sequences, self.key_heads, keys.shape[2], 128),
+                dtype=torch.float32,
+                device=output.device,
+            )
         binding = SimpleNamespace(
             a=a,
             b=b,
@@ -707,6 +723,7 @@ class PreparedGDN:
             delta_cache=delta,
             keys_cache=keys,
             decay_cache=decay,
+            q_norm_scratch=q_norm,
         )
         convolution = SimpleNamespace(
             x=projected,
@@ -761,13 +778,18 @@ class PreparedGDN:
             if records is None:
                 raise ValueError("functional GDN fused verification requires correction records")
             gated = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16, device=projected.device)
+            q_norm = torch.empty(
+                (self.sequences, self.key_heads, records.keys.shape[2], 128),
+                dtype=torch.float32,
+                device=projected.device,
+            )
             _record_gdn_fused(
                 [projected, a, b, z.view_as(gated), module.A_log, module.dt_bias, module.norm.weight,
                  self.conv_weight, metadata.query_start_loc, metadata.convolution_slots,
                  metadata.fresh, metadata.accepted_tokens, metadata.state_indices,
                  metadata.num_seqs, metadata.num_tokens],
                 state.recurrent, gated, records.delta, records.keys, records.decay,
-                state.convolution, self.fused_handle,
+                state.convolution, q_norm, self.fused_handle,
             )
             return gated.view(self.tokens, -1), None
         if records is not None and self.recovered is None:

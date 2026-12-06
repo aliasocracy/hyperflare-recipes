@@ -333,7 +333,7 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
     slab_bytes = 4096
     s_active = 4
     vram_slots = 8   # bypass_cap=4, persist_vram=4 -> vcap=[2, 2]
-    ram_slots = 10   # inclusive partial -> rcap=[5, 5], experts [5..7] stay disk-only
+    ram_slots = 10   # exclusive partial -> rcap=[5, 5], VRAM=[0..1], RAM=[2..6], disk-only=[7]
 
     gen = torch.Generator().manual_seed(2026)
     disk_slabs = torch.randint(0, 256, (L * E, slab_bytes), dtype=torch.uint8, generator=gen)
@@ -381,7 +381,8 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
         vram_slot_l0 = state[3][:E].cpu().tolist()
         ram_slot_l0 = state[4][:E].cpu().tolist()
         assert all(s >= 0 for s in vram_slot_l0[:2]) and all(s == -1 for s in vram_slot_l0[2:])
-        assert all(s >= 0 for s in ram_slot_l0[:5]) and all(s == -1 for s in ram_slot_l0[5:])
+        assert all(s == -1 for s in ram_slot_l0[:2])
+        assert all(s >= 0 for s in ram_slot_l0[2:7]) and ram_slot_l0[7] == -1
 
         def run_step(
             layer: int, route_ids_list: list[list[int]], valid_tokens: int | None,
@@ -445,7 +446,9 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
         run_step(0, [[6, 7]], valid_tokens=1)
         new_cmds = worker.commands_seen[cmds_before:]
         assert len(new_cmds) == 2
-        assert all(op == OPCODE_DISK_TO_DEV and h_off != BOUNCE_HOST_OFFSET for op, _, h_off, _ in new_cmds)
+        by_ext = {ext: (op, h_off) for op, ext, h_off, _ in new_cmds}
+        assert by_ext[6][0] == OPCODE_HOST_TO_DEV
+        assert by_ext[7][0] == OPCODE_DISK_TO_DEV and by_ext[7][1] != BOUNCE_HOST_OFFSET
         assert state[4][6].item() >= 0 and state[4][7].item() >= 0
 
         vram_before = state[3][:E].cpu().tolist()
@@ -1571,6 +1574,286 @@ def test_tiered_moe_cuda_int8_shadow_recur_and_router_parity(kernel_mod):
         cos_n = torch.nn.functional.cosine_similarity(outs["bf16"][1].flatten(), outs["int8"][1].flatten(), dim=0).item()
         assert cos_d > 0.999, f"INT8 DMA logits cosine similarity too low: {cos_d}"
         assert cos_n > 0.999, f"INT8 NVMe logits cosine similarity too low: {cos_n}"
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_exclusive_ram_full_coverage_skips_nvme(kernel_mod):
+    """When total_ram < L*E covers every non-VRAM expert (v_warm + rcap == E), 100% live in VRAM+RAM."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E = 2, 32
+    slab_bytes = 4096
+    s_active = 8
+    # bypass=8, persist_vram=32 -> vcap=16/layer, clean_ring=2 -> v_warm=14, need=18/layer.
+    # ram_slots=36 (< L*E=64) gives rcap=18/layer so v_warm + rcap == 32 == E (zero disk-only experts).
+    vram_slots = 8 + 32
+    ram_slots = 36
+
+    disk_slabs = torch.randint(0, 256, (L * E, slab_bytes), dtype=torch.uint8)
+    control, device_pool, status_out, layer_weights, priority_order, state, _active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+        meta = state[2].cpu().tolist()
+        assert (meta[17], meta[21]) == (16, 16)
+        assert (meta[19], meta[23]) == (18, 18)
+        for l in range(L):
+            v_l = state[3][l * E : (l + 1) * E].cpu().tolist()
+            r_l = state[4][l * E : (l + 1) * E].cpu().tolist()
+            assert all(s >= 0 for s in v_l[:14]) and all(s == -1 for s in v_l[14:])
+            assert all(s == -1 for s in r_l[:14]) and all(s >= 0 for s in r_l[14:])
+
+        # Direct prefetch with NVMe horizon enabled must skip NVMe warm completely when v_warm + rcap == E.
+        logits_scratch = torch.zeros((2 * 8 * E,), dtype=torch.float32, device=device)
+        h_in = torch.ones((2, 32), dtype=torch.bfloat16, device=device)
+        w_router = torch.ones((E, 32), dtype=torch.bfloat16, device=device)
+        cmds_before = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                *state, h_in, None, logits_scratch,
+                w_router, None, 1, 0,
+                w_router, None, 1, 8,
+                2, 0, 48,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert len(worker.commands_seen) == cmds_before
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_wait_only_and_direct_pool_decode_parity(kernel_mod):
+    """Verify tiered_moe_wait_only + b12x::nvfp4_decode_tc_direct_pool matches dense NVFP4 decode MoE."""
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("SM120+ required")
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        launch_nvfp4_decode_tc,
+        nvfp4_decode_tc_scratch_layout,
+    )
+
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E, K, inter, top_k = 1, 16, 512, 256, 4
+    b_w1 = 2 * inter * (K // 2)
+    b_w2 = K * (inter // 2)
+    b_w1s = 2 * inter * (K // 16)
+    b_w2s = K * (inter // 16)
+    slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+    s_active = 16
+    vram_slots = 16  # full-resident
+
+    g = torch.Generator(device=device).manual_seed(4242)
+    w1_fp4 = torch.randint(0, 256, (E, 2 * inter, K // 2), dtype=torch.uint8, device=device, generator=g)
+    w2_fp4 = torch.randint(0, 256, (E, K, inter // 2), dtype=torch.uint8, device=device, generator=g)
+    w1_s = torch.randint(48, 80, (E, 2 * inter, K // 16), dtype=torch.uint8, device=device, generator=g)
+    w2_s = torch.randint(48, 80, (E, K, inter // 16), dtype=torch.uint8, device=device, generator=g)
+    a1_g = torch.full((E,), 1.0, dtype=torch.float32, device=device)
+    w1_a = torch.full((E,), 0.02, dtype=torch.float32, device=device)
+    a2_g = torch.full((E,), 1.0, dtype=torch.float32, device=device)
+    w2_a = torch.full((E,), 0.02, dtype=torch.float32, device=device)
+
+    disk_slabs = torch.zeros((E, slab_bytes), dtype=torch.uint8)
+    disk_slabs[:, 0:b_w1].copy_(w1_fp4.reshape(E, b_w1).cpu())
+    disk_slabs[:, b_w1 : b_w1 + b_w2].copy_(w2_fp4.reshape(E, b_w2).cpu())
+    disk_slabs[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1_s.reshape(E, b_w1s).cpu())
+    disk_slabs[:, b_w1 + b_w2 + b_w1s : b_w1 + b_w2 + b_w1s + b_w2s].copy_(w2_s.reshape(E, b_w2s).cpu())
+
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=0,
+        ring_capacity=64, completion_slots=256, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, E, E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        for m in (1, 6):
+            a = torch.randn((m, K), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+            r_ids = torch.stack([torch.randperm(E, device=device, generator=g)[:top_k] for _ in range(m)]).to(torch.int32)
+            r_wts = torch.softmax(torch.randn((m, top_k), dtype=torch.float32, device=device, generator=g), dim=-1)
+            local_ids = torch.empty_like(r_ids)
+            local_wts = torch.empty_like(r_wts)
+            _, req_bytes = nvfp4_decode_tc_scratch_layout(m, K, inter, top_k)
+            scratch = torch.empty((req_bytes,), dtype=torch.uint8, device=device)
+            out_dp = torch.empty((m, K), dtype=torch.bfloat16, device=device)
+            out_ref = torch.empty((m, K), dtype=torch.bfloat16, device=device)
+
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state, r_ids, r_wts, None, local_ids, local_wts, *active,
+                    0, E, s_active, -1, -1,
+                )
+                mod.tiered_moe_wait_only(
+                    state[0], state[1], state[2],
+                    state[3], state[4], state[5], state[6],
+                    state[9], state[10],
+                    state[13], state[16], state[18], state[20],
+                    active[0], active[1], active[3], active[4],
+                    0, E,
+                )
+                torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                    a, local_ids, local_wts, device_pool,
+                    active[0], active[1], active[2],
+                    a1_g, w1_a, a2_g, w2_a,
+                    scratch, out_dp,
+                    E, inter, slab_bytes,
+                    0, b_w1, b_w1 + b_w2, b_w1 + b_w2 + b_w1s,
+                    "w13", 1.0e30, False,
+                )
+                launch_nvfp4_decode_tc(
+                    a=a, topk_ids=r_ids, topk_weights=r_wts,
+                    w1_base=w1_fp4, w1s_base=w1_s, w2_base=w2_fp4, w2s_base=w2_s,
+                    w1_alphas=w1_a, w2_alphas=w2_a, a1_gscale=a1_g, a2_gscale=a2_g,
+                    scratch=scratch, output=out_ref, num_experts=E, inter=inter,
+                    w13_layout="w13", fast_math=True,
+                )
+            compute_stream.synchronize()
+            cos = torch.nn.functional.cosine_similarity(
+                out_dp.float().flatten(), out_ref.float().flatten(), dim=0
+            ).item()
+            max_abs = float(out_ref.float().abs().max().item())
+            max_diff = float((out_dp.float() - out_ref.float()).abs().max().item())
+            assert cos > 0.99999, f"direct-pool decode parity cosine too low: {cos}"
+            # BF16 atomicAdd across top_k experts can differ by up to 1-2 ULPs of the peak addend.
+            assert max_diff <= max(2e-2, 0.01 * max_abs), f"max_diff={max_diff} vs max_abs={max_abs}"
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_prefill_next_tile_async_prefetch(kernel_mod):
+    """Prefetching tile k+1 before tile k compute turns tile k+1 misses into zero-demand hits."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E = 1, 16
+    b_w1, b_w2, b_w1s, b_w2s = 1024, 1024, 512, 512
+    slab_bytes = 4096
+    s_active = 8
+    vram_slots = 10  # bypass=8, persist_vram=2 -> experts 0,1 in VRAM; 2..15 in RAM
+    ram_slots = 14   # exclusive RAM holds all 14 remaining experts [2..15]
+
+    gen = torch.Generator().manual_seed(555)
+    disk_slabs = torch.randint(0, 256, (E, slab_bytes), dtype=torch.uint8, generator=gen)
+    layer_scales = tuple(torch.arange(E, dtype=torch.float32, device=device) + 10.0 * k for k in range(4))
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    staging = [
+        torch.zeros((s_active, b_w1), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w2), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w1s), dtype=torch.uint8, device=device),
+        torch.zeros((s_active, b_w2s), dtype=torch.uint8, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+        torch.zeros((s_active,), dtype=torch.float32, device=device),
+    ]
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, E, E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        r_ids = torch.tensor([[e, (e + 1) % E] for e in range(E)], dtype=torch.int32, device=device)
+        r_wts = torch.full_like(r_ids, 0.5, dtype=torch.float32)
+        out_ids = torch.empty_like(r_ids)
+        out_wts = torch.empty_like(r_wts)
+
+        # Tile 0: [0, 8)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(*state, r_ids, r_wts, None, out_ids, out_wts, *active, 0, E, s_active, 0, 8)
+            mod.tiered_moe_wait_and_gather(
+                state[0], state[1], state[2], device_pool,
+                state[3], state[4], state[5], state[6],
+                state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                *active, *staging, *layer_scales,
+                0, E, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
+            )
+        compute_stream.synchronize()
+        _assert_gathered_matches(
+            layer=0, E=E, active_count=active[0].item(), active_ids=active[1][:active[0].item()].cpu().tolist(),
+            disk_slabs=disk_slabs, layer_scales=layer_scales,
+            staging=staging, b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s,
+        )
+
+        # Prefetch Tile 1 [8, 16) asynchronously right after Tile 0 wait_and_gather!
+        cmds_before_pf = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_prefill_prefetch_tile(
+                state[0], state[1], state[2],
+                state[3], state[4],
+                state[5], state[6], state[7], state[8],
+                state[9], state[10], state[11],
+                state[13], state[14], state[15], state[16], state[17],
+                state[18], state[19], state[20], state[21],
+                r_ids, None, 0, E, 8, 16,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        pf_cmds = worker.commands_seen[cmds_before_pf:]
+        assert len(pf_cmds) == 8
+        assert all(op == OPCODE_HOST_TO_DEV and 8 <= ext < 16 for op, ext, _, _ in pf_cmds)
+
+        # Tile 1 demand_and_remap + wait_and_gather must issue ZERO new transfer commands!
+        cmds_before_t1 = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(*state, r_ids, r_wts, None, out_ids, out_wts, *active, 0, E, s_active, 8, 16)
+            mod.tiered_moe_wait_and_gather(
+                state[0], state[1], state[2], device_pool,
+                state[3], state[4], state[5], state[6],
+                state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                *active, *staging, *layer_scales,
+                0, E, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
+            )
+        compute_stream.synchronize()
+        assert len(worker.commands_seen) == cmds_before_t1
+        assert active[0].item() == 8
+        _assert_gathered_matches(
+            layer=0, E=E, active_count=8, active_ids=active[1][:8].cpu().tolist(),
+            disk_slabs=disk_slabs, layer_scales=layer_scales,
+            staging=staging, b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s,
+        )
     finally:
         worker.stop()
         control.close()

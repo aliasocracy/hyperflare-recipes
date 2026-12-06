@@ -159,17 +159,26 @@ class QwenWeightLoader(DirectWeightLoader):
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
-    def load_gdn_projections(self, prefix: str) -> dict[str, Weight]:
+    def load_gdn_projections(self, prefix: str, *, pack_ba: bool = False) -> dict[str, Weight]:
         g = self.geometry
         qkv = self.shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
         value = self.shard.partition(g.gdn_v_dim)
         heads = self.shard.partition(g.linear_num_value_heads)
+        qkvz_parts = (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",)
+        ba_parts = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
+        if (
+            pack_ba
+            and (2 * (heads[1] - heads[0])) % 32 == 0
+            and all(self.linear_format(part) == "mxfp8" for part in (*qkvz_parts, *ba_parts))
+        ):
+            return {
+                "in_proj_qkvzba": self.load_linear_group(
+                    (*qkvz_parts, *ba_parts), row_ranges=(*qkv, value, heads, heads)),
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
         return {
-            "in_proj_qkvz": self.load_linear_group(
-                (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
-                row_ranges=(*qkv, value)),
-            "in_proj_ba": self.load_linear_group(
-                (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
+            "in_proj_qkvz": self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value)),
+            "in_proj_ba": self.load_linear_group(ba_parts, row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
 

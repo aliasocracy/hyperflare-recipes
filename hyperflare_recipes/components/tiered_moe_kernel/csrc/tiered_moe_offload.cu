@@ -338,6 +338,19 @@ __device__ __forceinline__ int64_t& m_vram_cap(int64_t* m, int l)  { return m[ME
 __device__ __forceinline__ int64_t& m_ram_base(int64_t* m, int l)  { return m[META_HEADER + 4 * l + 2]; }
 __device__ __forceinline__ int64_t& m_ram_cap(int64_t* m, int l)   { return m[META_HEADER + 4 * l + 3]; }
 
+__device__ __forceinline__ int64_t excl_clean_ring(int64_t vcap) {
+    return (vcap >= 16) ? min(int64_t{8}, vcap / 8) : ((vcap >= 8) ? int64_t{2} : int64_t{0});
+}
+
+__device__ __forceinline__ bool is_exclusive_ram_layer(int64_t vcap, int64_t rcap, int E) {
+    return rcap > 0 && rcap < E && vcap > 0;
+}
+
+__device__ __forceinline__ bool layer_no_nvme_needed(int64_t vcap, int64_t rcap, int E) {
+    if (rcap <= 0 || rcap >= E) return true;
+    return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
+}
+
 __device__ __forceinline__ void next_cookie_slot(
     ControlHeader* hdr,
     int64_t* dir_meta,
@@ -504,11 +517,9 @@ __global__ void tiered_moe_init_kernel(
     // Partition RAM slots across layers.
     //   - When total_ram >= L * E (full-inclusive backing tier), give every layer E RAM slots
     //     so runtime NVMe misses drop to exact zero (100% PCIe Gen5 H2D hits).
-    //   - When persist_vram <= total_ram < L * E (inclusive partial RAM tier), allocate RAM
-    //     proportionally to layer_weights (capped at E, >= vram_cap[l]) so hot VRAM-evicted
-    //     experts stay backed in RAM instead of thrashing back to NVMe.
-    //   - When 0 < total_ram < persist_vram (small RAM extension), allocate exclusively for
-    //     the remaining (E - vram_cap[l]) cold experts so RAM is not shadowed by VRAM.
+    //   - When 0 < total_ram < L * E (partial RAM tier), allocate RAM strictly exclusively across
+    //     each layer's non-VRAM experts (E - (vram_cap[l] - clean_ring[l])) so Host RAM never
+    //     duplicates VRAM-resident experts and effective VRAM+RAM coverage is maximized.
     int64_t r_assigned = 0;
     if (!full_resident && total_ram > 0) {
         if (total_ram >= total_exp) {
@@ -516,41 +527,13 @@ __global__ void tiered_moe_init_kernel(
                 m_ram_cap(dir_meta, l) = E;
                 r_assigned += E;
             }
-        } else if (total_ram >= persist_vram) {
-            for (int l = 0; l < L; ++l) {
-                float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
-                int64_t cap = static_cast<int64_t>(floorf((wl / w_sum) * static_cast<float>(total_ram)));
-                if (cap < m_vram_cap(dir_meta, l)) cap = m_vram_cap(dir_meta, l);
-                if (cap > E) cap = E;
-                m_ram_cap(dir_meta, l) = cap;
-                r_assigned += cap;
-            }
-            // Trim any tiny rounding overshoot above total_ram from layers above vram_cap
-            for (int l = L - 1; l >= 0 && r_assigned > total_ram; --l) {
-                int64_t slack = m_ram_cap(dir_meta, l) - m_vram_cap(dir_meta, l);
-                if (slack > 0) {
-                    int64_t dec = min(slack, r_assigned - total_ram);
-                    m_ram_cap(dir_meta, l) -= dec;
-                    r_assigned -= dec;
-                }
-            }
-            // Distribute any remainder round-robin up to E
-            for (int pass = 0; pass < 4 && r_assigned < total_ram; ++pass) {
-                for (int l = 0; l < L && r_assigned < total_ram; ++l) {
-                    if (m_ram_cap(dir_meta, l) < E) {
-                        m_ram_cap(dir_meta, l) += 1;
-                        r_assigned += 1;
-                    }
-                }
-            }
         } else {
-            // Allocate exclusive RAM slots proportionally to layer_weights across layers with
-            // non-resident experts (capped at E - vram_cap[l]), preserving the joint knapsack
-            // priority instead of inverting it toward low-entropy layers.
             int64_t rem_exp_total = 0;
             float rem_w_sum = 0.0f;
             for (int l = 0; l < L; ++l) {
-                int64_t need = E - m_vram_cap(dir_meta, l);
+                const int64_t vcap_l = m_vram_cap(dir_meta, l);
+                const int64_t v_warm_l = vcap_l - ((vcap_l > 0) ? excl_clean_ring(vcap_l) : int64_t{0});
+                const int64_t need = E - v_warm_l;
                 if (need > 0) {
                     rem_exp_total += need;
                     rem_w_sum += (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
@@ -560,7 +543,9 @@ __global__ void tiered_moe_init_kernel(
             const int64_t r_target = min(total_ram, rem_exp_total);
             if (rem_w_sum > 0.0f && r_target > 0) {
                 for (int l = 0; l < L; ++l) {
-                    int64_t need = E - m_vram_cap(dir_meta, l);
+                    const int64_t vcap_l = m_vram_cap(dir_meta, l);
+                    const int64_t v_warm_l = vcap_l - ((vcap_l > 0) ? excl_clean_ring(vcap_l) : int64_t{0});
+                    const int64_t need = E - v_warm_l;
                     if (need <= 0) continue;
                     float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
                     int64_t cap = static_cast<int64_t>(floorf((wl / rem_w_sum) * static_cast<float>(r_target)));
@@ -572,7 +557,9 @@ __global__ void tiered_moe_init_kernel(
                 while (r_assigned < r_target) {
                     int64_t prev = r_assigned;
                     for (int l = 0; l < L && r_assigned < r_target; ++l) {
-                        if (m_ram_cap(dir_meta, l) < E - m_vram_cap(dir_meta, l)) {
+                        const int64_t vcap_l = m_vram_cap(dir_meta, l);
+                        const int64_t v_warm_l = vcap_l - ((vcap_l > 0) ? excl_clean_ring(vcap_l) : int64_t{0});
+                        if (m_ram_cap(dir_meta, l) < E - v_warm_l) {
                             m_ram_cap(dir_meta, l) += 1;
                             r_assigned += 1;
                         }
@@ -617,7 +604,7 @@ __global__ void tiered_moe_init_kernel(
         const int64_t vcap = m_vram_cap(dir_meta, l);
         const int64_t rbase = m_ram_base(dir_meta, l);
         const int64_t rcap = m_ram_cap(dir_meta, l);
-        const bool inclusive = (!full_resident && rcap >= vcap && rcap > 0);
+        const bool inclusive = (!full_resident && rcap >= E);
 
         if (inclusive) {
             // 1. Stream top rcap experts [0 .. rcap) from NVMe into Host RAM
@@ -687,13 +674,11 @@ __global__ void tiered_moe_init_kernel(
             continue;
         }
 
-        const bool exclusive_ram_l = (!full_resident && rcap > 0 && rcap < vcap);
+        const bool exclusive_ram_l = (!full_resident && is_exclusive_ram_layer(vcap, rcap, E));
         // Reserve up to 8 clean free VRAM slots per exclusive layer so runtime promotions can write
         // into a clean free slot while simultaneously demoting the LRU resident victim to Host RAM
         // via full-duplex OPCODE_DEV_TO_HOST with zero data hazard or stall.
-        const int64_t clean_ring = (exclusive_ram_l && vcap >= 16)
-            ? min(int64_t{8}, vcap / 8)
-            : ((exclusive_ram_l && vcap >= 8) ? int64_t{2} : int64_t{0});
+        const int64_t clean_ring = exclusive_ram_l ? excl_clean_ring(vcap) : int64_t{0};
         const int64_t v_warm = vcap - clean_ring;
 
         for (int64_t i = 0; i < v_warm; ++i) {
@@ -1093,10 +1078,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 sc = 0ULL;
             } else if (s_exp_to_loc[own] < 0) {
                 // Never evict a RAM expert that is active in this step (needed for a concurrent RAM hit!).
-                // When RAM is inclusive (rcap >= vcap), use pure recency LRU so hot VRAM-resident
-                // experts keep their RAM backing copy instead of dropping to NVMe upon VRAM eviction.
+                // When RAM is full-inclusive, use pure recency LRU; under exclusive RAM, prefer evicting
+                // any shadowed duplicate before unique RAM-only experts.
                 uint64_t lu = ram_last_use[s] > 1 ? ram_last_use[s] : uint64_t{1};
-                sc = (rcap >= vcap)
+                sc = (!is_exclusive_ram_layer(vcap, rcap, E))
                     ? lu
                     : ((vram_slot[layer * E + own] >= 0) ? lu : ((1ULL << 62) | lu));
             }
@@ -1128,7 +1113,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool exclusive_ram = (rcap > 0 && rcap < vcap);
+        const bool exclusive_ram = is_exclusive_ram_layer(vcap, rcap, E);
         const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
 
         if (tid == 0) {
@@ -2589,8 +2574,9 @@ __global__ void shadow_film_swiglu_gate_up_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2707,8 +2693,9 @@ __global__ void shadow_swiglu_down_res_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2816,8 +2803,9 @@ __global__ void score_horizons_dual_kernel(
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
 
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
@@ -3537,8 +3525,9 @@ __global__ void shadow_film_swiglu_gate_up_mma_i8_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -3646,8 +3635,9 @@ __global__ void shadow_swiglu_down_res_mma_i8_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -3740,8 +3730,9 @@ __global__ void score_horizons_dual_mma_i8_kernel(
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
+        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
         const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        if (rcap_nvme <= 0 || rcap_nvme >= E) return;
+        if (layer_no_nvme_needed(vcap_nvme, rcap_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -3892,15 +3883,15 @@ __global__ void issue_prefetch_kernel(
     if (n_tok <= 0 || budget_m <= 0) return;
 
     const bool has_ram_tier = (s_rcap > 0);
-    const bool exclusive_ram = (has_ram_tier && s_rcap < s_vcap);
+    const bool exclusive_ram = is_exclusive_ram_layer(s_vcap, s_rcap, E);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const bool use_bypass_prefetch = (!is_nvme_warm) && (bypass_cap >= 64) && (exclusive_ram || !has_ram_tier);
     const int nvme_cap = (E >= 512) ? min(max_bg_inflight, 36) : min(max_bg_inflight, 8);
     // Strict background pacing: preserve io_uring headroom for DEMAND misses.
-    // Skip NVMe warm completely when target layer is 100% RAM-resident (rcap >= E).
+    // Skip NVMe warm completely when target layer has no cold NVMe-only experts.
     if (is_nvme_warm) {
-        if (!has_ram_tier || s_rcap >= E) return;
+        if (layer_no_nvme_needed(s_vcap, s_rcap, E)) return;
         if (s_active_inflight >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
         if (s_vcap <= 0 && !use_bypass_prefetch) return;
@@ -4625,7 +4616,7 @@ __global__ void issue_prefetch_kernel(
                     sc = 0ULL;
                 } else {
                     uint64_t lu = ram_last_use[s] > 1 ? ram_last_use[s] : uint64_t{1};
-                    sc = (s_rcap >= s_vcap)
+                    sc = (!exclusive_ram)
                         ? lu
                         : ((vram_slot[target_layer * E + own] >= 0) ? lu : ((1ULL << 62) | lu));
                 }
@@ -5718,6 +5709,225 @@ void tiered_moe_wait_and_gather(
         slab_bytes, b_w1, b_w2, b_w1s, b_w2s);
 }
 
+void tiered_moe_wait_only(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp,
+    torch::Tensor vram_owner, torch::Tensor vram_slot_comp,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
+    int layer, int E
+) {
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_wait_kernel<<<1, 256, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), vram_slot_comp.data_ptr<int32_t>(),
+        ram_owner.data_ptr<int32_t>(), ram_slot_comp.data_ptr<int32_t>(),
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
+        layer, E);
+}
+
+// Asynchronous exact next-tile prefetch for tiled prefill sweeps.
+// Runs right after current tile's wait_and_gather (once current bypass slots have been copied into
+// staging) and immediately before current tile's MoE GEMMs so tile k+1's H2D/NVMe reads overlap
+// with tile k's GPU compute.
+__global__ void tiered_moe_prefill_prefetch_tile_kernel(
+    uint8_t* control_raw,
+    uint64_t* dev_comp,
+    int64_t* dir_meta,
+    int32_t* vram_slot,
+    int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    int32_t* inflight_comp,
+    uint64_t* inflight_cookie,
+    int32_t* ram_inflight_slot,
+    int32_t* ram_inflight_comp,
+    uint64_t* ram_inflight_cookie,
+    int32_t* vram_owner,
+    uint64_t* vram_last_use,
+    uint64_t* vram_pin_step,
+    int32_t* vram_slot_comp,
+    uint64_t* vram_slot_cookie,
+    int32_t* ram_owner,
+    uint64_t* ram_last_use,
+    int32_t* ram_slot_comp,
+    uint64_t* ram_slot_cookie,
+    const int32_t* route_ids,
+    const int32_t* num_valid_ptr,
+    int layer, int E, int T_cap, int top_k, int next_tile_start, int next_tile_end
+) {
+    if (blockIdx.x != 0 || threadIdx.x >= 256) return;
+    if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+
+    const int64_t bypass_base = dir_meta[5];
+    const int64_t bypass_cap = dir_meta[6];
+    if (bypass_cap <= 0 || next_tile_start < 0 || next_tile_start >= E) return;
+
+    const int tid = threadIdx.x;
+    const int e_hi = min(E, next_tile_end);
+    __shared__ uint8_t s_active[SMEM_CAP];
+    __shared__ int32_t s_n_tok;
+    if (tid == 0) {
+        s_n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
+    }
+    for (int e = next_tile_start + tid; e < e_hi; e += 256) {
+        s_active[e] = 0;
+    }
+    __syncthreads();
+
+    const int valid_rk = s_n_tok * top_k;
+    for (int i = tid; i < valid_rk; i += 256) {
+        int e = route_ids[i];
+        if (e >= next_tile_start && e < e_hi) {
+            s_active[e] = 1;
+        }
+    }
+    __syncthreads();
+
+    if (tid != 0) return;
+
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    const bool is_dev = is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = is_dev ? dev_comp : completions_ptr(hdr, dev_comp);
+    const uint64_t ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
+    const uint64_t comp_slots = static_cast<uint64_t>(hdr->completion_slots);
+    const int64_t slab_bytes = dir_meta[2];
+    const uint64_t cur_step = static_cast<uint64_t>(dir_meta[7]);
+    const uint64_t next_step = cur_step + 1;
+    const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
+
+    uint64_t start_tail = hdr->cmd_tail;
+    uint64_t tail = start_tail;
+    uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+    const int64_t max_sub = min(
+        bypass_cap,
+        min(static_cast<int64_t>(ring_cap / 2), static_cast<int64_t>(comp_slots / 2)));
+    int64_t submitted = 0;
+
+    for (int e = next_tile_start; e < e_hi && submitted < max_sub; ++e) {
+        if (s_active[e] == 0) continue;
+        const int idx = layer * E + e;
+
+        int32_t r_inf = ram_inflight_slot[idx];
+        if (r_inf >= 0 && ld_comp_u64(comp + ram_inflight_comp[idx], is_dev) >= ram_inflight_cookie[idx]) {
+            ram_slot[idx] = r_inf;
+            ram_owner[r_inf] = e;
+            ram_slot_comp[r_inf] = -1;
+            ram_inflight_slot[idx] = -1;
+        }
+        if (vram_slot[idx] >= 0 || inflight_slot[idx] >= 0) continue;
+
+        if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, false)) break;
+
+        int32_t dst_vram = -1;
+        for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
+            int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
+            if (vram_pin_step[cand] > cur_step) continue;
+            int32_t cs = vram_slot_comp[cand];
+            if (cs >= 0) {
+                if (ld_comp_u64(comp + cs, is_dev) < vram_slot_cookie[cand]) continue;
+                vram_slot_comp[cand] = -1;
+            }
+            dst_vram = cand;
+            break;
+        }
+        if (dst_vram < 0) break;
+
+        int32_t old_idx = vram_owner[dst_vram];
+        if (old_idx >= 0) {
+            if (inflight_slot[old_idx] == dst_vram && inflight_is_bypass[old_idx] == 1) {
+                inflight_slot[old_idx] = -1;
+                inflight_is_bypass[old_idx] = 0;
+            }
+        }
+        vram_owner[dst_vram] = idx;
+        vram_pin_step[dst_vram] = next_step;
+        vram_last_use[dst_vram] = next_step;
+
+        uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
+        uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+
+        TransferCommand cmd{};
+        cmd.priority = PRIO_PREFETCH;
+        cmd.extent_id = static_cast<uint32_t>(idx);
+        cmd.completion_slot = cslot;
+        cmd.device_offset = static_cast<uint64_t>(dst_vram) * static_cast<uint64_t>(slab_bytes);
+        cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+        cmd.epoch = epoch;
+        cmd.signal_value = cookie;
+
+        int32_t rslot = ram_slot[idx];
+        if (rslot >= 0) {
+            cmd.opcode = OPCODE_HOST_TO_DEV;
+            cmd.host_offset = static_cast<uint64_t>(rslot) * static_cast<uint64_t>(slab_bytes);
+            ram_last_use[rslot] = next_step;
+            ram_slot_comp[rslot] = static_cast<int32_t>(cslot);
+            ram_slot_cookie[rslot] = cookie;
+        } else {
+            cmd.opcode = OPCODE_DISK_TO_DEV;
+            cmd.host_offset = BOUNCE_HOST_OFFSET;
+        }
+
+        vram_slot_comp[dst_vram] = static_cast<int32_t>(cslot);
+        vram_slot_cookie[dst_vram] = cookie;
+        inflight_slot[idx] = dst_vram;
+        inflight_is_bypass[idx] = 1;
+        inflight_comp[idx] = static_cast<int32_t>(cslot);
+        inflight_cookie[idx] = cookie;
+
+        stage_cmd(hdr, ring_cap, tail, cached_head, cmd, false);
+        ++submitted;
+    }
+
+    if (tail > start_tail) {
+        commit_ring_tail(hdr, tail);
+    }
+}
+
+void tiered_moe_prefill_prefetch_tile(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor inflight_comp, torch::Tensor inflight_cookie,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp, torch::Tensor ram_inflight_cookie,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor route_ids, c10::optional<torch::Tensor> num_valid_tokens,
+    int layer, int E, int next_tile_start, int next_tile_end
+) {
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    int T_cap = static_cast<int>(route_ids.size(0));
+    int top_k = static_cast<int>(route_ids.size(1));
+    const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    tiered_moe_prefill_prefetch_tile_kernel<<<1, 256, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
+        vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+        vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+        ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
+        ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+        route_ids.data_ptr<int32_t>(), nv_ptr,
+        layer, E, T_cap, top_k, next_tile_start, next_tile_end);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -5727,4 +5937,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("tiered_moe_predict_shadow_recur_and_issue", &tiered_moe_predict_shadow_recur_and_issue);
     m.def("tiered_moe_embed_prefetch", &tiered_moe_embed_prefetch);
     m.def("tiered_moe_wait_and_gather", &tiered_moe_wait_and_gather);
+    m.def("tiered_moe_wait_only", &tiered_moe_wait_only);
+    m.def("tiered_moe_prefill_prefetch_tile", &tiered_moe_prefill_prefetch_tile);
 }

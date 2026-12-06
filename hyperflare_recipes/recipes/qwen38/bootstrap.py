@@ -403,7 +403,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         num_layers=g.num_hidden_layers, num_experts=g.num_experts, hidden_size=g.hidden_size,
         intermediate_size=g.moe_intermediate_size // shard.world_size, top_k=g.num_experts_per_tok,
         kernel_cache=config.kernel_cache,
-        s_active_decode=96, s_active_prefill=128,
+        s_active_decode=128, s_active_prefill=128, max_decode_tokens=12,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
     )
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
@@ -555,7 +555,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
-                geometry=g)
+                geometry=g,
+                pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers))
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
