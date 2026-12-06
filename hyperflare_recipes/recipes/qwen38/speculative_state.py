@@ -22,21 +22,25 @@ from .ple import PLEMetadata
 @triton.jit
 def _validate_round(Slots, Epochs, Live, Generation, Status, Error, Pending, Consumed,
                     Limits, LIMITED: tl.constexpr,
-                    ROWS: tl.constexpr, WIDTH: tl.constexpr, CONTEXT: tl.constexpr,
+                    ROWS: tl.constexpr, WIDTH: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
                     CONSUMED_STRIDE: tl.constexpr, SLOTS: tl.constexpr = 4):
     slot = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
-    match = (rows < ROWS) & (rows < tl.load(Live))
-    match &= tl.load(Slots + rows, rows < ROWS, other=-1) == slot
-    match &= tl.load(Epochs + rows, rows < ROWS, other=-1) == tl.load(Generation + slot)
+    live = tl.load(Live)
+    in_rows = (rows < ROWS) & (rows < live)
+    match = in_rows & (tl.load(Slots + rows, in_rows, other=-1) == slot)
+    match &= tl.load(Epochs + rows, in_rows, other=-1) == tl.load(Generation + slot)
     count = tl.sum(match.to(tl.int32), 0)
     if (count > 0) & (tl.load(Status + slot) == 1):
         position = tl.load(Consumed + slot * CONSUMED_STRIDE)
-        valid = (count == 1) & (tl.load(Live) <= ROWS)
+        valid = (count == 1) & (live <= ROWS)
         length = WIDTH
+        total_tokens = live * WIDTH
         if LIMITED:
-            length = tl.sum(tl.where(match, tl.load(Limits + rows, rows < ROWS, other=0), 0), 0)
-        valid &= (length >= 1) & (length <= WIDTH)
+            row_limits = tl.load(Limits + rows, in_rows, other=0)
+            length = tl.sum(tl.where(match, row_limits, 0), 0)
+            total_tokens = tl.sum(tl.where(in_rows, row_limits, 0), 0)
+        valid &= (length >= 1) & (length <= WIDTH) & (total_tokens <= TOKENS)
         valid &= (position >= 0) & (position + length <= CONTEXT) & (tl.load(Pending + slot) >= 0)
         if not valid:
             tl.store(Status + slot, 3)
@@ -48,21 +52,39 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
                            Delta, Tokens, Cu, ConvSlots, Fresh, StateIndices, Accepted,
                            NumSeqs, NumTokens, RequestIds, QueryPositions, Rope, SequenceLengths,
                            SlotMapping, PhysicalPages, PackedPages, Limits, StateRows, RawSlots, LIMITED: tl.constexpr,
-                           ROWS: tl.constexpr, WIDTH: tl.constexpr, CANDIDATE_STRIDE: tl.constexpr,
-                           PAGES: tl.constexpr, DELTA_STRIDE: tl.constexpr,
+                           ROWS: tl.constexpr, ROWS_P2: tl.constexpr, WIDTH: tl.constexpr, TOKENS: tl.constexpr,
+                           CANDIDATE_STRIDE: tl.constexpr, PAGES: tl.constexpr, DELTA_STRIDE: tl.constexpr,
                            BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
     live = tl.minimum(tl.load(Live), ROWS)
     active = (row < live) & (tl.load(Active + row) != 0) & (slot >= 0) & (slot < SLOTS)
-    start = row * WIDTH
+
+    rows_vec = tl.arange(0, ROWS_P2)
+    r_in = rows_vec < ROWS
+    r_live = r_in & (rows_vec < live)
+    r_slot = tl.load(Slots + rows_vec, r_in, other=-1)
+    r_active = r_live & (tl.load(Active + rows_vec, r_in, other=0) != 0) & (r_slot >= 0) & (r_slot < SLOTS)
+    if LIMITED:
+        r_lim = tl.load(Limits + rows_vec, r_in, other=0)
+    else:
+        r_lim = tl.full((ROWS_P2,), WIDTH, tl.int32)
+    r_lim = tl.minimum(tl.maximum(r_lim, 0), WIDTH)
+    r_len = tl.where(r_active, r_lim, 0)
+    r_ends = tl.cumsum(r_len, 0)
+    total = tl.minimum(tl.max(tl.where(r_in, r_ends, 0), 0), TOKENS)
+    raw_end = tl.sum(tl.where(rows_vec == row, r_ends, 0), 0)
+    own_len = tl.sum(tl.where(rows_vec == row, r_len, 0), 0)
+    start = tl.minimum(raw_end - own_len, TOKENS)
+    length = tl.minimum(own_len, TOKENS - start)
+
     position = tl.load(Positions + row)
     model_slot = tl.load(StateRows + slot * 8, active, other=-1)
-    tl.store(Cu + row, tl.minimum(row, live) * WIDTH)
+    tl.store(Cu + row, start)
     if row == 0:
-        tl.store(Cu + ROWS, live * WIDTH)
+        tl.store(Cu + ROWS, total)
         tl.store(NumSeqs, live)
-        tl.store(NumTokens, live * WIDTH)
+        tl.store(NumTokens, total)
     tl.store(ConvSlots + row, model_slot)
     tl.store(RawSlots + row, tl.where(active, slot + 1, -1))
     tl.store(Fresh + row, False)
@@ -72,24 +94,20 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
     # Verification resumes from and commits into the request's live state row; later columns are unused.
     indices = tl.where(columns == 0, tl.load(StateRows + slot * 8, active, other=0), 0)
     tl.store(StateIndices + row * 8 + columns, tl.where(active, indices, 0))
-    length = WIDTH
-    if LIMITED:
-        length = tl.load(Limits + row)
     tl.store(SequenceLengths + row, tl.where(active, position + length, 0))
     offsets = tl.arange(0, triton.next_power_of_2(WIDTH))
-    valid = offsets < WIDTH
-    token = tl.load(Candidates + row * CANDIDATE_STRIDE + offsets, active & valid, other=248044)
+    in_context = active & (offsets < length) & (start + offsets < TOKENS)
+    token = tl.load(Candidates + row * CANDIDATE_STRIDE + offsets, in_context, other=248044)
     token = tl.where(offsets == 0, tl.load(Pending + row), token)
-    tl.store(Tokens + start + offsets, tl.where(active, token, 248044), valid)
+    tl.store(Tokens + start + offsets, token, in_context)
     logical = position + offsets
-    in_context = active & (offsets < length)
-    page = tl.load(PhysicalPages + slot * PAGES + logical // 64, in_context & valid, other=-1)
-    tl.store(RequestIds + start + offsets, tl.where(in_context, row, -1), valid)
-    tl.store(QueryPositions + start + offsets, tl.where(in_context, logical, -1), valid)
-    tl.store(SlotMapping + start + offsets, tl.where(in_context, page * 64 + logical % 64, -1), valid)
+    page = tl.load(PhysicalPages + slot * PAGES + logical // 64, in_context, other=-1)
+    tl.store(RequestIds + start + offsets, row, in_context)
+    tl.store(QueryPositions + start + offsets, logical, in_context)
+    tl.store(SlotMapping + start + offsets, page * 64 + logical % 64, in_context)
     delta = tl.load(Delta + model_slot * DELTA_STRIDE, active, other=0)
     for axis in tl.static_range(3):
-        tl.store(Rope + (start + offsets) * 3 + axis, tl.where(in_context, logical + delta, -1), valid)
+        tl.store(Rope + (start + offsets) * 3 + axis, logical + delta, in_context)
     for block in range(tl.cdiv(PAGES, BLOCK)):
         page_indices = block * BLOCK + tl.arange(0, BLOCK)
         pages = tl.load(PhysicalPages + slot * PAGES + page_indices, active & (page_indices < PAGES), other=-1)
@@ -98,15 +116,15 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
 
 @triton.jit
 def _commit_hidden(Hidden, Residual, SavedHidden, SavedResidual, Rope, SavedRope, Slots, Count,
-                   PreviousAccepted, StateRows, WIDTH: tl.constexpr, HS: tl.constexpr, RS: tl.constexpr,
+                   PreviousAccepted, StateRows, Cu, TOKENS: tl.constexpr, HS: tl.constexpr, RS: tl.constexpr,
                    RPS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
                    HIDDEN: tl.constexpr = 2560, RESIDUAL: tl.constexpr = 10240):
     row, tile = tl.program_id(0), tl.program_id(1)
     slot, count = tl.load(Slots + row), tl.load(Count + row)
     state_row = tl.load(StateRows + slot * 8, (slot >= 0) & (slot < SLOTS), other=0)
-    active = (count > 0) & (slot >= 0) & (slot < SLOTS)
+    offset = tl.load(Cu + row).to(tl.int64) + count - 1
+    active = (count > 0) & (slot >= 0) & (slot < SLOTS) & (offset >= 0) & (offset < TOKENS)
     channel = tile * BLOCK + tl.arange(0, BLOCK)
-    offset = row * WIDTH + count - 1
     residual = tl.load(Residual + offset * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
     tl.store(SavedResidual + state_row * RS + channel, residual, active & (channel < RESIDUAL))
     hidden = tl.load(Hidden + offset * HIDDEN + channel, active & (channel < HIDDEN), other=0)
@@ -114,7 +132,7 @@ def _commit_hidden(Hidden, Residual, SavedHidden, SavedResidual, Rope, SavedRope
     if tile == 0:
         tl.store(PreviousAccepted + slot, count, active)
         axes = tl.arange(0, 4)
-        rope = tl.load(Rope + (row * WIDTH + count - 1) * 3 + axes, active & (axes < 3), other=-1)
+        rope = tl.load(Rope + offset * 3 + axes, active & (axes < 3), other=-1)
         tl.store(SavedRope + state_row * RPS + axes, rope, active & (axes < 3))
 
 
@@ -127,13 +145,16 @@ class PreparedVerificationState:
     """
 
     def __init__(self, inputs, requests, pool, candidates, previous_accepted,
-                 *, width: int, rows: int, token_limits=None):
+                 *, width: int, rows: int, token_limits=None, target_token_capacity: int | None = None):
         if type(width) is not int or not 1 <= width <= 8 or (rows not in BATCH_CAPACITIES or rows > requests.capacity):
-            raise ValueError("verification requires width 1 through 8 and a power-of-two batch within request capacity")
+            raise ValueError("verification requires width 1 through 8 and a prepared batch within request capacity")
         if candidates.dtype != torch.int64 or candidates.shape != (requests.capacity, 8):
             raise ValueError("verification candidates require int64 [capacity,8]")
+        tokens = rows * width if target_token_capacity is None else target_token_capacity
+        if type(tokens) is not int or not rows <= tokens <= rows * width:
+            raise ValueError("packed verification token capacity must lie within [rows, rows * width]")
         self.inputs, self.requests, self.pool = inputs, requests, pool
-        self.tokens, self.rows, self.mode, self.width = rows * width, rows, "decode", width
+        self.tokens, self.rows, self.mode, self.width = tokens, rows, "decode", width
         self.previous_accepted = previous_accepted
         device = inputs.token_ids.device
         self.token_ids = torch.full((self.tokens,), 248044, dtype=torch.int64, device=device)
@@ -154,7 +175,7 @@ class PreparedVerificationState:
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, requests.generation,
              requests.status, requests.error_code, requests.pending_token, requests.consumed_tokens,
              inputs.query_lengths if token_limits is None else token_limits, token_limits is not None,
-             rows, width, inputs.page_tables.shape[1] * 64, requests.consumed_tokens.stride(0), requests.capacity), (requests.capacity, 1, 1))
+             rows, width, self.tokens, inputs.page_tables.shape[1] * 64, requests.consumed_tokens.stride(0), requests.capacity), (requests.capacity, 1, 1))
         g, q, t = self.gdn, self.qsa, self.token_state
         self._metadata = compile_kernel(_verification_metadata,
             (inputs.row_slot_ids, inputs.live_rows, t.active, t.positions, t.pending_tokens,
@@ -163,7 +184,7 @@ class PreparedVerificationState:
              q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths, q.slot_mapping,
              inputs.page_tables, q.main_block_table,
              inputs.query_lengths if token_limits is None else token_limits, inputs.request_state_rows, q.raw_state_slot_ids, token_limits is not None,
-             rows, width, candidates.stride(0),
+             rows, triton.next_power_of_2(rows), width, self.tokens, candidates.stride(0),
              inputs.page_tables.shape[1], pool.rope_delta.stride(0), 128, requests.capacity), (rows, 1, 1))
 
     def prepare_hidden(self, hidden, sample):
@@ -256,7 +277,7 @@ class PreparedVerificationState:
         saved_rope = pool.region("target_residual_position")
         self._commit.append(compile_kernel(_commit_hidden,
             (hidden, residual, pool.last_hidden, saved_residual, self.qsa.rope_positions, saved_rope, slots,
-             emitted_count, self.previous_accepted, self.inputs.request_state_rows, self.width,
-             pool.last_hidden.stride(0), saved_residual.stride(0), saved_rope.stride(0), 1024, self.requests.capacity,
-             g.hidden_size, g.residual_width),
+             emitted_count, self.previous_accepted, self.inputs.request_state_rows, self.gdn.query_start_loc,
+             self.tokens, pool.last_hidden.stride(0), saved_residual.stride(0), saved_rope.stride(0), 1024,
+             self.requests.capacity, g.hidden_size, g.residual_width),
             (self.rows, triton.cdiv(g.residual_width, 1024), 1)))

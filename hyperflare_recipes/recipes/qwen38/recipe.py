@@ -138,7 +138,7 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.enabled:
+            if self.tiered_moe_offload.uses_shared_extents:
                 raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
@@ -357,6 +357,7 @@ RECIPE = Recipe(
             draft_tokens=5,
             max_draft_tokens=7,
             token_capacity=128,
+            packed_verification=True,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
@@ -420,6 +421,7 @@ QWEN4_35B_RECIPE = Recipe(
             draft_tokens=5,
             max_draft_tokens=7,
             token_capacity=128,
+            packed_verification=True,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),

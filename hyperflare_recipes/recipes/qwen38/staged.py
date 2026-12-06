@@ -1077,10 +1077,15 @@ class _SpeculativeTailStage:
         inputs = self.inputs
         token_limits = inputs.query_lengths[:b]
         slots = inputs.row_slot_ids[:b]
+        cols = torch.arange(w, device=slots.device)
+        cu = runtime.gdn.query_start_loc[:b].long()
+        idx = (cu[:, None] + cols[None, :]).clamp(0, self.tokens - 1)
+        logits_bw = logits[idx]
+        tokens_bw = runtime.ple.token_ids[idx]
         target_scratch = bind_scratch(self.target.layout, device=slots.device)
         target_probs = self.target.run(
             target_scratch,
-            logits.view(b, w, -1),
+            logits_bw,
             candidates=drafts,
             slots=slots,
             generations=inputs.row_generations[:b],
@@ -1105,9 +1110,9 @@ class _SpeculativeTailStage:
             token_limits=token_limits,
         )
         committed = self.commit(
-            logits.view(b, w, -1),
+            logits_bw,
             acceptance=acceptance,
-            inputs=runtime.ple.token_ids.view(b, w),
+            inputs=tokens_bw,
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
@@ -1118,14 +1123,15 @@ class _SpeculativeTailStage:
             self.gdn_commit(committed.emitted_count, records=records, metadata=runtime.gdn)
         for field_name, backup in zip(DRAFT_RAW_FIELDS, raw_backup, strict=True):
             getattr(self.mtp_cache, field_name).copy_(backup)
-        residual_bw = residual.view(b, w, self.residual_width)
+        residual_bw = residual[idx]
+        rope_bw = runtime.qsa.rope_positions[idx]
         absorb_hidden = torch.cat((previous[:, None, :], residual_bw[:, :-1]), dim=1)
-        absorb_rope = torch.cat((previous_rope[:, None, :], runtime.qsa.rope_positions.view(b, w, 3)[:, :-1]), dim=1)
+        absorb_rope = torch.cat((previous_rope[:, None, :], rope_bw[:, :-1]), dim=1)
         metadata = self.absorb_metadata.set(
             slots,
             committed.emitted_count.long(),
             before - 1,
-            runtime.ple.token_ids,
+            tokens_bw,
             absorb_hidden,
             absorb_rope,
             self.draft_tables,
@@ -1495,9 +1501,9 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         ("tail_meta", len(tail_meta_specs)),
         ("spec_tail", len(spec_tail_specs)),
     ) + ((("gdn_records", 3),) if has_gdn_records else ())
-    begin_sig = ("spec_begin", spec_round.name, b, w, pages, has_gdn_records)
+    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, pages, has_gdn_records)
     begin_stage = CompiledStage(
-        key=f"qwen38.spec_begin.b{b}.w{w}",
+        key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),
         example_args=None,
         variant=variant,
@@ -1543,6 +1549,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         spec_round.name,
         b,
         w,
+        tokens,
         pages,
         has_gdn_records,
         prev_kind,

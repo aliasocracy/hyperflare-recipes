@@ -29,7 +29,7 @@ class SpeculativePreparation:
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages,
                  runtime=None, vocabulary_runtime=None, result_runtime=None, qsa_gather_runtime=None,
-                 coordinator=None, verification_width=8, sampling_workspace=None):
+                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None):
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
         self.qsa_gather_runtime = qsa_gather_runtime
@@ -47,7 +47,8 @@ class SpeculativePreparation:
         self.verification_width = verification_width
         self.sampling_workspace = sampling_workspace
         b, w = requests.capacity, verification_width
-        self.verification_residual = torch.zeros((b * w, g.residual_width), dtype=torch.bfloat16, device=device)
+        residual_tokens = b * w if max_packed_tokens is None else max(b, int(max_packed_tokens))
+        self.verification_residual = torch.zeros((residual_tokens, g.residual_width), dtype=torch.bfloat16, device=device)
         self.mtp_scratch = MTPScratch.allocate(prefill_capacity, requests.capacity, device, world_size=weights.shard.world_size,
             hyperconnection_lowrank=mtp_weights.module.hyper_connection_mixer.input_mix_weight_down.weight.shape[0],
             geometry=g)
@@ -93,8 +94,9 @@ class SpeculativePreparation:
     def resume(self, resume):
         return resume
 
-    def round(self, batch, width, name):
-        operation = PreparedSpeculativeRound(self, batch, width, name, decoder_factory=PreparedDecoder)
+    def round(self, batch, width, name, *, target_token_capacity=None):
+        operation = PreparedSpeculativeRound(self, batch, width, name, decoder_factory=PreparedDecoder,
+            target_token_capacity=target_token_capacity)
         self.owners.append(operation)
         return operation
 
@@ -186,22 +188,28 @@ class PreparedPrefillAbsorption:
 class PreparedSpeculativeRound:
     """One graph contains every draft, all target rows, acceptance and state commit."""
 
-    def __init__(self, owner, batch, width, name, *, decoder_factory, residual_output=None):
+    def __init__(self, owner, batch, width, name, *, decoder_factory, residual_output=None,
+                 target_token_capacity=None):
         self.owner, self.batch, self.width = owner, batch, width
         if not 1 <= width <= owner.verification_width:
             raise ValueError("round exceeds prepared verification scratch capacity")
+        tokens = batch * width if target_token_capacity is None else target_token_capacity
+        if type(tokens) is not int or not batch <= tokens <= batch * width:
+            raise ValueError("packed verification capacity must cover the request batch within its width bounds")
+        self.target_token_capacity = tokens
         device = owner.pool.backing.device
         self.token_limits = owner.inputs.query_lengths[:batch]
         self.state = PreparedVerificationState(owner.inputs, owner.requests, owner.pool,
-            owner.candidates, owner.previous_accepted, width=width, rows=batch, token_limits=self.token_limits)
-        scratch = owner.scratch.rows(batch * width, batch * width)
-        self.target_residual = (owner.verification_residual[:batch * width]
+            owner.candidates, owner.previous_accepted, width=width, rows=batch, token_limits=self.token_limits,
+            target_token_capacity=tokens)
+        scratch = owner.scratch.rows(tokens, tokens)
+        self.target_residual = (owner.verification_residual[:tokens]
                                 if residual_output is None else residual_output)
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (residual_output is None
                 and getattr(owner, "qsa_gather_runtime", None) is not None
-                and batch * width <= 128
+                and tokens <= 128
                 and owner.context % (64 * owner.weights.shard.world_size) == 0)
             else {}
         )
@@ -214,7 +222,7 @@ class PreparedSpeculativeRound:
         owner.decoders.append(getattr(self.decoder, "forward", self.decoder))
         self.draft_metadata = owner.draft_metadata(batch, batch)
         self.draft = owner.mtp(self.draft_metadata, f"{name}.draft") if width > 1 else None
-        self.absorb_metadata = owner.draft_metadata(batch * width, batch)
+        self.absorb_metadata = owner.draft_metadata(tokens, batch)
         self.absorb = owner.mtp(self.absorb_metadata, f"{name}.absorb", cache_only=True)
         self.before = torch.zeros(batch, dtype=torch.int64, device=device)
         self.pending = torch.zeros(batch, dtype=torch.int64, device=device)
@@ -241,8 +249,16 @@ class PreparedSpeculativeRound:
         if self.operations is not None:
             return
         o, b, w = self.owner, self.batch, self.width
+        device = o.pool.backing.device
         slots, epochs = o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b]
-        target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1),
+        if self.target_token_capacity == b * w:
+            logits_example = self.decoder.scratch.logits.view(b, w, -1)
+            tokens_example = self.state.token_ids.view(b, w)
+        else:
+            logits_example = torch.zeros((b, w, o.requests.vocab_size),
+                dtype=self.decoder.scratch.logits.dtype, device=device)
+            tokens_example = torch.zeros((b, w), dtype=torch.int64, device=device)
+        target = PreparedSpeculativeDistributions(logits_example,
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
@@ -258,8 +274,8 @@ class PreparedSpeculativeRound:
         prepare_sampling_broadcasts(proposals, verify, collectives=o.collectives, session=o.session,
                                     name=self.name, result_runtime=getattr(o, "result_runtime", None))
         commit = PreparedSpeculativeCommit(o.requests, verify.output,
-            self.state.token_ids.view(b, w), slots, epochs, o.inputs.live_rows,
-            o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
+            tokens_example, slots, epochs, o.inputs.live_rows,
+            o.completion, o.frame, o.sequence, logits=logits_example, rng=o.rng,
             draft_context_lag=1, token_limits=self.token_limits)
         commit.prepare()
         self.state.prepare_commit(commit.emitted_count, commit.consumed_before,
@@ -367,8 +383,12 @@ class PreparedSpeculativeRound:
         runtime = self.state.begin_runtime(candidates, inputs)
         hidden, logits, auxiliary, records = (self.decoder(runtime) if packing is None
                                                else self.decoder(runtime, packing))
+        cu = runtime.gdn.query_start_loc[:b].long()
+        idx = (cu[:, None] + columns[None, :]).clamp(0, self.target_token_capacity - 1)
+        logits_bw = logits[idx]
+        tokens_bw = runtime.ple.token_ids[idx]
         target_scratch = bind_scratch(target.layout, device=slots.device)
-        target_probs = target.run(target_scratch, logits.view(b, w, -1), candidates=drafts, slots=slots,
+        target_probs = target.run(target_scratch, logits_bw, candidates=drafts, slots=slots,
             generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size, consume_inputs=True),
@@ -376,8 +396,8 @@ class PreparedSpeculativeRound:
         acceptance = verify.run(verify_scratch, draft_probabilities, target_probs, target_scratch["valid"],
                                 consume_inputs=True, drafts=drafts, draft_valid=draft_valid, slots=slots,
                                 generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
-        committed = commit(logits.view(b, w, -1), acceptance=acceptance,
-                           inputs=runtime.ple.token_ids.view(b, w),
+        committed = commit(logits_bw, acceptance=acceptance,
+                           inputs=tokens_bw,
                            slots=slots, generations=inputs.row_generations[:b],
                            live_rows=inputs.live_rows, token_limits=token_limits)
         self.state.commit_runtime(runtime, hidden, auxiliary.residual, committed.emitted_count)
@@ -385,11 +405,12 @@ class PreparedSpeculativeRound:
             self.gdn_commit(committed.emitted_count, records=records, metadata=runtime.gdn)
         for name, backup in raw_backup.items():
             getattr(o.cache[mtp_layer_idx], name).copy_(backup)
-        residual = auxiliary.residual.view(b, w, residual_width)
-        hidden = torch.cat((previous[:, None, :], residual[:, :-1]), dim=1)
-        rope = torch.cat((previous_rope[:, None, :], runtime.qsa.rope_positions.view(b, w, 3)[:, :-1]), dim=1)
+        residual_bw = auxiliary.residual[idx]
+        rope_bw = runtime.qsa.rope_positions[idx]
+        absorb_hidden = torch.cat((previous[:, None, :], residual_bw[:, :-1]), dim=1)
+        absorb_rope = torch.cat((previous_rope[:, None, :], rope_bw[:, :-1]), dim=1)
         metadata = self.absorb_metadata.set(slots, committed.emitted_count.long(), before - 1,
-            runtime.ple.token_ids, hidden, rope, o.draft_tables, capacity=w)
+            tokens_bw, absorb_hidden, absorb_rope, o.draft_tables, capacity=w)
         self.absorb(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
         if packing is not None:
             return auxiliary.mixed

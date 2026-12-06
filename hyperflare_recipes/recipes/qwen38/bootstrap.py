@@ -181,7 +181,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
-        if self.expert_scale_compression is not None and self.tiered_moe_offload.enabled:
+        if self.expert_scale_compression is not None and self.tiered_moe_offload.uses_shared_extents:
             raise ValueError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
@@ -272,7 +272,7 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def token_capacity(self):
         return max(self.prefill_chunk_size,
-                   max((b * w for b, w in self.speculative_shapes), default=0) if self.mtp else self.request_capacity,
+                   max((p for _, _, p in self.speculative_round_shapes), default=0) if self.mtp else self.request_capacity,
                    max((p + (b - 1) * w for _, b, w, p in self.mixed_shapes), default=0))
 
     @property
@@ -288,7 +288,33 @@ class PreparationConfig(BasePreparationConfig):
                                         self.speculative_token_capacity if enabled else None))
 
     @property
+    def packed_verification(self) -> bool:
+        return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
+
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        if not self.mtp:
+            return ()
+        if self.packed_verification:
+            from ignition.components.capacity import parallel_speculative_shapes
+
+            return parallel_speculative_shapes(
+                self.max_active,
+                self.speculative_widths,
+                self.speculative_token_capacity,
+                self.speculative_graph_budget,
+                fixed_width=self.speculative_fixed_width,
+            )
+        from ignition.components.capacity import speculative_shapes
+
+        return tuple((b, w, b * w) for b, w in speculative_shapes(
+            self.max_active, self.speculative_widths, self.speculative_token_capacity,
+        ))
+
+    @property
     def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if self.packed_verification:
+            return tuple(sorted({(b, w) for b, w, _ in self.speculative_round_shapes}))
         from ignition.components.capacity import speculative_shapes
 
         return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -301,7 +327,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self):
-        return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
+        return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None):
@@ -590,8 +616,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         num_layers=g.num_hidden_layers, num_experts=g.num_experts, hidden_size=g.hidden_size,
         intermediate_size=g.moe_intermediate_size // shard.world_size, top_k=g.num_experts_per_tok,
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=128, s_active_prefill=128, max_decode_tokens=12,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
+        rank=shard.rank, world_size=shard.world_size,
     )
     spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
     include_replicated_row_shard = (
@@ -643,7 +671,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             draft_head = converters[config.draft_head_quantization](head)
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
-    sample_rows = max(batch * width for batch, width in config.speculative_shapes) if config.mtp else config.request_capacity
+    if config.mtp:
+        sample_rows = (
+            max((b * w for b, w, _ in config.speculative_round_shapes), default=config.request_capacity)
+            if has_dflash
+            else max((p for _, _, p in config.speculative_round_shapes), default=config.request_capacity)
+        )
+    else:
+        sample_rows = config.request_capacity
     sample_rows += bool(config.mixed_shapes)
     coordinator = CollectivePreparation(group) if group is not None else None
     ipc = None if core_storage is None else core_storage.peer_storage
@@ -755,7 +790,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
-                                         qsa_gather_runtime=qsa_decode_gather_collective)
+                                         qsa_gather_runtime=qsa_decode_gather_collective,
+                                         max_packed_tokens=max((p for _, _, p in config.speculative_round_shapes),
+                                                               default=config.request_capacity))
 
                 speculation = SpeculativePreparation(weights=weights, **draft_options,
                     pool=state, requests=requests, inputs=inputs, scratch=scratch, workspaces=workspaces,
@@ -775,16 +812,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                               + len(terminal_capacities)
                                               + 4 * len(config.batch_capacities))
                        + (len(config.batch_capacities) if False in graph_modes else 0)
-                       + (len(config.speculative_shapes) if config.mtp else 0)
+                       + (len(config.speculative_round_shapes) if config.mtp else 0)
                        + len(config.mixed_shapes))
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
-            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0):
+            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
+                    packed_token_capacity=0):
                 if kind == "scored_prefill":
                     function = PreparedScoredPrefill(function, requests, inputs)
                     fields = (*fields, "prompt_target_tokens")
                 functions[name] = function
                 signatures[name] = GraphSignature(kind, batch, tokens, tuple(fields), speculation_enabled=enabled,
-                                                  prefill_capacity=prefill_capacity)
+                                                  prefill_capacity=prefill_capacity,
+                                                  packed_token_capacity=packed_token_capacity)
                 stage.update(advance=1)
 
             vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
@@ -876,13 +915,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             if speculation is not None:
                 fields = (*inputs.buffers(), "sampling_grammar_mask",
                           *(("draft_page_tables",) if has_mtp else ()))
-                for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                    name = f"speculative{batch}x{width}"
-                    operation = speculation.round(batch, width, name)
+                for batch, width, packed in sorted(config.speculative_round_shapes,
+                                                   key=lambda shape: (shape[2], shape[0]), reverse=True):
+                    name = (f"speculative{batch}x{width}"
+                            if not config.packed_verification or width == 1
+                            else f"speculative{batch}x{width}p{packed}")
+                    operation = speculation.round(batch, width, name, target_token_capacity=packed)
                     operation.prepare()
                     if not has_dflash:
                         operation.functional(session=session)
-                    add(name, operation, "speculative", batch, width, fields, enabled=True)
+                    add(name, operation, "speculative", batch, width, fields, enabled=True,
+                        packed_token_capacity=packed)
                 decoders.extend(speculation.decoders)
                 owners.append(speculation)
 
@@ -1033,8 +1076,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         if speculation is not None:
             memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
                 speculative_widths=config.speculative_widths,
-            speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_shapes=config.speculative_shapes,
+                speculative_round_shapes=config.speculative_round_shapes,
+                speculative_graph_budget=config.speculative_graph_budget,
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)

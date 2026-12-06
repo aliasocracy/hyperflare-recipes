@@ -228,7 +228,7 @@ def test_proposal_precision_is_independent_plan_metadata(draft, markov, monkeypa
     assert values.get("speculation.markov_head_quantization", "") == (markov or "")
     if draft or markov:
         with pytest.raises(UsageError, match="positive learned"):
-            derive(model=model, parameters=replace(params, speculation=replace(DRAFTING, draft_tokens=0)))
+            derive(model=model, parameters=replace(params, speculation=replace(DRAFTING, draft_tokens=0, mtp_only=False)))
 
 
 def test_mla_arithmetic_is_explicit_plan_metadata_without_changing_capacity():
@@ -438,12 +438,12 @@ def test_speculation_settings_select_weights_rows_and_pages():
 
 
 def test_speculation_settings_are_validated_and_described():
-    assert DRAFTING.widths == (1, 2, 3, 4) and DRAFTING.fixed_width is None
+    assert DRAFTING.widths == (1, 2, 4) and DRAFTING.fixed_width is None
     fixed = SpeculationParameters(2, adaptive=False)
     assert fixed.widths == (1, 2, 3) and fixed.fixed_width == 3
     assert SpeculationParameters(0).widths == (1,) and SpeculationParameters(0, adaptive=False).fixed_width == 1
     record = derive(speculation=SpeculationParameters(5)).to_dict()["speculation"]
-    assert record == {"draft_tokens": 5, "adaptive": True, "mtp_only": False,
+    assert record == {"draft_tokens": 5, "adaptive": True, "mtp_only": True,
                       "packed_verification": False, "draft_prefix_selection": "cpu"}
     assert derive(speculation=SpeculationParameters(5, packed_verification=True, graph_budget=64)).to_dict()["speculation"]["packed_verification"]
     assert display.speculation(None) == "off"
@@ -686,7 +686,7 @@ def test_draft_body_quantization_requires_dflash2_and_positive_depth():
     with pytest.raises(UsageError, match="positive learned draft depth"):
         params = replace(
             RECIPE.parameters, max_concurrency=1,
-            speculation=replace(RECIPE.speculation, draft_tokens=0, method="dflash2", graph_budget=None),
+            speculation=replace(RECIPE.speculation, draft_tokens=0, mtp_only=False, method="dflash2", graph_budget=None),
             draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_body_quantization="mxfp8"),
         )
         planning.fit(RECIPE, RECIPE.checkpoints[0], devices, parameters=params, reserve_bytes=0)

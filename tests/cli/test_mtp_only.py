@@ -26,29 +26,30 @@ def selected(*flags, command="export"):
 
 
 @pytest.mark.parametrize("command", ["export", "debug-serve", "bench"])
-def test_mtp_only_is_explicit_and_preserves_speculative_capacities(command):
+def test_include_no_mtp_is_explicit_and_default_is_mtp_only(command):
     default = selected(command=command)
-    assert not default.mtp_only
-    assert selected("--mtp-only", command=command) == replace(default, mtp_only=True)
-    assert selected("--mtp-only", command=command).widths[0] == 1
+    assert default.mtp_only is True
+    assert default.widths[0] == 1
+    assert selected("--include-no-mtp", command=command) == replace(default, mtp_only=False)
+    assert selected("--include-no-mtp", command=command).widths[0] == 1
 
 
 @pytest.mark.parametrize("flags,message", [
     (("--no-mtp",), "cannot accompany"),
     (("--mtp-draft-tokens", "0"), "positive learned draft depth"),
 ])
-def test_mtp_only_rejects_disabled_speculation(flags, message):
+def test_include_no_mtp_rejects_disabled_speculation(flags, message):
     with pytest.raises(UsageError, match=message):
-        selected("--mtp-only", *flags)
+        selected("--include-no-mtp", *flags)
     with pytest.raises(ValueError, match="positive learned draft depth"):
         SpeculationParameters(0, mtp_only=True)
 
 
-def test_mtp_only_rejects_a_recipe_without_speculation():
+def test_include_no_mtp_rejects_a_recipe_without_speculation():
     model = resolve("kimi-k3.1-pro")
     recipe = replace(model.recipe, parameters=replace(model.recipe.parameters, speculation=None), plain_ranks={})
     with pytest.raises(UsageError, match="is not supported"):
-        parse_args(["export", model.checkpoint.alias, "--mtp-only"], recipes=(recipe,))
+        parse_args(["export", model.checkpoint.alias, "--include-no-mtp"], recipes=(recipe,))
 
 
 def test_mtp_only_plan_display_and_rebuild_round_trip(monkeypatch):
@@ -57,7 +58,7 @@ def test_mtp_only_plan_display_and_rebuild_round_trip(monkeypatch):
         plan = derive(speculation=SpeculationParameters(3, mtp_only=mtp_only))
         assert plan.to_dict()["speculation"]["mtp_only"] is mtp_only
         for brief in (False, True):
-            assert ("MTP-only graphs" in display.speculation(plan.speculation, brief=brief)) is mtp_only
+            assert ("includes no-MTP graphs" in display.speculation(plan.speculation, brief=brief)) is (not mtp_only)
         metadata = rebuild_manifest.from_plan(SimpleNamespace(directory=None), plan, compiled_forwards=True)
         encoded = ParseDict(metadata, proto.PreparationManifest())
         decoded = proto.PreparationManifest.FromString(encoded.SerializeToString())
@@ -112,7 +113,7 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
             replace(config.parameters.speculation, draft_tokens=0)
 
 
-@pytest.mark.parametrize("concurrency,normal,only", [(1, 42, 27), (4, 104, 79)])
+@pytest.mark.parametrize("concurrency,normal,only", [(1, 34, 23), (4, 94, 73)])
 def test_kimi_catalog_geometry_keeps_width_one_and_vision(concurrency, normal, only):
     from hyperflare_recipes.components.prompt_logprobs import prefill_modes
     from hyperflare_recipes.recipes.kimi3.bootstrap import PreparationConfig

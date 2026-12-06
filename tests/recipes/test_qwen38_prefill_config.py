@@ -57,10 +57,10 @@ def test_hyperconnection_sharding_requires_multiple_ranks():
 
 @pytest.mark.parametrize("size, expected", [
     (64, (64,)),
-    (512, (128, 256, 512)),
-    (3072, (128, 256, 512, 1024, 1536, 2048, 2560, 3072)),
-    (4096, (128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096)),
-    (8192, (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)),
+    (512, (256, 512)),
+    (3072, (256, 512, 1024, 1536, 2048, 2560, 3072)),
+    (4096, (256, 512, 1024, 2048, 3072, 4096)),
+    (8192, (256, 512, 1024, 2048, 4096, 6144, 8192)),
 ])
 def test_prefill_catalog_covers_aligned_limit_and_partial_tails(size, expected):
     config = _cfg(prefill_chunk_size=size)
@@ -107,9 +107,9 @@ def test_speculative_policy_requires_a_prepared_width_catalog(draft_tokens):
 @pytest.mark.parametrize("concurrency", [1, 2, 3, 4, 64])
 @pytest.mark.parametrize("maximum", range(1, 9))
 def test_capture_covers_every_runtime_reduction(concurrency, maximum):
-    from ignition.components.capacity import batch_capacities
+    from ignition.components.capacity import batch_capacities, sparse_speculative_widths
 
-    widths = tuple(range(1, maximum + 1))
+    widths = sparse_speculative_widths(maximum - 1)
     config = _cfg(max_active=concurrency, mtp=True, speculative_widths=widths)
     assert set(config.speculative_shapes) == {
         (batch, width) for batch in batch_capacities(concurrency) for width in widths
@@ -122,11 +122,13 @@ def test_capture_covers_every_runtime_reduction(concurrency, maximum):
 
 @pytest.mark.parametrize("drafts", range(8))
 def test_fixed_serving_default_does_not_remove_capture_variants(drafts):
+    from ignition.components.capacity import sparse_speculative_widths
     from ignition.preparation.execution import GraphSignature
 
     config = _cfg(mtp=True, speculative_fixed_width=drafts + 1)
+    expected_widths = tuple(reversed(sparse_speculative_widths(drafts)))
     assert config.speculative_shapes == tuple(
-        (b, w) for b in (1, 2, 4) for w in range(drafts + 1, 0, -1)
+        (b, w) for b in (1, 2, 4) for w in expected_widths
         if w == 1 or b * w <= max(4, drafts + 1)
     )
     for batch, width in config.speculative_shapes:
@@ -144,12 +146,12 @@ def test_ranks_on_separate_hosts_may_share_a_local_device_ordinal():
 
 @pytest.mark.parametrize("chunk, expected_terminal", [
     (64, ()),
-    (256, (256,)),
-    (512, (256, 512)),
-    (2048, (256, 512, 1024, 1536, 2048)),
-    (3072, (256, 512, 1024, 1536, 2048, 2560, 3072)),
-    (4096, (256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096)),
-    (8192, (256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)),
+    (256, ()),
+    (512, (512,)),
+    (2048, (512, 1024, 1536, 2048)),
+    (3072, (512, 1024, 1536, 2048, 2560, 3072)),
+    (4096, (512, 1024, 2048, 3072, 4096)),
+    (8192, (512, 1024, 2048, 4096, 6144, 8192)),
 ])
 def test_terminal_prefill_catalog_split(chunk, expected_terminal):
     from hyperflare_recipes.recipes.qwen38.bootstrap import _terminal_prefill_capacities
@@ -160,4 +162,4 @@ def test_terminal_prefill_catalog_split(chunk, expected_terminal):
     assert terminal == expected_terminal
     if terminal:
         inferred_window = max((c for c in caps if c not in terminal), default=0)
-        assert inferred_window == 128
+        assert inferred_window == 256
