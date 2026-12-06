@@ -37,8 +37,11 @@ def _build(kernel_cache: Path, major: int, minor: int):
     from torch.utils.cpp_extension import load
 
     root = Path(__file__).parent
+    csrc_dir = root / "csrc"
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*.cu")):
+    source_globs = ("*.cu", "*.cuh", "*.cpp", "*.h")
+    hashed_paths = sorted({p for pat in source_globs for p in csrc_dir.rglob(pat)})
+    for path in hashed_paths:
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
     digest.update(f"{torch.__version__}|{torch.version.cuda}|sm_{major}{minor}".encode())
     build = Path(kernel_cache) / "tiered-moe-offload" / digest.hexdigest()
@@ -46,9 +49,17 @@ def _build(kernel_cache: Path, major: int, minor: int):
 
     arch_suffix = "a" if (major, minor) in ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1)) else ""
     gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
+    sources = [
+        str(csrc_dir / "directory_init.cu"),
+        str(csrc_dir / "demand_and_wait.cu"),
+        str(csrc_dir / "prefill_planner.cu"),
+        str(csrc_dir / "predictor_int8.cu"),
+        str(csrc_dir / "bindings.cpp"),
+    ]
     return load(
         name="flare_tiered_moe_offload",
-        sources=[str(root / "csrc/tiered_moe_offload.cu")],
+        sources=sources,
+        extra_include_paths=[str(csrc_dir)],
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",
