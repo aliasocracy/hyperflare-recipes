@@ -677,8 +677,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                    **({"expert_scale_compression": config.expert_scale_compression}
-                      if config.expert_scale_compression is not None else {}),
-                   **tiered.identity_fields()},
+                      if config.expert_scale_compression is not None else {})},
+        forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}

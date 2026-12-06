@@ -7,13 +7,13 @@
 from ignition.preparation.tuning import RecordedPreparationSession
 
 
-def preparation_session(*, device, checkpoint, namespace=None, coordinator=None, headroom_bytes=0,
-                        benchmark_storage=None, compile_workers=None, tuning_replica=None, autotune_effort="default",
-                        native_dense_activations=False, lock_gpu_clocks=False):
+def preparation_session(*, device, checkpoint, namespace=None, forward_namespace=None, coordinator=None,
+                        headroom_bytes=0, benchmark_storage=None, compile_workers=None, tuning_replica=None,
+                        autotune_effort="default", native_dense_activations=False, lock_gpu_clocks=False):
     return RecordedPreparationSession(
         device=device, checkpoint=checkpoint, compile_workers=compile_workers, tuning_replica=tuning_replica,
         autotune_effort=autotune_effort, lock_gpu_clocks=lock_gpu_clocks, native_dense_activations=native_dense_activations,
-        namespace=namespace, coordinator=coordinator,
+        namespace=namespace, forward_namespace=forward_namespace, coordinator=coordinator,
         headroom_bytes=headroom_bytes, benchmark_storage=benchmark_storage,
         workload_schema="qwen38-active-operators-v1",
         numerical_policy="qsa16-gdn-sequential-k1-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32",

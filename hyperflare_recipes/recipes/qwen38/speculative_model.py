@@ -134,6 +134,19 @@ class PreparedPrefillAbsorption:
         self.mtp.release_outputs()
         return self
 
+    def _compiled_stages_with_pre_begin(self, pre_begin=None):
+        from .staged import build_decoder_stages
+
+        return build_decoder_stages(
+            self.decoder,
+            pre_begin=pre_begin,
+            absorption=self,
+            variant=getattr(self, "compilation_variant", "shared"),
+        )
+
+    def compiled_stages(self):
+        return self._compiled_stages_with_pre_begin()
+
     def __call__(self):
         o, decoder = self.owner, self.decoder
         slots = o.inputs.row_slot_ids[:1]
@@ -380,6 +393,11 @@ class PreparedSpeculativeRound:
         self.absorb(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
         if packing is not None:
             return auxiliary.mixed
+
+    def compiled_stages(self):
+        from .staged import build_speculative_stages
+
+        return build_speculative_stages(self, variant=getattr(self, "compilation_variant", "shared"))
 
     def __call__(self):
         return self.run()

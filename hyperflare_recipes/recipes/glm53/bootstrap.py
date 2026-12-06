@@ -453,14 +453,16 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                                                hidden_size=4096, ipc=ipc)
             vocabulary_collective = create_all_gather_runtime(group, device,
                 max_rows=sample_rows, columns=154880, ipc=ipc)
-        identity = hashlib.sha256(json.dumps({"config": json.loads((snapshot / "config.json").read_text()),
+        tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only,
-            **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
+            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps({**tuning_payload, **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity, workload_schema="glm-text-stack-tp-v1",
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            workload_schema="glm-text-stack-tp-v1",
             numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()

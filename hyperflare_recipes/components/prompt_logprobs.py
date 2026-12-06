@@ -370,6 +370,12 @@ class PreparedScoredPrefill:
             requests.generation, requests.max_new_tokens, requests.status),
             (requests.capacity, 1, 1), num_warps=4)
 
+    def compiled_stages(self):
+        builder = getattr(self.forward, "_compiled_stages_with_pre_begin", None)
+        if callable(builder):
+            return builder(self.begin)
+        return None
+
     def __call__(self):
         self.begin()
         self.forward()

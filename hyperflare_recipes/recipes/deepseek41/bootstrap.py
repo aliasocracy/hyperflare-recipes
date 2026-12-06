@@ -1401,17 +1401,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=core_storage.peer_storage))
         tables = replace(tables, readiness_runtime=collective)
-        identity_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
+        tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "deepseek41.graph-inputs.v1", **tiered.identity_fields()}
+            "contract": "deepseek41.graph-inputs.v1"}
         if dfly_identity is not None:
-            identity_payload["speculative_method"] = "dfly2"
-            identity_payload["dfly2"] = dfly_identity
+            tuning_payload["speculative_method"] = "dfly2"
+            tuning_payload["dfly2"] = dfly_identity
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity,
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
