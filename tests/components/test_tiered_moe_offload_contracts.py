@@ -1060,17 +1060,40 @@ def test_enable_offload_single_switch_validation_and_unified_plan(tmp_path):
     assert [label for label, _, _, _ in plan] == ["resident", "offload"]
     _res_label, res_params, res_strip, res_extra = plan[0]
     _off_label, off_params, off_strip, off_extra = plan[1]
-    expected_dir = str(tmp_path / "kernels" / "tiered-moe-extents" / "qwen38")
+    expected_dir = str(tmp_path / "kernels" / "tiered-moe-extents" / "qwen38-tp1")
     assert res_params.tiered_moe_offload.enabled is False
     assert res_params.tiered_moe_offload.offload_only is False
+    assert res_params.tiered_moe_offload.uses_shared_extents is True
     assert res_params.tiered_moe_offload.extents_dir == expected_dir
     assert off_params.tiered_moe_offload.enabled is True
     assert off_params.tiered_moe_offload.offload_only is True
+    assert off_params.tiered_moe_offload.uses_shared_extents is True
     assert off_params.tiered_moe_offload.extents_dir == expected_dir
     assert "--enable-offload" in res_strip and "--offload-predictor" in res_strip
     assert res_extra == ("--offload-extents-dir", expected_dir)
     assert "--enable-offload" in off_strip and "--offload-predictor" not in off_strip
     assert off_extra == ("--enable-offload", "--offload-only", "--offload-extents-dir", expected_dir)
+
+    # When staging_dir is provided, auto-created shared slabs live inside staging_dir;
+    # explicit --offload-extents-dir overrides staging_dir so user-managed dirs persist.
+    staged = root_combo.unified_export_plan(
+        ctx_export, kernel_cache=tmp_path / "kernels", staging_dir=tmp_path / "stage",
+    )
+    assert staged is not None
+    staged_dir = str(tmp_path / "stage" / "tiered-moe-extents")
+    assert staged[0][1].tiered_moe_offload.extents_dir == staged_dir
+    assert staged[1][1].tiered_moe_offload.extents_dir == staged_dir
+
+    explicit_root = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(combo, extents_dir=str(tmp_path / "user-ext")),
+    )
+    explicit_staged = explicit_root.unified_export_plan(
+        ctx_export, kernel_cache=tmp_path / "kernels", staging_dir=tmp_path / "stage",
+    )
+    assert explicit_staged is not None
+    assert explicit_staged[0][1].tiered_moe_offload.extents_dir == str(tmp_path / "user-ext")
+    assert explicit_staged[1][1].tiered_moe_offload.extents_dir == str(tmp_path / "user-ext")
 
 
 def test_offload_defaults_clamp_concurrency_and_speculation_when_omitted(tmp_path):
@@ -1113,3 +1136,177 @@ def test_offload_defaults_clamp_concurrency_and_speculation_when_omitted(tmp_pat
     (_, res_p, _, _), (_, off_p, _, _) = plan
     assert (res_p.max_concurrency, res_p.speculation.draft_tokens, res_p.speculation.token_capacity) == (32, 5, 128)
     assert (off_p.max_concurrency, off_p.speculation.draft_tokens, off_p.speculation.token_capacity) == (4, 3, 8)
+
+
+def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+    import hyperflare_recipes.recipes.deepseek41.recipe as ds41_recipe
+    import hyperflare_recipes.recipes.glm53.bootstrap as glm53_bootstrap
+    import hyperflare_recipes.recipes.glm53.frontend as glm53_frontend
+    import hyperflare_recipes.recipes.glm53.recipe as glm53_recipe
+
+    @dataclass(frozen=True)
+    class _StubGlmConfig:
+        parameters: object
+        kernel_cache: object
+        devices: tuple[int, ...] = (0,)
+        hosts: object = None
+        minimum_pages: int = 0
+        expert_activation: str = "a16"
+        expand_expert_scales: bool = False
+        chat_template: object = None
+
+    monkeypatch.setattr(
+        glm53_recipe,
+        "common_preparation_kwargs",
+        lambda plan, **kw: {"parameters": plan.parameters, "kernel_cache": kw["kernel_cache"]},
+    )
+    monkeypatch.setattr(glm53_frontend, "chat_template_asset", lambda *a, **kw: None)
+    monkeypatch.setattr(glm53_bootstrap, "PreparationConfig", _StubGlmConfig)
+
+    # 1. GLM-5.3 TP1/TP2 resident child with --offload-extents-dir expands CSF expert scales
+    #    so attach_resident_layer receives 4-tensor PreparedExperts; plain TP1 keeps CSF.
+    seen: list[_StubGlmConfig] = []
+    monkeypatch.setattr(glm53_bootstrap, "prepare_rank", lambda snapshot, config, **kw: seen.append(config))
+    resident_shared = replace(
+        glm53_recipe.RECIPE.parameters,
+        tiered_moe_offload=replace(
+            glm53_recipe.RECIPE.parameters.tiered_moe_offload,
+            enabled=False,
+            extents_dir=str(tmp_path / "shared"),
+        ),
+    )
+    glm_plan_shared = SimpleNamespace(
+        parameters=resident_shared,
+        speculation=None,
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(12, 0)),),
+        hub_cache=tmp_path,
+        checkpoint=glm53_recipe.RECIPE.checkpoints[0],
+        minimum_pages=0,
+    )
+    glm53_recipe.prepare(tmp_path, glm_plan_shared, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert seen[-1].expand_expert_scales is True
+
+    glm_plan_plain = SimpleNamespace(
+        parameters=glm53_recipe.RECIPE.parameters,
+        speculation=None,
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(12, 0)),),
+        hub_cache=tmp_path,
+        checkpoint=glm53_recipe.RECIPE.checkpoints[0],
+        minimum_pages=0,
+    )
+    glm53_recipe.prepare(tmp_path, glm_plan_plain, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert seen[-1].expand_expert_scales is False
+
+    # 2. DeepSeek V4.1 resident child with shared extents accounts for native (uncompressed) scales.
+    ds_ckpt = ds41_recipe.RECIPE.checkpoints[0]
+    ds_default = ds41_recipe.RECIPE.parameters
+    ds_shared_res = replace(
+        ds_default,
+        tiered_moe_offload=replace(ds_default.tiered_moe_offload, enabled=False, extents_dir=str(tmp_path / "ds")),
+    )
+    w_csf = ds41_recipe.RECIPE.weights_bytes(ds_ckpt, 4, ds_default)
+    w_shared_res = ds41_recipe.RECIPE.weights_bytes(ds_ckpt, 4, ds_shared_res)
+    w_native = ds41_recipe.RECIPE.base_weights_bytes(ds_ckpt, 4, ds_shared_res.speculation)
+    assert w_shared_res == w_native
+    assert w_shared_res > w_csf
+
+    # 3. Distinct checkpoints under one recipe family receive distinct default extents directories.
+    glm_combo = replace(
+        glm53_recipe.RECIPE.parameters,
+        tiered_moe_offload=replace(glm53_recipe.RECIPE.parameters.tiered_moe_offload, enabled=True),
+    )
+    ctx_a = ParameterContext(
+        recipe=glm53_recipe.RECIPE,
+        checkpoint=glm53_recipe.RECIPE.checkpoints[0],
+        world_size=2,
+        gpus=(SimpleNamespace(capability=(12, 0)),) * 2,
+        root=glm_combo,
+        command="export",
+    )
+    ctx_b = replace(ctx_a, checkpoint=glm53_recipe.RECIPE.checkpoints[1])
+    ctx_tp4 = replace(ctx_a, world_size=4)
+    dir_a = glm_combo.unified_export_plan(ctx_a, kernel_cache=tmp_path / "kernels")[0][1].tiered_moe_offload.extents_dir
+    dir_b = glm_combo.unified_export_plan(ctx_b, kernel_cache=tmp_path / "kernels")[0][1].tiered_moe_offload.extents_dir
+    dir_tp4 = glm_combo.unified_export_plan(ctx_tp4, kernel_cache=tmp_path / "kernels")[0][1].tiered_moe_offload.extents_dir
+    assert dir_a != dir_b
+    assert dir_a != dir_tp4
+
+    # 4. TieredMoeAttachment.configure separates default extents_dir by checkpoint_key and
+    #    handles dict-valued resident layers plus safe no-op bind_routers when disabled.
+    manifest_a = SimpleNamespace(shards=(SimpleNamespace(header_sha256="aaaa"),))
+    manifest_b = SimpleNamespace(shards=(SimpleNamespace(header_sha256="bbbb"),))
+    key_a = TieredMoeAttachment.checkpoint_key_for(manifest_a)
+    key_b = TieredMoeAttachment.checkpoint_key_for(manifest_b)
+    assert key_a is not None and key_b is not None and key_a != key_b
+
+    off_p = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
+    att_a = TieredMoeAttachment.configure(
+        off_p, model_tag="glm53", num_layers=2, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
+        kernel_cache=tmp_path / "kernels", checkpoint_key=key_a,
+    )
+    att_b = TieredMoeAttachment.configure(
+        off_p, model_tag="glm53", num_layers=2, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
+        kernel_cache=tmp_path / "kernels", checkpoint_key=key_b,
+    )
+    assert att_a.config.extents_dir != att_b.config.extents_dir
+
+    # bind_routers with disabled attachment + active slab_packer must return None cleanly.
+    res_p = TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path / "slab_dict"))
+    att_res = TieredMoeAttachment.configure(
+        res_p, model_tag="kimi3", num_layers=1, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
+        kernel_cache=tmp_path / "kernels",
+    )
+    assert att_res.shares_resident_slabs
+    assert att_res.bind_routers((), device=torch.device("cpu"), core_storage=None) is None
+
+    # bind_weights discovers PreparedExperts inside dict-valued layers (Kimi layout).
+    from b12x.moe import fused_moe
+
+    g = torch.Generator().manual_seed(7)
+    fake_impl = SimpleNamespace(
+        nvfp4_csf=None,
+        representation=None,
+        plan="impl-plan",
+        w1_fp4=torch.randint(0, 256, (4, 32), dtype=torch.uint8, generator=g),
+        w2_fp4=torch.randint(0, 256, (4, 16), dtype=torch.uint8, generator=g),
+        w1_blockscale=torch.randint(0, 256, (4, 16), dtype=torch.uint8, generator=g),
+        w2_blockscale=torch.randint(0, 256, (4, 16), dtype=torch.uint8, generator=g),
+        a1_gscale=torch.ones(4, dtype=torch.float32),
+        w1_alphas=torch.ones(4, dtype=torch.float32),
+        a2_gscale=torch.ones(4, dtype=torch.float32),
+        w2_alphas=torch.ones(4, dtype=torch.float32),
+    )
+    fake_prepared = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(fake_prepared, "plan", "outer-plan")
+    object.__setattr__(fake_prepared, "_impl", fake_impl)
+    dict_weights = SimpleNamespace(layers=({"mlp": {}}, {"experts": fake_prepared}))
+    assert att_res.bind_weights(dict_weights, device=torch.device("cpu"), core_storage=None) is None
+    specs = att_res.export_kwargs(stream=None, graph_pool=None, core_storage=None, serving_graph_names=())
+    assert len(specs["strided_initializers"]) == 1
+
+    # 5. Qwen3.8 rejects --expert-scale-compression csf whenever shared slab extents are active.
+    import hyperflare_recipes.recipes.qwen38.recipe as qwen38_recipe
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
+
+    qwen_csf_shared = replace(
+        qwen38_recipe.RECIPE.parameters,
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+        tiered_moe_offload=replace(
+            qwen38_recipe.RECIPE.parameters.tiered_moe_offload,
+            enabled=False,
+            extents_dir=str(tmp_path / "qwen-shared"),
+        ),
+    )
+    qwen_ctx = ParameterContext(
+        recipe=qwen38_recipe.RECIPE,
+        checkpoint=qwen38_recipe.RECIPE.checkpoints[0],
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(12, 0)),),
+        root=qwen_csf_shared,
+        command="export",
+    )
+    with pytest.raises(UsageError, match="--expert-scale-compression cannot accompany tiered MoE offload"):
+        qwen_csf_shared.validate(qwen_ctx)

@@ -1301,6 +1301,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         intermediate_size=2304 // shard.world_size,
         top_k=6,
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=96,
         s_active_prefill=128,
         router_score_mode="sqrtsoftplus",
@@ -1320,7 +1321,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
-                                    tiered_packer=tiered.packer)
+                                    tiered_packer=tiered.packer,
+                                    share_expert_slabs=tiered.shares_resident_slabs)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)

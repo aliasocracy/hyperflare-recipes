@@ -528,6 +528,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
     default_draft_tokens: int = 3
     default_speculative_token_capacity: int = 8
 
+    @property
+    def uses_shared_extents(self) -> bool:
+        """True when routed experts pack into or share 4 KiB-aligned extent slabs."""
+        return self.enabled or self.extents_dir is not None
+
     def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
         """Apply leaner concurrency and speculative defaults to offload deployments when omitted."""
         if not self.enabled:
@@ -606,14 +611,31 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")
 
-    def unified_export_variants(self, context: ParameterContext, *, kernel_cache):
+    def unified_export_variants(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
+        import hashlib
         from pathlib import Path
 
-        model_tag = context.recipe.name if context.recipe is not None else "model"
-        extents_dir = self.extents_dir or str(Path(kernel_cache) / "tiered-moe-extents" / model_tag)
+        if self.extents_dir is not None:
+            extents_dir = self.extents_dir
+        elif staging_dir is not None:
+            extents_dir = str(Path(staging_dir) / "tiered-moe-extents")
+        else:
+            model_tag = context.recipe.name if context.recipe is not None else "model"
+            parts = [model_tag]
+            checkpoint = context.checkpoint
+            if checkpoint is not None:
+                key = hashlib.sha256(
+                    f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
+                ).hexdigest()[:16]
+                parts.append(key)
+            if context.world_size is not None:
+                parts.append(f"tp{context.world_size}")
+            extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
         resident = replace(
             self,
             enabled=False,

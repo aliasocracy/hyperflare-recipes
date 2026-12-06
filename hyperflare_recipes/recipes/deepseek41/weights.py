@@ -105,7 +105,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None):
+             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -113,7 +113,8 @@ class ModelWeights:
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
-                                 tiered_packer=tiered_packer) as loader:
+                                 tiered_packer=tiered_packer,
+                                 share_expert_slabs=share_expert_slabs) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -143,12 +144,14 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
-                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None):
+                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
+                 share_expert_slabs=False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
         self.tiered_packer = tiered_packer
+        self.share_expert_slabs = bool(share_expert_slabs)
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
@@ -229,7 +232,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         else:
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
-                interval)
+                interval,
+                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+            )
         shared_down = (
             self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
             if should_pack_unpadded_k64(interval[1] - interval[0], self.device)

@@ -332,8 +332,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         num_layers=42, num_experts=288, hidden_size=4096,
         intermediate_size=2048 // shard.world_size, top_k=8,
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=64, s_active_prefill=64,
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
+        rank=shard.rank, world_size=shard.world_size,
     )
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                 expert_activation=expert_activation,

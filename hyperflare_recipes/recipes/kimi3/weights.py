@@ -42,7 +42,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
-             offload_packer=None, replicate_routers=False):
+             offload_packer=None, share_expert_slabs=False, replicate_routers=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -51,7 +51,8 @@ class ModelWeights:
         before = allocated_tensor_bytes(device)
         with KimiWeightLoader(manifest, device, shard=shard, progress=progress, online_mxfp8=online_mxfp8,
                               online_mxfp8_scope=online_mxfp8_scope, peers=peers,
-                              offload_packer=offload_packer, replicate_routers=replicate_routers) as loader:
+                              offload_packer=offload_packer, share_expert_slabs=share_expert_slabs,
+                              replicate_routers=replicate_routers) as loader:
             config = loader.config
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
@@ -122,12 +123,14 @@ class ModelWeights:
 
 class KimiWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False,
-                 online_mxfp8_scope="all", peers=None, offload_packer=None, replicate_routers=False):
+                 online_mxfp8_scope="all", peers=None, offload_packer=None, share_expert_slabs=False,
+                 replicate_routers=False):
         if online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
             raise ValueError("online MXFP8 scope must be all, kda-input, or kda-all")
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
         self.peers, self.shared_columns = peers, None
         self.offload_packer = offload_packer
+        self.share_expert_slabs = bool(share_expert_slabs)
         self.replicate_routers = bool(replicate_routers)
         self._symmetric_expert_load = True
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
@@ -359,6 +362,27 @@ class KimiWeightLoader(DirectWeightLoader):
                     shared_columns=use_shared,
                 ),
                 device=self.device,
+            )
+            return result
+        if self.share_expert_slabs:
+            if formats != {"mxfp4"}:
+                raise ValueError(
+                    f"{m}: shared slab extents require native uncompressed MXFP4 experts, got {sorted(formats)}"
+                )
+            result["experts"] = self.load_fp4_experts(
+                prefixes,
+                hidden_size=c["routed_expert_hidden_size"],
+                intermediate_size=c["moe_intermediate_size"],
+                format="mxfp4",
+                activation_mode=EXPERT_ACTIVATION,
+                intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=32),
+                projection_names=("w1", "w3", "w2"),
+                weight_name="weight_packed",
+                activation="situ",
+                w13_layout="w31",
+                scale_compression=None,
+                scale_scratch=None,
+                shared_columns=self._shared_reads(),
             )
             return result
         if formats == {"exl3"}:

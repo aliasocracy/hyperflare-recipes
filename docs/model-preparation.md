@@ -549,8 +549,9 @@ measured on SM103 and planning rejects it there.
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
-rectangular: the default catalog covers five drafts per request through batch 16
-and three drafts at batch 32. A core's capacities are fixed at export.
+packed: concurrent requests share the physical target-token budget across
+ragged draft prefixes, with 21 packed graphs and 7 width-one graphs at the
+default concurrency. A core's capacities are fixed at export.
 
 `ignition export qwen3.8-flash --speculative-method dflash2` selects
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
@@ -1930,15 +1931,16 @@ selected GPUs.
 
 | Recipe | Draft tokens | Verification layout | Speculative graphs at default concurrency | Maximum drafts at batch 32 |
 |---|---:|---|---:|---:|
-| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 34 | 3 |
-| Step-5 | 3 | Rectangular | 24 | 3 |
+| Qwen3.8 Flash | 5 | Packed | 21 packed + 7 width-one | Up to 5, sharing 128 rows across requests |
+| GLM 5.3 | 5 | Rectangular | 27 | 3 |
+| Step-5 | 3 | Rectangular | 21 | 3 |
 | DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
 | DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 6 width-one | Up to 7, sharing 128 rows across requests |
-| Gemma 4 | 5 | Rectangular | 10 at concurrency 4 | Not prepared at default concurrency |
+| Gemma 4 | 5 | Rectangular | 7 at concurrency 4 | Not prepared at default concurrency |
 | Muse Spark | 7 | Packed | 49 packed + 3 width-one at concurrency 4 | Not prepared above concurrency 4 |
 
 The 128-row rectangular catalogs cover full draft depth through batch 16.
-Gemma 4's six-row default covers five drafts at batch 1 and two at batch 2,
+Gemma 4's six-row default covers five drafts at batch 1 and one at batch 2,
 with width-one execution at batch 4. The counts include
 width-one speculative graphs and exclude ordinary decode, prefill, maintenance,
 and vision graphs. Capturing full rectangular depth at batch 32 requires 192 rows

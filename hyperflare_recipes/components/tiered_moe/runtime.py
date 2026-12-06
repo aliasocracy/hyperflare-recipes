@@ -762,6 +762,19 @@ class TieredMoeAttachment:
             predictor_weights=None if weights_path is None else str(weights_path),
         )
 
+    @staticmethod
+    def checkpoint_key_for(manifest: Any) -> str | None:
+        """Return a short deterministic digest distinguishing checkpoints under one recipe tag."""
+        import hashlib
+
+        shards = getattr(manifest, "shards", None)
+        if not shards:
+            return None
+        headers = [getattr(shard, "header_sha256", "") for shard in shards]
+        if not any(headers):
+            return None
+        return hashlib.sha256("\0".join(headers).encode()).hexdigest()[:16]
+
     @classmethod
     def configure(
         cls,
@@ -775,6 +788,7 @@ class TieredMoeAttachment:
         top_k: int,
         kernel_cache: Path,
         hub_cache: Path | str | None = None,
+        checkpoint_key: str | None = None,
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
         max_decode_tokens: int = 8,
@@ -818,10 +832,11 @@ class TieredMoeAttachment:
             model_tag=default_tag,
             hub_cache=hub_cache,
         )
+        default_subdir = f"{model_tag}-{checkpoint_key}" if checkpoint_key else model_tag
         base_extents_dir = (
             Path(params.extents_dir)
             if params.extents_dir is not None
-            else Path(kernel_cache) / "tiered-moe-extents" / model_tag
+            else Path(kernel_cache) / "tiered-moe-extents" / default_subdir
         )
         extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if world_size > 1 else base_extents_dir
         cfg = TieredMoeConfig(
@@ -884,9 +899,12 @@ class TieredMoeAttachment:
 
                 resident: list[fused_moe.PreparedExperts] = []
                 for layer in getattr(weights, "layers", ()):
-                    children = vars(layer).values() if hasattr(layer, "__dict__") else ()
+                    children = (
+                        layer.values() if isinstance(layer, Mapping)
+                        else (vars(layer).values() if hasattr(layer, "__dict__") else ())
+                    )
                     for child in children:
-                        experts = getattr(child, "experts", None)
+                        experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
                         if isinstance(experts, fused_moe.PreparedExperts):
                             resident.append(experts)
                 assert self.config is not None
@@ -937,24 +955,6 @@ class TieredMoeAttachment:
     ) -> TieredMoeRuntime | None:
         """Finalize packed extents, allocate runtime pools, and bind scales to the runtime."""
         if not self.enabled:
-            if self.slab_packer is not None:
-                from b12x.moe import fused_moe
-
-                resident: list[fused_moe.PreparedExperts] = []
-                for layer in getattr(weights, "layers", ()):
-                    children = vars(layer).values() if hasattr(layer, "__dict__") else ()
-                    for child in children:
-                        experts = getattr(child, "experts", None)
-                        if isinstance(experts, fused_moe.PreparedExperts):
-                            resident.append(experts)
-                assert self.config is not None
-                if len(resident) != self.config.num_layers:
-                    raise ValueError(
-                        f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
-                    )
-                for layer_idx, experts in enumerate(resident):
-                    self.slab_packer.attach_resident_layer(layer_idx, experts)
-                self.slab_packer.finalize()
             return None
         assert self.config is not None and self.packer is not None and self.kernel_cache is not None
         self.runtime = TieredMoeRuntime(

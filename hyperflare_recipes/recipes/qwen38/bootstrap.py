@@ -181,7 +181,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
-        if self.expert_scale_compression is not None and self.tiered_moe_offload.enabled:
+        if self.expert_scale_compression is not None and self.tiered_moe_offload.uses_shared_extents:
             raise ValueError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
@@ -616,6 +616,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         num_layers=g.num_hidden_layers, num_experts=g.num_experts, hidden_size=g.hidden_size,
         intermediate_size=g.moe_intermediate_size // shard.world_size, top_k=g.num_experts_per_tok,
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=128, s_active_prefill=128, max_decode_tokens=12,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
