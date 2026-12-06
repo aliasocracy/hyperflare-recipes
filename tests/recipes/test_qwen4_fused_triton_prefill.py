@@ -235,6 +235,7 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
             8192, 8192, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
         ) is False
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is (cap == (12, 1))
+        assert supports_triton_gate(64, 320, 2560, 4, cuda_dev) is False
         assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev, allow_triton_gate=False) is False
         assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
@@ -714,7 +715,17 @@ def test_tiled_combine_down_fused_triton_cuda_parity(
     ],
 )
 def test_hyperconnection_gate_fused_triton_cuda_parity(hidden: int, rank: int, rows: int):
-    device = _require_sm120()
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    device = torch.device("cuda", 0)
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (12, 1):
+        if rank != 256:
+            pytest.skip("SM121 Triton hyperconnection gate is qualified for rank == 256 only")
+    elif cap != (12, 0):
+        pytest.skip("requires SM120 or SM121 GPU")
     from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
     from ignition.preparation.tuning import RecordedPreparationSession
 
@@ -742,6 +753,9 @@ def test_hyperconnection_gate_fused_triton_cuda_parity(hidden: int, rank: int, r
             session=session, name="gate", allow_triton_gate=True,
         )
         assert gate.implementation == "triton_bptr_4acc"
+        if cap == (12, 1):
+            assert gate._options["BM"] == 64
+            assert gate._options["EVICT_NORM"] is (rows >= 256)
         gate.functional(session=session)
         if gate.plan is not None:
             session.tune(show_progress=False)

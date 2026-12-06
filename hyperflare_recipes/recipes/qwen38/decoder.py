@@ -654,9 +654,11 @@ class PreparedDecoder:
         att_mxfp8_buffers = att_mxfp8_ba_buffers = None
         mxfp8_pack_cols = mxfp8_ba_pack_cols = 0
         allow_triton_gate = state.mode == "prefill" and not verification
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
         allow_hc_triton_gate = allow_triton_gate or (
-            scratch.hidden.is_cuda
-            and torch.cuda.get_device_capability(scratch.hidden.device) == (12, 1)
+            _is_sm121(scratch.hidden.device)
+            and g.hc_lowrank == 256
             and state.tokens >= 128
         )
         if (

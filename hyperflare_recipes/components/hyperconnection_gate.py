@@ -295,10 +295,8 @@ def _supports_triton_gate_geometry(
     hidden: int,
     streams: int,
     device: torch.device,
-    *,
-    allow_sm121: bool = True,
 ) -> bool:
-    arch_ok = _is_sm120(device) or (allow_sm121 and _is_sm121(device))
+    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank == 256)
     return (
         arch_ok
         and streams == 4
@@ -347,8 +345,15 @@ class PreparedHyperconnectionGate:
         self._grid = None
         self._options = None
 
+        is_sm120 = _is_sm120(source.device)
+        is_sm121 = _is_sm121(source.device)
         triton_base = (
-            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
+            (is_sm120 or (is_sm121 and rank == 256))
+            and streams == 4
+            and rank > 0
+            and rank % 32 == 0
+            and hidden > 0
+            and hidden % 32 == 0
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
@@ -367,7 +372,7 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and _is_sm120(source.device) and rows >= 1):
+            if not (triton_base and is_sm120 and rows >= 1):
                 raise ValueError(
                     "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
@@ -380,7 +385,7 @@ class PreparedHyperconnectionGate:
         triton_eligible = allow_triton_gate and rows >= 64 and triton_base
         if triton_eligible:
             self.implementation = "triton_bptr_4acc"
-            if _is_sm121(source.device) and rank == 256:
+            if is_sm121:
                 bm = 64
                 evict_norm = rows >= 256
             else:
