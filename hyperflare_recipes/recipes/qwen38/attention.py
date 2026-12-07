@@ -25,7 +25,12 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention_overlap import ConcurrentAttention, FunctionalQSA
-from .qsa_sharded import PreparedShardedQSA
+from .qsa_sharded import (
+    COMPRESS_RATIO,
+    DEFAULT_SCORE_WORKSPACE_BYTES,
+    GROUP_BUDGET,
+    PreparedShardedQSA,
+)
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 
 
@@ -340,6 +345,42 @@ def _can_fuse_output_gate(
     )
 
 
+_SM121_UNSHARDED_SCORE_MIN_TOKENS = 1024
+_SM121_SCORE_CHUNK_GROUPS_CAP = 65536
+_SM121_SCORE_WORKSPACE_MAX_ROWS = 4096
+
+
+def _unsharded_score_workspace_bytes(
+    tokens: int,
+    context: int,
+    device: torch.device,
+) -> int | None:
+    """Return QSA score workspace bytes for an unsharded plan.
+
+    SM103 sizes the workspace to cover the full context. SM121 (GB10, 121.6 GiB
+    unified memory) sizes large unsharded prefill chunks (tokens >= 1024) up to
+    b12x's 65,536-group per-chunk ceiling bounded at 4,096 rows (~1.008 GiB in
+    the shared CUDA graph_pool across serialized prefill variants), reducing
+    1M-context QSA selection from 35 chunks to 4 chunks (and <=256k context to
+    1 chunk). SM120 keeps b12x's default 128 MiB workspace.
+    """
+    if sm103.is_sm103(device):
+        return max(tokens * (context // COMPRESS_RATIO) * 4, DEFAULT_SCORE_WORKSPACE_BYTES)
+    if (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (12, 1)
+        and tokens >= _SM121_UNSHARDED_SCORE_MIN_TOKENS
+    ):
+        full_bytes = tokens * (context // COMPRESS_RATIO) * 4
+        cap_bytes = (
+            min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
+            * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
+            * 4
+        )
+        return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+    return None
+
+
 class PreparedAttention:
     """All Python tensor composition executes during warmup and graph capture.
 
@@ -395,14 +436,11 @@ class PreparedAttention:
             and shard is not None
             and shard.world_size > 1
         )
-        # When selection runs through PreparedShardedQSA, self.plan only performs cache_only
-        # updates and sparse GQA, so it keeps the default 128 MiB score workspace. Unsharded
-        # SM103 sizes score_workspace_bytes to cover the full context; unsharded SM120 keeps
-        # b12x's default 128 MiB score workspace.
+        # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
+        # unsharded selection and keeps the default 128 MiB score workspace.
         score_workspace = (
             None if use_sharded or cache_only
-            else max(self.tokens * (context // 4) * 4, 128 << 20) if sm103.is_sm103(source.device)
-            else None
+            else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
         caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
                         max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,

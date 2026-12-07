@@ -16,6 +16,7 @@ from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena
 from hyperflare_recipes.recipes.qwen38.attention import (
     PreparedAttention, QSAMetadata, QSAScratch, QSAState, RotaryTables,
+    _unsharded_score_workspace_bytes,
 )
 from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
 
@@ -164,3 +165,29 @@ def test_qwen_qsa_request_tunes_active_candidates_and_replays(rows, batch):
         assert torch.all(state.compressed_k_cache == 0)
     finally:
         session.close()
+
+
+def test_unsharded_score_workspace_bytes_policy(monkeypatch):
+    cuda_dev = torch.device("cuda:0")
+    cpu_dev = torch.device("cpu")
+
+    # SM121 (GB10): large prefill chunks scale up to 65,536 groups + 512 carry slots
+    # bounded at 4,096 rows (~1.008 GiB); decode / small chunks (<1024 tokens) keep
+    # b12x's default 128 MiB workspace.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    assert _unsharded_score_workspace_bytes(512, 1_048_576, cuda_dev) is None
+    assert _unsharded_score_workspace_bytes(1024, 1_048_576, cuda_dev) == 1024 * (65536 + 512) * 4
+    assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) == 4096 * (65536 + 512) * 4
+    assert _unsharded_score_workspace_bytes(8192, 1_048_576, cuda_dev) == 4096 * (65536 + 512) * 4
+    assert _unsharded_score_workspace_bytes(16384, 1_048_576, cuda_dev) == 4096 * (65536 + 512) * 4
+    assert _unsharded_score_workspace_bytes(4096, 262_144, cuda_dev) == 4096 * 65536 * 4
+    assert _unsharded_score_workspace_bytes(4096, 16_384, cuda_dev) == 128 << 20
+    assert _unsharded_score_workspace_bytes(4096, 1_048_576, cpu_dev) is None
+
+    # SM120 keeps default None (128 MiB) for unsharded plans.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) is None
+
+    # SM103 keeps full-context sizing.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) == 4096 * (1_048_576 // 4) * 4

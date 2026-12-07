@@ -404,3 +404,9 @@
     is covered only by parameter-resolution tests. Close when a regenerated
     offload core at draft depth 5 is compared against depth 3 under matched
     prompts and cache budgets.
+
+[ ] Run a full single-GPU (TP1) SM121 `ignition export` for `qwen4-35b-a3b`
+    to measure exported `graph_bytes` / `operator_scratch_bytes` and KV-page
+    capacity impact of the unsharded SM121 QSA score workspace cap (~1.008 GiB
+    at 4,096 prefill rows). Close when TP1 SM121 export and serving parity are
+    recorded.
