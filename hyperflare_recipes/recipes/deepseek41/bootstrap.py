@@ -51,6 +51,7 @@ from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
@@ -1237,8 +1238,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.empty_cache()
     release_unused()
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
@@ -1991,8 +1991,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,

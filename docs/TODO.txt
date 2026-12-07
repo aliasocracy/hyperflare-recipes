@@ -216,9 +216,10 @@
     NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
     287-token prompt; image answers and token identity assertions pass.
 
-[ ] Validate native debug-serve asset descriptors for Step-5, MiniMax M3,
-    MiMo V2, Qwen3.8 dense, and DeepSeek V4.1. Their tokenizer descriptors omit
-    sha256 before PreparedModel.start_server; launches remain untested.
+[ ] Run live native debug-serve launches (PreparedModel.start_server) for
+    Step-5, MiniMax M3, MiMo V2, Qwen3.8 dense, and DeepSeek V4.1 checkpoints;
+    descriptors emit verified sha256 hashes (covered by helper and
+    runtime_assets unit tests), while full-checkpoint launches remain untested.
 
 [ ] Validate the shared MXFP8 projection FP32 split-reduction default on Qwen3.8
     MoE, GLM KDA/MLA, and other attention consumers with their checkpoints.

@@ -43,6 +43,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from hyperflare_recipes.components.image_specs import MIMO_V2_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -531,12 +532,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {
-        role: {"path": str(path)}
-        for role, path in (
-            ("tokenizer", snapshot / "tokenizer.json"),
-        )
-    }
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     assets["chat_template"] = chat_template_asset(snapshot)
     cache_regions = [history_region(buffers, "cache." + name, tensor, contract_proto.PAGED_KEY_VALUE)
         for name, tensor in pool.pages.items()]

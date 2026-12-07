@@ -223,13 +223,19 @@ def test_step_assets_preserve_checkpoint_and_validate_generation_span(tmp_path):
     source = fixture("step5", "chat_template.source.jinja").read_bytes()
     checkpoint = tmp_path / "chat_template.jinja"
     checkpoint.write_bytes(source)
+    tokenizer_bytes = b'{"version": "1.0"}\n'
+    tokenizer_file = tmp_path / "tokenizer.json"
+    tokenizer_file.write_bytes(tokenizer_bytes)
     assets = runtime_assets(tmp_path)
     expected = fixture("step5", "chat_template.jinja").read_bytes()
     assert assets["chat_template"] == {"text": expected.decode(), "sha256": hashlib.sha256(expected).hexdigest()}
     assert inference_template(tmp_path).encode() == expected
-    assert assets["tokenizer"] == {"path": str(tmp_path / "tokenizer.json")}
+    assert assets["tokenizer"] == {
+        "path": str(tokenizer_file.absolute()),
+        "sha256": hashlib.sha256(tokenizer_bytes).hexdigest(),
+    }
     assert checkpoint.read_bytes() == source
-    assert list(tmp_path.iterdir()) == [checkpoint]
+    assert sorted(tmp_path.iterdir()) == sorted([checkpoint, tokenizer_file])
     checkpoint.write_bytes(source + b" ")
     with pytest.raises(ValueError, match="checkpoint chat template does not match"):
         runtime_assets(tmp_path)

@@ -3,7 +3,6 @@
 
 """Recipient-header prompt syntax and ATEM tools for text-only Muse Spark."""
 
-import hashlib
 from pathlib import Path
 
 from tokenizers import Tokenizer
@@ -11,6 +10,7 @@ from tokenizers import Tokenizer
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend as _prepare_frontend
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 
 
 FRONTEND = c.frontend(
@@ -44,9 +44,6 @@ def prepare_frontend(snapshot, *, eos_token_ids):
 
 def runtime_assets(snapshot):
     snapshot = Path(snapshot)
-    tokenizer = snapshot / "tokenizer.json"
-    with tokenizer.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-    return {"tokenizer": {"path": str(tokenizer), "sha256": digest},
+    return {"tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
             "chat_template": annotated_template_asset((snapshot / "chat_template.jinja").read_bytes(),
                 Path(__file__).with_name("assets") / "chat_template.patch.json")}

@@ -39,6 +39,7 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.components.image_specs import NEMOTRON_RADIO_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -455,8 +456,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    assets = {role: {"path": str(snapshot / file)}
-              for role, file in (("tokenizer", "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     assets["chat_template"] = chat_template_asset(snapshot)
     eos = weights.config.eos_token
     tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())

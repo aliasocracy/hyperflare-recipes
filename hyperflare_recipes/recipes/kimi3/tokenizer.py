@@ -7,6 +7,8 @@ import base64
 import json
 from pathlib import Path
 
+from hyperflare_recipes.components.frontend_assets import verified_file_asset, verified_text_asset
+
 from tokenizers import AddedToken
 from transformers.convert_slow_tokenizer import TikTokenConverter
 
@@ -58,5 +60,6 @@ def convert(snapshot):
 
 def runtime_assets(tokenizer, *, template=None):
     """Describe the converted vocabulary and bundled template without creating files."""
-    return {"tokenizer": {"text": tokenizer.to_str(pretty=True)},
-            "chat_template": {"path": str(Path(__file__).with_name("assets") / "chat_template.jinja" if template is None else template)}}
+    template_path = Path(__file__).with_name("assets") / "chat_template.jinja" if template is None else Path(template)
+    return {"tokenizer": verified_text_asset(tokenizer.to_str(pretty=True)),
+            "chat_template": verified_file_asset(template_path)}

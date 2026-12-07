@@ -304,8 +304,12 @@ def test_runtime_assets_preserve_converted_tokenizer_and_bundled_template_bytes(
     tokenizer = Tokenizer(models.WordLevel({"<unk>": 0, "hello": 1, "世界": 2}, unk_token="<unk>"))
     expected = tmp_path / "tokenizer.json"
     tokenizer.save(str(expected))
+    import hashlib
+
     assets = runtime_assets(tokenizer)
     assert assets["tokenizer"]["text"].encode() == expected.read_bytes()
+    assert assets["tokenizer"]["sha256"] == hashlib.sha256(expected.read_bytes()).hexdigest()
     template = Path(__file__).resolve().parents[2] / "hyperflare_recipes/recipes/kimi3/assets/chat_template.jinja"
     assert Path(assets["chat_template"]["path"]) == template
+    assert assets["chat_template"]["sha256"] == hashlib.sha256(template.read_bytes()).hexdigest()
     assert len(list(tmp_path.iterdir())) == 1

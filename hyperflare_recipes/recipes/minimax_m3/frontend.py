@@ -10,6 +10,7 @@ from tokenizers import Tokenizer
 
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 
 
@@ -100,6 +101,6 @@ def prepare(snapshot):
 
 def runtime_assets(snapshot):
     snapshot = Path(snapshot)
-    return {"tokenizer": {"path": str(snapshot / "tokenizer.json")},
+    return {"tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
             "chat_template": annotated_template_asset((snapshot / "chat_template.jinja").read_bytes(),
                 Path(__file__).with_name("assets") / "chat_template.patch.json")}

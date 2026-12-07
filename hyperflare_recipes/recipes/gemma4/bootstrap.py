@@ -22,6 +22,7 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.mixed_batch import (
     PreparedMixedBatch,
     PreparedMixedGeneration,
@@ -740,10 +741,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     if group is not None:
         torch.distributed.barrier(group=group)
     assets = {
-        "tokenizer": {
-            "path": str(snapshot / "tokenizer.json"),
-            "sha256": hashlib.sha256((snapshot / "tokenizer.json").read_bytes()).hexdigest(),
-        },
+        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
         "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
     }
     raw_eos = []

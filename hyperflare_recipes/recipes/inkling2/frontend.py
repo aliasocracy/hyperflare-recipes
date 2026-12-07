@@ -15,6 +15,7 @@ from pathlib import Path
 from hyperflare_recipes.components.image_specs import INKLING2_IMAGE_SPEC
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.declaration import SamplingDefaults
 
@@ -80,4 +81,4 @@ def prepare(snapshot, vision=True):
 
 
 def runtime_assets(snapshot):
-    return {"tokenizer": {"path": str(Path(snapshot) / "tokenizer.json")}}
+    return {"tokenizer": verified_file_asset(Path(snapshot) / "tokenizer.json")}

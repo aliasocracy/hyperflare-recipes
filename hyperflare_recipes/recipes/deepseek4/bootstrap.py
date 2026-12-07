@@ -44,6 +44,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
 from hyperflare_recipes.components.image_specs import DEEPSEEK4_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
@@ -589,12 +590,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
     frontend = Path(__file__).parent / "assets"
-    assets = {
-        role: {"path": str(path)}
-        for role, path in (
-            ("tokenizer", metadata_path / "tokenizer.json"),
-        )
-    }
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {
         "identity": identity,
