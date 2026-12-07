@@ -115,25 +115,28 @@ class IndexScratch:
         )
 
     @classmethod
-    def allocate(cls, tokens, blocks, mode, device, *, context_ranks=1):
+    def allocate(cls, tokens, blocks, mode, device, *, context_ranks=1, empty=False):
         if tokens <= 0 or blocks <= 0 or mode not in ("decode", "prefill"):
             raise ValueError("GLM index scratch requires positive capacities and decode/prefill mode")
+        alloc = torch.empty if empty else torch.zeros
         def tensor(width, dtype=torch.bfloat16):
-            return torch.zeros((tokens, width), dtype=dtype, device=device)
+            return alloc((tokens, width), dtype=dtype, device=device)
         return cls(tensor(4096), tensor(4096, torch.float8_e4m3fn), tensor(32, torch.float32),
             tensor(128), tensor(128), tensor(32, torch.float32),
-            torch.zeros(tokens, dtype=torch.int32, device=device),
+            alloc(tokens, dtype=torch.int32, device=device),
             tensor(512, torch.int32),
-            tensor(2051, torch.int32), torch.zeros(tokens, dtype=torch.int32, device=device),
-            torch.zeros((tokens if mode == "decode" else 1, blocks), dtype=torch.int32, device=device),
-            *cls._context_selection(tokens if context_ranks > 1 else 0, context_ranks, device))
+            tensor(2051, torch.int32), alloc(tokens, dtype=torch.int32, device=device),
+            alloc((tokens if mode == "decode" else 1, blocks), dtype=torch.int32, device=device),
+            *cls._context_selection(tokens if context_ranks > 1 else 0, context_ranks, device, empty=empty))
 
     @staticmethod
-    def _context_selection(tokens, ranks, device):
-        return (torch.zeros((tokens, 512), dtype=torch.float32, device=device),
-                torch.zeros((tokens, 512, 2), dtype=torch.float32, device=device),
-                torch.zeros((tokens, ranks * 512, 2), dtype=torch.float32, device=device),
-                torch.full((tokens, 512), -1, dtype=torch.int32, device=device))
+    def _context_selection(tokens, ranks, device, *, empty=False):
+        alloc = torch.empty if empty else torch.zeros
+        return (alloc((tokens, 512), dtype=torch.float32, device=device),
+                alloc((tokens, 512, 2), dtype=torch.float32, device=device),
+                alloc((tokens, ranks * 512, 2), dtype=torch.float32, device=device),
+                alloc((tokens, 512), dtype=torch.int32, device=device) if empty
+                else torch.full((tokens, 512), -1, dtype=torch.int32, device=device))
 
     def rows_row_shard(self, total_tokens, query_rows):
         if (type(total_tokens) is not int or type(query_rows) is not int
@@ -315,7 +318,7 @@ class PreparedGlmIndexer:
     def forward(self, source, query_residual, key_input, weight_input, metadata, scratch=None):
         rows = source.shape[0]
         s = IndexScratch.allocate(rows, self.blocks, self.mode, source.device,
-            context_ranks=1 if self.context is None else self.context.shards.world) if scratch is None else scratch
+            context_ranks=1 if self.context is None else self.context.shards.world, empty=True) if scratch is None else scratch
         query = self.query_projection(query_residual)
         s.normalized_key.copy_(self.module.k_norm(key_input))
         gate = self.gate_projection(source)

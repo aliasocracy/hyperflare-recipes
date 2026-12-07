@@ -16,6 +16,7 @@ from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
+from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -100,12 +101,14 @@ class ModelWeights:
     allocated_bytes: int
     vision: dict | None = None
     replicated_attention: dict | None = None
+    steering: SteeringSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False):
+             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+             steering_sidecar=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -138,8 +141,18 @@ class ModelWeights:
                  for i in row_shard_attention_encoder_layers(config)}
                 if row_shard_attention and shard.world_size > 1 else None
             )
+        steering = (
+            None
+            if steering_sidecar is None
+            else SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+                layer_count=len(layers),
+            )
+        )
         return cls(config, shard, embedding, norm, head, layers, draft,
-                   allocated_tensor_bytes(device) - before, vision, replicated_attention)
+                   allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):

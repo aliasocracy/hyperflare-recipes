@@ -119,6 +119,9 @@ def test_parallax_config_defaults_and_export_cli():
     assert parallax_cfg.full_hbm_layers == ()
     assert parallax_cfg.pre_expanded_hbm_scales is True
     assert parallax_cfg.pre_expanded_host_scales is True
+    assert parallax_cfg.max_score_multiplier == 0
+    assert parallax_cfg.predictor_config().max_score_multiplier == 0
+    assert parallax_cfg.predictor_config(max_enqueues=0).max_score_multiplier == 0
 
     cfg = ParallaxPreparationConfig()
     assert cfg.prefill_chunk_size == 24576
@@ -519,9 +522,9 @@ def test_terminal_prefill_catalog_preserves_1024_swa_window_and_boundary_schedul
     assert model.draft.local_layers == frozenset({0, 1, 3, 4})
 
     caps_8k = prefill_capacities(8192)
-    assert caps_8k == (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
+    assert caps_8k == (256, 512, 1024, 2048, 4096, 6144, 8192)
     term_8k = terminal_prefill_capacities(caps_8k, draft_window=model.draft.window, has_terminal_op=True)
-    assert term_8k == (2048, 3072, 4096, 5120, 6144, 7168, 8192)
+    assert term_8k == (2048, 4096, 6144, 8192)
     assert terminal_prefill_capacities(caps_8k, draft_window=model.draft.window, has_terminal_op=False) == ()
     assert terminal_prefill_capacities(prefill_capacities(1024), draft_window=1024, has_terminal_op=True) == ()
     assert terminal_prefill_capacities(caps_8k, draft_window=None, has_terminal_op=True) == caps_8k[1:]
@@ -567,7 +570,7 @@ def test_terminal_prefill_catalog_preserves_1024_swa_window_and_boundary_schedul
 
     assert catalog.prefill_kind(0, 8192, 8256) == "terminal_prefill"
     assert catalog.prefill_kind(8192, 64, 8256) == "prefill"
-    assert catalog.graph("prefill", 64) == ("prefill128", 1, 128)
+    assert catalog.graph("prefill", 64) == ("prefill256", 1, 256)
 
     assert catalog.prefill_kind(0, 8192, 9216) == "terminal_prefill"
     assert catalog.prefill_kind(8192, 1024, 9216) == "prefill"
@@ -1256,9 +1259,13 @@ interp._convert_float = _exact_convert_float
 tl.extra.cuda.gdc_wait = lambda *a, **kw: None
 tl.extra.cuda.gdc_launch_dependents = lambda *a, **kw: None
 tl.extra.cuda.libdevice.tanh = lambda x: tl.where(
-    x >= 0.0,
-    (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
-    (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
+    tl.abs(x) < 1e-3,
+    x - x * x * x / 3.0,
+    tl.where(
+        x >= 0.0,
+        (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
+        (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
+    ),
 )
 tl.extra.cuda.libdevice.log = lambda x: tl.log(x)
 
@@ -1877,7 +1884,9 @@ for is_local in (True, False):
                 lengths=torch.tensor([3, 1], dtype=torch.int32),
                 query_start_loc=torch.tensor([0, 3, 4], dtype=torch.int32),
                 state_rows=torch.tensor([0, 2], dtype=torch.int64),
-                token_page_table=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+                token_page_table=torch.tensor(
+                    [[1, 2], [1, 2], [1, 2], [3, 4], [3, 4]], dtype=torch.int32
+                ),
             )
         dyn_h = 0 if is_local else HKV_f
         def _cpu_conv(w, h):
@@ -2028,6 +2037,16 @@ def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
         return cfg
 
     monkeypatch.setattr(boot_mod, "prepare_single_gpu", fake_prepare_single_gpu)
+    from dataclasses import replace as _replace
+
+    fake_params = _replace(
+        recipe_mod.RECIPE.parameters,
+        draft_quantization=_replace(
+            recipe_mod.RECIPE.parameters.draft_quantization,
+            draft_head_quantization="mxfp8",
+            markov_head_quantization="mxfp8",
+        ),
+    )
     fake_plan = SimpleNamespace(
         world_size=1,
         gpus=(SimpleNamespace(index=0),),
@@ -2038,18 +2057,14 @@ def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
         native_dense_activations=False,
         lock_gpu_clocks=False,
         prefill_chunk=8192,
+        declared_context=1048576,
         snapshots=1,
         headroom_bytes=0,
         reserve_bytes=0,
         costs=SimpleNamespace(state_row_bytes=1024),
         recipe=SimpleNamespace(context=1048576),
         speculation=SimpleNamespace(mtp_only=False, token_capacity=256, graph_budget=32),
-        parameters=SimpleNamespace(
-            draft_quantization=SimpleNamespace(
-                draft_head_quantization="mxfp8",
-                markov_head_quantization="mxfp8",
-            )
-        ),
+        parameters=fake_params,
         hbm_active_slots=232,
         spare_slots=2,
         pre_expanded_hbm_scales=True,
@@ -2231,7 +2246,8 @@ def test_sm103_projection_swiglu_compute_sms_and_splitk(monkeypatch):
     assert q_swiglu.mode == "quantized"
     assert proj_mod._cuda_quantizer(q_swiglu) is False
     assert proj_mod._quantize_constants(q_swiglu) == (18432, 18432, False, False, 32, 16, True)
-    assert proj_mod._DENSE_BACKENDS[0] == "cutlass"
+    assert proj_mod._DENSE_BACKENDS[0] == "cublaslt"
+    assert "cutlass" in proj_mod._DENSE_BACKENDS
 
     monkeypatch.setattr(fi_utils, "get_device_sm_count", lambda device=None: 152)
     tactic = proj_mod._resolve_mxfp8_splitk_tactic(
@@ -2323,11 +2339,16 @@ def _exact_convert_float(input, input_dtype, output_dtype, rounding_mode):
 
 interp._convert_float = _exact_convert_float
 tl.extra.cuda.libdevice.tanh = lambda x: tl.where(
-    x >= 0.0,
-    (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
-    (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
+    tl.abs(x) < 1e-3,
+    x - x * x * x / 3.0,
+    tl.where(
+        x >= 0.0,
+        (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)),
+        (tl.exp(2.0 * x) - 1.0) / (tl.exp(2.0 * x) + 1.0),
+    ),
 )
 tl.extra.cuda.libdevice.log = lambda x: tl.log(x)
+tl.extra.cuda.libdevice.log1p = lambda x: tl.log(1.0 + x)
 
 import hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks as blk_mod
 from hyperflare_recipes.components.vocabulary_sampling import _correction_tiles
@@ -2379,22 +2400,23 @@ for i in range(W_minus_1):
     assert torch.equal(out_ref, out_fast)
     assert torch.equal(s_ref, s_fast)
 
-# Check _correction_tiles early exit when PMass == 0.0
+# Check _correction_tiles zero-target-probability output
 p = torch.zeros((1, 2, 256), dtype=torch.float32)
 q = torch.full((1, 1, 256), 0.25, dtype=torch.float32)
-pmass = torch.zeros((1, 2, 1), dtype=torch.float32)
 partials = torch.full((1, 2, 3, 1), 999.0, dtype=torch.float32)
 selected = torch.ones((1, 1, 16), dtype=torch.float32)
 _correction_tiles[(1, 1, 1)](
-    torch.tensor([0], dtype=torch.int32), p, q, selected, pmass, partials,
+    torch.tensor([0], dtype=torch.int32), p, q, selected, partials,
     torch.tensor([2], dtype=torch.int32),
     torch.tensor([123], dtype=torch.int64),
     torch.tensor([0], dtype=torch.int64),
     torch.tensor([0], dtype=torch.int64),
     torch.tensor([0], dtype=torch.int32),
     torch.tensor([0], dtype=torch.int64),
+    torch.zeros((1, 2), dtype=torch.int64),
+    torch.tensor([2], dtype=torch.int32),
     CAPACITY=1, LOCAL=256, VOCAB=256, WIDTH=2, POS_PAD=2, WORLD=1, RANK_PAD=1,
-    BLOCKS=1, BLOCK=256, HAS_LIMITS=True, WORDS=16, PRECOMPUTED_MASSES=True,
+    BLOCKS=1, BLOCK=256, HAS_LIMITS=True, HAS_INDICES=False, WORDS=16,
 )
 assert torch.all(partials[0, :, 0, 0] == 0.0)
 assert torch.all(partials[0, :, 1, 0] == -float("inf"))

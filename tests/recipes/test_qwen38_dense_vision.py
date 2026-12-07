@@ -363,7 +363,10 @@ def test_dense_image_catalog_declares_qwen_layout_and_passes_native_contract_val
     assert "prefill_positions" not in {binding["buffer"] for binding in decode["inputs"]}
     spec = next(graph for graph in contract["graphs"] if graph["graph"].startswith("speculative-"))
     assert "prefill_positions" not in {binding["buffer"] for binding in spec["inputs"]}
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    validate = getattr(flare_heliopause, "validate_prepared_contract", None)
+    if validate is None:
+        pytest.skip("requires flare_heliopause built with the qualification feature")
+    validate(manifest, json.dumps(contract))
 
 
 def test_dense_image_contract_rejects_prefill_without_prompt_positions():

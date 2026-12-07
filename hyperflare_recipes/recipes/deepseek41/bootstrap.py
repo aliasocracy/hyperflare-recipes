@@ -15,13 +15,17 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.prefill_capacity import (
+    aligned_prefill_capacities,
+    row_shard_prefill_alignment,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
-    speculative_token_capacity, batch_capacities, prefill_capacities,
+    speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -179,6 +183,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.stream_overlap.enabled
 
     @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -273,6 +281,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+            if self.steering_sidecar is not None:
+                raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -317,7 +327,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
-        return prefill_capacities(self.prefill_chunk_size)
+        alignment = row_shard_prefill_alignment(
+            row_shard_prefill=self.row_shard_prefill,
+            world_size=len(self.devices),
+            stream_overlap=self.stream_overlap,
+            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+        )
+        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property
     def batch_capacities(self):
@@ -1322,7 +1338,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
                                     tiered_packer=tiered.packer,
-                                    share_expert_slabs=tiered.shares_resident_slabs)
+                                    share_expert_slabs=tiered.shares_resident_slabs,
+                                    steering_sidecar=config.steering_sidecar)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1378,7 +1395,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
             dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
-        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        has_steering = getattr(weights, "steering", None) is not None
+        inputs = BatchInputs.allocate(
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering,
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
@@ -1409,6 +1429,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if dfly_identity is not None:
             tuning_payload["speculative_method"] = "dfly2"
             tuning_payload["dfly2"] = dfly_identity
+        if getattr(weights, "steering", None) is not None:
+            tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -1545,7 +1567,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     for graph_kind, encoder_only, sample in variants:
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        metadata[name] = Metadata.allocate(
+                            capacity, rows, blocks, device, steering=has_steering,
+                        )
                         storage = prefill_storage if mode == "prefill" else decoder_storage
                         if graph_kind == "scored_prefill":
                             storage = scored_storage
@@ -1589,6 +1613,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -1598,7 +1623,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
                     workspace=arena)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -1669,7 +1694,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
-            embedding_tables=range(len(tables.sources)))}
+            embedding_tables=range(len(tables.sources)),
+            steering=has_steering)}
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,

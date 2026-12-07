@@ -33,8 +33,11 @@ def test_packed_target_metadata_capture_and_width_one_transition():
         requests.pending_token[slot] = 90 + slot
     pool.rope_delta[:, 0].copy_(torch.arange(6, device=device) * 10)
     previous = torch.tensor([2, 4, 6, 7], device=device, dtype=torch.int32)
-    owner = SimpleNamespace(inputs=inputs, requests=requests, pool=pool,
-        previous_accepted=previous, context=256)
+    owner = SimpleNamespace(
+        inputs=inputs, requests=requests, pool=pool,
+        previous_accepted=previous, context=256,
+        target_weights=SimpleNamespace(geometry=SimpleNamespace(hidden_size=2560)),
+    )
     metadata = Metadata.allocate(12, 4, 4, device, samples=32, max_query_tokens=8)
     starts = torch.tensor([62, 70, 128, 0], device=device)
     lengths = torch.tensor([3, 0, 2, 0], device=device, dtype=torch.int32)
@@ -44,14 +47,26 @@ def test_packed_target_metadata_capture_and_width_one_transition():
     tokens = torch.arange(32, device=device).reshape(4, 8) + 100
     metadata.set(starts, lengths, rows, pages, tokens, inputs.live_rows)
     state = PreparedTargetState(owner, metadata)
+    gdn, qsa = state.gdn, state.qsa
     hidden = torch.arange(12, device=device, dtype=torch.bfloat16)[:, None].expand(12, 2560).contiguous()
     sample = torch.empty((32, 2560), dtype=torch.bfloat16, device=device)
     state.prepare_hidden(hidden, sample)
+    state.functional()
     counts = torch.tensor([2, 0, 1, 0], device=device, dtype=torch.int32)
 
     def execute():
-        state.begin()
-        state.finish()
+        runtime = state.begin_runtime(metadata)
+        gdn.query_start_loc.copy_(runtime.gdn.query_start_loc)
+        gdn.convolution_slots.copy_(runtime.gdn.convolution_slots)
+        gdn.accepted_tokens.copy_(runtime.gdn.accepted_tokens)
+        gdn.state_indices.copy_(runtime.gdn.state_indices)
+        qsa.raw_state_slot_ids.copy_(runtime.qsa.raw_state_slot_ids)
+        qsa.request_ids.copy_(runtime.qsa.request_ids)
+        qsa.query_positions.copy_(runtime.qsa.query_positions)
+        qsa.rope_positions.copy_(runtime.qsa.rope_positions)
+        qsa.slot_mapping.copy_(runtime.qsa.slot_mapping)
+        qsa.sequence_lengths.copy_(runtime.qsa.sequence_lengths)
+        sample.copy_(state.finish_runtime(runtime, hidden, None))
         state.retain_accepted(counts)
 
     execute()
@@ -62,16 +77,16 @@ def test_packed_target_metadata_capture_and_width_one_transition():
     previous.copy_(torch.tensor([2, 4, 6, 7], device=device, dtype=torch.int32))
     graph.replay()
     torch.cuda.synchronize()
-    assert state.gdn.query_start_loc.tolist() == [0, 3, 3, 5, 5]
-    assert state.gdn.convolution_slots.tolist() == [3, -1, 1, -1]
-    assert state.gdn.accepted_tokens.tolist() == [6, 1, 2, 1]
-    assert state.gdn.state_indices[:, 0].tolist() == [3, 0, 1, 0]
-    assert state.qsa.raw_state_slot_ids.tolist() == [3, -1, 1, -1]
-    assert state.qsa.request_ids.tolist() == [0, 0, 0, 2, 2, -1, -1, -1, -1, -1, -1, -1]
-    assert state.qsa.query_positions[:5].tolist() == [62, 63, 64, 128, 129]
-    assert state.qsa.rope_positions[:5, 0].tolist() == [92, 93, 94, 138, 139]
-    assert state.qsa.slot_mapping[:5].tolist() == [126, 127, 128, 704, 705]
-    assert state.qsa.sequence_lengths.tolist() == [65, 0, 130, 0]
+    assert gdn.query_start_loc.tolist() == [0, 3, 3, 5, 5]
+    assert gdn.convolution_slots.tolist() == [3, -1, 1, -1]
+    assert gdn.accepted_tokens.tolist() == [6, 1, 2, 1]
+    assert gdn.state_indices[:, 0].tolist() == [3, 0, 1, 0]
+    assert qsa.raw_state_slot_ids.tolist() == [3, -1, 1, -1]
+    assert qsa.request_ids.tolist() == [0, 0, 0, 2, 2, -1, -1, -1, -1, -1, -1, -1]
+    assert qsa.query_positions[:5].tolist() == [62, 63, 64, 128, 129]
+    assert qsa.rope_positions[:5, 0].tolist() == [92, 93, 94, 138, 139]
+    assert qsa.slot_mapping[:5].tolist() == [126, 127, 128, 704, 705]
+    assert qsa.sequence_lengths.tolist() == [65, 0, 130, 0]
     assert previous.tolist() == [1, 4, 2, 7]
     torch.testing.assert_close(sample, hidden[metadata.sample_indices], rtol=0, atol=0)
 
@@ -79,7 +94,7 @@ def test_packed_target_metadata_capture_and_width_one_transition():
     graph.replay()
     torch.cuda.synchronize()
     assert previous.tolist() == [2, 4, 1, 7]
-    assert state.gdn.accepted_tokens.tolist() == [2, 1, 1, 1]
+    assert gdn.accepted_tokens.tolist() == [2, 1, 1, 1]
     graph.reset()
 
     single = Metadata.allocate(4, 4, 4, device, max_query_tokens=1)
@@ -87,22 +102,23 @@ def test_packed_target_metadata_capture_and_width_one_transition():
         rows, pages, tokens[:, :1], inputs.live_rows)
     narrow = PreparedTargetState(owner, single)
     narrow.prepare_hidden(hidden[:4], sample[:4])
-    narrow.begin()
-    assert narrow.gdn.accepted_tokens.tolist() == [1, 1, 2, 1]
-    narrow.finish()
+    narrow.functional()
+    narrow_runtime = narrow.begin_runtime(single)
+    assert narrow_runtime.gdn.accepted_tokens.tolist() == [1, 1, 2, 1]
+    narrow.finish_runtime(narrow_runtime, hidden[:4], None)
     assert previous.tolist() == [1, 4, 1, 7]
 
 
 @torch.no_grad()
 def test_dflash_snapshot_restore_and_slot_reuse_normalize_selected_tail():
     from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
+    from ignition.components.completion import CompletionOutputs
     from ignition.components.sampling import AdmissionBuffers
     from hyperflare_recipes.recipes.qwen38.attention import QSAState
     from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
     from hyperflare_recipes.recipes.qwen38.maintenance import PreparedMaintenance
     from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState, RequestAdmission
     from hyperflare_recipes.recipes.qwen38.state import HybridStatePool, StateTransferMetadata
-    from tests.components.completion_support import completion_outputs
 
     device = torch.device("cuda:0")
     config = SimpleNamespace(layers=5,
@@ -121,8 +137,7 @@ def test_dflash_snapshot_restore_and_slot_reuse_normalize_selected_tail():
     owner = SimpleNamespace(previous_accepted=previous, draft_tables=None)
     metadata = StateTransferMetadata.allocate(2, device)
     admissions = AdmissionBuffers.allocate(device, vocab_size=128, capacity=2)
-    records = torch.zeros((2, 2, 32), dtype=torch.int64, device=device)
-    common = (requests, pool, metadata, completion_outputs(records),
+    common = (requests, pool, metadata, CompletionOutputs.allocate((2, 2, 32), device=device),
         torch.zeros(1, dtype=torch.int32, device=device), torch.ones(1, dtype=torch.int64, device=device))
     graphs = {}
     for mode in ("snapshot", "restore", "init"):

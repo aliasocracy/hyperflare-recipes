@@ -15,7 +15,10 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 def draft_config():
     return SimpleNamespace(
         attention=DraftAttentionGeometry(8, 4, 128, 128, 16, 10000., 2048),
-        text=dict(hidden_size=64, intermediate_size=128, vocab_size=256),
+        text=dict(
+            hidden_size=64, intermediate_size=128, vocab_size=256,
+            dflash_config=dict(conv_kernel_size=2, conv_group_size=16),
+        ),
         block_size=8,
     )
 

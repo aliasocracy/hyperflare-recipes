@@ -29,7 +29,7 @@ def test_concurrent_gather_declares_lifetimes_and_rejects_caller_scratch(monkeyp
     source, output, cache, local = (torch.zeros(4) for _ in range(4))
     plan = Plan()
     gather = SimpleNamespace(single=False, roce=False, plan=plan, output=output,
-                             dependencies=[cache], handle=23)
+                             dependencies=[cache], handle=23, runtime=None)
     local_plans = (Plan(1024), Plan(2048))
     operation = collectives.ConcurrentAllGather(gather, workspace=arena, session=None,
                                                 parallel_plans=local_plans, send_buffer=torch.empty_like(source))

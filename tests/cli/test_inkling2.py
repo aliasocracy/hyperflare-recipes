@@ -25,8 +25,8 @@ def test_mini_directory_resolves_loop_architecture(tmp_path):
     assert model.recipe.tensor_parallel == (1,)
     assert model.recipe.speculation.draft_tokens == 7
     assert model.recipe.max_images == 4
-    assert (model.recipe.max_concurrency, model.recipe.prefill_chunk,
-            model.recipe.speculation.token_capacity) == (8, 8192, 64)
+    assert (model.recipe.concurrency, model.recipe.max_concurrency, model.recipe.prefill_chunk,
+            model.recipe.speculation.token_capacity) == (8, 32, 8192, 64)
 
 
 def test_varloop_alias_and_repository_share_mini_recipe():
@@ -133,12 +133,17 @@ def test_mini_rejects_undeclared_proposal_head_quantization():
     bad_markov = replace(
         MINI_RECIPE.parameters,
         max_concurrency=8,
-        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, markov_head_quantization="fp8"),
+        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, markov_head_quantization="int4"),
     )
     with pytest.raises(UsageError, match="markov-head-quantization"):
         derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=bad_markov)
-    with pytest.raises(UsageError, match="is not supported"):
-        parse_args(["export", RECIPE.checkpoints[0].alias, "--draft-head-quantization", "nvfp4"], recipes=recipes())
+    bad_small = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="int4"),
+    )
+    with pytest.raises(UsageError, match="draft-head-quantization"):
+        derive(model=RECIPE, gpus=tuple(gpu(i, 95) for i in range(4)), selected=(0, 1, 2, 3), parameters=bad_small)
     with pytest.raises(ValueError, match="requires drafting"):
         PreparationConfig(
             devices=(0,),
@@ -266,7 +271,7 @@ def test_mini_dflash2_planning_and_rank_costs():
         for key, scope, value in plan.parameters.manifest_parameters(plan.parameter_context)
     }
     assert manifest_entries["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
-    assert "online_mxfp8" not in manifest_entries
+    assert manifest_entries["online_mxfp8"] == (ParameterScope.TARGET_WEIGHT, False)
     assert tuple(MINI_RECIPE.speculative_methods) == ("dflash2",)
     assert MINI_RECIPE.costs(1, replace(MINI_RECIPE.speculation, method="dspark")) == MINI_RECIPE.ranks[1]
     assert MINI_RECIPE.speculative_methods["dflash2"].draft_bytes == dflash.WEIGHT_BYTES
@@ -300,23 +305,16 @@ def test_mini_dflash2_rejects_varloop_and_invalid_options(tmp_path):
     with pytest.raises(UsageError, match="tml-d24-varloop-research"):
         planning.plan(MINI_RECIPE, varloop.checkpoint, (gpu(0, 95),), selected=(0,), parameters=params, reserve_bytes=0)
 
-    # --draft-body-quantization requires --speculative-method dflash2 (rejected on DSpark and --no-mtp),
-    # and --online-mxfp8 is not declared on inkling-2-mini.
-    with pytest.raises(UsageError, match="is not supported"):
-        parse_args(["export", MINI_RECIPE.checkpoints[0].alias, "--online-mxfp8"], recipes=recipes())
-    dspark_body = replace(
+    # --draft-body-quantization requires positive learned draft depth (rejected under --no-mtp).
+    no_mtp_body = replace(
         MINI_RECIPE.parameters,
         max_concurrency=8,
+        speculation=None,
         draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, draft_body_quantization="mxfp8"),
     )
-    with pytest.raises(UsageError, match="requires --speculative-method dflash2"):
-        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_body)
-    with pytest.raises(ValueError, match="requires --speculative-method dflash2"):
-        PreparationConfig(devices=(0,), parameters=dspark_body)
-    no_mtp_body = replace(dspark_body, speculation=None)
     with pytest.raises(UsageError, match="draft body quantization requires positive learned draft depth"):
         derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=no_mtp_body)
-    with pytest.raises(ValueError, match="requires --speculative-method dflash2"):
+    with pytest.raises(ValueError, match="requires drafting"):
         PreparationConfig(devices=(0,), parameters=no_mtp_body)
 
     # --markov-head-quantization is rejected under DFlash2.

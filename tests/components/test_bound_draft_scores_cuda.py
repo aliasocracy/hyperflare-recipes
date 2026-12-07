@@ -155,10 +155,16 @@ def test_bound_inputs_match_canonical_native_replay(batch, vocab, dtype, compile
             graph.reset()
 
 
-@pytest.mark.parametrize('bias_dtype', [None, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('markov_mode,bias_dtype', [
+    (None, None),
+    ('logit_dtype', torch.bfloat16),
+    ('logits', torch.bfloat16),
+    ('logit_dtype', torch.float32),
+    ('default', torch.float32),
+])
 @pytest.mark.parametrize('selector', [False, True])
 @torch.no_grad()
-def test_parallel_draft_preparation_preserves_bias_and_selector_contract(bias_dtype, selector):
+def test_parallel_draft_preparation_preserves_bias_and_selector_contract(markov_mode, bias_dtype, selector):
     from types import SimpleNamespace
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
     from ignition.components.sampling import DeviceRequestState, RUNNING
@@ -176,14 +182,23 @@ def test_parallel_draft_preparation_preserves_bias_and_selector_contract(bias_dt
         weights=SimpleNamespace(draft=None),
         collectives=dict(vocabulary_runtime=None, coordinator=None))
     operation.batch, operation.width, operation.name = batch, width, 'bias-preparation'
-    operation.proposal_only, operation.generate_proposals, operation.argmax = True, True, None
+    operation.proposal_only, operation.generate_proposals = True, True
     operation.vocabulary_parallel = False
-    operation.operations, operation.buffers, operation.sampling_scratch = None, None, {}
+    operation.operations, operation.full_proposal, operation.proposal_block = None, None, None
+    operation.validator = SimpleNamespace(functional=lambda: None)
+    operation.validation = SimpleNamespace(functional=lambda session=None: None)
+    operation.context = None
     operation.draft_inputs = torch.zeros((batch, block), dtype=torch.int64, device='cuda')
-    operation.draft = SimpleNamespace(scratch=SimpleNamespace(
-        logits=torch.zeros((batch * block, vocab), dtype=torch.bfloat16, device='cuda')))
-    operation.markov = None if bias_dtype is None else SimpleNamespace(
-        logits=torch.zeros((batch, vocab), dtype=bias_dtype, device='cuda'))
+    operation.draft = SimpleNamespace(logit_shape=(batch * block, vocab), logit_dtype=torch.bfloat16,
+        release_outputs=lambda: None)
+    if markov_mode is None:
+        operation.markov = None
+    elif markov_mode == 'logit_dtype':
+        operation.markov = SimpleNamespace(logit_dtype=bias_dtype)
+    elif markov_mode == 'logits':
+        operation.markov = SimpleNamespace(logits=torch.empty((batch, vocab), dtype=bias_dtype, device='cuda'))
+    else:
+        operation.markov = SimpleNamespace()
     operation.selector = object() if selector else None
     operation.shortlisted_selector = None
     operation.logits = torch.zeros((batch, 1, vocab), device='cuda')
@@ -191,12 +206,45 @@ def test_parallel_draft_preparation_preserves_bias_and_selector_contract(bias_dt
     operation.seed = torch.zeros(batch, dtype=torch.int64, device='cuda')
     operation.offset, operation.sampled = torch.zeros_like(operation.seed), torch.zeros_like(operation.seed)
     operation.prepare()
+    generator = torch.Generator(device='cuda').manual_seed(941)
+    draft_logits = torch.randn((batch, block, vocab), dtype=torch.bfloat16, device='cuda', generator=generator)
+    bias = (None if bias_dtype is None else
+            torch.randn((batch, vocab), dtype=bias_dtype, device='cuda', generator=generator))
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64, device='cuda')
+    seed = torch.zeros(batch, dtype=torch.int64, device='cuda')
+    offset = torch.zeros_like(seed)
+    sampled = torch.zeros_like(seed)
     for index, proposal in enumerate(operation.operations[1]):
+        assert proposal.source_logits is None and proposal.source_bias is None
+        scratch = {name: torch.empty(shape, dtype=dtype, device='cuda')
+                   for name, (shape, dtype) in proposal.layout.items()}
         if selector:
-            assert proposal.source_logits is None
+            assert not proposal.has_source_logits
+            assert proposal._candidate_kernels is None
+            logits = draft_logits[:, index + 1].float()
+            if bias is not None:
+                logits = logits + bias.float()
+            probs = proposal.run(scratch, logits.contiguous().view(batch, 1, vocab),
+                candidates=drafts, seed=seed, offset=offset, sampled=sampled)
         else:
-            assert proposal.source_logits.data_ptr() == operation.draft.scratch.logits.view(batch, block, vocab)[:, index + 1].data_ptr()
-            assert proposal.source_logits.stride(0) == block * vocab
-            assert proposal.source_bias is (None if operation.markov is None else operation.markov.logits)
-        proposal()
-        assert torch.isfinite(proposal.probabilities).all()
+            assert proposal.has_source_logits
+            assert proposal._candidate_kernels is not None
+            score_kernel = proposal._candidate_kernels[0]
+            arg_names = score_kernel.kernel.arg_names
+            assert score_kernel.options['ADD_BIAS'] is (bias_dtype is not None)
+            assert score_kernel.args[arg_names.index('logit_stride')] == block * vocab
+            assert score_kernel.args[arg_names.index('bias_stride')] == (
+                vocab if bias_dtype is not None else block * vocab
+            )
+            slot_names = {name for _, name in score_kernel.scratch_slots}
+            assert ('source_bias' in slot_names) is (bias_dtype is not None)
+            dummy_logits = torch.empty((batch, 1, vocab), dtype=torch.float32, device='cuda')
+            probs = proposal.run(scratch, dummy_logits,
+                source_logits=draft_logits[:, index + 1], source_bias=bias,
+                candidates=drafts, seed=seed, offset=offset, sampled=sampled)
+        assert torch.isfinite(probs).all()
+        expected_scores = draft_logits[:, index + 1].float() + (0. if bias is None else bias.float())
+        values, ids = expected_scores.double().topk(64, dim=-1)
+        expected = torch.zeros((batch, vocab), dtype=torch.float64, device='cuda')
+        expected.scatter_(1, ids, values.softmax(-1))
+        torch.testing.assert_close(probs[:, 0].double(), expected, atol=1e-9, rtol=3e-6)

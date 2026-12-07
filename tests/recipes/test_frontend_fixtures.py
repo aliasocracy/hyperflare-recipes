@@ -15,4 +15,7 @@ FIXTURES = Path(__file__).parents[2] / "helios/tests/support/contracts"
 @pytest.mark.parametrize("recipe", ["step5", "nemotron_h", "gemma4"])
 def test_native_frontend_fixture_matches_the_recipe(recipe):
     declared = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.contract").FRONTEND
-    assert json.loads((FIXTURES / f"{recipe}_frontend.json").read_text()) == declared
+    fixture_path = FIXTURES / f"{recipe}_frontend.json"
+    if not fixture_path.is_file():
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
+    assert json.loads(fixture_path.read_text()) == declared

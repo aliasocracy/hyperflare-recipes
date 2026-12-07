@@ -96,8 +96,9 @@ class HybridStateLayout(StateLayout):
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
-        layout = StateLayout.from_specs(specifications)
-        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g)
+        layout = StateLayout.from_specs(specifications, rotary_region="rope_delta")
+        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g,
+                   rotary_region=layout.rotary_region)
 
 
 @dataclass(frozen=True)

@@ -88,7 +88,7 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
@@ -127,6 +127,16 @@ class Qwen38Parameters(RecipeParameters):
         help="quantize fused BF16 MTP routed experts online to NVFP4 W4A16",
         status_label=lambda v: f"MTP experts {v.upper()}" if v else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -135,6 +145,15 @@ class Qwen38Parameters(RecipeParameters):
                 and context.checkpoint.context > geometry.max_position_embeddings
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
             raise UsageError("a rope-scaled context is not measured on SM103")
+        draft_limit = draft_spec(geometry).expected.get("max_position_embeddings")
+        if (self.speculation is not None and self.speculation.method == "dflash2"
+                and draft_limit is not None
+                and context.checkpoint is not None and context.checkpoint.context is not None
+                and context.checkpoint.context > draft_limit):
+            raise UsageError(
+                f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
+                f"max_position_embeddings {draft_limit:,}"
+            )
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
@@ -153,6 +172,12 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            if self.shard_hyperconnections:
+                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None

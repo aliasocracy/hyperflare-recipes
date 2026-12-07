@@ -25,10 +25,10 @@ from ignition.preparation.execution import GraphSignature
 
 
 @pytest.mark.parametrize("capacities,has_op,expected", [
-    (prefill_capacities(8192), True, (256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)),
-    (prefill_capacities(4096), True, (256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096)),
-    (prefill_capacities(512), True, (256, 512)),
-    ((128, 256), True, (256,)),
+    (prefill_capacities(8192), True, (512, 1024, 2048, 4096, 6144, 8192)),
+    (prefill_capacities(4096), True, (512, 1024, 2048, 3072, 4096)),
+    (prefill_capacities(512), True, (512,)),
+    ((128, 256), True, ()),
     ((64, 128), True, ()),
     (prefill_capacities(8192), False, ()),
     ((), True, ()),
@@ -37,7 +37,7 @@ def test_terminal_prefill_capacities_selection(capacities, has_op, expected):
     terminal = bootstrap._terminal_prefill_capacities(capacities, has_terminal_op=has_op)
     assert terminal == expected
     if terminal:
-        assert max(c for c in capacities if c not in terminal) == 128
+        assert max(c for c in capacities if c not in terminal) == 256
 
 
 @pytest.mark.parametrize("cls", [PreparedDecoder, PreparedLoopDecoder])

@@ -26,6 +26,53 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
+_ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _can_weakref_key(obj) -> bool:
+    if obj is None:
+        return False
+    try:
+        hash(weakref.ref(obj))
+    except TypeError:
+        return False
+    return True
+
+
+def _zero_addend_scope(session, runtime):
+    """Scope shared zero-addend priming buffers to the active preparation session."""
+    scope = session if session is not None else runtime
+    return scope if _can_weakref_key(scope) else None
+
+
+def _register_zero_addend(scope, source: torch.Tensor) -> None:
+    if not _can_weakref_key(scope) or not source.is_contiguous():
+        return
+    sizes = _ZERO_ADDEND_MAX.get(scope)
+    if sizes is None:
+        sizes = {}
+        _ZERO_ADDEND_MAX[scope] = sizes
+    key = (source.device, source.dtype)
+    sizes[key] = max(sizes.get(key, 0), source.numel())
+
+
+def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
+    """Return a shared read-only zero buffer per preparation session for addend priming."""
+    if not _can_weakref_key(scope) or not source.is_contiguous():
+        return torch.zeros_like(source)
+    cache = _ZERO_ADDENDS.get(scope)
+    if cache is None:
+        cache = {}
+        _ZERO_ADDENDS[scope] = cache
+    key = (source.device, source.dtype)
+    buf = cache.get(key)
+    needed = source.numel()
+    target = max(needed, _ZERO_ADDEND_MAX.get(scope, {}).get(key, 0))
+    if buf is None or buf.numel() < needed:
+        buf = torch.zeros(target, dtype=source.dtype, device=source.device)
+        cache[key] = buf
+    return buf[:needed].view(source.shape)
 
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
@@ -147,6 +194,23 @@ def _roce(runtime):
     from b12x.comm import roce
 
     return isinstance(runtime, roce.AllReduce)
+
+
+def _roce_reserve_sms(runtime) -> int:
+    """SM count to reserve for concurrent RoCE pipelined kernels (gridX=pipe_blocks, default 4)."""
+    pipe_blocks = getattr(runtime, "pipe_blocks", None)
+    if pipe_blocks is None:
+        pipe_blocks = getattr(runtime, "_pipe_blocks", None)
+    if pipe_blocks is None:
+        return 4
+    if isinstance(pipe_blocks, bool) or not isinstance(pipe_blocks, int) or pipe_blocks <= 0:
+        raise ValueError(f"RoCE runtime pipe_blocks must be a positive integer, got {pipe_blocks!r}")
+    return pipe_blocks
+
+
+def _collective_reserve_sms(runtime) -> int:
+    """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
+    return _roce_reserve_sms(runtime) if _roce(runtime) else 2
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -301,8 +365,9 @@ class ConcurrentAllReduce:
         self.reduce.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(reduce.runtime)
         for plan in plans:
-            workspace.register_parallel(reduce.plan, plan)
+            workspace.register_parallel(reduce.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -428,10 +493,14 @@ class PreparedAllReduce:
             self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime.group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
-                if zero_addend is not None and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                if fused_addend and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
@@ -468,9 +537,13 @@ class PreparedAllReduce:
                 self.fused_addend = True
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                zero_addend = _shared_zero_addend(zero_scope, source) if fused_addend else None
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
                     if zero_addend is not None:
                         call = pcie.twoshot_prepared_call(
@@ -667,8 +740,9 @@ class ConcurrentReduceScatter:
         self.reduce.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(reduce_scatter.runtime)
         for plan in plans:
-            workspace.register_parallel(reduce_scatter.plan, plan)
+            workspace.register_parallel(reduce_scatter.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -904,8 +978,9 @@ class ConcurrentGatherShards:
         self.gather.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(gather.runtime)
         for plan in plans:
-            workspace.register_parallel(gather.plan, plan)
+            workspace.register_parallel(gather.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -1252,8 +1327,9 @@ class _ConcurrentAllToAll:
         self.all_to_all.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(all_to_all.runtime)
         for plan in plans:
-            workspace.register_parallel(all_to_all.plan, plan)
+            workspace.register_parallel(all_to_all.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):
@@ -1852,8 +1928,9 @@ class ConcurrentAllGather:
         self.gather.concurrent_input = send_buffer
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(gather.runtime)
         for plan in plans:
-            workspace.register_parallel(gather.plan, plan)
+            workspace.register_parallel(gather.plan, plan, reserve_sms=required_sms)
         register_finalizer(session, self.validate_scratch)
 
     def validate_scratch(self):

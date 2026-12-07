@@ -523,6 +523,251 @@ def test_sm103_predictor_pure_lru_victim_ordering(sm103_pred_storage):
             r.close()
 
 
+def test_sm103_predictor_eviction_policy_max_score_multiplier(sm103_pred_storage):
+    """Verify max_score_multiplier=0 (uncapped TinyLFU, sc>>9) vs >0 (bounded decayed-LRU, sc>>6) on SM103."""
+    from hyperflare_recipes.components.megamoe import MegaMoeGeometry
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier
+    from hyperflare_recipes.components.megamoe_weights import allocate_mxfp4_weights
+    from hyperflare_recipes.components.sm103_expert_mover import PredictorConfig, SM103ExpertMoverRuntime
+
+    device = torch.device("cuda", 0)
+    E, HBM_SLOTS, TOP_K = 16, 5, 4
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
+    geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
+
+    def run_policy(max_score_multiplier: int, tag: str) -> tuple[int, int]:
+        tier = MegaMoeDynamicHostTier(
+            geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
+            storage=sm103_pred_storage, name=f"pred_policy_{tag}_tier",
+        )
+        hbm = allocate_mxfp4_weights(HBM_SLOTS, 128, 128, device=device)
+        mover = SM103ExpertMoverRuntime(
+            [(tier, hbm)], storage=sm103_pred_storage, kernel_cache=kernel_cache, worker_sm_count=8,
+            control_buffer_name=f"policy_{tag}_ctrl",
+        )
+        try:
+            cfg = PredictorConfig(
+                decay_shift=6, promote_threshold=256, min_age_steps=0,
+                interval_steps=1, cooldown_steps=1, max_enqueues=1,
+                max_score_multiplier=max_score_multiplier,
+            )
+            (bind,) = mover.attach_predictors(cfg)
+
+            def step_rows(rows):
+                t = torch.tensor(rows, dtype=torch.int64, device=device)
+                mover.binding.launch_layer_enter_predict(
+                    tier.live_slot_map, tier.control, tier.layer_epoch, t,
+                    len(rows), TOP_K, E, bind.state, bind.queue_header, bind.queue_ring,
+                    bind.metrics_ptr, bind.metrics_count,
+                )
+                torch.cuda.synchronize()
+
+            # Step 1: experts 2 and 3 get 4 hits (score 1024 -> protected in fb >= 1 under both policies)
+            # while remaining the oldest last_seen (step 1).
+            step_rows([[2, 2, 2, 2], [3, 3, 3, 3]])
+            # Step 2: expert 0 gets 2 hits (score 512, last_seen=2).
+            step_rows([[0, 0, -1, -1]])
+            # Step 3: expert 1 gets 1 hit (score 256, last_seen=3); expert 0 decays to 504.
+            step_rows([[1, -1, -1, -1]])
+            # Step 4: cold miss on expert 8 (2 hits -> score 512 >= promote_threshold).
+            # Decayed resident scores: expert 0 = 497 (last_seen=2), expert 1 = 252 (last_seen=3),
+            # experts 2 & 3 = 978 (last_seen=1).
+            # - max_score_multiplier == 0: 497>>9 == 0 and 252>>9 == 0, while 978>>9 == 1 -> evicts older expert 0.
+            # - max_score_multiplier == 16: 497>>6 == 7 while 252 < 256 -> fb=0 -> evicts expert 1.
+            step_rows([[8, 8, -1, -1]])
+            reqs = _read_queue_tail_and_requests(bind.queue_header, bind.queue_ring)
+            assert len(reqs) == 1
+            assert reqs[0][:2] == (0, 8)
+            victim = reqs[0][2]
+
+            # Push expert 2 with two 16-hit steps (+4096 each):
+            # - max_score_multiplier == 16 saturates at 16 * 256 = 4096.
+            # - max_score_multiplier == 0 stays uncapped and exceeds 4096.
+            step_rows([[2, 2, 2, 2]] * 4)
+            step_rows([[2, 2, 2, 2]] * 4)
+            score_e2 = int(bind.scores[2].item())
+            return victim, score_e2
+        finally:
+            mover.close()
+            for r in tier.regions:
+                r.close()
+
+    victim_tinylfu, score_tinylfu = run_policy(0, "tinylfu")
+    victim_bounded, score_bounded = run_policy(16, "bounded")
+
+    assert victim_tinylfu == 0
+    assert victim_bounded == 1
+    assert score_bounded == 16 * 256
+    assert score_tinylfu > 16 * 256
+
+
+def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_storage):
+    """Verify worker-offloaded predict executes max_score_multiplier=0 uncapped and throttles mirroring after 256."""
+    from hyperflare_recipes.components.megamoe import MegaMoeGeometry
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier
+    from hyperflare_recipes.components.megamoe_weights import allocate_mxfp4_weights
+    from hyperflare_recipes.components.sm103_expert_mover import (
+        PredictorConfig,
+        SM103ExpertMoverRuntime,
+        query_green_context_compute_sms,
+    )
+
+    device = torch.device("cuda", 0)
+    worker_sms, _ = query_green_context_compute_sms(0, 8)
+    gc = _GreenCtxPair(0, worker_sms)
+
+    E, HBM_SLOTS, TOP_K = 16, 5, 4
+    kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
+    tier = None
+    mover = None
+    worker_decl = None
+    step_graph = None
+    try:
+        gc.set_primary()
+        geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
+        tier = MegaMoeDynamicHostTier(
+            geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
+            storage=sm103_pred_storage, name="pred_throttle_tier",
+        )
+        hbm = allocate_mxfp4_weights(HBM_SLOTS, 128, 128, device=device)
+        mover = SM103ExpertMoverRuntime(
+            [(tier, hbm)], storage=sm103_pred_storage, kernel_cache=kernel_cache, worker_sm_count=worker_sms,
+            control_buffer_name="throttle_ctrl",
+        )
+        cfg = PredictorConfig(
+            decay_shift=6, promote_threshold=256, min_age_steps=0,
+            interval_steps=1, cooldown_steps=1, max_enqueues=0,
+            max_score_multiplier=0,
+        )
+        (bind,) = mover.attach_predictors(cfg)
+
+        # Single active hit on resident expert 0 per offloaded invocation (zero swaps because max_enqueues=0).
+        hit_rows = torch.tensor([[0, -1, -1, -1]], dtype=torch.int64, device=device)
+        cap_stream = torch.cuda.Stream(device=device)
+        step_graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(cap_stream):
+            mover.binding.launch_layer_enter_predict(
+                tier.live_slot_map, tier.control, tier.layer_epoch, hit_rows,
+                1, TOP_K, E, bind.state, bind.queue_header, bind.queue_ring,
+                bind.metrics_ptr, bind.metrics_count,
+            )
+            with torch.cuda.graph(step_graph, pool=sm103_pred_storage.graph_pool, stream=cap_stream):
+                mover.binding.launch_layer_enter_predict(
+                    tier.live_slot_map, tier.control, tier.layer_epoch, hit_rows,
+                    1, TOP_K, E, bind.state, bind.queue_header, bind.queue_ring,
+                    bind.metrics_ptr, bind.metrics_count,
+                )
+        step_graph.instantiate()
+
+        worker_decl = mover.capture_worker_graph(name="sm103_throttle_mover", retain_graphs=True, stream=cap_stream)
+        mover.reset_runtime_state()
+        torch.cuda.synchronize()
+
+        host_state = torch.empty((bind.state.numel(),), dtype=torch.uint8)
+        host_worker_running = torch.empty((4,), dtype=torch.uint8)
+
+        def read_clock() -> int:
+            gc.set_compute()
+            gc._call(
+                "cuMemcpyDtoHAsync_v2",
+                C.c_void_p(host_state.data_ptr()),
+                C.c_uint64(bind.state.data_ptr()),
+                C.c_size_t(host_state.numel()),
+                gc.c_stream,
+            )
+            gc.sync_compute()
+            return struct.unpack_from("<I", host_state.numpy().tobytes(), 32)[0]
+
+        def read_worker_running() -> int:
+            gc.set_compute()
+            gc._call(
+                "cuMemcpyDtoHAsync_v2",
+                C.c_void_p(host_worker_running.data_ptr()),
+                C.c_uint64(bind.queue_header.data_ptr() + 80),
+                C.c_size_t(4),
+                gc.c_stream,
+            )
+            gc.sync_compute()
+            return struct.unpack_from("<I", host_worker_running.numpy().tobytes(), 0)[0]
+
+        def launch_n_and_wait(n: int, expected_clock: int) -> None:
+            remaining = n
+            target_clock = expected_clock - n
+            while remaining > 0:
+                chunk = min(16, remaining)
+                target_clock += chunk
+                remaining -= chunk
+                gc.set_compute()
+                for _ in range(chunk):
+                    gc.launch_graph(int(step_graph.raw_cuda_graph_exec()), worker=False)
+                gc.sync_compute()
+                deadline = time.monotonic() + 5.0
+                while read_clock() < target_clock:
+                    assert time.monotonic() < deadline, (
+                        f"worker did not reach clock {target_clock} (at {read_clock()})"
+                    )
+                    time.sleep(0.001)
+
+        base_clock = read_clock()
+        gc.launch_graph(int(worker_decl.graph.raw_cuda_graph_exec()), worker=True)
+        try:
+            # Wait for persistent worker CTA 0 to finish barrier setup and set queue_header->worker_running == 1
+            # before submitting step_graph launches, avoiding inline-predict fallback on early launches.
+            deadline = time.monotonic() + 5.0
+            while read_worker_running() != 1:
+                assert time.monotonic() < deadline, "persistent worker did not set worker_running == 1"
+                time.sleep(0.001)
+
+            # First 256 offloaded invocations mirror immediately.
+            launch_n_and_wait(256, base_clock + 256)
+            deadline = time.monotonic() + 2.0
+            while mover.read_metrics().predict_hits < 256:
+                assert time.monotonic() < deadline, f"expected predict_hits == 256, got {mover.read_metrics()}"
+                time.sleep(0.001)
+            assert mover.read_metrics().predict_hits == 256
+
+            # Next 10 offloads (total 266, not a multiple of 64) are consumed by worker without mirroring.
+            launch_n_and_wait(10, base_clock + 266)
+            time.sleep(0.01)
+            assert mover.read_metrics().predict_hits == 256
+
+            # Reaching 320 (320 & 63 == 0) triggers the steady-state 64-entry mirror.
+            launch_n_and_wait(54, base_clock + 320)
+            deadline = time.monotonic() + 2.0
+            while mover.read_metrics().predict_hits < 320:
+                assert time.monotonic() < deadline, f"expected predict_hits == 320, got {mover.read_metrics()}"
+                time.sleep(0.001)
+            assert mover.read_metrics().predict_hits == 320
+
+            # Final 5 offloads (total 325) stay un-mirrored until worker stop flushes them.
+            launch_n_and_wait(5, base_clock + 325)
+            time.sleep(0.01)
+            assert mover.read_metrics().predict_hits == 320
+        finally:
+            gc.sync_compute()
+            mover.signal_stop()
+            gc.sync_worker()
+            gc.set_primary()
+
+        # Worker stop unconditionally mirrors the remaining 5 offloaded hits.
+        assert mover.read_metrics().predict_hits == 325
+        # Verify worker-offloaded predict ran max_score_multiplier=0 uncapped (steady-state ~16,280 >> 16 * 256).
+        score0 = int(bind.scores[0].item())
+        assert score0 > 16 * 256, f"expected uncapped worker score > 4096, got {score0}"
+    finally:
+        gc.set_primary()
+        if worker_decl is not None:
+            worker_decl.graph.reset()
+        if step_graph is not None:
+            step_graph.reset()
+        if mover is not None:
+            mover.close()
+        if tier is not None:
+            for r in tier.regions:
+                r.close()
+        gc.close()
+
+
 def test_sm103_predictor_interval_steps_pacing(sm103_pred_storage):
     """Verify interval_steps gates per-layer enqueue cadence while scores and last_seen update every active step."""
     from hyperflare_recipes.components.megamoe import MegaMoeGeometry

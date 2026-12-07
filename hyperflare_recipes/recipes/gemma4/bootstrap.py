@@ -67,7 +67,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 
 
 def _default_parameters() -> Gemma4Parameters:
-    return RECIPE.parameters
+    return replace(RECIPE.parameters, speculation=None)
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Gemma4Parameters):
             raise TypeError("Gemma 4 PreparationConfig requires Gemma4Parameters")
+        if self.draft_checkpoint is not None and self.parameters.speculation is None:
+            raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")

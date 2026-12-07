@@ -27,6 +27,7 @@ ALIGN_4K = 4096
 DEFAULT_RING_CAPACITY = 1024
 DEFAULT_COMPLETION_SLOTS = 8192
 SEGMENT_TARGET_BYTES = 4 << 30  # ~4 GiB per 4 KiB-aligned external extent shard
+SCALES_CACHE_VERSION = 2
 
 DEFAULT_PREDICTOR_REPOSITORY = "local-inference-lab/hyperflare-offload-predictors"
 DEFAULT_PREDICTOR_REVISION = "1ce9d152dbce94db317fa7314e11530b0d27520d"
@@ -424,6 +425,7 @@ class ExpertSlabLayout:
     template_impl_plan: Any
     template_impl_type: type
     template_rep_spec: _RepresentationSpec | None = None
+    template_a4_prefill_scales: bool = False
 
 
 @weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
@@ -453,6 +455,34 @@ class OffloadedLayerScales:
 
     def bind_runtime(self, runtime: TieredMoeRuntime) -> None:
         object.__setattr__(self, "_runtime", runtime)
+
+
+def _normalize_expert_scale_cpu(
+    tensor: torch.Tensor, *, num_experts: int, name: str
+) -> torch.Tensor:
+    """Normalize scalar/1-element or per-expert scale tensors to contiguous float32 (num_experts,)."""
+    flat = tensor.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    if flat.numel() == 1:
+        return flat.expand(num_experts).contiguous()
+    if flat.numel() == num_experts:
+        return flat.contiguous()
+    raise ValueError(
+        f"tiered MoE {name} must have 1 or {num_experts} elements, got shape {tuple(tensor.shape)}"
+    )
+
+
+def _normalize_expert_scale(
+    tensor: torch.Tensor, *, num_experts: int, device: torch.device, name: str
+) -> torch.Tensor:
+    """Normalize a layer scale tensor to a persistent contiguous float32 (num_experts,) vector."""
+    flat = tensor.detach().to(device=device, dtype=torch.float32).reshape(-1)
+    if flat.numel() == 1:
+        return persistent_copy(flat.expand(num_experts).contiguous())
+    if flat.numel() == num_experts:
+        return persistent_copy(flat.contiguous())
+    raise ValueError(
+        f"tiered MoE {name} must have 1 or {num_experts} elements, got shape {tuple(tensor.shape)}"
+    )
 
 
 class TieredExpertExtentPacker:
@@ -509,11 +539,22 @@ class TieredExpertExtentPacker:
         expected_dir_bytes = self.config.num_layers * self.config.num_experts * 24
         if self._dir_path.stat().st_size != expected_dir_bytes:
             return False
-        if self._scales_path.exists():
+        if (
+            self._scales_path.exists()
+            and meta.get("scales_version") == SCALES_CACHE_VERSION
+            and meta.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+        ):
             try:
                 loaded = torch.load(self._scales_path, map_location="cpu", weights_only=True)
-                if isinstance(loaded, list) and len(loaded) == self.config.num_layers:
-                    self._cached_scales_cpu = loaded
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("version") == SCALES_CACHE_VERSION
+                    and loaded.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+                    and loaded.get("num_experts") == self.config.num_experts
+                    and isinstance(loaded.get("layers"), list)
+                    and len(loaded["layers"]) == self.config.num_layers
+                ):
+                    self._cached_scales_cpu = loaded["layers"]
             except Exception:
                 self._cached_scales_cpu = None
         self._seg_paths = segs
@@ -541,12 +582,13 @@ class TieredExpertExtentPacker:
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         assert self._cached_scales_cpu is not None and self.layout is not None
         entry = self._cached_scales_cpu[layer_idx]
+        num_experts = self.config.num_experts
         scales = OffloadedLayerScales(
-            a1_gscale=persistent_copy(entry["a1_gscale"].to(device=device, dtype=torch.float32).contiguous()),
-            w1_alphas=persistent_copy(entry["w1_alphas"].to(device=device, dtype=torch.float32).contiguous()),
-            a2_gscale=persistent_copy(entry["a2_gscale"].to(device=device, dtype=torch.float32).contiguous()),
-            w2_alphas=persistent_copy(entry["w2_alphas"].to(device=device, dtype=torch.float32).contiguous()),
-            num_experts=self.config.num_experts,
+            a1_gscale=_normalize_expert_scale(entry["a1_gscale"], num_experts=num_experts, device=device, name="a1_gscale"),
+            w1_alphas=_normalize_expert_scale(entry["w1_alphas"], num_experts=num_experts, device=device, name="w1_alphas"),
+            a2_gscale=_normalize_expert_scale(entry["a2_gscale"], num_experts=num_experts, device=device, name="a2_gscale"),
+            w2_alphas=_normalize_expert_scale(entry["w2_alphas"], num_experts=num_experts, device=device, name="w2_alphas"),
+            num_experts=num_experts,
             hidden_size=self.config.hidden_size,
             intermediate_size=self.config.intermediate_size,
             layer=layer_idx,
@@ -661,6 +703,7 @@ class TieredExpertExtentPacker:
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
+        layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         if self.layout is None:
             self.layout = ExpertSlabLayout(
                 b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -669,15 +712,22 @@ class TieredExpertExtentPacker:
                 w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
                 template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                 template_rep_spec=rep_spec,
+                template_a4_prefill_scales=layer_a4_prefill_scales,
             )
             self._reuse_existing = self._check_existing(self.layout)
+        elif layer_a4_prefill_scales != self.layout.template_a4_prefill_scales:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
+                f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
+            )
 
-        # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer).
+        # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer), broadcasting shared
+        # 1-element calibration scales to (num_experts,) so staged gathers index safely by expert ID.
         scales = OffloadedLayerScales(
-            a1_gscale=persistent_copy(impl.a1_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w1_alphas=persistent_copy(impl.w1_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
-            a2_gscale=persistent_copy(impl.a2_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w2_alphas=persistent_copy(impl.w2_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
+            a1_gscale=_normalize_expert_scale(impl.a1_gscale, num_experts=E, device=device, name="a1_gscale"),
+            w1_alphas=_normalize_expert_scale(impl.w1_alphas, num_experts=E, device=device, name="w1_alphas"),
+            a2_gscale=_normalize_expert_scale(impl.a2_gscale, num_experts=E, device=device, name="a2_gscale"),
+            w2_alphas=_normalize_expert_scale(impl.w2_alphas, num_experts=E, device=device, name="w2_alphas"),
             num_experts=prepared.num_experts,
             hidden_size=prepared.hidden_size,
             intermediate_size=prepared.intermediate_size,
@@ -755,6 +805,7 @@ class TieredExpertExtentPacker:
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
+        layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         if self.layout is None:
             self.layout = ExpertSlabLayout(
                 b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -762,6 +813,7 @@ class TieredExpertExtentPacker:
                 w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
                 w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
                 template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+                template_a4_prefill_scales=layer_a4_prefill_scales,
             )
             self._reuse_existing = self._check_existing(self.layout)
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
@@ -771,13 +823,18 @@ class TieredExpertExtentPacker:
                 f"layer {layer_idx} slab geometry {(b_w1, b_w2, b_w1s, b_w2s, slab_bytes)} "
                 f"differs from layer 0 {(self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes)}"
             )
+        elif layer_a4_prefill_scales != self.layout.template_a4_prefill_scales:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
+                f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
+            )
 
         if not self._reuse_existing or self._cached_scales_cpu is None:
             self._scales_to_save.append({
-                "a1_gscale": impl.a1_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "w1_alphas": impl.w1_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "a2_gscale": impl.a2_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "w2_alphas": impl.w2_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+                "a1_gscale": _normalize_expert_scale_cpu(impl.a1_gscale, num_experts=E, name="a1_gscale"),
+                "w1_alphas": _normalize_expert_scale_cpu(impl.w1_alphas, num_experts=E, name="w1_alphas"),
+                "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
+                "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
             })
 
         if self._reuse_existing:
@@ -896,6 +953,21 @@ class TieredExpertExtentPacker:
         attached = max(len(self.layer_scales), len(self._resident_layers))
         if self.layout is None or attached != self.config.num_layers:
             raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {attached}")
+        manifest_data = {
+            "num_layers": self.config.num_layers,
+            "num_experts": self.config.num_experts,
+            "intermediate_size": self.config.intermediate_size,
+            "rank": self.config.rank,
+            "world_size": self.config.world_size,
+            "slab_bytes": self.layout.slab_bytes,
+            "b_w1": self.layout.b_w1,
+            "b_w2": self.layout.b_w2,
+            "b_w1s": self.layout.b_w1s,
+            "b_w2s": self.layout.b_w2s,
+            "scales_version": SCALES_CACHE_VERSION,
+            "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+            "segments": [p.name for p in self._seg_paths],
+        }
         if not self._reuse_existing:
             if self._cur_seg_file is not None:
                 self._cur_seg_file.flush()
@@ -904,20 +976,18 @@ class TieredExpertExtentPacker:
             with self._dir_path.open("wb") as df:
                 for seg_idx, rel_off, nbytes in self._dir_entries:
                     df.write(struct.pack("<IIQQ", seg_idx, 0, rel_off, nbytes))
-            self._manifest_path.write_text(json.dumps({
-                "num_layers": self.config.num_layers,
-                "num_experts": self.config.num_experts,
-                "intermediate_size": self.config.intermediate_size,
-                "rank": self.config.rank,
-                "world_size": self.config.world_size,
-                "slab_bytes": self.layout.slab_bytes,
-                "b_w1": self.layout.b_w1,
-                "b_w2": self.layout.b_w2,
-                "b_w1s": self.layout.b_w1s,
-                "b_w2s": self.layout.b_w2s,
-                "segments": [p.name for p in self._seg_paths],
-            }, indent=2))
-        if len(self._scales_to_save) == self.config.num_layers and not self._scales_path.exists():
-            torch.save(self._scales_to_save, self._scales_path)
+            self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
+        if len(self._scales_to_save) == self.config.num_layers:
+            torch.save(
+                {
+                    "version": SCALES_CACHE_VERSION,
+                    "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+                    "num_experts": self.config.num_experts,
+                    "layers": self._scales_to_save,
+                },
+                self._scales_path,
+            )
+            if self._reuse_existing:
+                self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.layout

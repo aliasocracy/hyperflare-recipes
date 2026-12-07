@@ -529,7 +529,10 @@ def test_model_sizes_select_canonical_chat_templates(alias, raw_fn, filename, mo
     import os
     import huggingface_hub
 
-    directory = Path(os.environ["FLARE_TEST_TEMPLATE_DIR"]) / "gemma4"
+    template_dir = os.environ.get("FLARE_TEST_TEMPLATE_DIR")
+    if not template_dir:
+        pytest.skip("requires FLARE_TEST_TEMPLATE_DIR (run tests/frontend/prepare_templates.py)")
+    directory = Path(template_dir) / "gemma4"
     source = directory / filename.replace(".jinja", ".source.jinja")
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *args, **kwargs: str(source))
     assert resolve(alias).recipe is RECIPE
@@ -749,6 +752,6 @@ def test_gemma4_multi_rank_and_speculative_adapter(monkeypatch, tmp_path):
     config, _, ranks, checkpoint = seen.pop()
     assert config.devices == (0, 0, 0, 0) and config.hosts == ("host0", "host1", "host2", "host3")
     assert config.draft_checkpoint == "/hub/google/gemma-4-31B-it-assistant"
-    assert config.speculative_widths == (1, 2, 3, 4, 5, 6)
+    assert config.speculative_widths == (1, 2, 4, 6)
     assert ranks is rendezvous and checkpoint == model.checkpoint
 

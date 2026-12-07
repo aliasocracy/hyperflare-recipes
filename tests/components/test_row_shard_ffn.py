@@ -119,7 +119,6 @@ def test_prequantized_mxfp8_experts_declare_mxfp8_capacity_and_bind_scales(monke
     )
     arena = ScratchArena("cpu")
     arena.reserve(256)
-    arena.freeze()
 
     seen_capacities, bound_calls, finalizers, requests, resources = [], [], [], [], {}
     session = SimpleNamespace(prepare=lambda declarations: requests.extend(declarations))
@@ -161,6 +160,7 @@ def test_prequantized_mxfp8_experts_declare_mxfp8_capacity_and_bind_scales(monke
         workspace=arena,
         a_scales=a_scales,
     )
+    arena.freeze()
     assert operator.prequantized_input is prequantized
     assert seen_capacities[0].input_format == ("mxfp8" if prequantized else "bf16")
 

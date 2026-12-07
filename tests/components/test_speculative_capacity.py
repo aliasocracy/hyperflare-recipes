@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from ignition.components.capacity import batch_capacities, proposal_shapes, speculative_shapes
+from ignition.components.capacity import batch_capacities, proposal_shapes, sparse_speculative_widths, speculative_shapes
 from ignition.parameters import SpeculationParameters
 from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig as Qwen
 from hyperflare_recipes.recipes.glm53.bootstrap import PreparationConfig as Glm
@@ -42,7 +42,7 @@ def _with_spec(config_cls, *, max_active=None, drafts=None, token_capacity=None,
 @pytest.mark.parametrize("drafts", [0, 1, 3, 5, 7])
 @pytest.mark.parametrize("override", [None, 8, 32])
 def test_recipes_share_bounded_target_coverage(concurrency, drafts, override):
-    widths = tuple(range(1, drafts + 2))
+    widths = sparse_speculative_widths(drafts)
     capacity = max(batch_capacities(concurrency)[-1], drafts + 1) if override is None else override
     expected = {(b, w) for b in batch_capacities(concurrency) for w in widths
                 if w == 1 or b * w <= capacity}
@@ -84,7 +84,7 @@ def test_parallel_rounds_bound_physical_rows_independently_of_samples(recipe):
     config = _with_spec(recipe, max_active=2, drafts=3, token_capacity=4, packed=True)
     assert set(config.speculative_round_shapes) == {(1, 1, 1), (2, 1, 2),
                                                    (1, 4, 2), (1, 4, 3), (1, 4, 4),
-                                                   (2, 4, 3), (2, 4, 4)}
+                                                   (2, 4, 4)}
     assert config.decode_tokens == 4 and config.decode_samples == 8
     fixed = _with_spec(recipe, max_active=2, drafts=2, token_capacity=4, adaptive=False, packed=True)
     assert {width for _, width, _ in fixed.speculative_round_shapes} == {1, 3}
@@ -94,10 +94,10 @@ def test_parallel_rounds_bound_physical_rows_independently_of_samples(recipe):
 def test_kimi_parallel_rounds_have_packed_target_capacity():
     from hyperflare_recipes.recipes.kimi3.bootstrap import PreparationConfig
 
-    config = _with_spec(PreparationConfig, max_active=2, drafts=3, token_capacity=4, packed=True,
+    config = _with_spec(PreparationConfig, max_active=4, drafts=3, token_capacity=8, packed=True,
                         draft_checkpoint="/tmp/dspark")
-    assert (2, 4, 3) in config.speculative_round_shapes
-    assert config.decode_tokens == 4 and config.decode_samples == 8
+    assert (4, 4, 6) in config.speculative_round_shapes
+    assert config.decode_tokens == 8 and config.decode_samples == 16
 
 
 def test_shared_catalogs_cover_fifteen_drafts_with_bounded_target_rows():

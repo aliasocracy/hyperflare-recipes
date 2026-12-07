@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from typing import Any
+
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -26,6 +28,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
+    DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
@@ -40,6 +43,16 @@ _TARGET_PAGE_LAYERS = 11
 # pages: operator scratch, graphs, collectives, and the CUDA context. It serves
 # every rank count and speculation setting.
 _GRAPH_BYTES = 6656 << 20
+_VOCAB_SIZE = 154_880
+_HIDDEN_SIZE = 4_096
+
+
+def _nvfp4_draft_head_bytes(world_size: int) -> int:
+    """Per-rank persistent NVFP4 vocabulary head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
+    local_rows = -(-_VOCAB_SIZE // world_size)
+    local_rows = (local_rows + 63) // 64 * 64
+    padded_rows = (local_rows + 127) // 128 * 128
+    return local_rows * (_HIDDEN_SIZE // 2) + padded_rows * (_HIDDEN_SIZE // 16) + 4
 
 
 def _costs(state_row_bytes, graph_bytes, *, ranks, speculating):
@@ -56,6 +69,10 @@ class Glm53Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("nvfp4",),
+        draft_head_help_extra="adds ~340 MiB / world_size per rank on MXFP8-head checkpoints (~170 MiB/rank at TP2)",
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=171_231_969_280,
         default_predictor_model="glm53",
@@ -80,6 +97,21 @@ class Glm53Parameters(RecipeParameters):
              " sharded attention weights on the fly with sequence-parallel KDA/MLA; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    draft_projection_quantization: str | None = param(
+        None,
+        flag="--draft-projection-quantization",
+        choices=("nvfp4",),
+        group="advanced options",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        manifest_key="speculation.draft_projection_quantization",
+        dict_key="draft_projection_quantization",
+        requires_speculation=True,
+        default_label="checkpoint precision",
+        help="quantize MTP draft-only eh_proj and layer-45 attention o_proj to NVFP4 while keeping target"
+             " verification exact (replaces source draft weights; ~61 MiB/rank less resident weight memory at TP2)",
+        status_label=lambda v: f"draft projections {v.upper()}" if v else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
@@ -88,6 +120,8 @@ class Glm53Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if self.draft_projection_quantization not in (None, "nvfp4"):
+            raise ValueError("draft_projection_quantization must be None or 'nvfp4'")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
@@ -97,6 +131,9 @@ class Glm53Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_projection_quantization is not None:
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("draft projection quantization requires positive learned draft depth")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.row_shard_prefill:
@@ -112,6 +149,53 @@ class Glm53Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.draft_quantization.draft_head_quantization == "nvfp4"
+            and self.speculation is not None
+            and self.speculation.draft_tokens > 0
+            and context.checkpoint is not None
+            and context.checkpoint.expansion_bytes == 0
+            and context.world_size is not None
+        ):
+            weights_bytes += _nvfp4_draft_head_bytes(context.world_size)
+        return weights_bytes
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        entries = super().manifest_parameters(context)
+        if self.speculation is None:
+            entries = [item for item in entries if item[0] != "speculation.draft_projection_quantization"]
+        return entries
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        args = super().reproduction_args(context)
+        if self.speculation is None or self.speculation.draft_tokens < 1:
+            filtered: list[str] = []
+            skip_next = False
+            for arg in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg == "--draft-projection-quantization":
+                    skip_next = True
+                    continue
+                filtered.append(arg)
+            return filtered
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        result = super().to_dict(context)
+        if (
+            self.speculation is not None
+            and self.draft_projection_quantization is not None
+            and isinstance(result.get("speculation"), dict)
+        ):
+            result["speculation"] = {
+                **result["speculation"],
+                "draft_projection_quantization": self.draft_projection_quantization,
+            }
+        return result
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,

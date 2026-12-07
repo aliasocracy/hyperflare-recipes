@@ -154,12 +154,30 @@ struct alignas(64) PredictorLayerState {
     uint32_t interval_steps;    // minimum active steps between enqueue waves for this layer
     uint32_t cooldown_steps;    // minimum active steps before re-enqueuing the same cold expert
     uint32_t max_enqueues;      // cap on swap requests enqueued per layer invocation (<= 4)
-    uint32_t max_predict_rows;  // skip scoring/enqueueing when num_rows > max_predict_rows
-    uint32_t num_host_experts;  // movable host-backed experts [0, num_host_experts); >= num_host_experts are pinned HBM-only
-    uint32_t _pad[13];
+    uint32_t max_predict_rows;      // skip scoring/enqueueing when num_rows > max_predict_rows
+    uint32_t num_host_experts;      // movable host-backed experts [0, num_host_experts); >= num_host_experts are pinned HBM-only
+    uint32_t max_score_multiplier;  // 0 = uncapped TinyLFU (fb = sc >> 9); > 0 = bounded decayed-LRU (cap = mult * promote_threshold)
+    uint32_t _pad[12];
 };
 
 static_assert(sizeof(PredictorLayerState) == 128, "PredictorLayerState layout mismatch");
+static_assert(offsetof(PredictorLayerState, max_score_multiplier) == 76, "PredictorLayerState max_score_multiplier offset mismatch");
+
+__device__ __forceinline__ uint32_t predictor_max_score(uint32_t promote_threshold, uint32_t max_score_mult) {
+    if (max_score_mult == 0u) return 0x7FFFFFFFu;
+    return (promote_threshold <= (0x7FFFFFFFu / max_score_mult))
+        ? (promote_threshold * max_score_mult)
+        : 0x7FFFFFFFu;
+}
+
+__device__ __forceinline__ uint32_t predictor_victim_bucket(
+    uint32_t sc, uint32_t promote_threshold, uint32_t max_score_mult
+) {
+    if (max_score_mult == 0u) {
+        return (sc >> 9) < 0xFFFFu ? (sc >> 9) : 0xFFFFu;
+    }
+    return (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+}
 
 __device__ __forceinline__ void worker_grid_barrier(MoverQueueHeader* hdr, uint32_t& local_sense) {
     __syncthreads();
@@ -929,14 +947,16 @@ __global__ void sm103_layer_enter_predict_kernel(
                     ? pred->num_host_experts
                     : num_experts;
 
-            const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+            const uint32_t max_score_mult = pred->max_score_multiplier;
+            const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
             for (uint32_t e = threadIdx.x; e < host_limit; e += blockDim.x) {
                 const int32_t slot = s_slot[e];
                 const uint32_t hits = s_hits[e];
                 uint32_t b = born[e];
                 uint32_t sc = scores[e];
 
-                // Bounded decayed-LRU: exponentially decay and cap scores so stale experts release slots quickly.
+                // Maintain decayed frequency score for both resident and cold experts.
+                // max_score_mult == 0 selects uncapped TinyLFU; > 0 selects bounded decayed-LRU.
                 if (decay_shift > 0u && decay_shift < 31u) {
                     sc = sc - (sc >> decay_shift);
                 }
@@ -962,7 +982,7 @@ __global__ void sm103_layer_enter_predict_kernel(
                     if (eval_swap && hits == 0u) {
                         const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                         if (age >= min_age_steps) {
-                            const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                            const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                             const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                             const uint32_t rec_key = 0x7FFFFFFFu - idle;
                             const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1261,7 +1281,8 @@ __global__ void sm103_predict_only_kernel(
                 ? pred->num_host_experts
                 : num_experts;
 
-        const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+        const uint32_t max_score_mult = pred->max_score_multiplier;
+        const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
         for (uint32_t e = threadIdx.x; e < host_limit; e += blockDim.x) {
             const int32_t slot = s_slot[e];
             const uint32_t hits = s_hits[e];
@@ -1292,7 +1313,7 @@ __global__ void sm103_predict_only_kernel(
                 if (eval_swap && hits == 0u) {
                     const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                     if (age >= min_age_steps) {
-                        const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                        const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                         const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                         const uint32_t rec_key = 0x7FFFFFFFu - idle;
                         const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1766,8 +1787,9 @@ __global__ void sm103_persistent_mover_kernel(
                                                 if ((b & 0x80000000u) == 0u) continue;
                                                 const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                                                 if (age < min_age) continue;
-                                                const uint32_t e_sc = scores[e];
-                                                const uint32_t fb = (e_sc < pred->promote_threshold) ? 0u : ((e_sc >> 6) < 0xFFFFu ? (e_sc >> 6) : 0xFFFFu);
+                                                const uint32_t fb = predictor_victim_bucket(
+                                                    scores[e], pred->promote_threshold, pred->max_score_multiplier
+                                                );
                                                 const uint32_t idle = (step_now - last_seen[e]) & 0x7FFFFFFFu;
                                                 const uint32_t rec_key = 0x7FFFFFFFu - idle;
                                                 const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1887,13 +1909,14 @@ __global__ void sm103_persistent_mover_kernel(
                                 uint32_t n_cold = 0u;
                                 uint32_t n_vic = 0u;
 
-                                const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+                                const uint32_t max_score_mult = pred->max_score_multiplier;
+                                const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
                                 for (uint32_t e = 0u; e < host_limit; ++e) {
                                     const int32_t slot_val = live_map[e];
                                     const uint32_t hits = static_cast<uint32_t>(s_pred_hits[e]);
                                     uint32_t b = born[e];
                                     uint32_t sc = scores[e];
-                                    // Bounded decayed-LRU: cap decayed score so stale resident experts release slots rapidly.
+                                    // max_score_mult == 0 selects uncapped TinyLFU; > 0 selects bounded decayed-LRU.
                                     if (decay_shift > 0u && decay_shift < 31u) sc = sc - (sc >> decay_shift);
                                     if (hits > 0u) {
                                         const uint32_t capped = hits < 16u ? hits : 16u;
@@ -1915,7 +1938,7 @@ __global__ void sm103_persistent_mover_kernel(
                                         if (eval_swap && hits == 0u) {
                                             const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                                             if (age >= min_age_steps) {
-                                                const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                                                const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                                                 const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                                                 const uint32_t rec_key = 0x7FFFFFFFu - idle;
                                                 const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -2015,7 +2038,9 @@ __global__ void sm103_persistent_mover_kernel(
                         asm volatile("st.release.gpu.global.u32 [%0], %1;"
                                      :: "l"(&hdr->predict_head), "r"(phead + 1u) : "memory");
                         pred_offload_count += 1u;
-                        mirror_predictor_metrics();
+                        if (pred_offload_count <= 256u || (pred_offload_count & 63u) == 0u) {
+                            mirror_predictor_metrics();
+                        }
                         continue;
                     }
                 }

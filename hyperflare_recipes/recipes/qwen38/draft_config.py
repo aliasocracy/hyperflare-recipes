@@ -11,7 +11,8 @@ WEIGHT_BYTES = 1_206_140_008
 
 EXPECTED = dict(hidden_size=2560, intermediate_size=7680, num_hidden_layers=5,
     num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=248320,
-    num_target_layers=48, rms_norm_eps=1e-6, sliding_window=2048, rope_parameters=dict(rope_type="default", rope_theta=10000),
+    max_position_embeddings=262144, num_target_layers=48, rms_norm_eps=1e-6, sliding_window=2048,
+    rope_parameters=dict(rope_type="default", rope_theta=10000),
     dflash_config=dict(block_size=8, conv_kernel_size=2, conv_group_size=16,
         selector_rank=256, selector_top_k=16, mask_token_id=248077,
         target_layer_ids=[5, 15, 25, 35, 45]))

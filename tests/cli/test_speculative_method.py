@@ -12,9 +12,11 @@ from google.protobuf import json_format
 from ignition import planning
 from ignition.cli import parse_args, preparation
 from ignition.cli.config import Configuration
-from ignition.errors import UsageError
-from ignition.parameters import MixedPrefillParameters
+from ignition.errors import CapacityError, UsageError
+from ignition.parameters import EXPLICIT_FLAGS_ATTR, MixedPrefillParameters, ParameterContext
+from hyperflare_recipes.parameters import OnlineMXFP8Parameters
 from hyperflare_recipes.recipes import recipes, resolve
+from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE, RECIPE as QWEN38_RECIPE
 from ignition.preparation import rebuild_manifest, runtime_core_pb2 as proto
 
 
@@ -76,3 +78,82 @@ def test_method_costs_and_rebuild_metadata(monkeypatch):
         planning.plan(model.recipe, model.checkpoint, (gpu,), selected=(0,),
                       parameters=replace(dflash.parameters, mixed_prefill=MixedPrefillParameters(enabled=True)),
                       reserve_bytes=0)
+
+
+@pytest.mark.parametrize("recipe", [QWEN38_RECIPE, QWEN4_35B_RECIPE], ids=["qwen38", "qwen4_35b"])
+def test_dflash2_online_mxfp8_shortfall_reports_capacity_error(recipe):
+    checkpoint = recipe.checkpoints[0]
+    params = replace(
+        recipe.parameters,
+        max_concurrency=16,
+        prefill_chunk=8192,
+        speculation=replace(
+            recipe.parameters.speculation,
+            method="dflash2",
+            draft_tokens=7,
+            token_capacity=256,
+            mtp_only=True,
+        ),
+        online_mxfp8=replace(recipe.parameters.online_mxfp8, enabled=True),
+        draft_quantization=replace(recipe.parameters.draft_quantization, draft_head_quantization="mxfp8"),
+    )
+    occupied = planning.Gpu(0, "NVIDIA RTX PRO 6000", "GPU-0", 96 << 30, 100 << 20, (12, 0))
+    with pytest.raises(CapacityError, match=f"No setting makes {checkpoint.alias} fit on GPU 0"):
+        planning.plan(recipe, checkpoint, (occupied,), selected=(0,), parameters=params, reserve_bytes=0)
+
+    without_spec = params.without_speculation()
+    assert without_spec.speculation is None
+    assert not without_spec.online_mxfp8.enabled
+    assert without_spec.draft_quantization.draft_head_quantization is None
+
+    # A GPU sized between plain and DFlash2 requirements surfaces a CapacityError offering --no-mtp.
+    ample = planning.Gpu(0, "NVIDIA RTX PRO 6000", "GPU-0", 128 << 30, 127 << 30, (12, 0))
+    dflash_fit = planning.fit(recipe, checkpoint, (ample,), parameters=params, reserve_bytes=0)
+    plain_fit = planning.fit(recipe, checkpoint, (ample,), parameters=without_spec, reserve_bytes=0)
+    dflash_need = dflash_fit.fixed_bytes + dflash_fit.minimum_pages * dflash_fit.costs.page_bytes + dflash_fit.headroom_bytes
+    plain_need = plain_fit.fixed_bytes + plain_fit.minimum_pages * plain_fit.costs.page_bytes + plain_fit.headroom_bytes
+    assert plain_need < dflash_need
+    borderline_free = (plain_need + dflash_need) // 2
+    borderline = planning.Gpu(0, "NVIDIA RTX PRO 6000", "GPU-0", 128 << 30, borderline_free, (12, 0))
+    with pytest.raises(CapacityError, match="--no-mtp"):
+        planning.plan(recipe, checkpoint, (borderline,), selected=(0,), parameters=params, reserve_bytes=0)
+
+
+def test_qwen38_online_mxfp8_requires_speculation_and_preserves_target_recipes():
+    model = resolve("qwen3.8-flash")
+    args = parse_args(["export", "qwen3.8-flash", "--no-mtp", "--online-mxfp8"], recipes=recipes())
+    with pytest.raises(UsageError, match="--no-mtp disables speculation; --online-mxfp8 cannot accompany it"):
+        preparation.resolve_parameters(model, args)
+
+    mtp_args = parse_args(["export", "qwen3.8-flash", "--online-mxfp8"], recipes=recipes())
+    with pytest.raises(UsageError, match="require --speculative-method dflash2"):
+        preparation.resolve_parameters(model, mtp_args)
+
+    invalid_no_spec = replace(
+        model.recipe.parameters,
+        speculation=None,
+        online_mxfp8=replace(model.recipe.parameters.online_mxfp8, enabled=True),
+    )
+    with pytest.raises(UsageError, match="--online-mxfp8: qwen3.8-flash requires speculation"):
+        invalid_no_spec.validate(ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint, root=invalid_no_spec))
+
+    # Target-weight online MXFP8 recipes continue to accept --no-mtp --online-mxfp8 and preserve it.
+    dense = resolve("qwen3.8-27b")
+    dense_args = parse_args(["export", "qwen3.8-27b", "--no-mtp", "--online-mxfp8"], recipes=recipes())
+    dense_params = preparation.resolve_parameters(dense, dense_args)
+    assert dense_params.speculation is None and dense_params.online_mxfp8.enabled
+
+    scoped = OnlineMXFP8Parameters(
+        enabled=True,
+        scope="kda-input",
+        default_scope="all",
+        supported_scopes=("all", "kda-input"),
+        requires_speculation=True,
+    )
+    ctx = ParameterContext()
+    recorded_args = SimpleNamespace(**{EXPLICIT_FLAGS_ATTR: {"online_mxfp8": "--online-mxfp8", "online_mxfp8_scope": "--online-mxfp8-scope"}})
+    assert scoped.explicit_speculation_flags(recorded_args, ctx) == ["--online-mxfp8", "--online-mxfp8-scope"]
+    plain_args = SimpleNamespace(online_mxfp8=True, online_mxfp8_scope="kda-input")
+    assert scoped.explicit_speculation_flags(plain_args, ctx) == ["--online-mxfp8", "--online-mxfp8-scope"]
+    reset = scoped.reset_speculation_fields()
+    assert not reset.enabled and reset.scope is None and reset.requires_speculation

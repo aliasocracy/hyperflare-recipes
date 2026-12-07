@@ -44,7 +44,10 @@ def test_target_and_draft_shapes_share_one_request_vocabulary(device):
     indices = state.vocab_ids
     assert indices.shape == (257,)
     assert indices.dtype == torch.int64 and indices.device == state.histogram.device
-    assert all(operation.vocab_ids is indices for operation in operations)
+    assert all(
+        operation.vocab_ids is (None if isinstance(operation, PreparedDraftDistribution) else indices)
+        for operation in operations
+    )
     assert "vocab_ids" not in {field.name for field in fields(DeviceRequestState)}
     if device == "cpu":
         torch.testing.assert_close(indices, torch.arange(257), rtol=0, atol=0)
@@ -68,7 +71,10 @@ def test_forward_metadata_preserves_request_vocabulary_aliases(device):
     assert (indices.shape, indices.dtype, indices.device) == (
         state.vocab_ids.shape, state.vocab_ids.dtype, state.vocab_ids.device)
     assert all(operation.state is restored_state for operation in restored_operations)
-    assert all(operation.vocab_ids is indices for operation in restored_operations)
+    assert all(
+        operation.vocab_ids is (None if isinstance(operation, PreparedDraftDistribution) else indices)
+        for operation in restored_operations
+    )
 
 
 def test_cached_vocabulary_is_registered_in_each_numeric_storage_context():
@@ -77,7 +83,10 @@ def test_cached_vocabulary_is_registered_in_each_numeric_storage_context():
     for _ in range(2):
         with NumericStorage() as numeric:
             operations = _distributions(state)
-        assert all(operation.vocab_ids is indices for operation in operations)
+        assert all(
+            operation.vocab_ids is (None if isinstance(operation, PreparedDraftDistribution) else indices)
+            for operation in operations
+        )
         assert indices.untyped_storage()._cdata in numeric.entries
         assert any(start <= indices.data_ptr() and indices.data_ptr() + indices.nbytes <= end
                    for start, end in numeric.ranges())

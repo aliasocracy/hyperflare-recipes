@@ -16,7 +16,7 @@ from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
 
 
 def _cfg(**kwargs):
-    params = PreparationConfig().parameters
+    params = RECIPE.parameters
     param_updates = {}
     if "max_active" in kwargs:
         param_updates["max_concurrency"] = kwargs.pop("max_active")
@@ -37,7 +37,10 @@ def _cfg(**kwargs):
         if drafts == 0:
             spec_updates["packed_verification"] = False
             spec_updates["graph_budget"] = None
-    if spec_updates:
+            spec_updates.setdefault("mtp_only", False)
+    if kwargs.get("draft_checkpoint") is None:
+        param_updates["speculation"] = None
+    elif spec_updates:
         param_updates["speculation"] = replace(spec, **spec_updates)
     if param_updates:
         params = replace(params, **param_updates)

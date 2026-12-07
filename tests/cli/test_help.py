@@ -292,3 +292,31 @@ def test_autotune_effort_flag(command, effort):
     for legacy in ("exhaustive", "medium"):
         with pytest.raises(SystemExit):
             parse([*args, "--autotune-effort", legacy])
+
+
+@pytest.mark.parametrize("command", ["export", "debug-serve"])
+def test_glm53_help_and_draft_quantization_flags(command, capsys):
+    from ignition.cli.preparation import resolve_parameters
+
+    with pytest.raises(SystemExit) as error:
+        main([command, "glm-5.3-flash", "--help"])
+    assert error.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "--draft-head-quantization {nvfp4}" in output
+    assert "340 MiB / world_size" in output
+    assert "--draft-projection-quantization {nvfp4}" in output
+    assert "61 MiB/rank" in output
+
+    resolved = resolve("glm-5.3-flash")
+    for flags in (
+        ["--draft-head-quantization", "nvfp4"],
+        ["--draft-projection-quantization", "nvfp4"],
+        ["--draft-head-quantization", "nvfp4", "--draft-projection-quantization", "nvfp4"],
+    ):
+        params = resolve_parameters(resolved, parse([command, "glm-5.3-flash", *flags]))
+        assert (params.draft_quantization.draft_head_quantization == "nvfp4") == ("--draft-head-quantization" in flags)
+        assert (params.draft_projection_quantization == "nvfp4") == ("--draft-projection-quantization" in flags)
+        with pytest.raises(UsageError, match="disables speculation"):
+            resolve_parameters(resolved, parse([command, "glm-5.3-flash", "--no-mtp", *flags]))
+        with pytest.raises(UsageError, match="positive learned draft depth"):
+            resolve_parameters(resolved, parse([command, "glm-5.3-flash", "--mtp-draft-tokens", "0", *flags]))

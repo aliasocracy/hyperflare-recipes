@@ -20,7 +20,8 @@ PATCHES = sorted((ROOT / "hyperflare_recipes/recipes").glob("*/assets/*.patch.js
 
 def fixture(recipe, filename):
     directory = os.environ.get("FLARE_TEST_TEMPLATE_DIR")
-    assert directory, "run tests/frontend/prepare_templates.py and set FLARE_TEST_TEMPLATE_DIR"
+    if not directory:
+        pytest.skip("requires FLARE_TEST_TEMPLATE_DIR (run tests/frontend/prepare_templates.py)")
     return Path(directory) / recipe / filename
 
 
@@ -74,14 +75,16 @@ def test_recipe_patches_preserve_previously_exported_bytes(patch_path, tmp_path)
 def test_gemma_fetches_pinned_canonical_template(hidden, filename, repository, revision, monkeypatch, tmp_path):
     from hyperflare_recipes.recipes.gemma4.frontend import chat_template_asset
 
+    source_path = fixture("gemma4", filename + ".source.jinja")
+    expected_path = fixture("gemma4", filename + ".jinja")
     calls = []
     def download(repo, name, **kwargs):
         calls.append((repo, name, kwargs))
-        return fixture("gemma4", filename + ".source.jinja")
+        return source_path
     monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
     asset = chat_template_asset(hidden, cache_dir=tmp_path)
     assert calls == [(repository, "chat_template.jinja", dict(revision=revision, cache_dir=tmp_path))]
-    assert asset["text"].encode() == fixture("gemma4", filename + ".jinja").read_bytes()
+    assert asset["text"].encode() == expected_path.read_bytes()
     with pytest.raises(ValueError, match="unsupported Gemma 4"):
         chat_template_asset(4096, cache_dir=tmp_path)
 

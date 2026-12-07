@@ -18,7 +18,8 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 @pytest.mark.parametrize('world', [1, 2, 4, 8])
 def test_non_square_attention_scratch_and_proposal_views(world):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, world)
     scratch = DraftScratch.allocate(config, shard, 32, 'meta')
@@ -49,7 +50,8 @@ def test_non_square_attention_scratch_and_proposal_views(world):
 @pytest.mark.parametrize("width", [8, 13, 16])
 def test_effective_block_preserves_checkpoint_and_scratch_fields(width):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, 1)
     scratch = DraftScratch.allocate(config, shard, width, "meta", block_size=width)
@@ -560,6 +562,822 @@ def test_parallel_draft_prepare_binds_2d_shortlist_scores_example(monkeypatch):
     assert {"candidate_stride", "score_stride", "id_stride"}.issubset(set(kernel.do_not_specialize))
 
 
+def _valid_dflash2_dict():
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+
+    return dict(
+        model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
+        dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
+        use_sliding_window=True, is_causal=False, layer_types=["sliding_attention"] * 5,
+    ) | copy.deepcopy(EXPECTED)
+
+
+@pytest.mark.parametrize("mutate,match", [
+    (lambda d: d.__setitem__("is_causal", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("use_sliding_window", 1), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_bias", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_dropout", False), "decoder arithmetic"),
+    (lambda d: d.__setitem__("dflash_config", None), "dflash_config mapping"),
+    (lambda d: d.__setitem__("max_position_embeddings", 0), "max_position_embeddings"),
+    (lambda d: d.__setitem__("max_position_embeddings", True), "max_position_embeddings"),
+    (lambda d: d.__setitem__("sliding_window", 4), "block_size must not exceed sliding_window"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 9), "conv_kernel_size must not exceed block_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 0), "positive conv_kernel_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 2.0), "positive conv_kernel_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_group_size", 3), "conv_group_size must divide hidden_size"),
+    (lambda d: d["dflash_config"].__setitem__("selector_rank", 0), "positive selector_rank"),
+    (lambda d: d["dflash_config"].__setitem__("selector_top_k", 0), "positive selector_top_k"),
+    (lambda d: d["dflash_config"].__setitem__("mask_token_id", True), "mask token"),
+    (lambda d: d.__setitem__("output_multiplier", True), "output transform"),
+    (lambda d: d.__setitem__("input_embedding_scale", 2.0), "input embedding scale"),
+    (lambda d: d["dflash_config"].__setitem__("input_embedding_scale", 0.5), "input embedding scale"),
+    (lambda d: d.__setitem__("input_embedding_scale", True), "input embedding scale"),
+])
+def test_dflash2_config_enforces_window_conv_context_and_scale_contracts(mutate, match):
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+
+    raw = _valid_dflash2_dict()
+    mutate(raw)
+    with pytest.raises(ValueError, match=match):
+        DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
+                                target_layers=48, expected={})
+
+
+def test_dflash2_config_exposes_conv_and_validates_context():
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+
+    raw = _valid_dflash2_dict()
+    config = DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
+                                     target_layers=48, expected={})
+    assert (config.conv_kernel_size, config.conv_group_size) == (2, 16)
+    assert config.conv_channels == 2 * 2 * 2560 // 16
+    assert config.max_position_embeddings == 262144
+    config.validate_context(262144)
+    with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
+        config.validate_context(262145)
+
+
+def test_draft_convolution_geometry_follows_config():
+    from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+
+    config = SimpleNamespace(
+        block_size=8,
+        text=dict(
+            hidden_size=256, intermediate_size=512, vocab_size=128,
+            dflash_config=dict(conv_kernel_size=3, conv_group_size=32),
+        ),
+        attention=DraftAttentionGeometry(4, 2, 64, 64, 64, 10000., 64),
+    )
+    shard = TensorParallelShard(0, 1)
+    scratch = DraftScratch.allocate(config, shard, 8, "cpu")
+    templates = _draft_templates(config, shard, scratch, "cpu")
+    expected_channels = 2 * 3 * 256 // 32
+    assert expected_channels != 4 * 256 // 16
+    assert templates.convolution["coefficients"].shape == (8, expected_channels)
+
+    # Missing or non-positive dflash_config convolution keys fail fast without default substitution.
+    for bad_text, match in (
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128), "dflash_config mapping"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_group_size=32)), "positive conv_kernel_size"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_kernel_size=3)), "positive conv_group_size"),
+    ):
+        bad_cfg = SimpleNamespace(block_size=8, text=bad_text, attention=config.attention)
+        with pytest.raises(ValueError, match=match):
+            _draft_templates(bad_cfg, shard, scratch, "cpu")
+
+    source = torch.zeros((8, 256), dtype=torch.bfloat16)
+    weights = {
+        "base": torch.zeros((2, 3, 256), dtype=torch.bfloat16),
+        "projection": torch.zeros((expected_channels, 256), dtype=torch.bfloat16),
+    }
+    bad_buffers = {
+        "coefficients": torch.zeros((8, expected_channels - 1), dtype=torch.bfloat16),
+        "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+        "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="dynamic convolution buffer coefficients"):
+        PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                   session=None, name="conv", buffers=bad_buffers)
+    for key, shape in (
+        ("coefficients", (8, expected_channels, 1)),
+        ("before", (4, 256)),
+        ("after", (8, 128)),
+    ):
+        buffers = {
+            "coefficients": torch.zeros((8, expected_channels), dtype=torch.bfloat16),
+            "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+            "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+        }
+        buffers[key] = torch.zeros(shape, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match=f"dynamic convolution buffer {key}"):
+            PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                       session=None, name="conv", buffers=buffers)
+
+    # Distributed convolution checks divisibility against the configured 48-channel width and local buffer shape.
+    valid_buffers = {
+        "coefficients": torch.zeros((8, expected_channels), dtype=torch.bfloat16),
+        "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+        "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+    }
+    for world_size in (5, 32):
+        with pytest.raises(ValueError, match="divisible by tensor-parallel world size"):
+            PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                       session=None, name="conv", buffers=dict(valid_buffers),
+                                       runtime=SimpleNamespace(world_size=world_size))
+    bad_local = dict(valid_buffers, local_coefficients=torch.zeros((8, expected_channels // 2 - 1), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="dynamic convolution buffer local_coefficients"):
+        PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                   session=None, name="conv", buffers=bad_local,
+                                   runtime=SimpleNamespace(world_size=2))
+
+
+def test_dflash2_preparation_rejects_block_exceeding_sliding_window():
+    from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
+    from ignition.components.sampling import DeviceRequestState
+
+    draft = SimpleNamespace(
+        block_size=8,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 4),
+    )
+    weights = SimpleNamespace(config=SimpleNamespace(draft=draft), shard=TensorParallelShard(0, 1))
+    pool = SimpleNamespace(backing=torch.zeros((2, 16), dtype=torch.uint8))
+    requests = DeviceRequestState.allocate("cpu", vocab_size=128, capacity=2)
+    with pytest.raises(ValueError, match="exceed the draft sliding window"):
+        DFlash2Preparation(weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=4, block_size=8)
+
+    wide_conv = SimpleNamespace(
+        block_size=4,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=3, conv_group_size=16)),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 64),
+    )
+    wide_weights = SimpleNamespace(config=SimpleNamespace(draft=wide_conv), shard=TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="cover the draft convolution kernel size"):
+        DFlash2Preparation(wide_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=2, block_size=2)
+    # Verification-only width=1 builds no draft module and permits block_size=1.
+    width_one = DFlash2Preparation(wide_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                                   page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                                   workspace=None, verification_width=1, block_size=1)
+    assert width_one.block_size == 1
+
+    missing_conv = SimpleNamespace(
+        block_size=4,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 64),
+    )
+    missing_weights = SimpleNamespace(config=SimpleNamespace(draft=missing_conv), shard=TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="dflash_config mapping"):
+        DFlash2Preparation(missing_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=2, block_size=4)
+
+
+def test_candidate_selector_clamps_out_of_bounds_predecessor():
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+
+    batch, block, top_k, vocab, rank_dim = 3, 2, 4, 16, 8
+    gen = torch.Generator().manual_seed(73)
+    selector = object.__new__(PreparedCandidateSelector)
+    selector.top_k = top_k
+    selector.weights = {
+        "predecessor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+        "successor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+    }
+    features = torch.randn((batch, block, rank_dim), generator=gen, dtype=torch.bfloat16)
+    selector.projected = features
+    unary = torch.randn((batch, block, top_k), generator=gen, dtype=torch.float32)
+    ids = torch.tensor([[[0, 1, 2, 3], [4, 5, 6, 7]]] * batch, dtype=torch.int64)
+    predecessor = torch.tensor([-1, 5, vocab], dtype=torch.int64)
+
+    scored = selector.score_shortlist(predecessor, 1, features, unary, ids)
+    assert torch.all(scored[0] == -torch.inf)
+    assert torch.all(scored[2] == -torch.inf)
+    coded = selector.weights["predecessor"][5] * features[1, 1]
+    expected_mid = unary[1, 1] + torch.matmul(selector.weights["successor"][ids[1, 1]], coded).float()
+    assert torch.equal(scored[1], expected_mid)
+
+    logits = torch.zeros((batch, vocab), dtype=torch.float32)
+    selector._correct(logits, predecessor, 1, unary[:, 1], ids[:, 1])
+    assert torch.all(logits[0] == -torch.inf)
+    assert torch.all(logits[2] == -torch.inf)
+    assert torch.equal(logits[1, ids[1, 1]], expected_mid)
+
+    functional = selector._functional_correct(
+        torch.zeros((batch, vocab), dtype=torch.float32), predecessor, 1, features[:, 1], unary[:, 1], ids[:, 1]
+    )
+    assert torch.equal(functional, logits)
+
+    # Valid boundary tokens (0 and vocab - 1) must not be clobbered by colliding out-of-range IDs.
+    mixed_ids = torch.tensor([
+        [0, -1, vocab - 1, vocab],       # valid 0 followed by -1, valid vocab-1 followed by vocab
+        [-1, 5, vocab, 7],               # no valid token 0; invalid entries must leave column 0 at -inf
+        [vocab, 0, -2, 3],               # invalid before valid 0, then another invalid
+    ], dtype=torch.int64)
+    valid_pred = torch.tensor([2, 4, 6], dtype=torch.int64)
+    mixed_unary = torch.tensor([
+        [1.25, 9.0, -0.75, 8.0],
+        [7.0, 2.5, 6.0, -1.5],
+        [5.0, 0.5, 4.0, 1.0],
+    ], dtype=torch.float32)
+    mixed_logits = torch.zeros((batch, vocab), dtype=torch.float32)
+    selector._correct(mixed_logits, valid_pred, 1, mixed_unary, mixed_ids)
+    mixed_func = selector._functional_correct(
+        torch.zeros((batch, vocab), dtype=torch.float32), valid_pred, 1, features[:, 1], mixed_unary, mixed_ids
+    )
+    assert torch.equal(mixed_logits, mixed_func)
+    for row in range(batch):
+        row_coded = selector.weights["predecessor"][valid_pred[row]] * features[row, 1]
+        expected_row = torch.full((vocab,), -torch.inf, dtype=torch.float32)
+        for col in range(top_k):
+            tok = int(mixed_ids[row, col])
+            if 0 <= tok < vocab:
+                expected_row[tok] = mixed_unary[row, col] + torch.dot(
+                    selector.weights["successor"][tok], row_coded
+                ).float()
+        assert torch.equal(mixed_logits[row], expected_row)
+
+
+def test_prepared_draft_logit_slice_signature_and_validation(monkeypatch):
+    """PreparedDraft exposes logit_slice while legacy Kimi and Muse Spark wrappers omit it."""
+    from functools import partial
+    from hyperflare_recipes.components import dflash2
+    from hyperflare_recipes.components.parallel_draft import _draft_accepts_param
+    from hyperflare_recipes.recipes.kimi31.dflash import PreparedDraft as KimiDFlashDraft
+    from hyperflare_recipes.recipes.muse_spark.dflash import PreparedDraft as MuseDFlashDraft
+
+    assert _draft_accepts_param(partial(dflash2.PreparedDraft, shortlist_only=True), "logit_slice") is True
+    assert _draft_accepts_param(partial(KimiDFlashDraft, shortlist_only=False), "logit_slice") is False
+    assert _draft_accepts_param(partial(MuseDFlashDraft), "logit_slice") is False
+
+    batch, block, hidden, vocab = 2, 8, 64, 128
+    config = SimpleNamespace(
+        block_size=block,
+        text=dict(hidden_size=hidden, intermediate_size=128, vocab_size=vocab, rms_norm_eps=1e-6,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16, selector_top_k=16)),
+        attention=DraftAttentionGeometry(4, 2, 32, 32, 32, 10000., 64),
+    )
+    shard = TensorParallelShard(0, 1)
+    scratch = DraftScratch.allocate(config, shard, batch * block, "cpu")
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=config),
+        shard=shard,
+        draft=SimpleNamespace(
+            layers=(),
+            norm=torch.ones(hidden, dtype=torch.bfloat16),
+            selector={
+                "projection": torch.zeros((16, hidden), dtype=torch.bfloat16),
+                "predecessor": torch.zeros((vocab, 16), dtype=torch.bfloat16),
+                "successor": torch.zeros((vocab, 16), dtype=torch.bfloat16),
+            },
+        ),
+    )
+    metadata = SimpleNamespace(
+        starts=torch.zeros(batch, dtype=torch.int64),
+        token_ids=torch.zeros(batch * block, dtype=torch.int64),
+        live_counts=torch.tensor([batch * block, batch], dtype=torch.int32),
+        sample_indices=torch.arange(batch * block, dtype=torch.int64),
+    )
+    for bad_slice in ((0, 0), (-1, 2), (1, block + 1), (4, 4), (5, 2), (True, 3), (1, False), (1.0, 3), [1, 3], (1,)):
+        with pytest.raises(ValueError, match="logit_slice"):
+            dflash2.PreparedDraft(
+                weights, scratch, metadata, pool=None,
+                runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+                coordinator=None, session=None, name="bad", workspace=None,
+                embedding=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+                head=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+                output_multiplier=1.0, final_logit_softcapping=None,
+                shortlist_only=True, logit_slice=bad_slice,
+            )
+
+    short_indices = SimpleNamespace(**{**vars(metadata), "sample_indices": torch.arange(batch * block - 1)})
+    with pytest.raises(ValueError, match="sample indices"):
+        dflash2.PreparedDraft(
+            weights, scratch, short_indices, pool=None,
+            runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+            coordinator=None, session=None, name="bad.indices", workspace=None,
+            embedding=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+            head=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+            output_multiplier=1.0, final_logit_softcapping=None,
+            shortlist_only=True, logit_slice=(1, 6),
+        )
+
+
+@pytest.mark.parametrize("world", [1, 2])
+@pytest.mark.parametrize("shortlist_only", [True, False])
+@pytest.mark.parametrize("batch,width", [(1, 2), (1, 6), (1, 8), (3, 6), (4, 8)])
+def test_prepared_draft_init_sizes_head_shortlist_and_selector_to_logit_slice(
+    monkeypatch, world, shortlist_only, batch, width
+):
+    """Pre-sliced PreparedDraft declares head, shortlist gather, and selector for batch*(width-1) rows."""
+    from hyperflare_recipes.components import dflash2
+
+    block, hidden, vocab, top_k, rank_dim = 8, 64, 128, 16, 32
+    config = SimpleNamespace(
+        block_size=block,
+        text=dict(hidden_size=hidden, intermediate_size=128, vocab_size=vocab, rms_norm_eps=1e-6,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16, selector_top_k=top_k)),
+        attention=DraftAttentionGeometry(4, 2, 32, 32, 32, 10000., 64),
+    )
+    shard = TensorParallelShard(0, world)
+    scratch = DraftScratch.allocate(config, shard, batch * block, "cpu")
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=config),
+        shard=shard,
+        draft=SimpleNamespace(
+            layers=(),
+            norm=torch.ones(hidden, dtype=torch.bfloat16),
+            selector={
+                "projection": torch.zeros((rank_dim, hidden), dtype=torch.bfloat16),
+                "predecessor": torch.zeros((vocab, rank_dim), dtype=torch.bfloat16),
+                "successor": torch.zeros((vocab, rank_dim), dtype=torch.bfloat16),
+            },
+        ),
+    )
+    metadata = SimpleNamespace(
+        starts=torch.zeros(batch, dtype=torch.int64),
+        token_ids=torch.zeros(batch * block, dtype=torch.int64),
+        live_counts=torch.tensor([batch * block, batch], dtype=torch.int32),
+        sample_indices=torch.arange(batch * block, dtype=torch.int64),
+    )
+
+    recorded = {}
+
+    class FakeEmbedding:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeVocabProj:
+        def __init__(self, source, weight, local_output, output, **kwargs):
+            recorded["head"] = (tuple(source.shape), tuple(local_output.shape), tuple(output.shape))
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeAllGather:
+        def __init__(self, send, gathered, **kwargs):
+            recorded["shortlist_gather"] = (tuple(send.shape), tuple(gathered.shape))
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeSelector:
+        def __init__(self, hidden_in, weights_in, *, top_k, **kwargs):
+            recorded["selector"] = tuple(hidden_in.shape)
+            self.top_k = top_k
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dflash2, "PreparedShardedEmbedding", FakeEmbedding)
+    monkeypatch.setattr(dflash2, "PreparedVocabularyProjection", FakeVocabProj)
+    monkeypatch.setattr(dflash2, "PreparedAllGather", FakeAllGather)
+    monkeypatch.setattr(dflash2, "PreparedCandidateSelector", FakeSelector)
+
+    active = width - 1
+    expected_rows = batch * active
+    draft = dflash2.PreparedDraft(
+        weights, scratch, metadata, pool=None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="sliced", workspace=None,
+        embedding=torch.zeros((vocab, hidden // world), dtype=torch.bfloat16),
+        head=torch.zeros((scratch.local_vocabulary_size, hidden), dtype=torch.bfloat16),
+        output_multiplier=1.0, final_logit_softcapping=None,
+        shortlist_only=shortlist_only,
+        shortlist_runtime=object() if (shortlist_only and world > 1) else None,
+        logit_slice=(1, width),
+    )
+    assert draft.logit_slice == (1, width)
+    assert draft.logit_pre_sliced is True
+    assert draft.selector_pre_sliced is True
+    assert draft.logit_shape == (expected_rows, vocab)
+    assert draft.local_logit_shape == (expected_rows, scratch.local_vocabulary_size)
+    assert recorded["head"][0] == (expected_rows, hidden)
+    assert recorded["head"][1] == (expected_rows, scratch.local_vocabulary_size)
+    assert recorded["selector"] == (batch, active, hidden)
+    if shortlist_only and world > 1:
+        assert recorded["shortlist_gather"][0][0] == expected_rows
+        assert recorded["shortlist_gather"][1][0] == expected_rows
+
+    # Unspecified logit_slice preserves full-block shapes for legacy callers.
+    recorded.clear()
+    unsliced = dflash2.PreparedDraft(
+        weights, scratch, metadata, pool=None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="unsliced", workspace=None,
+        embedding=torch.zeros((vocab, hidden // world), dtype=torch.bfloat16),
+        head=torch.zeros((scratch.local_vocabulary_size, hidden), dtype=torch.bfloat16),
+        output_multiplier=1.0, final_logit_softcapping=None,
+        shortlist_only=shortlist_only,
+        shortlist_runtime=object() if (shortlist_only and world > 1) else None,
+    )
+    assert unsliced.logit_slice is None
+    assert unsliced.logit_pre_sliced is False
+    assert unsliced.selector_pre_sliced is False
+    assert unsliced.logit_shape == (batch * block, vocab)
+    assert recorded["head"][0] == (batch * block, hidden)
+    assert recorded["selector"] == (batch, block, hidden)
+
+
+@pytest.mark.parametrize("width", [2, 3, 5, 6, 7, 8])
+@pytest.mark.parametrize("shortlist_only", [True, False])
+@pytest.mark.parametrize("active_mask", [(True,), (True, False, True), (False, True, False), (False, False)])
+def test_prepared_draft_sliced_forward_matches_unsliced_with_inactive_rows(width, shortlist_only, active_mask):
+    """Pre-sliced forward matches unsliced [1:width] outputs exactly, including inactive-row sample indirection."""
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+    from hyperflare_recipes.components.dflash2 import PreparedDraft, _norm
+    from hyperflare_recipes.components.paged_batch import Metadata
+
+    batch, block, hidden, vocab, top_k, rank_dim = len(active_mask), 8, 32, 96, 16, 12
+    gen = torch.Generator().manual_seed(700 + width * 17 + batch * 3 + int(shortlist_only))
+    embed_table = torch.randn((vocab, hidden), generator=gen, dtype=torch.bfloat16)
+    norm_weight = torch.randn((hidden,), generator=gen, dtype=torch.bfloat16)
+    head_weight = torch.randn((vocab, hidden), generator=gen, dtype=torch.bfloat16)
+    sel_proj = torch.randn((rank_dim, hidden), generator=gen, dtype=torch.bfloat16)
+    sel_pred = torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16)
+    sel_succ = torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16)
+
+    draft_inputs = torch.randint(0, vocab, (batch, block), generator=gen, dtype=torch.int64)
+    lengths = torch.tensor([block if live else 0 for live in active_mask], dtype=torch.int32)
+    starts = torch.arange(10, 10 + batch, dtype=torch.int64)
+    state_rows = torch.arange(1, batch + 1, dtype=torch.int64)
+    pages = torch.zeros((batch, 1), dtype=torch.int32)
+    live_rows = torch.tensor([sum(active_mask)], dtype=torch.int32)
+    metadata = Metadata.pack(
+        starts, lengths, state_rows, pages, draft_inputs, live_rows,
+        token_capacity=batch * block, sample_count=batch * block,
+    )
+
+    def make_draft(logit_slice):
+        calls = {}
+        draft = object.__new__(PreparedDraft)
+        draft.layers = ()
+        draft.block_size = block
+        draft.hidden_size = hidden
+        draft.vocabulary_size = vocab
+        draft.top_k = top_k
+        draft.world_size = 1
+        draft.shortlist_output = shortlist_only
+        draft.shortlist_gather = None
+        draft.shortlist_cols = 0
+        draft.vocab_offset = torch.tensor(0, dtype=torch.int32)
+        draft.multiplier = 1.0
+        draft.softcap = None
+        draft.logit_slice = logit_slice
+        draft.logit_pre_sliced = logit_slice is not None
+        draft.selector_pre_sliced = logit_slice is not None
+        # Add position-dependent variation so wrong sample_indices indirection cannot match by chance.
+        pos_bias = torch.randn((batch * block, hidden), generator=torch.Generator().manual_seed(91), dtype=torch.bfloat16)
+        draft.embedding = lambda *, token_ids, num_rows: embed_table[token_ids] + pos_bias
+        rms = _norm(norm_weight, 1e-6)
+
+        def timed_norm(x):
+            calls["norm_rows"] = x.shape[0]
+            return rms(x)
+
+        def timed_head(x):
+            calls["head_rows"] = x.shape[0]
+            return torch.nn.functional.linear(x, head_weight)
+
+        selector = object.__new__(PreparedCandidateSelector)
+        selector.functional_mode = True
+        selector.top_k = top_k
+        selector.weights = {"projection": sel_proj, "predecessor": sel_pred, "successor": sel_succ}
+
+        def timed_sel_proj(x):
+            calls["selector_rows"] = x.shape[0]
+            return torch.nn.functional.linear(x, sel_proj)
+
+        selector.projection = timed_sel_proj
+        draft.norm = timed_norm
+        draft.head = timed_head
+        draft.selector = selector
+        return draft, calls
+
+    full_draft, full_calls = make_draft(None)
+    sliced_draft, sliced_calls = make_draft((1, width))
+
+    full_hidden, full_out, full_feat = full_draft.forward(metadata)
+    sliced_hidden, sliced_out, sliced_feat = sliced_draft.forward(metadata)
+
+    active = width - 1
+    assert full_calls == {"norm_rows": batch * block, "head_rows": batch * block, "selector_rows": batch * block}
+    assert sliced_calls == {"norm_rows": batch * active, "head_rows": batch * active, "selector_rows": batch * active}
+    assert torch.equal(sliced_hidden, full_hidden.view(batch, block, hidden)[:, 1:width].reshape(-1, hidden))
+    assert torch.equal(sliced_feat, full_feat[:, 1:width])
+    if shortlist_only:
+        full_u, full_ids = full_out
+        sliced_u, sliced_ids = sliced_out
+        assert sliced_u.shape == (batch, active, top_k)
+        assert sliced_ids.shape == (batch, active, top_k)
+        # Compare top-k sets sorted by descending unary value and ascending ID.
+        for b_idx in range(batch):
+            for step in range(active):
+                fu, fi = full_u[b_idx, step + 1], full_ids[b_idx, step + 1]
+                su, si = sliced_u[b_idx, step], sliced_ids[b_idx, step]
+                assert torch.equal(su.sort(descending=True).values, fu.sort(descending=True).values)
+                assert sorted(zip(su.tolist(), si.tolist())) == sorted(zip(fu.tolist(), fi.tolist()))
+    else:
+        assert torch.equal(sliced_out, full_out.view(batch, block, vocab)[:, 1:width].reshape(-1, vocab))
+
+
+@pytest.mark.parametrize("width", [2, 6, 8])
+@pytest.mark.parametrize("shortlist_only", [True, False])
+@pytest.mark.parametrize("active_mask", [(True, False, True), (False, True, False)])
+def test_parallel_draft_round_pre_sliced_shortlist_parity_and_strides(monkeypatch, width, shortlist_only, active_mask):
+    """PreparedParallelDraftRound binds compact shortlist strides and produces identical proposals when pre-sliced."""
+    from hyperflare_recipes.components import parallel_draft
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+    from hyperflare_recipes.components.dflash2 import PreparedDraft, _norm
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+    from ignition.components.sampling import DeviceRequestState
+
+    batch, block, hidden, vocab, top_k, rank_dim = len(active_mask), 8, 32, 96, 16, 12
+    gen = torch.Generator().manual_seed(1100 + width * 19 + int(shortlist_only))
+    embed_table = torch.randn((vocab, hidden), generator=gen, dtype=torch.bfloat16)
+    pos_bias = torch.randn((batch * block, hidden), generator=gen, dtype=torch.bfloat16)
+    norm_weight = torch.randn((hidden,), generator=gen, dtype=torch.bfloat16)
+    head_weight = torch.randn((vocab, hidden), generator=gen, dtype=torch.bfloat16)
+    sel_proj = torch.randn((rank_dim, hidden), generator=gen, dtype=torch.bfloat16)
+    sel_pred = torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16)
+    sel_succ = torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16)
+
+    def run_round(use_slice):
+        bound_strides = []
+        step_trace = []
+
+        class FakeSampler:
+            def __init__(self, *args, prefix_offset=0, **kwargs):
+                self.prefix_offset = prefix_offset
+                self.has_shortlist_scores = False
+                self.has_source_logits = False
+                self.layout = {"probabilities": ((batch, 1, vocab), torch.float32), "valid": ((batch, 1), torch.bool)}
+
+            def bind_shortlist_scores(self, scores, ids):
+                self.has_shortlist_scores = True
+                bound_strides.append((tuple(scores.shape), tuple(scores.stride()), tuple(ids.shape), tuple(ids.stride())))
+
+            def prepare(self):
+                pass
+
+            def functional(self, **kwargs):
+                return self
+
+            def run(self, scratch, proposal_logits, *, shortlist_ids=None, shortlist_scores=None,
+                    sampled=None, **kwargs):
+                step_trace.append((self.prefix_offset, shortlist_scores.clone(), shortlist_ids.clone()))
+                best = shortlist_scores.argmax(dim=-1, keepdim=True)
+                sampled.copy_(shortlist_ids.gather(1, best).squeeze(1))
+                scratch["valid"].fill_(True)
+                scratch["probabilities"].zero_()
+                scratch["probabilities"][:, 0].scatter_(1, sampled[:, None], 1.0)
+                return scratch["probabilities"]
+
+        monkeypatch.setattr(parallel_draft, "PreparedDraftDistribution", FakeSampler)
+        monkeypatch.setattr(parallel_draft, "prepare_sampling_broadcasts", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            parallel_draft,
+            "prepare_batch",
+            lambda *args, **kwargs: SimpleNamespace(
+                validation_input=torch.zeros((1, 2 * batch), dtype=torch.bfloat16),
+                validation_sum=torch.zeros((1, 2 * batch), dtype=torch.bfloat16),
+                functional=lambda: None,
+                validate=lambda: (torch.zeros((1, 2 * batch), dtype=torch.bfloat16),
+                                  torch.tensor(active_mask, dtype=torch.bool)),
+                begin=lambda values, present=None: SimpleNamespace(
+                    lengths=torch.tensor([1 if live else 0 for live in active_mask], dtype=torch.int32)
+                ),
+            ),
+        )
+        class FakeAllReduce:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def functional(self, **kwargs):
+                return self
+
+            def __call__(self, x):
+                return x
+
+        monkeypatch.setattr(parallel_draft, "PreparedAllReduce", FakeAllReduce)
+
+        requests = DeviceRequestState.allocate(torch.device("cpu"), vocab_size=vocab, capacity=batch)
+        for row in range(batch):
+            requests.consumed_tokens[row] = 5 + row
+            requests.pending_token[row] = 3 + row * 7
+            requests.generation[row] = 1
+            requests.seed[row] = 42 + row
+
+        inputs = SimpleNamespace(
+            row_slot_ids=torch.arange(batch, dtype=torch.int32),
+            row_generations=torch.ones(batch, dtype=torch.int64),
+            live_rows=torch.tensor([batch], dtype=torch.int32),
+            query_lengths=torch.full((batch,), width, dtype=torch.int32),
+            request_state_rows=torch.arange(1, batch + 1, dtype=torch.int64)[:, None],
+            page_tables=torch.zeros((batch, 1), dtype=torch.int32),
+        )
+
+        def build_draft(*args, logit_slice=None, **kwargs):
+            draft = object.__new__(PreparedDraft)
+            draft.layers = ()
+            draft.block_size = block
+            draft.hidden_size = hidden
+            draft.vocabulary_size = vocab
+            draft.top_k = top_k
+            draft.world_size = 1
+            draft.shortlist_output = shortlist_only
+            draft.shortlist_gather = None
+            draft.shortlist_cols = 0
+            draft.vocab_offset = torch.tensor(0, dtype=torch.int32)
+            draft.multiplier = 1.0
+            draft.softcap = None
+            draft.logit_slice = logit_slice
+            draft.logit_pre_sliced = logit_slice is not None
+            draft.selector_pre_sliced = logit_slice is not None
+            positions = block if logit_slice is None else logit_slice[1] - logit_slice[0]
+            draft.logit_shape = (batch * positions, vocab)
+            draft.logit_dtype = torch.float32
+            draft.local_logit_shape = (batch * positions, vocab)
+            draft.local_logit_dtype = torch.bfloat16
+            draft.embedding = lambda *, token_ids, num_rows: embed_table[token_ids] + pos_bias
+            draft.norm = _norm(norm_weight, 1e-6)
+            draft.head = lambda x: torch.nn.functional.linear(x, head_weight)
+            selector = object.__new__(PreparedCandidateSelector)
+            selector.functional_mode = True
+            selector.top_k = top_k
+            selector.weights = {"projection": sel_proj, "predecessor": sel_pred, "successor": sel_succ}
+            selector.projection = lambda x: torch.nn.functional.linear(x, sel_proj)
+            draft.selector = selector
+            return draft
+
+        if use_slice:
+            draft_factory = build_draft
+        else:
+            def draft_factory(*args, **kwargs):
+                return build_draft(*args, logit_slice=None, **kwargs)
+
+        owner = SimpleNamespace(
+            requests=requests,
+            inputs=inputs,
+            pool=SimpleNamespace(backing=torch.empty(0)),
+            weights=SimpleNamespace(
+                shard=TensorParallelShard(0, 1),
+                config=SimpleNamespace(draft=SimpleNamespace(noise_token=vocab - 1)),
+                draft=SimpleNamespace(),
+            ),
+            collectives={"runtime": None, "vocabulary_runtime": None, "coordinator": None},
+            session=None,
+            workspace=None,
+            page_tokens=64,
+            block_size=block,
+            logit_offset=1,
+            markov_runtime=None,
+            draft_scratch=SimpleNamespace(rows=lambda t, s: SimpleNamespace(tokens=t)),
+            generation=torch.ones(batch, dtype=torch.int64),
+            offset=torch.zeros(batch, dtype=torch.int64),
+            forwards=SimpleNamespace(decoder=None, context=None, draft=draft_factory, markov=None),
+        )
+        round_op = PreparedParallelDraftRound(owner, batch, width, "test.slice", proposal_only=True)
+        round_op.prepare()
+        probs = torch.empty((batch, width - 1, vocab), dtype=torch.float32)
+        proposal = round_op.propose(probabilities=probs)
+        return bound_strides, step_trace, proposal.drafts, proposal.valid, probs
+
+    full_strides, full_trace, full_drafts, full_valid, full_probs = run_round(False)
+    sliced_strides, sliced_trace, sliced_drafts, sliced_valid, sliced_probs = run_round(True)
+
+    assert len(full_strides) == len(sliced_strides) == width - 1
+    for _, _, _, id_stride in full_strides:
+        assert id_stride == (block * top_k, 1)
+    for _, _, _, id_stride in sliced_strides:
+        assert id_stride == ((width - 1) * top_k, 1)
+
+    assert torch.equal(sliced_drafts, full_drafts)
+    assert torch.equal(sliced_valid, full_valid)
+    assert torch.equal(sliced_probs, full_probs)
+    for (f_idx, f_scores, f_ids), (s_idx, s_scores, s_ids) in zip(full_trace, sliced_trace, strict=True):
+        assert f_idx == s_idx
+        for b_idx in range(batch):
+            assert sorted(zip(s_scores[b_idx].tolist(), s_ids[b_idx].tolist())) == sorted(
+                zip(f_scores[b_idx].tolist(), f_ids[b_idx].tolist())
+            )
+
+
+def test_distributed_shortlist_pre_sliced_aot_guards_match_across_tp_ranks():
+    """Pre-sliced distributed shortlist with odd active rows shares AOT guards across TP ranks."""
+    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
+    from hyperflare_recipes.components.dflash2 import PreparedDraft
+
+    batch, block, width, top_k, vocab, local_vocab, world = 1, 8, 6, 16, 256, 128, 2
+    active = width - 1  # Odd row count M = 5
+    gen = torch.Generator().manual_seed(1409)
+    full_bf16 = torch.randn((batch * active, vocab), generator=gen).bfloat16()
+    shards = full_bf16.chunk(world, dim=-1)
+    words_per_rank = ((top_k * 4 + 63) // 64) * 64 // 2
+
+    def make_draft(rank, gather):
+        draft = object.__new__(PreparedDraft)
+        draft.shortlist_output = True
+        draft.top_k, draft.world_size = top_k, world
+        draft.block_size, draft.vocabulary_size = block, vocab
+        draft.logit_slice = (1, width)
+        draft.logit_pre_sliced = True
+        draft.selector_pre_sliced = True
+        draft.multiplier, draft.softcap = 1.0, None
+        draft.vocab_offset = torch.tensor(rank * local_vocab, dtype=torch.int32)
+        draft.shortlist_cols = words_per_rank * 2
+        draft.shortlist_gather = gather
+        return draft
+
+    packets = []
+    for rank in range(world):
+        captured = []
+        draft = make_draft(rank, lambda pkt, c=captured: (c.append(pkt.clone()), torch.cat((pkt, pkt), dim=-1))[1])
+        draft._shortlist_from_local_logits(shards[rank])
+        packets.append(captured[0])
+    gathered_packet = torch.cat(packets, dim=-1)
+
+    def build(rank):
+        draft = make_draft(rank, _FixedGather(gathered_packet))
+        out_u = torch.empty((batch, active, top_k), dtype=torch.float32)
+        out_i = torch.empty((batch, active, top_k), dtype=torch.int64)
+        return _ShortlistForward(draft, shards[rank].contiguous(), out_u, out_i), (out_u, out_i)
+
+    f0, (u0, i0) = build(0)
+    f1, (u1, i1) = build(1)
+    compiled = torch.compile(
+        _execute_forward,
+        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
+        fullgraph=True,
+        dynamic=False,
+    ).aot_compile(((f0,), {}))
+    assert compiled.guard_check(f0)
+    assert compiled.guard_check(f1)
+    compiled(f0)
+    compiled(f1)
+    assert torch.equal(u0, u1) and torch.equal(i0, i1)
+    assert u0.shape == (batch, active, top_k) and i0.shape == (batch, active, top_k)
+
+
+def test_parallel_draft_rejects_selector_pre_sliced_without_logit_pre_sliced(monkeypatch):
+    """PreparedParallelDraftRound rejects selector_pre_sliced=True when logit_pre_sliced is False."""
+    from hyperflare_recipes.components import parallel_draft
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+    from ignition.components.sampling import DeviceRequestState
+
+    batch, width, block, vocab = 2, 4, 8, 64
+    monkeypatch.setattr(
+        parallel_draft,
+        "prepare_batch",
+        lambda *args, **kwargs: SimpleNamespace(
+            validation_input=torch.zeros((1, 2 * batch), dtype=torch.bfloat16),
+            validation_sum=torch.zeros((1, 2 * batch), dtype=torch.bfloat16),
+        ),
+    )
+    monkeypatch.setattr(parallel_draft, "PreparedAllReduce", lambda *args, **kwargs: SimpleNamespace())
+
+    def bad_draft(*args, logit_slice=None, **kwargs):
+        return SimpleNamespace(
+            logit_pre_sliced=False,
+            selector_pre_sliced=True,
+            selector=SimpleNamespace(prepare_shortlists=lambda *a, **kw: None, top_k=16),
+            shortlist_output=False,
+            release_outputs=lambda: None,
+        )
+
+    owner = SimpleNamespace(
+        requests=DeviceRequestState.allocate(torch.device("cpu"), vocab_size=vocab, capacity=batch),
+        inputs=SimpleNamespace(page_tables=torch.zeros((batch, 1), dtype=torch.int32)),
+        pool=SimpleNamespace(backing=torch.empty(0)),
+        weights=SimpleNamespace(
+            shard=TensorParallelShard(0, 1),
+            config=SimpleNamespace(draft=SimpleNamespace(noise_token=vocab - 1)),
+            draft=SimpleNamespace(),
+        ),
+        collectives={"runtime": None, "vocabulary_runtime": None, "coordinator": None},
+        session=None,
+        workspace=None,
+        page_tokens=64,
+        block_size=block,
+        logit_offset=1,
+        markov_runtime=None,
+        draft_scratch=SimpleNamespace(rows=lambda t, s: SimpleNamespace(tokens=t)),
+        forwards=SimpleNamespace(decoder=None, context=None, draft=bad_draft, markov=None),
+    )
+    with pytest.raises(ValueError, match="pre-sliced selector features require pre-sliced draft logits"):
+        PreparedParallelDraftRound(owner, batch, width, "bad.selector.flag", proposal_only=True)
+
+
 def test_selector_after_correction_softcap_and_valid_vocab_mask():
     """Post-correction softcap applies after selector addition while preserving -inf for masked/OOB IDs."""
     from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
@@ -645,7 +1463,14 @@ def test_prepared_draft_logit_shape_agrees_with_valid_vocabulary_when_not_shortl
         "rms_norm_eps": 1e-6,
         "sliding_window": 16,
         "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
-        "dflash_config": {"block_size": block, "selector_top_k": top_k, "mask_token_id": 0, "target_layer_ids": [0]},
+        "dflash_config": {
+            "block_size": block,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_top_k": top_k,
+            "mask_token_id": 0,
+            "target_layer_ids": [0],
+        },
     })
     shard = TensorParallelShard(0, 1)
     scratch = dflash2.DraftScratch.allocate(cfg, shard, tokens, block_size=block)
@@ -699,6 +1524,7 @@ def test_prepared_draft_logit_shape_agrees_with_valid_vocabulary_when_not_shortl
         ),
     )
     metadata = SimpleNamespace(
+        starts=torch.zeros(tokens // block, dtype=torch.int64),
         token_ids=torch.zeros(tokens, dtype=torch.int64),
         live_counts=torch.tensor([tokens], dtype=torch.int32),
         sample_indices=torch.arange(tokens, dtype=torch.int64),
@@ -789,3 +1615,60 @@ def test_dflash2_config_final_norm_tap_and_selector_softcap_validation():
             bad_mode, target_hidden=2304, target_vocabulary=201024, target_layers=48,
             expected=bad_mode_expected, allow_final_norm_tap=True,
         )
+
+
+def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(monkeypatch):
+    """Fused selector walk declines post_softcap and valid_vocabulary < succ_vocab while keeping full-vocab selectors eligible."""
+    from hyperflare_recipes.components import draft_sampling
+
+    succ_vocab, rank_dim = 64, 16
+    weights = {
+        "projection": torch.zeros((rank_dim, 32), dtype=torch.bfloat16),
+        "predecessor": torch.zeros((succ_vocab, rank_dim), dtype=torch.bfloat16),
+        "successor": torch.zeros((succ_vocab, rank_dim), dtype=torch.bfloat16),
+    }
+    monkeypatch.setattr(draft_sampling, "_selector_and_requests_ok", lambda w, r: (torch.device("cpu"), rank_dim))
+
+    selector = SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=succ_vocab)
+    assert draft_sampling.can_prepare_fused_selector_walk(selector, 2, 4, None) is True
+    assert draft_sampling.can_prepare_fused_selector_walk(
+        SimpleNamespace(top_k=16, weights=weights, post_softcap=30.0, valid_vocabulary=succ_vocab), 2, 4, None
+    ) is False
+    assert draft_sampling.can_prepare_fused_selector_walk(
+        SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=succ_vocab - 1), 2, 4, None
+    ) is False
+    assert draft_sampling.can_prepare_fused_selector_walk(
+        SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=True), 2, 4, None
+    ) is False
+
+    requests = SimpleNamespace(generation=torch.zeros(4, dtype=torch.int64))
+    batch, depth, support = 2, 4, 16
+    block_state = {
+        key: torch.zeros(shape, dtype=dtype)
+        for key, (shape, dtype) in draft_sampling.PreparedDraftBlockBroadcast.broadcast_layout(
+            batch, depth, support_width=draft_sampling.DRAFT_CANDIDATES, compact=False,
+        ).items()
+    }
+    walk_args = (
+        weights,
+        torch.zeros((batch, depth, rank_dim), dtype=torch.bfloat16),
+        torch.zeros((batch, depth, support), dtype=torch.float32),
+        torch.zeros((batch, depth, support), dtype=torch.int64),
+        torch.zeros((batch,), dtype=torch.int64),
+        requests,
+        torch.zeros((batch,), dtype=torch.int32),
+        torch.zeros((batch,), dtype=torch.int64),
+        torch.tensor([batch], dtype=torch.int32),
+        torch.zeros((batch,), dtype=torch.int64),
+        torch.zeros((batch,), dtype=torch.int64),
+        block_state,
+    )
+    assert draft_sampling.can_fused_selector_draft_walk(
+        *walk_args, post_softcap=None, valid_vocabulary=succ_vocab
+    ) is True
+    assert draft_sampling.can_fused_selector_draft_walk(
+        *walk_args, post_softcap=30.0, valid_vocabulary=succ_vocab
+    ) is False
+    assert draft_sampling.can_fused_selector_draft_walk(
+        *walk_args, post_softcap=None, valid_vocabulary=succ_vocab - 1
+    ) is False

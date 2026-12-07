@@ -95,3 +95,50 @@ def test_signed_zero_scores_preserve_boundary_ties_and_draw_order(vocab, top_k):
         assert torch.equal(probabilities, expected_probabilities)
         assert torch.equal(sampled, expected_sampled)
         assert valid.all()
+
+
+@pytest.mark.parametrize("vocab", [17, 8192])
+@pytest.mark.parametrize("top_k", [1, 3, 64])
+@pytest.mark.parametrize("bad_bits", [0x7fc00000, 0xffc00000, 0x7f800000])
+@torch.no_grad()
+def test_nonfinite_upper_score_invalidates_proposal_across_top_k(vocab, top_k, bad_bits):
+    device = torch.device("cuda", 0)
+    scores = torch.linspace(-1., 1., vocab, device=device, dtype=torch.float32).unsqueeze(0)
+    bad = torch.tensor([bad_bits], dtype=torch.uint32, device=device).view(torch.float32)
+    with _captured_proposal(scores, top_k) as (probabilities, valid, sampled, replay):
+        replay()
+        assert bool(valid.item())
+        scores[0, vocab - 1] = bad[0]
+        replay()
+        assert not bool(valid.item())
+        assert int(sampled.item()) == 0
+        expected = torch.zeros_like(probabilities)
+        expected[0, 0] = 1.
+        assert torch.equal(probabilities, expected)
+
+
+@pytest.mark.parametrize("top_k", [1, 3, 64])
+@torch.no_grad()
+def test_masked_and_all_neg_inf_scores_when_top_k_exceeds_vocab(top_k):
+    device = torch.device("cuda", 0)
+    vocab = 17
+    scores = torch.full((1, vocab), -torch.inf, device=device)
+    scores[0, 2] = 1.5
+    scores[0, 9] = 0.5
+    with _captured_proposal(scores, top_k) as (probabilities, valid, sampled, replay):
+        replay()
+        assert bool(valid.item())
+        expected_ids = torch.tensor([2] if top_k == 1 else [2, 9], device=device)
+        actual_ids = torch.nonzero(probabilities[0] > 0).flatten()
+        assert torch.equal(actual_ids, expected_ids)
+        torch.testing.assert_close(probabilities[0, expected_ids], scores[0, expected_ids].softmax(0),
+                                   rtol=2e-6, atol=1e-8)
+        assert (sampled[:, None] == expected_ids).any()
+
+        scores.fill_(-torch.inf)
+        replay()
+        assert not bool(valid.item())
+        assert int(sampled.item()) == 0
+        expected = torch.zeros_like(probabilities)
+        expected[0, 0] = 1.
+        assert torch.equal(probabilities, expected)

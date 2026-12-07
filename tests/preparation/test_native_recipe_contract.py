@@ -132,10 +132,25 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
         if confidence:
             fields.remove("query_lengths")
             fields.append("speculative_prefix_limits")
+        packed_fields = (
+            "vision_token_indices", "vision_left", "vision_right",
+            "lookahead_token_ids", "prompt_target_tokens",
+        )
+        scalar_fields = ("vision_slot", "vision_generation", "vision_feature_slot", "prefill_row")
+        int32_fields = (
+            "speculative_prefix_limits", "prefill_row", "lookahead_query_lengths",
+            "vision_slot", "vision_feature_slot", "vision_token_indices",
+            "vision_left", "vision_right", "prompt_target_tokens",
+        )
         for field in fields:
             if field not in buffers:
-                shape = (1,) if field in ("vision_slot", "vision_generation", "vision_feature_slot", "prefill_row") else (capacity,)
-                dtype = torch.int32 if field in ("speculative_prefix_limits", "prefill_row") else torch.int64
+                shape = (
+                    (1,) if field in scalar_fields
+                    else (config.prefill_chunk_size, 3) if field == "prefill_positions"
+                    else (config.prefill_chunk_size,) if field in packed_fields
+                    else (capacity,)
+                )
+                dtype = torch.int32 if field in int32_fields else torch.int64
                 buffers[field] = torch.zeros(shape, dtype=dtype)
         name = f"{kind}-{batch}-{width}-{packed}-{enabled}"
         signatures[name] = GraphSignature(kind, batch, width, tuple(fields),
@@ -201,12 +216,27 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
     return config, contract, manifest
 
 
-@pytest.mark.parametrize("recipe", RECIPES)
-def test_generated_recipe_catalog_passes_native_contract_validation(recipe):
+def _require_contract_validator():
     import flare_heliopause
 
+    validator = getattr(flare_heliopause, "validate_prepared_contract", None)
+    if validator is None:
+        pytest.skip("requires flare_heliopause built with the qualification feature")
+    return validator
+
+
+def _require_catalog_validator():
+    import flare_heliopause
+
+    validator = getattr(flare_heliopause, "validate_prepared_catalog", None)
+    if validator is None:
+        pytest.skip("requires flare_heliopause built with the qualification feature")
+    return validator
+
+
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_generated_recipe_catalog_passes_native_contract_validation(recipe):
     config, contract, manifest = _recipe_metadata(recipe)
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
     kinds = {graph["kind"] for graph in manifest["graphs"]}
     assert {"init", "restore", "snapshot", "resume", "prefill", "scored_prefill", "decode", "speculative"} <= kinds
     if recipe == "deepseek41":
@@ -215,12 +245,12 @@ def test_generated_recipe_catalog_passes_native_contract_validation(recipe):
             (graph["batch_capacity"], graph["draft_tokens"], graph["token_capacity"], graph.get("packed_token_capacity", 0))
             for graph in manifest["graphs"] if graph["kind"] == "speculative"
         }
+    _require_contract_validator()(manifest, json.dumps(contract))
 
 
 @pytest.mark.parametrize("language_model_only", [True])
 def test_kimi_text_only_zero_image_capacity_passes_native_contract_validation(language_model_only):
     from dataclasses import replace
-    import flare_heliopause
     from hyperflare_recipes.recipes.kimi3.recipe import RECIPE
 
     params = replace(RECIPE.parameters, vision=replace(RECIPE.parameters.vision, language_model_only=language_model_only))
@@ -230,11 +260,10 @@ def test_kimi_text_only_zero_image_capacity_passes_native_contract_validation(la
         max_images=0, patches_per_feature=0, patch_capacities=[])
     assert not contract["frontend"].get("image_preparation")
     assert all(graph["kind"] != "vision" for graph in manifest["graphs"])
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    _require_contract_validator()(manifest, json.dumps(contract))
 
 
 def test_deepseek41_export_geometry_passes_native_bootstrap():
-    import flare_heliopause
     from huggingface_hub import try_to_load_from_cache
     from ignition.preparation.frontend import prepare_frontend, PromptEncoder
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
@@ -259,27 +288,25 @@ def test_deepseek41_export_geometry_passes_native_bootstrap():
             "sha256": hashlib.sha256((snapshot / "tokenizer.json").read_bytes()).hexdigest()}},
         model_contract=contract, speculative_widths=list(config.speculative_widths),
         speculative_token_capacity=config.speculative_token_capacity)
-    flare_heliopause.validate_prepared_catalog(manifest, json.dumps(value))
+    _require_catalog_validator()(manifest, json.dumps(value))
 
 
 def test_generated_admission_pending_token_rejects_an_undeclared_read():
-    import flare_heliopause
     from ignition.preparation import runtime_core_pb2 as p
 
+    validate = _require_contract_validator()
     _, contract, manifest = _recipe_metadata("deepseek41")
     consumer = next(graph for graph in contract["graphs"] if graph["kind"] == p.SPECULATIVE)
     producer = next(graph for graph in contract["graphs"] if graph["kind"] == p.INIT)
     producer["pending_token"] = consumer["pending_token"]
     with pytest.raises(ValueError, match="pending token requires a declared device-state read"):
-        flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+        validate(manifest, json.dumps(contract))
 
 
 def test_qwen_dense_packed_catalog_and_zero_lag_cursor_pass_native_contract_validation():
-    import flare_heliopause
     from ignition.preparation import runtime_core_pb2 as p
 
     config, contract, manifest = _recipe_metadata("qwen38_dense")
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
     speculative = [graph for graph in manifest["graphs"] if graph["kind"] == "speculative"]
     assert (32, 7, 8, 128) in {
         (graph["batch_capacity"], graph["draft_tokens"], graph["token_capacity"], graph.get("packed_token_capacity", 0))
@@ -288,37 +315,35 @@ def test_qwen_dense_packed_catalog_and_zero_lag_cursor_pass_native_contract_vali
     assert config.speculative_token_capacity == 128
     assert all(graph["draft_cursor"]["lag_tokens"] == 0
         for graph in contract["graphs"] if graph["kind"] == p.SPECULATIVE)
+    _require_contract_validator()(manifest, json.dumps(contract))
 
 
 @pytest.mark.parametrize("tokens", [8, 13, 16, 32])
 def test_native_contract_uses_explicit_completion_capacity_for_every_output_axis(tokens):
-    import flare_heliopause
-
     _, contract, manifest = _recipe_metadata("qwen38_dense", completion_capacity=tokens)
     assert manifest["completion_token_capacity"] == tokens
     fields = {buffer["name"]: buffer["shape"] for buffer in manifest["buffers"]}
     assert fields["completion_records"][-1] == 16 + tokens
     assert fields["completion_logprobs"][2] == tokens
     assert fields["completion_speculative_survival"][2] == tokens - 1
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    validate = _require_contract_validator()
+    validate(manifest, json.dumps(contract))
     manifest["completion_token_capacity"] = tokens + 1
     with pytest.raises(ValueError):
-        flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+        validate(manifest, json.dumps(contract))
 
 
 def test_native_contract_accepts_omitted_or_zero_capacity_only_with_eight_token_buffers():
-    import flare_heliopause
-
+    validate = _require_contract_validator()
     _, contract, manifest = _recipe_metadata("qwen38_dense", completion_capacity=8)
     manifest.pop("completion_token_capacity")
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    validate(manifest, json.dumps(contract))
     manifest["completion_token_capacity"] = 0
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    validate(manifest, json.dumps(contract))
 
 
 def test_native_capacity_one_omits_survival_without_narrowing_state_row_storage():
     from dataclasses import replace
-    import flare_heliopause
     from hyperflare_recipes.recipes.glm53.recipe import RECIPE
 
     params = replace(
@@ -332,4 +357,4 @@ def test_native_capacity_one_omits_survival_without_narrowing_state_row_storage(
     assert fields["request_state_rows"] == [4, 8]
     assert "completion_speculative_survival" not in fields
     assert all(graph["kind"] != "speculative" for graph in manifest["graphs"])
-    flare_heliopause.validate_prepared_contract(manifest, json.dumps(contract))
+    _require_contract_validator()(manifest, json.dumps(contract))

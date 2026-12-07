@@ -25,11 +25,11 @@ from tests.recipes.test_qwen38_dense_text_only import small_config
 
 
 @pytest.mark.parametrize("capacities,has_op,expected", [
-    ((128, 256, 512, 1024, 2048, 4096), True, (256, 512, 1024, 2048, 4096)),
-    ((128, 256, 512), True, (256, 512)),
-    ((128, 256), True, (256,)),
+    ((256, 512, 1024, 2048, 4096), True, (512, 1024, 2048, 4096)),
+    ((256, 512), True, (512,)),
+    ((128, 256), True, ()),
     ((64, 128), True, ()),
-    ((128, 256, 512, 4096), False, ()),
+    ((256, 512, 4096), False, ()),
     ((), True, ()),
 ])
 def test_terminal_prefill_capacities_selection(capacities, has_op, expected):
@@ -37,7 +37,7 @@ def test_terminal_prefill_capacities_selection(capacities, has_op, expected):
     assert terminal == expected
     if terminal:
         inferred_window = max((c for c in capacities if c not in terminal), default=0)
-        assert inferred_window == 128
+        assert inferred_window == 256
 
 
 def test_non_sampling_decoder_rejects_decode_verify_and_scored():

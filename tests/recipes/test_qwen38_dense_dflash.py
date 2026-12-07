@@ -278,6 +278,7 @@ def test_native_depth_catalog_preserves_logical_and_packed_capacities(width, cap
         token_capacity=capacity,
         packed_verification=width > 1,
         graph_budget=64 if width > 1 else None,
+        mtp_only=width > 1,
     )
     config = PreparationConfig(
         draft_snapshot=Path("draft"),

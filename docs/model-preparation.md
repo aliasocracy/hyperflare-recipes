@@ -545,7 +545,9 @@ serving configuration from the native core at short prompts as well. The
 recipe refuses a `rope_type` other than `default` or `yarn`, an
 `original_max_position_embeddings` other than 262144, and a `factor` whose
 context is not 64-aligned or exceeds 1048576. A scaled context is not
-measured on SM103 and planning rejects it there.
+measured on SM103 and planning rejects it there; DFlash2 speculation also
+rejects contexts above the pinned draft's 262144-token
+`max_position_embeddings`.
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
@@ -562,8 +564,9 @@ captures completed zero-based layers 5, 15, 25, 35, and 45 after averaging its f
 hyperconnection streams. Five independent draft attention layers retain the last
 2,048 accepted target positions. These rings are included in continuation
 snapshots and restored with the target's GDN, QSA, PLE, and position state.
-Mixed prefill is rejected; separate prefill and verification graphs retain the
-same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
+Mixed prefill and YaRN contexts above the pinned draft's 262,144-token
+`max_position_embeddings` are rejected; separate prefill and verification graphs
+retain the same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
 projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate
 proposal vocabulary head. Target weights retain checkpoint precision.
 
@@ -1537,7 +1540,9 @@ The `inkling-2-small-nvfp4` alias selects the local checkpoint
 `/data/models/Inkling-2-Small-NVFP4`. Preparation requires four SM120 GPUs on
 one host, or four SM121 GPUs with one rank per host, and the bundled DSpark
 weights in `mtp.safetensors`. Target experts retain the
-checkpoint's static NVFP4 scales, with A4 activations for prefill and A16
+checkpoint's static NVFP4 scales by default (optional
+`--expert-scale-compression csf` is described below), with A4 activations for
+prefill and A16
 activations for decoding and speculative verification. DSpark uses MXFP8
 feed-forward projections and BF16 attention and recurrent state. Target and
 draft attention use b12x. The pinned FlashInfer dependency provides relative
@@ -1655,6 +1660,23 @@ preparation after the multi-host changes or at 32 concurrent requests,
 effort-zero tests on Sparks, `--roce-ring`, `--roce-chain`, and a numerical
 comparison of BF16 cross-host reductions against single-host FP32 output.
 
+Optional SM120/SM121 preparation flags on Inkling 2 Small include
+`--expert-scale-compression csf` (conservative TP4 planning estimate of
+329,000,000,000 bytes, ~3.58 GiB per rank below uncompressed device bytes,
+using two shared per-rank scale scratch buffers), `--online-mxfp8` with
+`--online-mxfp8-scope all` or `with-vocabulary-head` (converting eligible BF16
+target dense projections, plus the target vocabulary head under
+`with-vocabulary-head`, without modifying DSpark draft weights),
+`--draft-head-quantization` (`nvfp4` or `mxfp8`),
+`--draft-body-quantization mxfp8` (converting DSpark BF16 attention and Markov
+recurrent projections to MXFP8),
+`--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`), and
+`--row-shard-prefill` (multi-host TP4 RoCE prefill chunks of at least 2048
+tokens). These flags are implemented and tested through unit and SM120 CUDA
+parity checks; matched before/after service throughput baselines and
+checkpoint-level logit and greedy accuracy qualification on exported cores are
+not yet complete (tracked in `docs/TODO.txt`).
+
 ## Inkling 2 Mini
 
 The `inkling-2-mini` alias selects
@@ -1688,9 +1710,18 @@ The vision encoder retains its BF16 weights and projects merged patches to
 Mini's 2304-channel text width. DSpark retains the three-layer BF16 sidecar by
 default, mixes target taps at unfolded visits 5, 23, 41, and the final
 normalized output, and proposes up to seven tokens. Optional
-`--draft-head-quantization` (`nvfp4` or `mxfp8`) and
-`--markov-head-quantization` (`nvfp4`) quantize the DSpark proposal heads
-during preparation while leaving target weights unchanged. Draft KV and
+`--draft-head-quantization` (`nvfp4` or `mxfp8`),
+`--draft-body-quantization mxfp8`, and
+`--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`) quantize the DSpark
+draft weights (attention, Markov recurrent projections, BF16 MLP, and proposal
+heads) during preparation while leaving target weights unchanged;
+`--online-mxfp8` (`--online-mxfp8-scope all` or `with-vocabulary-head`) converts
+eligible BF16 target dense projections (plus the target vocabulary head under
+`with-vocabulary-head`) to MXFP8 on load, and also converts the DFlash2 draft
+body when `--speculative-method dflash2` is selected without altering DSpark
+draft weights. Matched before/after throughput baselines and checkpoint accuracy
+qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
+`--markov-head-quantization fp8` are pending (tracked in `docs/TODO.txt`). Draft KV and
 recurrent context are part of the shared continuation contract. Mixed exports
 include both speculative and plain graphs, selected at load with
 `--mtp-draft-tokens 7` or `--mtp-draft-tokens 0`.

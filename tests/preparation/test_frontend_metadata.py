@@ -160,9 +160,72 @@ def test_mimo_image_profile_packages_the_checkpoint_resize_area_and_normalizatio
         image_settings(processor, {**model, "model_type": "qwen4_exp"}, MIMO_V2_IMAGE_SPEC)
 
 
+def _glm_source():
+    fixture_path = Path(__file__).parents[1] / "frontend/glm53_images.json"
+    if fixture_path.is_file():
+        fixture = json.loads(fixture_path.read_text())
+        return fixture["processor"], fixture["model"]
+    processor = {
+        "processor_class": "Glm5NextProcessor",
+        "image_processor": {
+            "image_processor_type": "Glm5NextImageProcessor",
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "patch_expand_factor": 1,
+            "min_image_tokens": 16,
+            "max_image_tokens": 8000,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "do_rescale": True,
+        },
+    }
+    model = {
+        "model_type": "glm5_next",
+        "image_token_id": 154854,
+        "video_token_id": 154855,
+        "vision_config": {
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "in_channels": 3,
+        },
+    }
+    return processor, model
+
+
+def _inkling2_source():
+    fixture_path = Path(__file__).parents[1] / "frontend/inkling2_images.json"
+    if fixture_path.is_file():
+        fixture = json.loads(fixture_path.read_text())
+        return fixture["processor"], fixture["model"]
+    processor = {
+        "processor_class": "Inkling2Processor",
+        "image_processor": {
+            "image_processor_type": "Inkling2ImageProcessor",
+            "size": {"height": 40, "width": 40},
+            "image_mean": [0.5] * 3,
+            "image_std": [0.5] * 3,
+            "rescale_factor": 1 / 255,
+            "do_rescale": True,
+            "do_normalize": True,
+            "do_convert_rgb": True,
+        },
+    }
+    model = {
+        "model_type": "inkling2",
+        "vision_config": {
+            "native_patch_size": 20,
+            "adapter_merge_size": 2,
+            "posemb_grid_size": 32,
+            "temporal_patch_size": 2,
+        },
+    }
+    return processor, model
+
+
 def test_glm_image_profile_validates_checkpoint_structure():
-    fixture = json.loads((Path(__file__).parents[1] / "frontend/glm53_images.json").read_text())
-    processor, model = fixture["processor"], fixture["model"]
+    processor, model = _glm_source()
     model["model_type"] = "glm5_next"
     assert image_settings(processor, model, GLM53_IMAGE_SPEC) == {"glm": {}}
     for key, value in (("patch_size", 16), ("max_image_tokens", 4096), ("do_rescale", False)):
@@ -173,8 +236,7 @@ def test_glm_image_profile_validates_checkpoint_structure():
 
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
 def test_padded_grid_image_profile_validates_processor_and_vision_configs(model_type):
-    fixture = json.loads((Path(__file__).parents[1] / "frontend/inkling2_images.json").read_text())
-    processor, model = fixture["processor"], fixture["model"]
+    processor, model = _inkling2_source()
     model["model_type"] = model_type
     assert image_settings(processor, model, INKLING2_IMAGE_SPEC) == {"padded_grid": {}}
     for key, value in (("size", {"height": 32, "width": 32}), ("image_mean", [0.48145466, 0.4578275, 0.40821073]),
@@ -217,6 +279,11 @@ def test_typed_settings_survive_publication_and_tensor_parallel_assembly(tmp_pat
     source = server()
     if ranges:
         source["sampling_defaults"]["ranges"] = ranges
+    try:
+        from helios.tests.signing import publisher
+        from tests.preparation.payload_fixture import manifest, rank_source, schema
+    except ImportError:
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
     paths = []
     for rank in range(2):
         index = ModelIndex(version=4, ranks=[BundleIndex()])
@@ -227,11 +294,8 @@ def test_typed_settings_survive_publication_and_tensor_parallel_assembly(tmp_pat
         assert index.contract.frontend_workers == 4
         assert index.HasField("sampling_defaults") and index.sampling_defaults.HasField("seed")
         assert index.frontend.image.WhichOneof("profile") == "mimo"
-        from tests.preparation.payload_fixture import rank_source
         paths.append(rank_source(tmp_path / f"rank-{rank}", index=index))
     result = tmp_path / "model.safetensors"
-    from helios.tests.signing import publisher
-    from tests.preparation.payload_fixture import manifest, schema
     combine(result, paths, [], publisher=publisher())
     envelope = manifest(result)
     core = schema()('CoreBody').FromString(envelope.core_body)

@@ -99,14 +99,15 @@ def test_default_catalog_contains_only_packed_rounds_and_width_one_continuations
     assert {(batch, tokens) for batch, values in capacities.items() for tokens in values} == set(config.packed_speculative_shapes)
     assert sum(map(len, capacities.values())) == 64
     assert sorted(capacities[1]) == [2, 3, 4, 5, 6]
+    expected_min = {1: 2, 2: 4, 4: 6, 6: 12, 8: 12, 16: 24, 32: 48}
     for batch, physical in capacities.items():
-        assert min(physical) == batch + 1
+        assert min(physical) == expected_min[batch]
         assert max(physical) == min(128, batch * 6)
-    assert len(records) == 73
+    assert len(records) == 71
     assert len({name for name, _, _ in records}) == len(records)
     targets = [round for round in constructed if not round.options.get("generate_proposals", True)]
     assert {(round.batch, round.options["target_token_capacity"]) for round in targets} == set(config.packed_speculative_shapes)
-    assert {s.batch_capacity for _, _, s in records if s.kind == "speculative"} == {1, 2, 4, 6, 8, 12, 16, 24, 32}
+    assert {s.batch_capacity for _, _, s in records if s.kind == "speculative"} == {1, 2, 4, 6, 8, 16, 32}
     assert all(not name.startswith(("proposal", "verification")) for name, _, _ in records)
     proposals = [round for round in constructed if round.options.get("proposal_only")]
     expected_proposal_pairs = {
@@ -134,20 +135,19 @@ def test_small_physical_budget_keeps_every_width_one_batch(register_catalog):
     packed = [(forward, s) for _, forward, s in records if "speculative_prefix_limits" in s.inputs]
     assert {(s.batch_capacity, s.packed_token_capacity) for _, s in packed} == {
         (1, 2), (1, 3), (1, 4), (1, 5), (1, 6),
-        (2, 3), (2, 4), (2, 5), (2, 6), (4, 5), (4, 6),
+        (2, 4), (2, 5), (2, 6), (4, 6),
     }
-    assert {s.batch_capacity for _, _, s in records if s.kind == "speculative"} == {1, 2, 4, 6, 8, 12, 16, 24, 32}
+    assert {s.batch_capacity for _, _, s in records if s.kind == "speculative"} == {1, 2, 4, 6, 8, 16, 32}
     proposals = [round for round in constructed if round.options.get("proposal_only")]
     assert {round.batch for round in proposals} == {1, 2, 4}
     batch4_packed = [(forward, s) for forward, s in packed if s.batch_capacity == 4]
-    assert {(s.packed_token_capacity, s.draft_tokens) for _, s in batch4_packed} == {(5, 4), (6, 5)}
+    assert {(s.packed_token_capacity, s.draft_tokens) for _, s in batch4_packed} == {(6, 5)}
     for forward, signature in packed:
         assert forward.source.width == forward.target.width == signature.draft_tokens + 1
         assert forward.target.options["reported_verification_width"] == signature.token_capacity
     batch4_proposals = {round.width - 1: round for round in proposals if round.batch == 4}
-    assert set(batch4_proposals) == {4, 5}
+    assert set(batch4_proposals) == {5}
     assert "draft_backbone" not in batch4_proposals[5].options
-    assert batch4_proposals[4].options.get("draft_backbone") is batch4_proposals[5].draft
 
 
 def test_packed_catalog_skips_unused_full_depth_proposal_when_widest_below_draft_tokens(register_catalog):
@@ -188,7 +188,7 @@ def test_zero_drafts_retains_dspark_context_without_proposal_storage(register_ca
     assert not config.packed_verification
     assert config.draft_prefix_selection == "cpu"
     records, buffers, storage, constructed, hosts = register_catalog(config)
-    assert len(records) == 9 and len(constructed) == 9
+    assert len(records) == 7 and len(constructed) == 7
     assert all(s.kind == "speculative" and s.token_capacity == 1 for _, _, s in records)
     assert buffers == {} and storage is None and hosts == []
 

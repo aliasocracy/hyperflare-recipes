@@ -4,6 +4,7 @@
 """Block-FP8 tracing keeps process-local plan handles as runtime inputs."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -57,3 +58,25 @@ def test_block_fp8_traces_with_unbacked_plan_handles(sm103, rows):
     handle = calls[0].args[-1]
     assert handle.op == "placeholder"
     assert isinstance(handle.meta["example_value"], torch.SymInt)
+
+
+def test_block_fp8_projection_avoids_copy_when_output_layout_matches(monkeypatch):
+    import hyperflare_recipes.components.block_fp8 as block_fp8_mod
+
+    expected = torch.randn((8, 16), dtype=torch.bfloat16)
+    proj = object.__new__(BlockFP8Projection)
+    proj.output = None
+    proj.output_layout = (tuple(expected.shape), expected.stride(), expected.dtype)
+    proj.weight = SimpleNamespace(values=None, scales=None)
+    proj.plan = object()
+    proj.workspace_nbytes = 0
+    monkeypatch.setattr(block_fp8_mod, "_project", lambda *args, **kwargs: expected)
+    actual = proj(torch.empty((8, 32), dtype=torch.bfloat16))
+    assert actual is expected
+
+    # Non-contiguous target layout still copies into the prepared strided layout.
+    proj.output_layout = (tuple(expected.shape), (1, 8), expected.dtype)
+    strided = proj(torch.empty((8, 32), dtype=torch.bfloat16))
+    assert strided is not expected
+    assert strided.stride() == (1, 8)
+    torch.testing.assert_close(strided, expected, rtol=0, atol=0)

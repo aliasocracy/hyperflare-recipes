@@ -24,9 +24,13 @@ def test_sampling_defaults_disable_filters_at_the_evaluated_settings():
 
 
 def test_frontend_contract_matches_the_native_fixture():
+    vision = inkling2.frontend()
+    text = inkling2.frontend(vision=False)
+    if not FIXTURE.is_file():
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
     fixture = json.loads(FIXTURE.read_text())
-    assert inkling2.frontend() == fixture["vision"]
-    assert inkling2.frontend(vision=False) == fixture["text"]
+    assert vision == fixture["vision"]
+    assert text == fixture["text"]
 
 
 def snapshot():

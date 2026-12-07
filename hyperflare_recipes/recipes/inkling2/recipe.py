@@ -12,12 +12,15 @@ from ignition.declaration import (
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
-    ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters,
+    ParameterContext, ParameterScope, RecipeParameters, SpeculationParameters, VisionParameters, param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
-    DraftQuantizationParameters, NativeDenseActivationsParameters,
+    DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
+    NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
 )
 
 from .frontend import SAMPLING_DEFAULTS
@@ -31,12 +34,61 @@ def resolve_speculative_method(speculation) -> str:
     return "dspark" if speculation is None or not speculation.method else speculation.method
 
 
+def _check_small_csf_support() -> None:
+    """Fail closed at planning time if the installed b12x lacks dual NVFP4 A4/A16 SiTU CSF."""
+    try:
+        import torch
+        from b12x.moe import fused_moe as moe
+
+        moe.plan_weights(
+            source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+            activation=moe.ActivationSpec(
+                mode="a4", nonlinearity="situ", io_dtype=torch.bfloat16, a16_max_tokens=64,
+            ),
+            geometry=moe.MoEGeometry(num_experts=384, hidden_size=4608, intermediate_size=576),
+            constraints=moe.WeightPlanConstraints(scale_compression="csf"),
+        )
+    except Exception as error:
+        raise UsageError(
+            "--expert-scale-compression csf: installed flashinfer/b12x does not support dual"
+            f" NVFP4 A4/A16 SiTU CSF scale compression ({error})"
+        ) from error
+
+
 @dataclass(frozen=True)
 class Inkling2Parameters(RecipeParameters):
     """Preparation parameters for Inkling 2 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        supported_scopes=("all", "with-vocabulary-head"),
+        inherit_draft_body_methods=("dflash2",),
+        inherit_draft_body_scopes=("all", "with-vocabulary-head"),
+    )
     draft_quantization: DraftQuantizationParameters | None = None
+    row_shard_prefill: bool = param(
+        False,
+        flag="--row-shard-prefill",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="full-row all-reduce",
+        help="reduce eligible RoCE prefill branch outputs into one contiguous row shard per rank,"
+             " run row-local mixtures, convolutions, and routing on that shard, and gather back to full rows",
+        status_label=lambda v: "row-sharded prefill" if v else None,
+    )
+    # Recipe capability constraint (never a CLI flag or manifest entry).
+    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+
+    def __post_init__(self):
+        if type(self.row_shard_prefill) is not bool:
+            raise TypeError("row_shard_prefill must be a boolean")
+
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if self.row_shard_prefill:
+            sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+        return sizes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -59,6 +111,27 @@ class Inkling2Parameters(RecipeParameters):
             and method == "dflash2"
         ):
             raise UsageError("Inkling 2 DFlash2 does not use a Markov head")
+        if self.expert_scale_compression.encoding is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
+            if self.expert_scale_compression.encoding == "csf":
+                _check_small_csf_support()
+        if self.row_shard_prefill:
+            if context.world_size is not None:
+                if context.world_size < 2:
+                    raise UsageError("--row-shard-prefill requires tensor parallelism")
+                if context.world_size not in self.row_shard_prefill_world_sizes:
+                    if not self.row_shard_prefill_world_sizes:
+                        raise UsageError(f"--row-shard-prefill is not supported for {context.alias}")
+                    supported = ", ".join(map(str, self.row_shard_prefill_world_sizes))
+                    raise UsageError(
+                        f"--row-shard-prefill is not supported at TP{context.world_size} for {context.alias};"
+                        f" supported tensor-parallel sizes: {supported}"
+                    )
+            elif not self.row_shard_prefill_world_sizes:
+                raise UsageError(f"--row-shard-prefill is not supported for {context.alias}")
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -104,13 +177,23 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     sampling_defaults=SAMPLING_DEFAULTS,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
-        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),
+        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392,
+        # Conservative TP4 planning estimate (~3.58 GiB/rank below device_bytes), leaving
+        # headroom for shared scale scratch and per-rank compression variance.
+        scale_compressed_device_bytes={"csf": 329_000_000_000}),),
     context=1048576, page_tokens=128, max_images=4, image_bytes=32 << 20, verification_rows=0,
     parameters=Inkling2Parameters(
         max_concurrency=8, max_concurrency_limit=32, prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=128,
                                           packed_verification=True, graph_budget=64),
         vision=VisionParameters(separable_encoder=True),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_choices=("nvfp4", "mxfp8"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=("dspark",),
+            default_method="dspark",
+            markov_head_choices=("nvfp4", "mxfp8", "fp8"),
+        ),
     ),
     ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
@@ -122,15 +205,17 @@ MINI_SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
-    parameters=replace(RECIPE.parameters, max_concurrency_limit=8, prefill_chunk=8192,
+    parameters=replace(RECIPE.parameters, max_concurrency_limit=32, prefill_chunk=8192,
+        row_shard_prefill_world_sizes=(),
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
                                           packed_verification=True, graph_budget=64,
                                           supported_methods=("dspark", "dflash2")),
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("nvfp4", "mxfp8"),
             draft_body_choices=("mxfp8",),
-            draft_body_methods=("dflash2",),
-            markov_head_choices=("nvfp4",),
+            draft_body_methods=("dspark", "dflash2"),
+            default_method="dspark",
+            markov_head_choices=("nvfp4", "mxfp8", "fp8"),
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",

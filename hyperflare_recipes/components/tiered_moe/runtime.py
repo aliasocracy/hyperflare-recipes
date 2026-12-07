@@ -501,6 +501,7 @@ class TieredMoeRuntime:
             a1_gscale=self.stg_a1g, w1_fp4=self.stg_w1, w1_blockscale=self.stg_w1s, w1_alphas=self.stg_w1a,
             a2_gscale=self.stg_a2g, w2_fp4=self.stg_w2, w2_blockscale=self.stg_w2s, w2_alphas=self.stg_w2a,
             representation=stg_rep,
+            **({"a4_prefill_scales": True} if getattr(self.layout, "template_a4_prefill_scales", False) else {}),
         )
         self.staged_experts_weights = fused_moe.PreparedExperts(plan=stg_outer_plan, _impl=stg_impl)
         return self.staged_experts_weights

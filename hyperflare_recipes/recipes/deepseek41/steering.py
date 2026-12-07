@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepared rank-1 directional steering constants for DeepSeek V4.1 decoder layers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+
+import torch
+
+from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+_KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
+
+
+@dataclass(frozen=True)
+class LayerSteering:
+    alpha: float
+    direction: torch.Tensor
+    attention_gain_delta: torch.Tensor
+
+
+@dataclass(frozen=True)
+class SteeringSidecar:
+    layers: Mapping[int, LayerSteering]
+    sha256: bytes
+
+    @classmethod
+    def load(
+        cls,
+        path: str | Path,
+        device: torch.device,
+        *,
+        hidden_size: int,
+        layer_count: int | None = None,
+    ) -> SteeringSidecar:
+        def _validate_layer(layer: int, tensors: dict[str, torch.Tensor]) -> LayerSteering:
+            prefix = f"layers.{layer}"
+            alpha_tensor = tensors[f"{prefix}.alpha"]
+            direction = tensors[f"{prefix}.direction"]
+            gain = tensors[f"{prefix}.attn_row_gain"]
+            if alpha_tensor.dtype != torch.float32 or alpha_tensor.shape != torch.Size([]):
+                raise ValueError(f"{prefix}.alpha must be a scalar FP32 tensor")
+            if direction.dtype != torch.bfloat16 or direction.shape != (hidden_size,):
+                raise ValueError(f"{prefix}.direction must be BF16[{hidden_size}]")
+            if gain.dtype != torch.bfloat16 or gain.shape != (hidden_size,):
+                raise ValueError(f"{prefix}.attn_row_gain must be BF16[{hidden_size}]")
+            alpha = float(alpha_tensor.item())
+            direction_fp32 = direction.float()
+            gain_fp32 = gain.float()
+            norm = float(direction_fp32.norm().item())
+            if (
+                not math.isfinite(alpha)
+                or alpha <= 0.0
+                or not bool(torch.isfinite(direction_fp32).all())
+                or not bool(torch.isfinite(gain_fp32).all())
+                or abs(norm - 1.0) >= 1e-3
+            ):
+                raise ValueError(
+                    f"{prefix} contains non-finite, non-positive-alpha, or non-unit-norm steering values"
+                )
+            dir_dev = persistent_copy(direction_fp32.to(device=device, non_blocking=False).contiguous())
+            gain_dev = persistent_copy((gain_fp32 - 1.0).to(device=device, non_blocking=False).contiguous())
+            record_numeric_tensor(dir_dev)
+            record_numeric_tensor(gain_dev)
+            return LayerSteering(
+                alpha=alpha,
+                direction=dir_dev,
+                attention_gain_delta=gain_dev,
+            )
+
+        layers, digest = load_sidecar_layers(
+            path,
+            _KEY_RE,
+            ("alpha", "attn_row_gain", "direction"),
+            _validate_layer,
+            label="DeepSeek V4.1",
+            layer_count=layer_count,
+        )
+        return cls(layers, digest)
+
+
+def steer_attention(
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+) -> torch.Tensor:
+    """Apply scaled directional removal and row-gain rescaling to attention outputs or zero-bias TP partials."""
+    return project_subspace_steering(
+        output,
+        steering.direction,
+        steering.alpha,
+        token_scale,
+        gain_delta=steering.attention_gain_delta,
+    )
+
+
+def steer_shared_expert(
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+) -> torch.Tensor:
+    """Apply scaled directional removal to one rank's shared-expert partial before all-reduce."""
+    return project_subspace_steering(
+        output,
+        steering.direction,
+        steering.alpha,
+        token_scale,
+    )

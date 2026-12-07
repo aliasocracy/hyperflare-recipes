@@ -15,7 +15,7 @@ from ignition.preparation.examples import declaration_tensor
 from .decoder import PreparedDecoder, PreparedLayer, ResidualState, reduction_dtype
 from .loop import PreparedCrossPassRouter, PreparedMessageGate, PreparedSharedQKVNormCat
 from .residual import PreparedResidualMix
-from .vocabulary import PreparedLogits, embedding_rows
+from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
 
 class PreparedLoopLayer(PreparedLayer):
@@ -82,8 +82,13 @@ class PreparedLoopLayer(PreparedLayer):
                 streams = tuple(gate(dest, n0, n1, probs)
                                 for gate, dest in zip(self.gates[:3], dests, strict=True))
         _, attention_partial, attention_values = self.attention.attend(streams, m)
-        attention_raw = self.reduction(attention_partial.to(self.reduction_dtype)).to(torch.bfloat16)
-        attention, attention_previous = self.attention_convolution(attention_raw, m)
+        attention_raw = self._reduce_hidden(attention_partial)
+        fused_decode = self.mode == "decode" and attention_raw.shape[0] == m.state_rows.numel()
+        if fused_decode:
+            attention = self.attention_convolution.forward_and_commit(attention_raw, m)
+            attention_previous = None
+        else:
+            attention, attention_previous = self.attention_convolution(attention_raw, m)
         sources = (*state.blocks, state.partial, attention) if self.layer % t.residual_block == 0 else (*state.blocks, state.partial)
         options = {} if self.layer % t.residual_block == 0 else dict(addend=attention)
         if cross_pass is None:
@@ -93,28 +98,40 @@ class PreparedLoopLayer(PreparedLayer):
             mlp_input = self.gates[3](self.mlp_mix.mix(sources, **options)[0], n0, n1, probs)
         routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
         expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
-        mlp_raw = self.reduction(expert_partial.to(self.reduction_dtype)).to(torch.bfloat16)
-        mlp, mlp_previous = self.mlp_convolution(mlp_raw, m)
-        if self.mode != "verify":
+        mlp_raw = self._reduce_hidden(expert_partial)
+        if self.layer % t.residual_block == 0:
+            if fused_decode:
+                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=attention)
+                mlp_previous = None
+            else:
+                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=attention)
+            state = ResidualState((*state.blocks, state.partial), next_partial)
+        else:
+            if fused_decode:
+                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=state.partial, addend1=attention)
+                mlp_previous = None
+            else:
+                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=state.partial, addend1=attention)
+            state = ResidualState(state.blocks, next_partial)
+        if not fused_decode and self.mode != "verify":
             self.attention_convolution.commit(attention_previous, attention_raw, m)
             self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
         records = (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
-        if self.layer % t.residual_block == 0:
-            state = ResidualState((*state.blocks, state.partial), (attention.float() + mlp.float()).to(torch.bfloat16))
-        else:
-            state = ResidualState(state.blocks, (state.partial.float() + attention.float() + mlp.float()).to(torch.bfloat16))
         return state, records
 
 
 class PreparedLoopDecoder(PreparedDecoder):
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
-                 vocabulary_parallel=False, sample=True, **kwargs):
+                 vocabulary_parallel=False, compact_logits=False, sample=True, **kwargs):
         del tables, kwargs
+        if compact_logits and not vocabulary_parallel:
+            raise ValueError("Inkling 2 compact_logits requires vocabulary_parallel=True")
         if not sample and mode != "prefill":
             raise ValueError("non-sampling decoders require prefill")
         self.weights, self.pool, self.mode, self.scratch = weights, pool, mode, scratch
         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
+        self.compact_logits = bool(compact_logits)
         self.sample = bool(sample)
         self.need_output = self.sample or weights.draft is not None
         text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
@@ -125,8 +142,9 @@ class PreparedLoopDecoder(PreparedDecoder):
         # Traced forwards read this attribute, never the runtime, which compile workers see as a placeholder.
         self.reduction_dtype = reduction_dtype(runtime)
         partial = example("partial", (tokens, text.hidden), self.reduction_dtype)
-        self.reduce = PreparedChunkedAllReduce(partial, example("reduced", partial.shape, self.reduction_dtype),
-            runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session)
+        self.reduce = (None if runtime is None else PreparedChunkedAllReduce(partial,
+            example("reduced", partial.shape, self.reduction_dtype),
+            runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session))
         self.visits = text.visits
         core_start, core_end = text.loop.core_start, text.loop.core_end
         bank_sources = (core_end - core_start) // text.residual_block
@@ -147,14 +165,16 @@ class PreparedLoopDecoder(PreparedDecoder):
             core_offset=index - core_start if pass_index > 0 else 0,
             num_cross_pass_streams=num_streams if pass_index > 0 else 0)
             for visit, (index, pass_index) in enumerate(self.visits)]
+        head_cols = head_rows(weights.head)
         if self.sample:
-            self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
-                                         session=session, name=name + ".logits", examples=examples)
-            local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
-            gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
-            self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
-                runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".logit_gather").functional(session=session)
+            logit_tokens = tokens if self.compact_logits else samples
+            self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=logit_tokens,
+                                         session=session, name=name + ".logits", workspace=workspace, examples=examples)
+            local = example("local_logits", (logit_tokens, head_cols), torch.float32)
+            gathered = example("gathered_logits", (logit_tokens, head_cols * weights.world), torch.float32)
+            self.gather = (None if vocabulary_runtime is None else PreparedAllGather(local.view(torch.bfloat16),
+                gathered.view(torch.bfloat16), runtime=vocabulary_runtime, coordinator=coordinator, session=session,
+                name=name + ".logit_gather").functional(session=session))
             self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
         else:
             self.logits = self.gather = self.head = None
@@ -172,7 +192,7 @@ class PreparedLoopDecoder(PreparedDecoder):
         else:
             self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
                               if weights.draft is not None else None)
-        self.local_logits = scratch.local_logits
+        self.local_logits = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
         embedded = example("embedded", (tokens, text.hidden))
         self.embedding_norm = PreparedTorchRMSNorm(embedded, weights.embedding_norm, example("normalized_embedding", embedded.shape),
             eps=text.eps, session=session, name=name + ".embedding_norm").functional(session=session)
@@ -186,7 +206,12 @@ class PreparedLoopDecoder(PreparedDecoder):
     def __call__(self, metadata):
         w, t, m = self.weights, self.weights.config.text, metadata
         embedded = embedding_rows(w.embedding, m.token_ids, self.first_token)
-        hidden = self.reduce(embedded.to(self.reduction_dtype)).to(torch.bfloat16)
+        if self.reduce is None:
+            hidden = embedded
+        else:
+            hidden = self.reduce(embedded if embedded.dtype == self.reduction_dtype else embedded.to(self.reduction_dtype))
+            if hidden.dtype != torch.bfloat16:
+                hidden = hidden.to(torch.bfloat16)
         hidden = self.embedding_norm(hidden)
         if self.vision_state is not None and self.mode == "prefill":
             self.vision_state.inject(m, hidden)
@@ -226,7 +251,15 @@ class PreparedLoopDecoder(PreparedDecoder):
             auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
             return None, None, auxiliary, tuple(records)
+        if self.compact_logits:
+            local = self.logits(normalized)
+            return normalized, local, auxiliary, tuple(records)
         sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
-        logits = local if self.vocabulary_parallel else self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
+        if self.vocabulary_parallel:
+            logits = local
+        elif self.gather is None:
+            logits = local[:, :t.valid_vocabulary].contiguous()
+        else:
+            logits = self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
         return sampled_hidden, logits, auxiliary, tuple(records)

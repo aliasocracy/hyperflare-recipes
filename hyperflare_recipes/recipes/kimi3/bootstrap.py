@@ -26,7 +26,6 @@ from ignition.components.capacity import (
 )
 from ignition.parameters import (
     PromptLogprobsParameters,
-    SpeculationParameters,
     VisionParameters,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -79,13 +78,7 @@ def _default_parameters() -> Kimi3Parameters:
         max_concurrency=4,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=SpeculationParameters(
-            draft_tokens=7,
-            max_draft_tokens=7,
-            token_capacity=128,
-            packed_verification=True,
-            graph_budget=64,
-        ),
+        speculation=None,
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     )
@@ -191,6 +184,8 @@ class PreparationConfig(BasePreparationConfig):
         if self.markov_head_quantization is not None and (
                 self.markov_head_quantization != "fp8" or self.speculative_method != "dspark"):
             raise ValueError("row-scaled FP8 Markov weights require the sliding-window DSpark method")
+        if self.draft_checkpoint is not None and self.parameters.speculation is None:
+            raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (not self.drafting
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -378,7 +373,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
-                                    draft_checkpoint=config.draft_checkpoint, peers=peers,
+                                    draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,
                                     vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,

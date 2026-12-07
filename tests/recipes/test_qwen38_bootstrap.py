@@ -369,6 +369,9 @@ def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
+            self.all_inputs_encoded = False
+            self.accepts_input_encoded = False
+            self.experts = SimpleNamespace(reduces_into_shared=False)
 
         def prepare_combine_norm(self, *args, **kwargs):
             pass
@@ -507,6 +510,8 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
+            self.all_inputs_encoded = False
+            self.accepts_input_encoded = False
             self.plan = SimpleNamespace(name=kwargs.get("name", "op"))
             self.plans = {"combine": self.plan}
             self.down = SimpleNamespace(plan=self.plan)
@@ -695,7 +700,7 @@ def test_qwen38_decoder_pipelined_prefill_gating(monkeypatch):
             self.overlap = overlap
             self.parallel_pairs = []
 
-        def register_parallel(self, a, b):
+        def register_parallel(self, a, b, *, reserve_sms=0):
             self.parallel_pairs.append((a, b))
 
     class FakeDMA:

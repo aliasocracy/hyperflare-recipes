@@ -214,6 +214,292 @@ def _validate_probabilities_finish(
     tl.store(Valid + row, row_ok)
 
 
+@triton.jit
+def _fused_speculative_commit_kernel(
+    RGeneration, RStatus, RError, RConsumed, RGenerated, RPending, RMaxNew,
+    REosIds, REosCount, RRngCounter, RHistogram,
+    History, RngGen, RngOff, TokenLimits, Records, Survival, Frame, Sequence, AccSurvival,
+    Slots, Generations, LiveRows, Inputs,
+    AccTokenIds, AccProposed, AccAccepted, AccOffered, AccValid, AccRngInc,
+    OutEmittedIds, OutCommittedInputIds, OutEmittedCount, OutAcceptedCount,
+    OutAcceptedDrafts, OutCommitColumn, OutConsumedBefore, OutGeneratedBefore, OutHistoryBefore,
+    OutConsumedAfter, OutHistoryAfter,
+    consumed_stride, counter_stride, hist_row_stride,
+    BATCH: tl.constexpr, CAPACITY: tl.constexpr, WIDTH: tl.constexpr,
+    TOKEN_CAPACITY: tl.constexpr, VERIFICATION_WIDTH: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr, EOS_WIDTH: tl.constexpr, DRAFT_CONTEXT_LAG: tl.constexpr,
+    HAS_HISTORY: tl.constexpr, HAS_RNG: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
+    HAS_RECORDS: tl.constexpr, HAS_SURVIVAL: tl.constexpr, STAGE_POOL_STATE: tl.constexpr,
+    BLOCK_B: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_W: tl.constexpr,
+    RUNNING_STATE: tl.constexpr, FINISHED_STATE: tl.constexpr, ERROR_STATE: tl.constexpr,
+    ERR_INVALID_DIST: tl.constexpr, ERR_DUP_SLOT: tl.constexpr, ERR_INVALID_SPEC: tl.constexpr,
+):
+    r = tl.arange(0, BLOCK_B).to(tl.int64)
+    w = tl.arange(0, BLOCK_W).to(tl.int64)
+    rm = r < BATCH
+    wm = w < WIDTH
+    rwm = rm[:, None] & wm[None, :]
+    live_cnt = tl.load(LiveRows).to(tl.int64)
+    slot = tl.load(Slots + r, mask=rm, other=-1).to(tl.int64)
+    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+    gen_req = tl.load(Generations + r, mask=rm, other=0)
+    r_gen = tl.load(RGeneration + safe, mask=rm, other=0)
+    selected = (
+        rm
+        & (r < live_cnt)
+        & (live_cnt >= 0)
+        & (live_cnt <= BATCH)
+        & (slot >= 0)
+        & (slot < CAPACITY)
+        & (r_gen == gen_req)
+    )
+    # Snapshot pre-commit request state for every row before any slot is mutated.
+    consumed_before = tl.load(RConsumed + safe * consumed_stride, mask=rm, other=0)
+    generated_before = tl.load(RGenerated + safe, mask=rm, other=0)
+    tl.store(OutConsumedBefore + r, consumed_before, mask=rm)
+    tl.store(OutGeneratedBefore + r, generated_before, mask=rm)
+    zero_b = tl.zeros((BLOCK_B,), dtype=tl.int64)
+    neg1_b = tl.full((BLOCK_B,), -1, dtype=tl.int64)
+    if HAS_HISTORY:
+        h0_before = tl.load(History + safe * hist_row_stride, mask=rm, other=0)
+        h1_before = tl.load(History + safe * hist_row_stride + 1, mask=rm, other=0)
+        tl.store(OutHistoryBefore + r * 2, h0_before, mask=rm)
+        tl.store(OutHistoryBefore + r * 2 + 1, h1_before, mask=rm)
+    else:
+        tl.store(OutHistoryBefore + r * 2, zero_b, mask=rm)
+        tl.store(OutHistoryBefore + r * 2 + 1, zero_b, mask=rm)
+
+    matches = selected[:, None] & selected[None, :] & (slot[:, None] == slot[None, :])
+    count = tl.sum(matches.to(tl.int32), axis=1)
+    src_row = tl.max(tl.where(matches, r[None, :], 0), axis=1)
+    leader = selected & (src_row == r)
+
+    proposed = tl.load(AccProposed + src_row, mask=rm, other=0).to(tl.int64)
+    accepted = tl.load(AccAccepted + src_row, mask=rm, other=0).to(tl.int64)
+    offered = tl.load(AccOffered + src_row, mask=rm, other=0).to(tl.int64)
+    dist_valid = tl.load(AccValid + src_row, mask=rm, other=0) != 0
+    increment = tl.load(AccRngInc + src_row, mask=rm, other=0)
+    status_before = tl.load(RStatus + safe, mask=rm, other=0)
+    error_before = tl.load(RError + safe, mask=rm, other=0)
+    pending_before = tl.load(RPending + safe, mask=rm, other=0)
+    max_new = tl.load(RMaxNew + safe, mask=rm, other=0)
+    counter_before = tl.load(RRngCounter + safe * counter_stride, mask=rm, other=0).to(tl.int64)
+    if HAS_RNG:
+        rng_off_before = tl.load(RngOff + safe, mask=rm, other=0)
+        rng_gen_before = tl.load(RngGen + safe, mask=rm, other=0)
+
+    ids = tl.load(AccTokenIds + src_row[:, None] * WIDTH + w[None, :], mask=rwm, other=0)
+    inps = tl.load(Inputs + src_row[:, None] * WIDTH + w[None, :], mask=rwm, other=0)
+    inp0 = tl.sum(tl.where(w[None, :] == 0, inps, 0), axis=1)
+
+    remaining = tl.maximum(max_new - generated_before, 0)
+    enabled = (count == 1) & (status_before == RUNNING_STATE) & (remaining > 0)
+    in_prop = w[None, :] < proposed[:, None]
+    tok_valid = ((ids >= 0) & (ids < VOCAB_SIZE)) | (~in_prop) | (~wm[None, :])
+    inp_valid = ((inps >= 0) & (inps < VOCAB_SIZE)) | (~in_prop) | (~wm[None, :])
+    tok_ok = tl.min(tok_valid.to(tl.int32), axis=1) != 0
+    inp_ok = tl.min(inp_valid.to(tl.int32), axis=1) != 0
+    inc_ok = (increment >= 0) if HAS_RNG else (increment == 0)
+    framing_valid = (
+        (offered >= 0)
+        & (offered <= WIDTH - 1)
+        & (pending_before >= 0)
+        & (pending_before < VOCAB_SIZE)
+        & (inp0 == pending_before)
+        & tok_ok
+        & inp_ok
+        & inc_ok
+    )
+    if WIDTH > 1:
+        next_in_bounds = w[None, :] < WIDTH - 1
+        inps_next = tl.load(
+            Inputs + src_row[:, None] * WIDTH + (w[None, :] + 1),
+            mask=rm[:, None] & next_in_bounds,
+            other=0,
+        )
+        chain_match = (ids == inps_next) | (~(w[None, :] < accepted[:, None])) | (~next_in_bounds)
+        framing_valid = framing_valid & (tl.min(chain_match.to(tl.int32), axis=1) != 0)
+    if HAS_TOKEN_LIMITS:
+        limits = tl.load(TokenLimits + src_row, mask=rm, other=0).to(tl.int64)
+        framing_valid = framing_valid & (limits >= 1) & (limits <= WIDTH)
+
+    # Sentinel WIDTH + 1 distinguishes an EOS match at the final column from no EOS match.
+    eos_match = tl.zeros((BLOCK_B, BLOCK_W), dtype=tl.int1)
+    if EOS_WIDTH > 0:
+        eos_cnt = tl.load(REosCount + safe, mask=rm, other=0)
+        max_eos = tl.maximum(tl.minimum(tl.max(eos_cnt, axis=0), EOS_WIDTH), 0)
+        for e in range(max_eos):
+            ev = e < eos_cnt
+            etok = tl.load(REosIds + safe * EOS_WIDTH + e, mask=rm & ev, other=0)
+            eos_match = eos_match | (ev[:, None] & (ids == etok[:, None]))
+    eos_pos = tl.min(tl.where(eos_match & in_prop & wm[None, :], w[None, :] + 1, WIDTH + 1), axis=1)
+
+    shape_valid = (
+        framing_valid
+        & (proposed >= 1)
+        & (proposed <= WIDTH)
+        & (accepted == proposed - 1)
+        & (offered >= accepted)
+    )
+    valid = dist_valid & shape_valid
+    live = enabled & valid
+    emitted = tl.minimum(tl.minimum(proposed, remaining), eos_pos)
+    if HAS_TOKEN_LIMITS:
+        emitted = tl.minimum(emitted, limits)
+    emitted = tl.where(live, emitted, 0)
+    emitted_drafts = tl.minimum(tl.maximum(accepted, 0), emitted)
+    pend_idx = tl.minimum(tl.maximum(emitted - 1, 0), WIDTH - 1)
+    pending = tl.sum(tl.where(w[None, :] == pend_idx[:, None], ids, 0), axis=1)
+    consumed = consumed_before + emitted
+    generated = generated_before + emitted
+    terminal = (generated >= max_new) | (eos_pos <= emitted)
+    failed = enabled & (~valid)
+    duplicate = count > 1
+    finished = (count == 1) & (status_before == RUNNING_STATE) & (terminal | (remaining == 0))
+    status = tl.where(duplicate | failed, ERROR_STATE, tl.where(finished, FINISHED_STATE, status_before))
+    zero_proposal = (proposed == 0) & (accepted == 0)
+    spec_valid = tl.where(dist_valid, shape_valid, framing_valid & (shape_valid | zero_proposal))
+    failed_error = tl.where(spec_valid, ERR_INVALID_DIST, ERR_INVALID_SPEC)
+    error = tl.where(duplicate, ERR_DUP_SLOT, tl.where(failed, failed_error, error_before))
+    pending_out = tl.where(emitted > 0, pending, pending_before)
+    counter_new = counter_before + emitted
+    if HAS_HISTORY:
+        inp_m1 = tl.sum(tl.where(w[None, :] == pend_idx[:, None], inps, 0), axis=1)
+        m2_idx = tl.minimum(tl.maximum(emitted - 2, 0), WIDTH - 1)
+        inp_m2 = tl.sum(tl.where(w[None, :] == m2_idx[:, None], inps, 0), axis=1)
+        h0_emitted = tl.where(emitted == 1, h1_before, inp_m2)
+        h0_new = tl.where(emitted == 0, h0_before, h0_emitted)
+        h1_new = tl.where(emitted == 0, h1_before, inp_m1)
+    if HAS_RNG:
+        rng_base = tl.where(rng_gen_before == r_gen, rng_off_before, 0)
+        advance = (emitted > 0) & (increment > 0)
+        rng_off_new = tl.where(advance, rng_base + increment, rng_off_before)
+        rng_gen_new = tl.where(advance, r_gen, rng_gen_before)
+
+    # Emit disjoint per-row outputs before the barrier so inputs and selection masks end their lifetimes early.
+    in_emit = w[None, :] < emitted[:, None]
+    take = selected[:, None] & in_emit
+    emitted_i32 = tl.where(selected, emitted, 0).to(tl.int32)
+    tl.store(OutEmittedIds + r[:, None] * WIDTH + w[None, :], tl.where(take, ids, -1), mask=rwm)
+    tl.store(OutCommittedInputIds + r[:, None] * WIDTH + w[None, :], tl.where(take, inps, -1), mask=rwm)
+    tl.store(OutEmittedCount + r, emitted_i32, mask=rm)
+    tl.store(OutAcceptedCount + r, emitted_i32, mask=rm)
+    tl.store(OutAcceptedDrafts + r, tl.where(selected, emitted_drafts, 0).to(tl.int32), mask=rm)
+    tl.store(OutCommitColumn + r, tl.where(selected, emitted - 1, -1).to(tl.int32), mask=rm)
+
+    # All warps must finish reading pre-commit request state before any leader updates a slot.
+    tl.debug_barrier()
+
+    if STAGE_POOL_STATE:
+        tl.store(OutConsumedAfter + safe, consumed, mask=leader)
+    else:
+        tl.store(RConsumed + safe * consumed_stride, consumed, mask=leader)
+    tl.store(RGenerated + safe, generated, mask=leader)
+    tl.store(RPending + safe, pending_out, mask=leader)
+    tl.store(RRngCounter + safe * counter_stride, counter_new.to(RRngCounter.dtype.element_ty), mask=leader)
+    tl.store(RStatus + safe, status.to(tl.int32), mask=leader)
+    tl.store(RError + safe, error.to(tl.int32), mask=leader)
+    if HAS_HISTORY:
+        if STAGE_POOL_STATE:
+            tl.store(OutHistoryAfter + safe * 2, h0_new, mask=leader)
+            tl.store(OutHistoryAfter + safe * 2 + 1, h1_new, mask=leader)
+        else:
+            tl.store(History + safe * hist_row_stride, h0_new, mask=leader)
+            tl.store(History + safe * hist_row_stride + 1, h1_new, mask=leader)
+    if HAS_RNG:
+        tl.store(RngOff + safe, rng_off_new, mask=leader)
+        tl.store(RngGen + safe, rng_gen_new, mask=leader)
+    tok_clamped = tl.minimum(tl.maximum(ids, 0), VOCAB_SIZE - 1)
+    tl.atomic_add(
+        RHistogram + safe[:, None] * VOCAB_SIZE + tok_clamped,
+        1,
+        mask=leader[:, None] & in_emit & wm[None, :],
+    )
+
+    REC_FIELDS: tl.constexpr = 16 + TOKEN_CAPACITY
+    SURV_COLS: tl.constexpr = TOKEN_CAPACITY - 1
+    if HAS_RECORDS or HAS_SURVIVAL:
+        frame = tl.load(Frame).to(tl.int64)
+        rec_base = frame * CAPACITY * REC_FIELDS
+        surv_base = frame * CAPACITY * SURV_COLS
+    if HAS_RECORDS:
+        rec_ptr = Records + rec_base + safe * REC_FIELDS
+        ctx_lag = tl.maximum(consumed - DRAFT_CONTEXT_LAG, 0) if DRAFT_CONTEXT_LAG >= 0 else neg1_b
+        tl.store(rec_ptr + 0, r_gen, mask=leader)
+        tl.store(rec_ptr + 1, zero_b + tl.load(Sequence), mask=leader)
+        tl.store(rec_ptr + 2, consumed, mask=leader)
+        tl.store(rec_ptr + 3, generated, mask=leader)
+        tl.store(rec_ptr + 4, tl.where(emitted > 0, pending, -1), mask=leader)
+        tl.store(rec_ptr + 5, status.to(tl.int64), mask=leader)
+        tl.store(rec_ptr + 6, error.to(tl.int64), mask=leader)
+        tl.store(rec_ptr + 7, zero_b, mask=leader)
+        tl.store(rec_ptr + 8, emitted, mask=leader)
+        tl.store(rec_ptr + 9, tl.where(live, offered, 0), mask=leader)
+        tl.store(rec_ptr + 10, emitted_drafts, mask=leader)
+        tl.store(rec_ptr + 11, zero_b, mask=leader)
+        tl.store(rec_ptr + 12, neg1_b, mask=leader)
+        tl.store(rec_ptr + 13, ctx_lag, mask=leader)
+        tl.store(rec_ptr + 14, zero_b, mask=leader)
+        tl.store(rec_ptr + 15, zero_b + VERIFICATION_WIDTH, mask=leader)
+        tl.store(
+            Records + rec_base + safe[:, None] * REC_FIELDS + (16 + w[None, :]),
+            tl.where(in_emit, ids, -1),
+            mask=leader[:, None] & wm[None, :],
+        )
+        if TOKEN_CAPACITY > WIDTH:
+            for c in range(WIDTH, TOKEN_CAPACITY):
+                tl.store(rec_ptr + (16 + c), neg1_b, mask=leader)
+    if HAS_SURVIVAL:
+        logical = tl.minimum(offered, tl.maximum(remaining - 1, 0))
+        if HAS_TOKEN_LIMITS:
+            logical = tl.minimum(logical, tl.maximum(limits - 1, 0))
+        extent = tl.minimum(logical, tl.where(emitted > emitted_drafts, logical, emitted_drafts))
+        neg1_f = tl.full((), -1.0, dtype=tl.float32)
+        if WIDTH > 1:
+            swm = w[None, :] < WIDTH - 1
+            obs = live[:, None] & (w[None, :] < extent[:, None]) & swm
+            svals = tl.load(
+                AccSurvival + src_row[:, None] * (WIDTH - 1) + w[None, :],
+                mask=leader[:, None] & obs,
+                other=-1.0,
+            )
+            tl.store(
+                Survival + surv_base + safe[:, None] * SURV_COLS + w[None, :],
+                tl.where(obs, svals, neg1_f),
+                mask=leader[:, None] & swm,
+            )
+        if SURV_COLS > WIDTH - 1:
+            neg1_fb = tl.full((BLOCK_B,), -1.0, dtype=tl.float32)
+            for c in range(WIDTH - 1, SURV_COLS):
+                tl.store(Survival + surv_base + safe * SURV_COLS + c, neg1_fb, mask=leader)
+    if HAS_RECORDS or HAS_SURVIVAL or STAGE_POOL_STATE:
+        s = tl.arange(0, BLOCK_C).to(tl.int64)
+        slot_owned = tl.max((leader[None, :] & (safe[None, :] == s[:, None])).to(tl.int32), axis=1) != 0
+        unowned = (s < CAPACITY) & (~slot_owned)
+        if tl.max(unowned.to(tl.int32), axis=0) != 0:
+            if STAGE_POOL_STATE:
+                old_consumed = tl.load(RConsumed + s * consumed_stride, mask=unowned, other=0)
+                tl.store(OutConsumedAfter + s, old_consumed, mask=unowned)
+                if HAS_HISTORY:
+                    old_h0 = tl.load(History + s * hist_row_stride, mask=unowned, other=0)
+                    old_h1 = tl.load(History + s * hist_row_stride + 1, mask=unowned, other=0)
+                    tl.store(OutHistoryAfter + s * 2, old_h0, mask=unowned)
+                    tl.store(OutHistoryAfter + s * 2 + 1, old_h1, mask=unowned)
+            if HAS_RECORDS:
+                zero_c = tl.zeros((BLOCK_C,), dtype=tl.int64)
+                neg1_c = tl.full((BLOCK_C,), -1, dtype=tl.int64)
+                idle_ptr = Records + rec_base + s * REC_FIELDS
+                for c in range(REC_FIELDS):
+                    is_neg1 = (c == 4) | (c == 12) | (c >= 16)
+                    if DRAFT_CONTEXT_LAG < 0:
+                        is_neg1 = is_neg1 | (c == 13)
+                    tl.store(idle_ptr + c, tl.where(is_neg1, neg1_c, zero_c), mask=unowned)
+            if HAS_SURVIVAL:
+                neg1_fc = tl.full((BLOCK_C,), -1.0, dtype=tl.float32)
+                for c in range(SURV_COLS):
+                    tl.store(Survival + surv_base + s * SURV_COLS + c, neg1_fc, mask=unowned)
+
+
 def _sliced(values: torch.Tensor) -> torch.Tensor:
     slices = VOCABULARY_SLICES if values.shape[-1] % VOCABULARY_SLICES == 0 else 1
     return values.unflatten(-1, (slices, values.shape[-1] // slices))
@@ -226,7 +512,7 @@ def _tensor(value, shape, dtype, device, name):
 
 def _geometry(batch, width):
     if type(batch) is not int or batch not in BATCH_CAPACITIES or type(width) is not int or not 1 <= width < 1 << 31:
-        raise ValueError("speculation requires power-of-two batch capacity through 64 and positive Int32 verification width")
+        raise ValueError("speculation requires a supported batch capacity in BATCH_CAPACITIES and positive Int32 verification width")
 
 
 def _metadata(state, slots, generations, live_rows, batch, device):
@@ -308,6 +594,8 @@ class PreparedSpeculativeDistributions:
     Optional physical-slot grammar masks describe each conditional prefix.
     """
 
+    _needs_vocab_ids = True
+
     @staticmethod
     def scratch_layout(batch, width, vocab, *, chunk_width=None):
         cw = width if chunk_width is None else min(width, int(chunk_width))
@@ -351,7 +639,7 @@ class PreparedSpeculativeDistributions:
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
-        self.vocab_ids = None if device.type == "cuda" else requests.vocab_ids
+        self.vocab_ids = requests.vocab_ids if (self._needs_vocab_ids and device.type != "cuda") else None
         for tensor in (self.rows, self.columns):
             record_numeric_tensor(tensor)
         if self.vocab_ids is not None:
@@ -875,6 +1163,15 @@ class PreparedSpeculativeStateCommit:
             raise ValueError("draft_context_lag must be a nonnegative token count or None")
         self.draft_context_lag = draft_context_lag
         self.history = getattr(requests, "ple_history", None)
+        self._pool_backed_state = (
+            not requests.consumed_tokens.is_contiguous()
+            or requests.consumed_tokens.storage_offset() != 0
+            or (
+                requests.consumed_tokens.untyped_storage().nbytes()
+                != requests.consumed_tokens.numel() * requests.consumed_tokens.element_size()
+            )
+            or self.history is not None
+        )
         if token_limits is not None:
             _tensor(token_limits, (batch,), torch.int32, device, "token_limits")
         self.token_limits = token_limits
@@ -978,6 +1275,42 @@ class PreparedSpeculativeStateCommit:
             return False
         return bool((self.requested[active_slots[valid].long()] != 0).any().item())
 
+    def _run_logprobs(self, logits, slots, generations, live_rows, sample_indices):
+        if self.records is not None and self._logprobs_requested(slots, live_rows):
+            if logits is None:
+                self.logprobs()
+            elif sample_indices is not None:
+                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
+                                  sample_indices=sample_indices)
+            else:
+                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+
+    def _can_fuse_triton(self, state, inputs, out) -> bool:
+        batch, width = inputs.shape
+        block_w = 1 if width == 1 else max(8, triton.next_power_of_2(width))
+        return (
+            inputs.is_cuda and batch <= 64 and state.capacity <= 64
+            and triton.next_power_of_2(batch) * block_w <= 1024
+            and state.consumed_tokens.ndim == 1 and state.consumed_tokens.shape == (state.capacity,)
+            and state.consumed_tokens.dtype == torch.int64
+            and state.rng_counter.ndim == 1 and state.rng_counter.numel() == state.capacity
+            and state.rng_counter.dtype in (torch.uint64, torch.int64)
+            and all(t.is_contiguous() for t in (
+                state.generation, state.status, state.error_code, state.generated_tokens,
+                state.pending_token, state.max_new_tokens, state.eos_count, state.eos_token_ids,
+                state.histogram, out.emitted_ids, out.committed_input_ids, out.emitted_count,
+                out.accepted_count, out.accepted_drafts, out.commit_column,
+                out.consumed_before, out.generated_before, out.history_before,
+            ))
+            and (self.history is None or (
+                self.history.shape == (state.capacity, 2)
+                and self.history.dtype == torch.int64 and self.history.stride(1) == 1
+            ))
+            and (self.rng is None or (self.rng.generation.is_contiguous() and self.rng.target_offset.is_contiguous()))
+            and (self.records is None or self.records.is_contiguous())
+            and (self.survival is None or self.survival.is_contiguous())
+        )
+
     def __call__(self, logits=None, *, acceptance=None, inputs=None,
                  slots=None, generations=None, live_rows=None, token_limits=None, sample_indices=None):
         functional = getattr(self, "_functional", False)
@@ -992,39 +1325,22 @@ class PreparedSpeculativeStateCommit:
             output = {name: torch.empty_strided(shape, stride, dtype=dtype, device=inputs.device)
                       for name, (shape, stride, dtype) in self._output_layout.items()}
             out = SpeculativeCommitOutput(**output)
-            if self.history is None:
-                out.history_before.zero_()
-            scratch = {name: torch.empty_strided(shape, stride, dtype=dtype, device=inputs.device)
-                       for name, (shape, stride, dtype) in self._temporary_layout.items()}
-            rows = torch.arange(inputs.shape[0], device=inputs.device)
-            columns = torch.arange(inputs.shape[1], device=inputs.device)
-            eos_columns = torch.arange(state.eos_token_ids.shape[1], device=inputs.device)
-            history_columns = torch.arange(2, device=inputs.device)
-            survival_columns = torch.arange(self.token_capacity - 1, device=inputs.device)
-            idle_record = _idle_completion_record(
-                self._record_fields, device=inputs.device, draft_context_lag=self.draft_context_lag)
         else:
             out = self
-            scratch = {name: getattr(self, name) for name in self._temporary_names}
-            rows, columns = self.rows, self.columns
-            eos_columns, history_columns = self.eos_columns, self.history_columns
-            survival_columns, idle_record = self.survival_columns, self.idle_record
-        owners = scratch["owners"]
-        consumed_after, history_after = scratch["consumed_after"], scratch["history_after"]
-        record_output, survival_output = scratch.get("_records"), scratch.get("_survival")
-        counter = state.rng_counter.view(torch.int64)
         if (
             self.history is None
             and inputs.is_cuda
             and inputs.shape[0] <= 64
             and inputs.shape[1] <= 16
             and state.capacity <= 64
-            and counter.numel() == state.capacity
+            and state.rng_counter.numel() == state.capacity
+            and self.verification_width == inputs.shape[1]
         ):
             from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
 
             seams = loaded_if_ready(inputs.device)
             if seams is not None:
+                counter = state.rng_counter.view(torch.int64)
                 seams.launch_fused_speculative_commit_pdl(
                     state.generation,
                     state.status,
@@ -1069,15 +1385,114 @@ class PreparedSpeculativeStateCommit:
                     int(self.token_capacity),
                     -1 if self.draft_context_lag is None else int(self.draft_context_lag),
                 )
-                if self.records is not None and self._logprobs_requested(slots, live_rows):
-                    if logits is None:
-                        self.logprobs()
-                    elif sample_indices is not None:
-                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                                          sample_indices=sample_indices)
-                    else:
-                        self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+                self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
                 return out
+        if self._can_fuse_triton(state, inputs, out):
+            batch, width = inputs.shape
+            block_b = triton.next_power_of_2(batch)
+            block_c = triton.next_power_of_2(state.capacity)
+            block_w = 1 if width == 1 else max(8, triton.next_power_of_2(width))
+            slots_c = slots.contiguous()
+            generations_c = generations.contiguous()
+            live_c = live_rows.contiguous()
+            acc_surv_c = acceptance.survival.contiguous()
+            has_history = self.history is not None
+            has_rng = self.rng is not None
+            has_limits = token_limits is not None
+            has_records = self.records is not None
+            has_survival = self.survival is not None
+            # Under tracing or Inductor compilation, stage strided or aliased pool views through tiny
+            # contiguous buffers so functionalization never clones the backing state pool.
+            stage_pool = (
+                (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+                and (self._pool_backed_state or not state.consumed_tokens.is_contiguous())
+            )
+            if stage_pool:
+                consumed_stage = (
+                    torch.empty((state.capacity,), dtype=torch.int64, device=inputs.device)
+                    if functional else self.consumed_after
+                )
+                if has_history:
+                    history_stage = (
+                        torch.empty((state.capacity, 2), dtype=torch.int64, device=inputs.device)
+                        if functional else self.history_after
+                    )
+                else:
+                    history_stage = state.generation
+            else:
+                consumed_stage = state.generation
+                history_stage = state.generation
+            elements = block_b * block_w
+            if max(block_b, block_c) <= 8 and elements <= 64:
+                num_warps = 1
+            elif elements <= 128:
+                num_warps = 2
+            elif elements <= 512:
+                num_warps = 4
+            else:
+                num_warps = 8
+            torch.library.wrap_triton(_fused_speculative_commit_kernel)[(1,)](
+                state.generation, state.status, state.error_code, state.consumed_tokens,
+                state.generated_tokens, state.pending_token, state.max_new_tokens,
+                state.eos_token_ids, state.eos_count, state.rng_counter, state.histogram,
+                self.history if has_history else state.generation,
+                self.rng.generation if has_rng else state.generation,
+                self.rng.target_offset if has_rng else state.generation,
+                token_limits.contiguous() if has_limits else slots_c,
+                self.records if has_records else state.generation,
+                self.survival if has_survival else acc_surv_c,
+                self.frame.contiguous() if (has_records or has_survival) else live_c,
+                self.sequence.contiguous() if has_records else generations_c,
+                acc_surv_c,
+                slots_c, generations_c, live_c, inputs.contiguous(), acceptance.token_ids.contiguous(),
+                acceptance.proposed_count.contiguous(), acceptance.accepted_drafts.contiguous(),
+                acceptance.offered_drafts.contiguous(), acceptance.valid.contiguous(),
+                acceptance.rng_increment.contiguous(),
+                out.emitted_ids, out.committed_input_ids, out.emitted_count,
+                out.accepted_count, out.accepted_drafts, out.commit_column,
+                out.consumed_before, out.generated_before, out.history_before,
+                consumed_stage, history_stage,
+                state.consumed_tokens.stride(0), state.rng_counter.stride(0),
+                self.history.stride(0) if has_history else 0,
+                BATCH=batch, CAPACITY=state.capacity, WIDTH=width,
+                TOKEN_CAPACITY=self.token_capacity, VERIFICATION_WIDTH=self.verification_width,
+                VOCAB_SIZE=state.vocab_size, EOS_WIDTH=state.eos_token_ids.shape[1],
+                DRAFT_CONTEXT_LAG=-1 if self.draft_context_lag is None else int(self.draft_context_lag),
+                HAS_HISTORY=has_history, HAS_RNG=has_rng, HAS_TOKEN_LIMITS=has_limits,
+                HAS_RECORDS=has_records, HAS_SURVIVAL=has_survival, STAGE_POOL_STATE=stage_pool,
+                BLOCK_B=block_b, BLOCK_C=block_c, BLOCK_W=block_w,
+                RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
+                ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
+                ERR_INVALID_SPEC=INVALID_SPECULATION,
+                num_warps=num_warps, num_stages=1,
+            )
+            if stage_pool:
+                state.consumed_tokens.copy_(consumed_stage)
+                if has_history:
+                    self.history.copy_(history_stage)
+            self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+            return out
+        if functional:
+            if self.history is None:
+                out.history_before.zero_()
+            scratch = {name: torch.empty_strided(shape, stride, dtype=dtype, device=inputs.device)
+                       for name, (shape, stride, dtype) in self._temporary_layout.items()}
+            rows = torch.arange(inputs.shape[0], device=inputs.device)
+            columns = torch.arange(inputs.shape[1], device=inputs.device)
+            eos_columns = torch.arange(state.eos_token_ids.shape[1], device=inputs.device)
+            history_columns = torch.arange(2, device=inputs.device)
+            survival_columns = torch.arange(self.token_capacity - 1, device=inputs.device)
+            idle_record = _idle_completion_record(
+                self._record_fields, device=inputs.device, draft_context_lag=self.draft_context_lag)
+        else:
+            scratch = {name: getattr(self, name) for name in self._temporary_names}
+            rows, columns = self.rows, self.columns
+            eos_columns, history_columns = self.eos_columns, self.history_columns
+            survival_columns, idle_record = self.survival_columns, self.idle_record
+        owners = scratch["owners"]
+        consumed_after, history_after = scratch["consumed_after"], scratch["history_after"]
+        record_output, survival_output = scratch.get("_records"), scratch.get("_survival")
+        counter = state.rng_counter.view(torch.int64)
         width = columns.numel()
         safe = slots.long().clamp(0, state.capacity - 1)
         selected = ((rows < live_rows[0]) & (live_rows[0] >= 0) & (live_rows[0] <= rows.numel())
@@ -1092,8 +1507,8 @@ class PreparedSpeculativeStateCommit:
         # owner's values in one update, so no slot is written twice whatever the core capacity.
         matches = selected[:, None] & selected[None, :] & (slots[:, None] == slots[None, :])
         count = matches.sum(1)
-        # Clamp amax into [0, B - 1] so masked Triton lanes on non-power-of-two
-        # batch capacities (e.g. B=6, 12, 24) never index with INT64_MIN.
+        # Clamp amax into [0, B - 1] so compiled reductions on non-power-of-two
+        # batch capacities (e.g. B=6) never produce out-of-range indices.
         row = torch.where(matches, rows[None, :], 0).amax(1).clamp(0, rows.numel() - 1)
         leader = selected & (row == rows)
         ids = acceptance.token_ids[row]
@@ -1223,14 +1638,7 @@ class PreparedSpeculativeStateCommit:
             self.history.copy_(history_after)
         if self.records is not None:
             self.records.index_copy_(0, self.frame.long(), record_output.unsqueeze(0))
-            if self._logprobs_requested(slots, live_rows):
-                if logits is None:
-                    self.logprobs()
-                elif sample_indices is not None:
-                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                                      sample_indices=sample_indices)
-                else:
-                    self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
         return out
 
 

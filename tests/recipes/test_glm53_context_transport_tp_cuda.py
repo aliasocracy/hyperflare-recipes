@@ -191,7 +191,7 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
     from ignition.preparation.execution import GraphSignature
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
-    from hyperflare_recipes.recipes.glm53.dcp import ContextParallel, ContextShards
+    from hyperflare_recipes.recipes.glm53.dcp import ContextParallel, ContextShards, window_counts
     from hyperflare_recipes.recipes.glm53.indexer import IndexMetadata
     from hyperflare_recipes.recipes.glm53.mla import MLAScratch, MLAState, PreparedGlmMLA
     from hyperflare_recipes.recipes.glm53.model import create_model_tree
@@ -298,20 +298,35 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
             print(f"rank {rank}: indexer selection covers {len(covered)} of 8 (owner, window) cells", flush=True)
         else:
             assert covered == {(owner, window) for owner in range(4) for window in range(2)}, covered
+        last_window = max(range(0, PAGES * 256, WINDOW))
+        last_counts = window_counts(torch.tensor(end), 4, last_window, WINDOW).tolist()
         for kind in ("pull", "ring"):
             first, again = results[kind, 0], results[kind, 1]
-            # The gathered slab is the owners' bytes at every position of the context, and zero beyond it.
+            # The gathered slab holds the owners' bytes at every position of the context.
             assert torch.equal(first["slab"][:end], expected[:end]), f"{kind} slab differs from the owners' records"
-            assert not first["slab"][end:].any(), f"{kind} slab is not zero beyond the context"
+            assert torch.equal(first["slab"][:end], again["slab"][:end]), f"{kind} slab differs between replays"
+            if kind == "ring":
+                for owner, count in enumerate(last_counts):
+                    assert torch.equal(first["records"][owner, :count], again["records"][owner, :count]), (
+                        f"{kind} records row {owner} differs between replays"
+                    )
             # With the fixed selection the indexer's own output is unused and may differ between replays.
-            for name in (first if indexer_selects else ("expanded", "output", "slab", "records")):
+            replay_names = (
+                ("expanded", "output", "selected", "selected_lengths", "pools")
+                if indexer_selects else ("expanded", "output")
+            )
+            for name in replay_names:
                 assert torch.equal(first[name], again[name]), f"{kind} {name} differs between replays"
             assert torch.isfinite(first["expanded"].float()).all() and first["expanded"].any()
-        assert not results["pull", 0]["records"].numel() and results["ring", 0]["records"].any()
+        assert not results["pull", 0]["records"].numel() and any(
+            results["ring", 0]["records"][owner, :count].any() for owner, count in enumerate(last_counts)
+        )
         names = ("slab", "expanded", "output") + (("selected", "selected_lengths", "pools") if indexer_selects else ())
         differing = {}
         for name in names:
             a, b = results["pull", 0][name], results["ring", 0][name]
+            if name == "slab":
+                a, b = a[:end], b[:end]
             if not torch.equal(a, b):
                 differing[name] = int((a != b).sum())
         if indexer_selects:

@@ -9,6 +9,7 @@ from .linear import UnquantizedProjection
 
 
 class PreparedCandidateSelector:
+    functional_mode = False
     post_softcap = None
     valid_vocabulary = None
 
@@ -21,7 +22,6 @@ class PreparedCandidateSelector:
         self.ids = torch.empty(self.unary.shape, dtype=torch.int64, device=hidden.device)
         self.projection = UnquantizedProjection(hidden.flatten(0, -2), weights["projection"],
             self.projected.flatten(0, -2), session=session, name=name + ".hidden")
-        self.functional_mode = False
 
     def functional(self, *, session):
         """Project selector features and shortlist candidates into forward-local tensors."""
@@ -61,20 +61,38 @@ class PreparedCandidateSelector:
             return scores
         return torch.where(torch.isfinite(scores), self.post_softcap * torch.tanh(scores / self.post_softcap), scores)
 
-    def _score_ids(self, predecessor, features, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * features
+    def _score(self, predecessor, selector_features, unary, ids):
+        pred_vocab = self.weights["predecessor"].shape[0]
+        pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
+        coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features
         vocab = self.weights["successor"].shape[0]
         limit = vocab if self.valid_vocabulary is None else min(vocab, self.valid_vocabulary)
-        valid = (ids >= 0) & (ids < limit)
-        successors = self.weights["successor"][ids.clamp(0, vocab - 1)]
+        valid = pred_valid[:, None] & (ids >= 0) & (ids < limit)
+        safe_ids = ids.clamp(0, vocab - 1)
+        successors = self.weights["successor"][safe_ids]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
         scores = self._apply_post_softcap(unary + correction.float())
-        return torch.where(valid, scores, -torch.inf)
+        scores = torch.where(valid, scores, -torch.inf)
+        return scores, valid, safe_ids
+
+    def _score_and_scatter(self, logits, predecessor, selector_features, unary, ids, *, in_place):
+        scores, valid, safe_ids = self._score(predecessor, selector_features, unary, ids)
+        # Route out-of-range entries to column 0 so they never collide with valid tokens in
+        # columns 1..limit-1, then restore column 0 deterministically from any valid entry for 0.
+        target_ids = torch.where(valid, safe_ids, 0)
+        if in_place:
+            logits.fill_(-torch.inf)
+            out = logits
+        else:
+            out = torch.full_like(logits, -torch.inf)
+        out.scatter_(1, target_ids, scores)
+        valid_zero = valid & (safe_ids == 0)
+        zero_idx = valid_zero.int().argmax(dim=1, keepdim=True)
+        out[:, 0] = torch.where(valid_zero.any(dim=1), scores.gather(1, zero_idx).squeeze(1), -torch.inf)
+        return out
 
     def _correct(self, logits, predecessor, position, unary, ids):
-        scores = self._score_ids(predecessor, self.projected[:, position], unary, ids)
-        logits.fill_(-torch.inf)
-        logits.scatter_(1, ids, scores)
+        self._score_and_scatter(logits, predecessor, self.projected[:, position], unary, ids, in_place=True)
 
     def apply_shortlist(self, logits, predecessor, position, selector_features=None, unary=None, ids=None):
         if not self.functional_mode:
@@ -93,8 +111,7 @@ class PreparedCandidateSelector:
         return self._functional_correct(logits, predecessor, position, selector_features[:, position], unary, ids)
 
     def score_shortlist(self, predecessor, position, selector_features, unary, ids):
-        return self._score_ids(predecessor, selector_features[:, position], unary[:, position], ids[:, position])
+        return self._score(predecessor, selector_features[:, position], unary[:, position], ids[:, position])[0]
 
     def _functional_correct(self, logits, predecessor, position, selector_features, unary, ids):
-        scores = self._score_ids(predecessor, selector_features, unary, ids)
-        return torch.full_like(logits, -torch.inf).scatter_(1, ids, scores)
+        return self._score_and_scatter(logits, predecessor, selector_features, unary, ids, in_place=False)

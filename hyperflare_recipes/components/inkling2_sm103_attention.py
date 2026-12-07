@@ -752,7 +752,7 @@ def fused_kv_conv_clip_write(
             assert ring_len > 0 and row_pages > 0
             tpt_buf, tpt_s0, num_blocks = metadata.positions, 0, 0
         else:
-            assert token_page_table.stride(1) == 1
+            assert token_page_table.shape[0] >= tokens and token_page_table.stride(1) == 1
             tpt_buf, tpt_s0, num_blocks = token_page_table, token_page_table.stride(0), token_page_table.shape[1]
             ring_len, row_pages = page_tokens, 1
     else:
@@ -954,7 +954,7 @@ def clip_norm_write_kv(
         req_buf = requests
         srow_buf = state_rows
     else:
-        assert token_page_table.stride(1) == 1
+        assert token_page_table.shape[0] >= T and token_page_table.stride(1) == 1
         tpt_buf = token_page_table
         tpt_stride_row = token_page_table.stride(0)
         num_blocks = token_page_table.shape[1]

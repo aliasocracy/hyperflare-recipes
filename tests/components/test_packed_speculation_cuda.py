@@ -189,7 +189,7 @@ def _fixture(depth, *, token_capacity=12, rank=0, world=1, runtime=None, broadca
         frame=torch.zeros(1, dtype=torch.int32, device=device), completion=completion_outputs(records),
         offset=torch.tensor([8, 12, 16, 20], device=device), generation=state.generation.clone(),
         weights=SimpleNamespace(shard=TensorParallelShard(rank, world),
-            draft=SimpleNamespace(confidence_head=None)),
+            draft=SimpleNamespace(confidence_head=object())),
         pool=SimpleNamespace(backing=torch.empty(1, device=device), memory_capacity=torch.tensor([16, 16], device=device)),
         collectives=dict(runtime=runtime, vocabulary_runtime=broadcast, coordinator=coordinator), session=session)
     pool = TensorExamples(device)

@@ -84,7 +84,7 @@ def test_compiled_mutable_staging(heads, dim, batch):
                 torch.testing.assert_close(t.view(torch.uint8), saved.view(torch.uint8), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('failure', ['misaligned', 'stride', 'overlap', 'external_overlap', 'empty', 'dtype'])
+@pytest.mark.parametrize('failure', ['misaligned', 'stride', 'overlap', 'external_overlap', 'empty', 'dtype', 'grid_y'])
 def test_reject_unsupported_staging_views(failure):
     history, values, outputs, m, storage = _fixture(8, 128, 1)
     if failure == 'misaligned':
@@ -102,5 +102,469 @@ def test_reject_unsupported_staging_views(failure):
         values = values[0][:0], values[1][:0]
     elif failure == 'dtype':
         values = values[0].float(), values[1]
+    elif failure == 'grid_y':
+        device = values[0].device
+        rows, heads, dim = 8192, 8, 4
+        history = tuple(torch.zeros((1, 4, heads, dim), dtype=torch.float8_e4m3fn, device=device) for _ in range(2))
+        values = tuple(torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device=device) for _ in range(2))
+        outputs = tuple(torch.zeros((rows, 4, heads, dim), dtype=torch.float8_e4m3fn, device=device) for _ in range(2))
+        m = SimpleNamespace(
+            starts=torch.zeros(rows, dtype=torch.int64, device=device),
+            state_rows=torch.zeros(rows, dtype=torch.int64, device=device),
+            query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device),
+            lengths=torch.ones(rows, dtype=torch.int32, device=device),
+        )
     with pytest.raises(ValueError):
         PreparedWindowStaging(*history, *values, *outputs, m, session=None, name='invalid')
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@torch.no_grad()
+def test_zero_pad_false_nan_poisoned_paged_decode_parity(causal):
+    """zero_pad=False skips tail/inactive writes and produces bit-exact PagedDecodeKernel attention even with NaN tails."""
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.scratch import ScratchArena
+
+    from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+
+    torch.cuda.set_device(0)
+    torch.manual_seed(9101 + int(causal))
+    device = torch.device("cuda:0")
+    window, block, page_tokens = 2048, 8, 128
+    q_heads, kv_heads, dim = 32, 8, 128
+    # Mix inactive row, short/page-boundary lengths, full window, and circular wrap-around.
+    case_starts = [0, 0, 1, 7, 15, 16, 17, 63, 64, 127, 128, 129, 384, 2047, 2048, 2055, 4096]
+    case_lengths = [0] + [block] * (len(case_starts) - 1)
+    batch = len(case_starts)
+    pages_per_row = (window + block + page_tokens - 1) // page_tokens
+    capacity = pages_per_row * page_tokens
+
+    history_k = (torch.randn((batch + 1, window, kv_heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    history_v = (torch.randn((batch + 1, window, kv_heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    cand_k = (torch.randn((batch * block, kv_heads, dim), device=device) * 0.5).bfloat16()
+    cand_v = (torch.randn((batch * block, kv_heads, dim), device=device) * 0.5).bfloat16()
+    query = (torch.randn((batch * block, q_heads, dim), device=device) * 0.3).bfloat16()
+
+    starts = torch.tensor(case_starts, dtype=torch.int64, device=device)
+    state_rows = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
+    query_start_loc = torch.arange(batch + 1, dtype=torch.int32, device=device) * block
+    lengths = torch.tensor(case_lengths, dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(
+        starts=starts,
+        state_rows=state_rows,
+        query_start_loc=query_start_loc,
+        lengths=lengths,
+    )
+    kv_seqlens = torch.where(lengths > 0, starts.clamp(max=window) + lengths, 0).int()
+    pages = torch.arange(batch * pages_per_row, dtype=torch.int32, device=device).view(batch, pages_per_row)
+
+    # Poison staged buffers with FP8 NaN (0x7F) to prove unused tail/inactive slots are neither written nor read.
+    staged_k = torch.empty((batch * pages_per_row, page_tokens, kv_heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    staged_v = torch.empty_like(staged_k)
+    staged_k.view(torch.uint8).fill_(0x7F)
+    staged_v.view(torch.uint8).fill_(0x7F)
+
+    ref_k = torch.zeros_like(staged_k)
+    ref_v = torch.zeros_like(staged_v)
+    stage_windows(history_k, cand_k, ref_k, metadata)
+    stage_windows(history_v, cand_v, ref_v, metadata)
+
+    cand_out = torch.zeros((batch * block, q_heads, dim), dtype=torch.bfloat16, device=device)
+    ref_out = torch.zeros_like(cand_out)
+
+    with PreparationSession(device=device, autotune=False) as session:
+        arena = ScratchArena(device)
+        staging = PreparedWindowStaging(
+            history_k, history_v, cand_k, cand_v, staged_k, staged_v, metadata,
+            zero_pad=False, session=session, name="stage_nopad",
+        )
+        attn_cand = PreparedPagedAttention(
+            query, staged_k, staged_v, pages, kv_seqlens, query_start_loc, cand_out,
+            mode="verify", width=block, window=window - 1, causal=causal,
+            session=session, workspace=arena, name="attn_cand",
+        )
+        attn_ref = PreparedPagedAttention(
+            query, ref_k, ref_v, pages, kv_seqlens, query_start_loc, ref_out,
+            mode="verify", width=block, window=window - 1, causal=causal,
+            session=session, workspace=arena, name="attn_ref",
+        )
+        arena.finalize()
+        assert attn_cand.decode is True
+
+        staging()
+        attn_cand()
+        attn_ref()
+        torch.cuda.synchronize()
+
+        # Verify live staged slices match reference bit-for-bit and tail/inactive slots stayed 0x7F NaN.
+        sk_view = staged_k.view(batch, capacity, kv_heads, dim).view(torch.uint8)
+        sv_view = staged_v.view(batch, capacity, kv_heads, dim).view(torch.uint8)
+        rk_view = ref_k.view(batch, capacity, kv_heads, dim).view(torch.uint8)
+        rv_view = ref_v.view(batch, capacity, kv_heads, dim).view(torch.uint8)
+        for row_idx in range(batch):
+            live = int(kv_seqlens[row_idx].item())
+            if live > 0:
+                assert torch.equal(sk_view[row_idx, :live], rk_view[row_idx, :live])
+                assert torch.equal(sv_view[row_idx, :live], rv_view[row_idx, :live])
+            if live < capacity:
+                assert bool((sk_view[row_idx, live:] == 0x7F).all())
+                assert bool((sv_view[row_idx, live:] == 0x7F).all())
+
+        # Active rows' attention output must match reference bit-for-bit with zero NaNs.
+        active_out = cand_out[block:]
+        ref_active_out = ref_out[block:]
+        assert not bool(torch.isnan(active_out).any())
+        assert torch.equal(active_out, ref_active_out)
+
+        # Also verify functional zero_pad=False + PreparedPagedAttention under compiled CUDA graph with 0 alloc.
+        func_staging = PreparedWindowStaging(
+            history_k, history_v, cand_k, cand_v, staged_k, staged_v, metadata,
+            zero_pad=False, session=session, name="stage_func",
+        ).functional(session=session)
+        func_attn = PreparedPagedAttention(
+            query, staged_k, staged_v, pages, kv_seqlens, query_start_loc, cand_out,
+            mode="verify", width=block, window=window - 1, causal=causal,
+            session=session, workspace=arena, name="attn_func",
+            caller_owned_placeholders=True,
+        ).functional(session=session, k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
+        graph_out = torch.empty_like(cand_out)
+
+        def step():
+            fk, fv = func_staging(cand_k, cand_v, metadata=metadata)
+            res = func_attn(query, k_cache=fk, v_cache=fv, cache_seqlens=kv_seqlens, cu_seqlens_q=query_start_loc)
+            graph_out.copy_(res)
+
+        from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
+        compiled = compile_forward(step)
+        compiled()
+        assert_cuda_graph_zero_alloc_replay(
+            compiled,
+            reset=graph_out.zero_,
+            capture_context=session.capture(),
+        )
+        assert torch.equal(graph_out[block:], ref_active_out)
+
+
+@pytest.mark.parametrize("zero_pad", [True, False])
+@torch.no_grad()
+def test_bf16_history_staging_matches_reference(zero_pad):
+    """BF16 circular history saturates to FP8 identically to stage_windows across wrap-around and special values."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(404 + int(zero_pad))
+    batch, window, capacity, heads, dim, block = 2, 64, 128, 4, 64, 8
+    history_k = (torch.randn((batch + 1, window, heads, dim), device=device) * 200.0).bfloat16()
+    history_v = (torch.randn((batch + 1, window, heads, dim), device=device) * 200.0).bfloat16()
+    special = torch.tensor([float("nan"), float("inf"), -float("inf"), -0.0, 0.0, 448.0, 449.0, -449.0],
+                           dtype=torch.bfloat16, device=device)
+    history_k[0, 5, 0, :8] = special
+    history_v[1, 63, 1, :8] = special
+    cand_k = (torch.randn((batch * block, heads, dim), device=device) * 200.0).bfloat16()
+    cand_v = (torch.randn((batch * block, heads, dim), device=device) * 200.0).bfloat16()
+    out_k = torch.empty((batch, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    out_v = torch.empty_like(out_k)
+    out_k.view(torch.uint8).fill_(0x5A)
+    out_v.view(torch.uint8).fill_(0x5A)
+    metadata = SimpleNamespace(
+        starts=torch.tensor([10, 75], dtype=torch.int64, device=device),
+        state_rows=torch.tensor([0, -2], dtype=torch.int64, device=device),
+        query_start_loc=torch.tensor([0, block, 2 * block], dtype=torch.int32, device=device),
+        lengths=torch.tensor([block, block], dtype=torch.int32, device=device),
+    )
+    staging = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k, out_v, metadata,
+        zero_pad=zero_pad, session=None, name="bf16_hist",
+    )
+    staging()
+    ref_k = torch.empty_like(out_k)
+    ref_v = torch.empty_like(out_v)
+    stage_windows(history_k, cand_k, ref_k, metadata)
+    stage_windows(history_v, cand_v, ref_v, metadata)
+    if zero_pad:
+        assert torch.equal(out_k.view(torch.uint8), ref_k.view(torch.uint8))
+        assert torch.equal(out_v.view(torch.uint8), ref_v.view(torch.uint8))
+    else:
+        for row_idx, live in enumerate((10 + block, window + block)):
+            assert torch.equal(out_k[row_idx, :live].view(torch.uint8), ref_k[row_idx, :live].view(torch.uint8))
+            assert torch.equal(out_v[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
+            assert bool((out_k[row_idx, live:].view(torch.uint8) == 0x5A).all())
+            assert bool((out_v[row_idx, live:].view(torch.uint8) == 0x5A).all())
+
+
+@torch.no_grad()
+def test_window_stage_zero_spills_and_mutated_tensors():
+    """All target specializations compile with zero register spills and report exact output-only mutations."""
+    from hyperflare_recipes.components.window_staging import _stage_config, _window_stage_kernel
+    from tests.components._triton_test_support import triton_mutated_tensors
+
+    device = torch.device("cuda:0")
+    configs = [
+        (1, 8, 128, 2176, 2048),
+        (4, 8, 128, 2176, 2048),
+        (8, 8, 128, 2176, 2048),
+        (4, 4, 128, 2176, 2048),
+        (8, 2, 128, 2176, 2048),
+        (2, 1, 128, 2176, 2048),
+        (2, 16, 64, 2176, 2048),
+        (2, 4, 96, 128, 64),
+        (2, 2, 256, 128, 64),
+    ]
+    checked_mutation = False
+    for rows, heads, dim, capacity, window in configs:
+        dim_block, block_p, num_warps = _stage_config(rows, heads, capacity, dim)
+        for hist_fp8 in (True, False):
+            hist_dtype = torch.float8_e4m3fn if hist_fp8 else torch.bfloat16
+            hk = torch.empty((rows + 1, window, heads, dim), dtype=hist_dtype, device=device)
+            hv = torch.empty_like(hk)
+            key = torch.empty((rows * 8, heads, dim), dtype=torch.bfloat16, device=device)
+            val = torch.empty_like(key)
+            ok = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+            ov = torch.empty_like(ok)
+            starts = torch.zeros(rows, dtype=torch.int64, device=device)
+            states = torch.zeros(rows, dtype=torch.int64, device=device)
+            offsets = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+            lengths = torch.full((rows,), 8, dtype=torch.int32, device=device)
+            for zero_pad in (False, True):
+                args = (
+                    hk, hv, key, val, ok, ov,
+                    starts, states, offsets, lengths, lengths,
+                    hk.stride(0), hk.stride(1), hk.stride(2),
+                    hv.stride(0), hv.stride(1), hv.stride(2),
+                    key.stride(0), key.stride(1), val.stride(0), val.stride(1),
+                    ok.stride(0), ok.stride(1), ok.stride(2),
+                    ov.stride(0), ov.stride(1), ov.stride(2),
+                    hk.shape[0], key.shape[0],
+                    capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad,
+                )
+                grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
+                compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
+                assert compiled.n_spills == 0, (
+                    f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, zero_pad)}"
+                )
+                if not checked_mutation and (rows, heads, dim, hist_fp8, zero_pad) == (8, 8, 128, True, False):
+                    assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
+                    checked_mutation = True
+    assert checked_mutation
+
+
+class _StagingAOTRunner:
+    def __init__(self, staging, key, value, metadata):
+        self.staging = staging
+        self.key = key
+        self.value = value
+        self.metadata = metadata
+
+    def __call__(self):
+        return self.staging(self.key, self.value, metadata=self.metadata)
+
+
+@torch.no_grad()
+def test_window_staging_tp_aot_guards_match_across_ranks():
+    """Functional PreparedWindowStaging compiled via aot_compile shares guards across distinct TP ranks."""
+    from tests.components._triton_test_support import compile_and_check_aot_guards
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    rows, window, page_tokens, local_heads, dim, block = 4, 2048, 128, 4, 128, 8
+    pages_per_row = (window + block + page_tokens - 1) // page_tokens
+
+    def build_rank(rank):
+        torch.manual_seed(5500 + rank)
+        hk = torch.zeros((rows + 2, window, local_heads, dim), dtype=torch.float8_e4m3fn, device=device)
+        hv = torch.zeros_like(hk)
+        key = torch.randn((rows * block, local_heads, dim), dtype=torch.bfloat16, device=device)
+        val = torch.randn_like(key)
+        ok = torch.empty((rows * pages_per_row, page_tokens, local_heads, dim), dtype=torch.float8_e4m3fn, device=device)
+        ov = torch.empty_like(ok)
+        metadata = SimpleNamespace(
+            starts=torch.full((rows,), 384, dtype=torch.int64, device=device),
+            state_rows=torch.arange(1, rows + 1, dtype=torch.int64, device=device),
+            query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+            lengths=torch.full((rows,), block, dtype=torch.int32, device=device),
+        )
+        staging = PreparedWindowStaging(
+            hk, hv, key, val, ok, ov, metadata, zero_pad=False, session=None, name=f"stage_r{rank}",
+        ).functional(session=None)
+        return _StagingAOTRunner(staging, key, val, metadata)
+
+    r0, r1 = build_rank(0), build_rank(1)
+    compile_and_check_aot_guards(r0, r1)
+
+
+@pytest.mark.parametrize("pages,page_size", [(2, 128), (6, 64)])
+@torch.no_grad()
+def test_window_staging_non_divisible_page_output_shapes(pages, page_size):
+    """Bound and functional staging preserve exact row strides when output.shape[0] < rows or is not divisible by rows."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(7700 + pages)
+    rows, window, heads, dim, block = 4, 64, 4, 64, 8
+    capacity = pages * page_size // rows
+    history_k = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    history_v = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    cand_k = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    cand_v = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    out_k = torch.empty((pages, page_size, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    out_v = torch.empty_like(out_k)
+    metadata = SimpleNamespace(
+        starts=torch.tensor([0, 12, 55, 90], dtype=torch.int64, device=device),
+        state_rows=torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+        lengths=torch.tensor([block, block, 0, block], dtype=torch.int32, device=device),
+    )
+
+    ref_k = torch.empty_like(out_k)
+    ref_v = torch.empty_like(out_v)
+    stage_windows(history_k, cand_k, ref_k, metadata)
+    stage_windows(history_v, cand_v, ref_v, metadata)
+
+    bound = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k, out_v, metadata,
+        zero_pad=True, session=None, name="nondiv_bound",
+    )
+    bound()
+    assert torch.equal(out_k.view(torch.uint8), ref_k.view(torch.uint8))
+    assert torch.equal(out_v.view(torch.uint8), ref_v.view(torch.uint8))
+
+    func = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k, out_v, metadata,
+        zero_pad=True, session=None, name="nondiv_func",
+    ).functional(session=None)
+    fk, fv = func(cand_k, cand_v, metadata=metadata)
+    assert torch.equal(fk.view(torch.uint8), ref_k.view(torch.uint8))
+    assert torch.equal(fv.view(torch.uint8), ref_v.view(torch.uint8))
+    assert fk.shape == (pages, page_size, heads, dim)
+    assert fv.shape == (pages, page_size, heads, dim)
+    assert capacity == pages * page_size // rows
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_key", "missing_value", "missing_metadata",
+        "key_shape", "value_shape", "key_dtype", "value_dtype",
+        "key_device", "value_device", "key_stride", "value_stride",
+        "meta_shape", "meta_dtype", "meta_device", "meta_noncontig",
+        "counts_dtype", "counts_device", "counts_ndim", "counts_len", "counts_noncontig",
+    ],
+)
+@torch.no_grad()
+def test_functional_window_staging_rejects_invalid_runtime_operands(case):
+    """Functional staging rejects runtime operands whose shape, dtype, device, or contiguity violates the kernel contract."""
+    device = torch.device("cuda:0")
+    rows, window, capacity, heads, dim, block = 2, 16, 32, 4, 32, 4
+    hk = torch.zeros((rows + 1, window, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    hv = torch.zeros_like(hk)
+    key = torch.zeros((rows * block, heads, dim), dtype=torch.bfloat16, device=device)
+    val = torch.zeros_like(key)
+    ok = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    ov = torch.empty_like(ok)
+    metadata = SimpleNamespace(
+        starts=torch.zeros(rows, dtype=torch.int64, device=device),
+        state_rows=torch.arange(rows, dtype=torch.int64, device=device),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+        lengths=torch.full((rows,), block, dtype=torch.int32, device=device),
+    )
+    func = PreparedWindowStaging(hk, hv, key, val, ok, ov, metadata, session=None, name="func_val").functional(session=None)
+    counts = None
+    if case == "missing_key":
+        key = None
+    elif case == "missing_value":
+        val = None
+    elif case == "missing_metadata":
+        metadata = None
+    elif case == "key_shape":
+        key = key[:-1]
+    elif case == "value_shape":
+        val = val[:-1]
+    elif case == "key_dtype":
+        key = key.float()
+    elif case == "value_dtype":
+        val = val.float()
+    elif case == "key_device":
+        key = key.cpu()
+    elif case == "value_device":
+        val = val.cpu()
+    elif case == "key_stride":
+        key = torch.zeros((rows * block, heads, dim * 2), dtype=torch.bfloat16, device=device)[..., ::2]
+    elif case == "value_stride":
+        val = torch.zeros((rows * block, heads, dim * 2), dtype=torch.bfloat16, device=device)[..., ::2]
+    elif case == "meta_shape":
+        metadata.starts = torch.zeros(rows + 1, dtype=torch.int64, device=device)
+    elif case == "meta_dtype":
+        metadata.starts = metadata.starts.int()
+    elif case == "meta_device":
+        metadata.starts = metadata.starts.cpu()
+    elif case == "meta_noncontig":
+        metadata.starts = torch.zeros(rows * 2, dtype=torch.int64, device=device)[::2]
+    elif case == "counts_dtype":
+        counts = torch.full((rows,), block, dtype=torch.int64, device=device)
+    elif case == "counts_device":
+        counts = torch.full((rows,), block, dtype=torch.int32)
+    elif case == "counts_ndim":
+        counts = torch.full((rows, 1), block, dtype=torch.int32, device=device)
+    elif case == "counts_len":
+        counts = torch.full((rows + 1,), block, dtype=torch.int32, device=device)
+    elif case == "counts_noncontig":
+        counts = torch.full((rows * 2,), block, dtype=torch.int32, device=device)[::2]
+    with pytest.raises(ValueError):
+        func(key, val, counts=counts, metadata=metadata)
+
+
+@pytest.mark.parametrize("zero_pad", [True, False])
+@torch.no_grad()
+def test_window_staging_nonzero_first_position_parity(zero_pad):
+    """Nonzero first_position matches window_attention.stage_windows across pre-start, straddling, and wrap-around rows."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(6100 + int(zero_pad))
+    first_position, window, capacity, heads, dim, block = 16, 32, 64, 4, 32, 8
+    # Row 0: start+count <= first_position; Row 1: start < first_position < start+count;
+    # Row 2: first_position < start < first_position+window; Row 3: start-window > first_position (wrap-around);
+    # Row 4: inactive (length == 0).
+    starts = torch.tensor([4, 12, 24, 60, 40], dtype=torch.int64, device=device)
+    lengths = torch.tensor([block, block, block, block, 0], dtype=torch.int32, device=device)
+    rows = starts.numel()
+    history_k = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    history_v = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    cand_k = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    cand_v = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    metadata = SimpleNamespace(
+        starts=starts,
+        state_rows=torch.arange(1, rows + 1, dtype=torch.int64, device=device),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+        lengths=lengths,
+    )
+    ref_k = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    ref_v = torch.empty_like(ref_k)
+    stage_windows(history_k, cand_k, ref_k, metadata, first_position=first_position)
+    stage_windows(history_v, cand_v, ref_v, metadata, first_position=first_position)
+
+    out_k = torch.empty_like(ref_k)
+    out_v = torch.empty_like(ref_v)
+    out_k.view(torch.uint8).fill_(0x5A)
+    out_v.view(torch.uint8).fill_(0x5A)
+    bound = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k, out_v, metadata,
+        first_position=first_position, zero_pad=zero_pad, session=None, name="fp_bound",
+    )
+    bound()
+    func = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k.clone(), out_v.clone(), metadata,
+        first_position=first_position, zero_pad=zero_pad, session=None, name="fp_func",
+    ).functional(session=None)
+    fk, fv = func(cand_k, cand_v, metadata=metadata)
+
+    expected_live = [0, 4, 16, 40, 0]
+    if zero_pad:
+        assert torch.equal(out_k.view(torch.uint8), ref_k.view(torch.uint8))
+        assert torch.equal(out_v.view(torch.uint8), ref_v.view(torch.uint8))
+        assert torch.equal(fk.view(torch.uint8), ref_k.view(torch.uint8))
+        assert torch.equal(fv.view(torch.uint8), ref_v.view(torch.uint8))
+    else:
+        for row_idx, live in enumerate(expected_live):
+            if live > 0:
+                assert torch.equal(out_k[row_idx, :live].view(torch.uint8), ref_k[row_idx, :live].view(torch.uint8))
+                assert torch.equal(out_v[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
+                assert torch.equal(fk[row_idx, :live].view(torch.uint8), ref_k[row_idx, :live].view(torch.uint8))
+                assert torch.equal(fv[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
+            assert bool((out_k[row_idx, live:].view(torch.uint8) == 0x5A).all())
+            assert bool((out_v[row_idx, live:].view(torch.uint8) == 0x5A).all())

@@ -115,6 +115,106 @@ def test_load_mlp_classifies_experts_without_rejecting_a_declaration(monkeypatch
     assert mlp.experts_a4_prefill is a4_prefill
 
 
+@pytest.mark.parametrize("prefill,weights_a4,expected_a4,expected_terms", [
+    (True, True, True, 2),
+    (False, True, False, None),
+    (True, False, False, None),
+    (False, False, False, None),
+])
+def test_glm_moe_uses_two_term_a4_only_during_a4_prefill(
+    monkeypatch, prefill, weights_a4, expected_a4, expected_terms,
+):
+    from hyperflare_recipes.recipes.glm53 import moe
+    from ignition.preparation.scratch import ScratchArena
+
+    captured = {}
+
+    class Stub:
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace()
+
+    def record_experts(*args, **kwargs):
+        captured["a4_prefill"] = kwargs["a4_prefill"]
+        captured["a4_prefill_terms"] = kwargs["a4_prefill_terms"]
+        return Stub()
+
+    monkeypatch.setattr(moe, "UnquantizedProjection", Stub)
+    monkeypatch.setattr(moe, "PreparedRouter", Stub)
+    monkeypatch.setattr(moe, "PreparedMLP", Stub)
+    monkeypatch.setattr(moe, "PreparedRoutedExperts", record_experts)
+    gate = SimpleNamespace(num_group=1, topk_group=1, top_k=8, num_experts=288,
+                           norm_topk_prob=True, routed_scaling_factor=2.5)
+    weights = SimpleNamespace(
+        router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+        correction=torch.zeros(288),
+        shared=None,
+        experts_a4_prefill=weights_a4,
+        experts=SimpleNamespace(num_experts=288, hidden_size=4096, intermediate_size=512),
+    )
+    source = torch.zeros((4, 4096), dtype=torch.bfloat16)
+    moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, weights, moe.MoeScratch.allocate(4, 4, "cpu"),
+        session=None, name="moe", workspace=ScratchArena("cpu", overlap=False), prefill=prefill,
+    )
+    assert captured == {"a4_prefill": expected_a4, "a4_prefill_terms": expected_terms}
+
+
+@pytest.mark.parametrize(
+    "activation,sm103_device,expected_a4_prefill",
+    [("a16", False, True), ("a16", True, None), ("a4", False, None)],
+)
+def test_glm_csf_loader_declares_a4_prefill_capability_without_env(
+    monkeypatch, activation, sm103_device, expected_a4_prefill
+):
+    from hyperflare_recipes.components import sm103 as sm103_mod
+
+    monkeypatch.delenv("B12X_FUSED_MOE_W4A16_KEEP_A4_SCALES", raising=False)
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _device: sm103_device)
+    seen = {}
+    loader = GlmWeightLoader.__new__(GlmWeightLoader)
+    loader.device = torch.device("cuda:0" if sm103_device else "cpu")
+    loader.quantization = {f"{TEXT_PREFIX}.layers.3.mlp.experts": NVIDIA_CSF}
+    loader.shard = TensorParallelShard(0, 1)
+    loader.expert_activation = activation
+    loader._sources = {}
+    monkeypatch.setattr("hyperflare_recipes.recipes.glm53.weights._expert_scales", lambda _sources, _prefixes: ())
+    monkeypatch.setattr(
+        loader,
+        "load_nvfp4_experts",
+        lambda *args, **kwargs: seen.update(kwargs) or "loaded",
+    )
+    assert loader.load_experts(3, expert_ids=(0,)) == "loaded"
+    assert seen["activation_mode"] == activation
+    assert seen["a4_prefill"] is expected_a4_prefill
+
+
+def test_glm_explicit_sm103_a16_disables_a4_prefill_while_preserving_component_guard(monkeypatch):
+    from hyperflare_recipes.components import sm103 as sm103_mod
+
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _device: True)
+    loader, chosen = selection_loader(monkeypatch, 3, NVIDIA_CSF, "a16")
+    for name in ("load_tensor", "load_linear_group", "_projection"):
+        monkeypatch.setattr(loader, name, lambda *args, **kwargs: None)
+    mlp = loader.load_mlp(3)
+    assert chosen == ["load_nvfp4_experts"]
+    assert mlp.experts_a4_prefill is False
+
+    # Direct load_nvfp4_experts(a4_prefill=True) on SM103 still raises ValueError.
+    direct = DirectWeightLoader.__new__(DirectWeightLoader)
+    direct.device = torch.device("cuda:0")
+    direct._session = object()
+    with pytest.raises(ValueError, match="calibrated A4 prefill requires SM120/121"):
+        direct.load_nvfp4_experts(
+            ("expert.0",),
+            hidden_size=128,
+            intermediate_size=128,
+            scale_vectors=(),
+            activation_mode="a16",
+            a4_prefill=True,
+        )
+
+
 class ProceededPastRefusal(Exception):
     pass
 

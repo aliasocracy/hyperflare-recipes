@@ -107,6 +107,16 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and
     # 24-element-aligned DMA fallback chunks; cross-host SM121 (GB10, 1 GPU/host over RoCE)
@@ -182,6 +192,12 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(
                     f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                 )
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:

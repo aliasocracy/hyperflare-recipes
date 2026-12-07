@@ -50,6 +50,19 @@ def test_dynamic_mover_config_json_roundtrip_and_budget(tmp_path):
         min_age_steps=32, interval_steps=4, max_enqueues=2, max_predict_rows=128
     )
 
+    # Legacy JSON without max_score_multiplier defaults to 16; explicit 0 round-trips cleanly.
+    omitted_dict = cfg.to_dict()
+    omitted_dict["dynamic_mover"].pop("max_score_multiplier")
+    omitted_path = tmp_path / "sm103_dynamic_legacy.json"
+    omitted_path.write_text(json.dumps(omitted_dict))
+    assert SM103Config.load(omitted_path).dynamic_mover.max_score_multiplier == 16
+
+    tinylfu_dict = cfg.to_dict()
+    tinylfu_dict["dynamic_mover"]["max_score_multiplier"] = 0
+    tinylfu_path = tmp_path / "sm103_dynamic_tinylfu.json"
+    tinylfu_path.write_text(json.dumps(tinylfu_dict))
+    assert SM103Config.load(tinylfu_path).dynamic_mover.max_score_multiplier == 0
+
     fake_model = SimpleNamespace(
         layers=2,
         text={"n_routed_experts": 256, "hidden_size": 6144, "moe_intermediate_size": 2048},
@@ -78,6 +91,10 @@ def test_dynamic_mover_config_validation_rejects_invalid():
         DynamicExpertMoverConfig(cooldown_steps=0)
     with pytest.raises(ValueError, match="max_enqueues"):
         DynamicExpertMoverConfig(max_enqueues=5)
+    with pytest.raises(ValueError, match="max_score_multiplier"):
+        DynamicExpertMoverConfig(max_score_multiplier=-1)
+    assert DynamicExpertMoverConfig(max_score_multiplier=0).predictor_config().max_score_multiplier == 0
+    assert DynamicExpertMoverConfig().predictor_config().max_score_multiplier == 16
 
     # Combining dynamic_mover with prefill_staging roundtrips cleanly and accounts for staging scratch
     combined = SM103Config(

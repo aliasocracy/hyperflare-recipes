@@ -4,7 +4,7 @@
 
 """Prepared GLM KDA projections, convolution, recurrence and gated output norm."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from types import SimpleNamespace
 
 import torch
@@ -72,6 +72,23 @@ class KDAScratch:
     recurrence: torch.Tensor
     gated: torch.Tensor
     output: torch.Tensor
+    encoded_o_proj_buffers: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def shared_encoded_o_proj(self, rows: int):
+        """Return an MXFP8 encoded-activation buffer scoped to this scratch's lifetime."""
+        cols = self.gated.shape[1]
+        key = (int(rows), int(cols), self.gated.device)
+        cached = self.encoded_o_proj_buffers.get(key)
+        if cached is None:
+            from b12x.quantization import mxfp8
+
+            vs, rs, ms = mxfp8.dense_rows_storage_shapes(rows, cols)
+            values = torch.zeros(vs, dtype=torch.float8_e4m3fn, device=self.gated.device)
+            scale_rows = torch.full(rs, 127, dtype=torch.uint8, device=self.gated.device)
+            scale_mma = torch.full(ms, 127, dtype=torch.uint8, device=self.gated.device)
+            cached = mxfp8.dense_rows_from_bases(values, scale_rows, scale_mma)
+            self.encoded_o_proj_buffers[key] = cached
+        return cached
 
     @classmethod
     def allocate(cls, tokens, heads, device):
@@ -90,9 +107,14 @@ class KDAScratch:
     def rows(self, tokens):
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
             raise ValueError("KDA rows exceed scratch capacity")
-        views = {field.name: getattr(self, field.name)[:tokens] for field in fields(self)}
+        views = {
+            f.name: getattr(self, f.name)[:tokens]
+            for f in fields(self)
+            if f.name != "encoded_o_proj_buffers"
+        }
         if tokens == 1:
             views["forget_input"] = views["projected_input"][:, -128:]
+        views["encoded_o_proj_buffers"] = self.encoded_o_proj_buffers
         return KDAScratch(**views)
 
 
@@ -106,6 +128,7 @@ class PreparedGlmKDA:
     """
 
     _split_input_proj: bool = False
+    _split_prefill_input_proj: bool = False
 
     def __init__(self, module, weights, source, scratch: KDAScratch, state: DeltaState,
                  metadata: DeltaMetadata, *, mode, session, name, workspace, checkpoint_export=False,
@@ -168,22 +191,49 @@ class PreparedGlmKDA:
 
         proj_scratch = scratch.rows(self.tokens) if self.row_shard else scratch
         out_scratch = scratch.rows(self.output_tokens) if self.row_shard else scratch
+        from b12x.gemm.blockscaled import MXFP8LinearWeight
+        from hyperflare_recipes.components import sm103_projection
+
+        o_rows = self.output_tokens if self.row_shard else self.tokens
+        encoded_o_proj = None
+        if (
+            mode == "prefill"
+            and o_rows >= 128
+            and o_rows % 128 == 0
+            and isinstance(weights["o_proj"], MXFP8LinearWeight)
+            and not sm103_projection.is_sm103(self.device)
+            and weights["o_proj"].padded_in_features == out_scratch.gated.shape[1]
+        ):
+            encoded_o_proj = out_scratch.shared_encoded_o_proj(o_rows)
         split_input = _has_split_input_proj(weights["input_proj"], self.width, self.heads)
         self._split_input_proj = self.row_shard and split_input
         self._split_decode_input_proj = not self.row_shard and mode == "decode" and split_input
+        self._split_prefill_input_proj = not self.row_shard and mode == "prefill" and split_input
         self.projections = {}
-        decode_qkv_out = None
-        decode_beta_forget_out = None
-        if self._split_input_proj or self._split_decode_input_proj:
+        direct_qkv_out = None
+        direct_beta_forget_out = None
+        if self._split_input_proj or self._split_decode_input_proj or self._split_prefill_input_proj:
             part0, part1 = weights["input_proj"].parts
             if self._split_decode_input_proj:
-                qkv_out = decode_qkv_out = torch.empty(
+                qkv_out = direct_qkv_out = torch.empty(
                     (self.tokens, 3 * self.width), dtype=torch.bfloat16, device=self.device
                 )
-                beta_forget_out = decode_beta_forget_out = torch.empty(
+                beta_forget_out = direct_beta_forget_out = torch.empty(
                     (self.tokens, self.heads + 128), dtype=torch.bfloat16, device=self.device
                 )
-                forget_proj_source = decode_beta_forget_out[:, self.heads:]
+                forget_proj_source = direct_beta_forget_out[:, self.heads:]
+            elif self._split_prefill_input_proj:
+                flat_proj = proj_scratch.projected_input.view(-1)
+                qkv_numel = self.tokens * 3 * self.width
+                qkv_out = direct_qkv_out = flat_proj[:qkv_numel].view(self.tokens, 3 * self.width)
+                beta_forget_out = direct_beta_forget_out = flat_proj[qkv_numel:].view(
+                    self.tokens, self.heads + 128
+                )
+                forget_proj_source = (
+                    proj_scratch.forget_input
+                    if self.tokens > 1
+                    else direct_beta_forget_out[:, self.heads:]
+                )
             else:
                 qkv_out = proj_scratch.convolved_qkv
                 beta_forget_out = torch.empty((self.tokens, 192), dtype=torch.bfloat16, device=self.device)
@@ -208,7 +258,8 @@ class PreparedGlmKDA:
             ("o_proj", out_scratch.gated, out_scratch.output),
         ):
             self.projections[key] = prepare_projection(input, weights[key], output,
-                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto")
+                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
+                encoded=encoded_o_proj if key == "o_proj" else None)
         # The output-gate chain runs beside the input projections; in split decode mode, all four
         # small BF16 side projections (beta/forget + f_b + g_a + g_b) overlap behind qkv_proj on
         # the single auxiliary stream so beta/forget and f_b do not sit exposed after qkv_proj.
@@ -230,7 +281,12 @@ class PreparedGlmKDA:
                     workspace=workspace,
                 )
             else:
-                if hasattr(self.projections["input_proj"], "plans"):
+                if "qkv_proj" in self.projections:
+                    input_plans = (
+                        self.projections["qkv_proj"].plan,
+                        self.projections["beta_forget_proj"].plan,
+                    )
+                elif hasattr(self.projections["input_proj"], "plans"):
                     input_plans = tuple(self.projections["input_proj"].plans)
                 else:
                     input_plans = (self.projections["input_proj"].plan,)
@@ -250,8 +306,8 @@ class PreparedGlmKDA:
                 seg_qkv.view(-1)[:self.seg_tokens * 24576].view(self.seg_tokens, 24576)
                 if use_contiguous_qkv else seg_qkv[:, :24576]
             )
-        elif self._split_decode_input_proj:
-            conv_x = decode_qkv_out
+        elif self._split_decode_input_proj or self._split_prefill_input_proj:
+            conv_x = direct_qkv_out
         else:
             conv_x = scratch.projected_qkv
         conv_args = {
@@ -275,8 +331,8 @@ class PreparedGlmKDA:
                 seg_beta
                 if self.row_shard
                 else (
-                    decode_beta_forget_out[:, :self.heads]
-                    if self._split_decode_input_proj
+                    direct_beta_forget_out[:, :self.heads]
+                    if self._split_decode_input_proj or self._split_prefill_input_proj
                     else scratch.raw_beta
                 )
             ),
@@ -365,8 +421,8 @@ class PreparedGlmKDA:
             self.recurrence = None
             self.output_norm = PreparedGatedRMSNorm(out_scratch.recurrence.view(self.output_tokens, 64, 128),
                 out_scratch.z.view(self.output_tokens, 64, 128), module.o_norm.weight,
-                out_scratch.gated.view(self.output_tokens, 64, 128), metadata.num_tokens,
-                eps=module.o_norm.variance_epsilon)
+                None if encoded_o_proj is not None else out_scratch.gated.view(self.output_tokens, 64, 128),
+                metadata.num_tokens, eps=module.o_norm.variance_epsilon, encoded=encoded_o_proj)
             return
         else:
             caps = kda_prefill.Caps(device=self.device, max_tokens=self.tokens, max_seqs=self.sequences,
@@ -410,8 +466,8 @@ class PreparedGlmKDA:
             # The canonical sigmoid-gated FP32 RMSNorm, fused, writing the output projection's input.
             self.output_norm = PreparedGatedRMSNorm(scratch.recurrence.view(self.tokens, self.heads, 128),
                 scratch.z.view(self.tokens, self.heads, 128), module.o_norm.weight,
-                scratch.gated.view(self.tokens, self.heads, 128), metadata.num_tokens,
-                eps=module.o_norm.variance_epsilon)
+                None if encoded_o_proj is not None else scratch.gated.view(self.tokens, self.heads, 128),
+                metadata.num_tokens, eps=module.o_norm.variance_epsilon, encoded=encoded_o_proj)
 
     def _finalize_fused(self):
         if self.recording and self.fused_plan is not None and self.recurrence is not None and self.conv_binding is not None:
@@ -446,6 +502,20 @@ class PreparedGlmKDA:
         if self.runtime_weights:
             self.weights = None
 
+    def _project_output(self, rec, z, live, *, weight=None):
+        """Apply prefill gated RMSNorm and output projection, using fused MXFP8 rows when prepared."""
+        o_proj = self.projections["o_proj"]
+        rows = rec.shape[0]
+        if self.output_norm.encoded:
+            encoded_bases = tuple(
+                torch.empty(shape, dtype=dtype, device=rec.device)
+                for shape, dtype in o_proj.encoded_layout
+            )
+            self.output_norm(rec, z, encoded_bases=encoded_bases, live=live)
+            return o_proj(rec.reshape(rows, -1), encoded_bases=encoded_bases, weight=weight)
+        gated = self.output_norm(rec, z, live=live)
+        return o_proj(gated.reshape(rows, -1), weight=weight)
+
     def __call__(self, source, metadata, *, records=None):
         if self._split_input_proj:
             raise NotImplementedError(
@@ -462,11 +532,13 @@ class PreparedGlmKDA:
             raw_beta = beta_forget[:, :self.heads]
         else:
             pending = None if self.gate_overlap is None else self.gate_overlap.start(source)
-            if self._split_decode_input_proj:
+            if self._split_decode_input_proj or self._split_prefill_input_proj:
                 projected_qkv = self.projections["qkv_proj"](source)
                 beta_forget = self.projections["beta_forget_proj"](source)
                 raw_beta = beta_forget[:, :self.heads]
                 forget_input = beta_forget[:, self.heads:]
+                if self._split_prefill_input_proj and tokens > 1:
+                    forget_input = forget_input.contiguous()
             else:
                 projected = self.projections["input_proj"](source)
                 projected_qkv = projected[:, :3 * self.width]
@@ -525,7 +597,7 @@ class PreparedGlmKDA:
                 metadata.checkpoint_state_indices, metadata.checkpoint_offsets, metadata.num_seqs,
                 metadata.num_tokens], recurrence_scratch, self.state.recurrent, recurrence,
                 self.recurrent_plan.handle, -5.0, None, 1e-6, None, None)
-            gated = self.output_norm(recurrence, z, live=metadata.num_tokens)
+            return self._project_output(recurrence, z, metadata.num_tokens)
         return self.projections["o_proj"](gated.reshape(tokens, -1))
 
 
@@ -666,9 +738,8 @@ class PreparedGlmKDA:
             checkpoint_offsets=zero_ckpt_off, num_seqs=ns_one, num_tokens=live_r,
             scratch=seg_scratch, pool=pool, output=rec_out, lower_bound=-5.0, eps=1e-6,
         )
-        # segment_finalize only reads v (q/k are already prepared inside seg_scratch);
-        # copy v out so the 3x-larger convolved [seg_tokens, 24576] buffer frees immediately.
-        v_only = v.contiguous()
+        # segment_finalize reads strided v directly from convolved.
+        v_only = v
 
         # Per-row FP8 A_r + per-row INT16 B_r + post-conv state = 3.20 MiB/rank (12.81 MiB gathered).
         A_raw = pool[2]
@@ -708,7 +779,10 @@ class PreparedGlmKDA:
         for r in range(w):
             states.append(torch.bmm(states[-1], A_all[r]) + B_all[r])
         s4 = states[w]
-        s_in = torch.index_select(torch.stack(tuple(states[:w]), dim=0), 0, self.rank_index).squeeze(0)
+        if w == 2:
+            s_in = torch.where(self.rank_index.view(1, 1, 1) == 0, states[0], states[1])
+        else:
+            s_in = torch.index_select(torch.stack(tuple(states[:w]), dim=0), 0, self.rank_index).squeeze(0)
         pool[4].copy_(s_in)
 
         a_log = self.weights["A_log"] if weights is None else weights.A_log
@@ -729,9 +803,8 @@ class PreparedGlmKDA:
 
     def output_shard(self, rec_sh, z_sh, live_sh, *, weights=None):
         """Run fused gated RMSNorm and 64-head output projection on one shard segment."""
-        gated = self.output_norm(rec_sh, z_sh, live=live_sh)
         w = None if weights is None else weights.o_proj
-        return self.projections["o_proj"](gated.reshape(self.output_tokens, 8192), weight=w)
+        return self._project_output(rec_sh, z_sh, live_sh, weight=w)
 
     def commit_state(self, s4, conv_all, metadata):
         """Write this rank's 16 decode heads of final recurrent and convolution state back to DeltaState."""

@@ -12,10 +12,12 @@ from functools import partial
 
 import torch
 from b12x.attention import paged_kv_write, qsa
+from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope, qk_head_norm_mrope
+from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
@@ -291,13 +293,51 @@ class QSAScratch:
 class RowGatherStage:
     """Local row-split QSA work completed before the cross-rank group-ID gather."""
 
-    gate: torch.Tensor
+    projected_qkv: torch.Tensor
     query: torch.Tensor
     metadata: object
     bindings: dict
     dynamic: dict
     common_constants: list
     send: torch.Tensor
+
+
+def _can_fuse_output_gate(
+    o_proj,
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    req_ids: torch.Tensor,
+    *,
+    tokens: int,
+    q_heads: int,
+) -> bool:
+    unbiased_supported = (
+        type(o_proj) is UnquantizedProjection and o_proj.bias is None
+    ) or (
+        type(o_proj) is QuantizedProjection
+        and o_proj.bias is None
+        and type(o_proj.weight) is MXFP8LinearWeight
+    )
+    return (
+        unbiased_supported
+        and type(q_heads) is int
+        and q_heads > 0
+        and attended.is_cuda
+        and attended.dtype == torch.bfloat16
+        and projected_qkv.dtype == torch.bfloat16
+        and attended.ndim == 3
+        and tuple(attended.shape) == (tokens, q_heads, 256)
+        and attended.stride(2) == 1
+        and projected_qkv.ndim == 2
+        and projected_qkv.shape[0] == tokens
+        and projected_qkv.shape[1] >= q_heads * 512
+        and projected_qkv.stride(1) == 1
+        and req_ids.ndim == 1
+        and req_ids.shape[0] == tokens
+        and req_ids.dtype in (torch.int32, torch.int64)
+        and req_ids.is_contiguous()
+        and attended.device == projected_qkv.device == req_ids.device
+    )
 
 
 class PreparedAttention:
@@ -621,7 +661,7 @@ class PreparedAttention:
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
         projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
         projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
-        query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
             k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
@@ -636,7 +676,7 @@ class PreparedAttention:
                 ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
                  "num_accepted_tokens", "is_prefilling")}}
         common_constants, send = self.sharded.select_row_runtime(source, bindings, dynamic, self.workspace_bytes)
-        return RowGatherStage(gate, query, metadata, bindings, dynamic, common_constants, send)
+        return RowGatherStage(projected_qkv, query, metadata, bindings, dynamic, common_constants, send)
 
     def gather_row_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
         """Complete only the cross-rank row-split group-ID gather."""
@@ -652,9 +692,31 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=stage.query,
                 selected=stage.bindings["selected_positions"], block_table=stage.metadata.main_block_table,
                 requests=stage.metadata.request_ids, positions=stage.metadata.query_positions)
-        gated = attended.flatten(1) * torch.sigmoid(stage.gate.reshape(self.tokens, self.q_heads * 256))
-        output = self.projections["o_proj"](gated)
-        output.masked_fill_((stage.metadata.request_ids < 0)[:, None], 0)
+        return self._project_output_runtime(attended, stage.projected_qkv, stage.metadata)
+
+    def _project_output_runtime(
+        self,
+        attended: torch.Tensor,
+        projected_qkv: torch.Tensor,
+        metadata,
+    ) -> torch.Tensor:
+        o_proj = self.projections["o_proj"]
+        req_ids = metadata.request_ids
+        if _can_fuse_output_gate(
+            o_proj,
+            attended,
+            projected_qkv,
+            req_ids,
+            tokens=self.tokens,
+            q_heads=self.q_heads,
+        ):
+            gated = qsa_gate_mask(attended, projected_qkv, req_ids, q_heads=self.q_heads)
+            return o_proj(gated)
+        q_width = self.q_heads * 512
+        gate = projected_qkv[:, :q_width].view(self.tokens, self.q_heads, 512)[..., 256:]
+        gated = attended.flatten(1) * torch.sigmoid(gate.reshape(self.tokens, self.q_heads * 256))
+        output = o_proj(gated)
+        output.masked_fill_((req_ids < 0)[:, None], 0)
         return output
 
     def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
@@ -734,7 +796,7 @@ class PreparedAttention:
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
-        query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
             k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
@@ -764,7 +826,4 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
-        gated = attended.flatten(1) * torch.sigmoid(gate.reshape(self.tokens, self.q_heads * 256))
-        output = self.projections["o_proj"](gated)
-        output.masked_fill_((metadata.request_ids < 0)[:, None], 0)
-        return output
+        return self._project_output_runtime(attended, projected_qkv, metadata)

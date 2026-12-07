@@ -584,7 +584,6 @@ def main() -> None:
     )
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.components.sm103_expert_mover import (
-        PredictorConfig,
         SM103ExpertMoverRuntime,
         query_green_context_compute_sms,
     )
@@ -673,17 +672,7 @@ def main() -> None:
                 worker_sm_count=parallax.worker_sm_count,
                 queue_capacity=parallax.queue_capacity,
             )
-            mover.attach_predictors(
-                PredictorConfig(
-                    decay_shift=parallax.decay_shift,
-                    promote_threshold=parallax.promote_threshold,
-                    min_age_steps=parallax.min_age_steps,
-                    interval_steps=parallax.interval_steps,
-                    cooldown_steps=parallax.cooldown_steps,
-                    max_enqueues=0,
-                    max_predict_rows=parallax.max_predict_rows,
-                )
-            )
+            mover.attach_predictors(parallax.predictor_config(max_enqueues=0))
 
             scale_scratch = Nvfp4CsfSharedScaleScratch.allocate(
                 text.experts, parallax.hbm_slots, text.hidden, text.intermediate, device, num_host_experts=text.experts

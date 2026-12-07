@@ -75,7 +75,7 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
         assert costs.page_bytes == layers * layer(tokens)
 
 
-@pytest.mark.parametrize("alias,world_size", [("qwen3.8-27b", 1), ("kimi-k3-mxfp4-csf", 16),
+@pytest.mark.parametrize("alias,world_size", [("qwen3.8-27b", 1), ("kimi-k3", 16),
     ("mimo-v2.6-pro-mopd", 2), ("mimo-v2.6-pro-mopd", 4), ("mimo-v2.6-pro-mopd", 8),
     ("mimo-v2.6-flash-rl", 2), ("mimo-v2.6-flash-rl", 4), ("nemotron-bolt-24gb", 1)])
 @pytest.mark.parametrize("drafting", [False, True])
@@ -521,7 +521,7 @@ def test_deepseek41_recipe_defaults_and_adapter_preserve_packed_gpu_planning(mon
     ("deepseek-v4-flash", {}),
     ("mimo-v2.6-pro-mopd", {}),
     ("mimo-v2.6-flash-rl", {}),
-    ("kimi-k3-mxfp4-csf", {"draft_checkpoint": Path("dspark")}),
+    ("kimi-k3", {"draft_checkpoint": Path("dspark")}),
     ("nemotron-bolt-24gb", {"draft_checkpoint": Path("lilicorr")}),
 ])
 def test_parallel_recipe_defaults_capture_ragged_rows_at_declared_width(alias, options):

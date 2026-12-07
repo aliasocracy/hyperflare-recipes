@@ -11,9 +11,6 @@ import torch
 
 from ignition.preparation import runtime_core_pb2 as proto
 from ignition.preparation.rebuild_manifest import rebuild_weights_metadata, validate_weights, weight_views
-from helios.tests.signing import publisher
-from tests.preparation.test_core_snapshot import native, assert_native
-from tests.preparation import test_core_protection as fixtures
 
 
 @dataclass
@@ -76,11 +73,32 @@ def test_invalid_weight_catalog_cannot_be_used_for_preparation(change):
     with pytest.raises(ValueError): validate_weights(bundle)
 
 
+@pytest.fixture
+def native():
+    import inspect
+
+    try:
+        from tests.preparation.test_core_snapshot import native as native_fixture
+    except ImportError:
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
+    fn = getattr(native_fixture, "__wrapped__", native_fixture)
+    result = fn()
+    if inspect.isgenerator(result):
+        yield from result
+    else:
+        yield result
+
+
 def test_manifest_is_authenticated_with_shared_and_rank_metadata(native, tmp_path):
+    try:
+        from helios.tests.signing import publish_legacy as publish, publisher
+        from tests.preparation import test_core_protection as fixtures
+        from tests.preparation.test_core_snapshot import assert_native
+    except ImportError:
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
     index = proto.ModelIndex(version=4, ranks=[proto.BundleIndex()])
     index.rebuild.version = 1
     index.rebuild.recipe = 'signed-recipe'
-    from helios.tests.signing import publish_legacy as publish
     path = tmp_path / 'model.safetensors'
     publish(path, index, [], publisher=publisher())
     assert_native(native, path)

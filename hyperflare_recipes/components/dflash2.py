@@ -11,12 +11,29 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
+from hyperflare_recipes.components.dflash2_geometry import conv_channels, conv_geometry
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+from hyperflare_recipes.components.grouped_convolution import (
+    PreparedGroupedConvolution, can_qwen3_rmsnorm, qwen3_rmsnorm,
+)
+from hyperflare_recipes.components.head_norm_rope import (
+    can_context_kv_qwen3_norm_rope_scatter,
+    can_qkv_qwen3_norm_rope,
+    context_kv_qwen3_norm_rope_scatter,
+    qkv_qwen3_norm_rope,
+    rotary_cos_sin as _rotary_cos_sin,
+)
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.paged_attention import (
+    PreparedPagedAttention,
+    PreparedPagedKVWriter,
+    _FunctionalPagedKVWriter,
+)
 from hyperflare_recipes.components.paged_batch import rotary_positions
+from hyperflare_recipes.components.shortlist_topk import (
+    can_shortlist_topk, shortlist_topk, shortlist_topk_merge, shortlist_topk_pack,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -149,6 +166,88 @@ class PreparedContext:
                 slots, session=session, name=f"{name}.{index}.write",
                 caller_owned_placeholders=True).functional()
             self.layers.append((norm, writer))
+        self._fused_scatter = self._prepare_fused_scatter(pool)
+
+    def _prepare_fused_scatter(self, pool):
+        if not self.layers or self.value_dim != self.key_dim:
+            return None
+        base = getattr(pool, "reserved_backing", None)
+        if base is None:
+            base = getattr(pool, "backing", None)
+        if (not isinstance(base, torch.Tensor) or not base.is_cuda or base.dtype != torch.uint8
+                or base.ndim != 2 or base.shape[0] <= 0 or base.shape[1] <= 0
+                or base.stride(0) <= 0 or base.stride(1) != 1):
+            return None
+        first_norm = self.layers[0][0]
+        if not isinstance(first_norm, Qwen3RMSNorm):
+            return None
+        eps = first_norm.variance_epsilon
+        base_ptr, storage_ptr = base.data_ptr(), base.untyped_storage().data_ptr()
+        expected_shape = (base.shape[0], self.window, self.kv_heads, self.key_dim)
+        tok_stride = head_stride = None
+        k_weights_list, offset_pairs = [], []
+        for norm, writer in self.layers:
+            if (not isinstance(norm, Qwen3RMSNorm) or norm.variance_epsilon != eps
+                    or not norm.weight.is_cuda or norm.weight.device != base.device
+                    or norm.weight.dtype != torch.bfloat16 or norm.weight.shape != (self.key_dim,)
+                    or not norm.weight.is_contiguous() or type(writer) is not _FunctionalPagedKVWriter):
+                return None
+            for scale_name in ("k_scale", "v_scale"):
+                scale = writer.arguments.get(scale_name)
+                if scale is not None and (scale.numel() != 1 or float(scale.item()) != 1.0):
+                    return None
+            k_cache, v_cache = writer.arguments.get("k_cache"), writer.arguments.get("v_cache")
+            if k_cache is None or v_cache is None:
+                return None
+            pair = []
+            for cache in (k_cache, v_cache):
+                if (not cache.is_cuda or cache.device != base.device or cache.dtype != torch.float8_e4m3fn
+                        or cache.shape != expected_shape or cache.stride(0) != base.stride(0)
+                        or cache.stride(3) != 1 or cache.stride(1) < 0 or cache.stride(2) < 0
+                        or cache.untyped_storage().data_ptr() != storage_ptr):
+                    return None
+                if tok_stride is None:
+                    tok_stride, head_stride = cache.stride(1), cache.stride(2)
+                elif (cache.stride(1), cache.stride(2)) != (tok_stride, head_stride):
+                    return None
+                ring_span = (self.window - 1) * tok_stride + (self.kv_heads - 1) * head_stride + self.key_dim
+                offset = cache.data_ptr() - base_ptr
+                if offset < 0 or offset + ring_span > base.shape[1]:
+                    return None
+                pair.append(offset)
+            k_weights_list.append(norm.weight)
+            offset_pairs.append(pair)
+        k_weights = persistent_copy(torch.stack(k_weights_list, dim=0).contiguous())
+        kv_offsets = persistent_copy(torch.tensor(offset_pairs, dtype=torch.int64, device=base.device))
+        return (base, k_weights, kv_offsets, tok_stride, head_stride, eps,
+                tuple(norm for norm, _ in self.layers), tuple(writer for _, writer in self.layers))
+
+    def _try_fused_kv_scatter(self, kv, rope, slots) -> bool:
+        fused = getattr(self, "_fused_scatter", None)
+        if (fused is None or not kv.is_cuda or kv.dtype != torch.bfloat16
+                or self.inverse.ndim != 1 or self.inverse.numel() * 2 != self.key_dim
+                or rope.device != kv.device or self.inverse.device != kv.device
+                or rope.ndim not in (1, 2) or rope.shape[0] != kv.shape[0]):
+            return False
+        cache_base, k_weights, kv_offsets, tok_stride, head_stride, eps, orig_norms, orig_writers = fused
+        if len(self.layers) != len(orig_norms):
+            return False
+        for (norm, writer), orig_norm, orig_writer in zip(self.layers, orig_norms, orig_writers, strict=True):
+            if norm is not orig_norm or writer is not orig_writer or not isinstance(norm, Qwen3RMSNorm):
+                return False
+        if not can_context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, None, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, value_dim=self.value_dim, eps=eps,
+        ):
+            return False
+        cos_sin = _rotary_cos_sin(rope, self.inverse, kv.dtype)
+        context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, cos_sin, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, eps=eps,
+        )
+        return True
 
     def functional(self):
         return self
@@ -176,8 +275,14 @@ class PreparedContext:
             # Metadata of a pool with a rotary offset region carries per-axis positions.
             rope = axes[indices] if self.compact else axes
         slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
-        projected = self.norm(self.gather(self.project(auxiliary)))
+        gathered = self.gather(self.project(auxiliary))
+        if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
+            projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
+        else:
+            projected = self.norm(gathered)
         kv = self.project_kv(projected)
+        if self._try_fused_kv_scatter(kv, rope, slots):
+            return
         key_shape = (auxiliary.shape[0], self.kv_heads, self.key_dim)
         width = self.kv_heads * self.key_dim
         chunks = kv.view(auxiliary.shape[0], len(self.layers), width + self.kv_heads * self.value_dim)
@@ -227,6 +332,7 @@ class DraftScratch:
 def _draft_templates(config, shard, scratch, device, *, examples=None):
     attention, text = config.attention, config.text
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
+    coefficients_width = conv_channels(config)
     heads, kv_heads = attention.local(shard)
     rows = tokens // block
     pages = rows * ((attention.window + block + PAGE_TOKENS - 1) // PAGE_TOKENS)
@@ -257,7 +363,7 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
         local_logits=empty("local_logits", (tokens, scratch.local_vocabulary_size)),
         gathered_logits=empty("gathered_logits", (tokens, scratch.local_vocabulary_size * shard.world_size)),
         convolution={
-            "coefficients": empty("convolution.coefficients", (tokens, 2 * 2 * hidden // 16)),
+            "coefficients": empty("convolution.coefficients", (tokens, coefficients_width)),
             "before": empty("convolution.before", (tokens, hidden)),
             "after": empty("convolution.after", (tokens, hidden)),
         },
@@ -268,21 +374,21 @@ class DraftAttention:
     """GQA over accepted context followed by a parallel proposal block (causality driven by config.is_causal)."""
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
-                 runtime, coordinator, session, name, workspace):
+                 runtime, coordinator, session, name, workspace, inverse=None):
         a, self.window = config.attention, config.attention.window
         self.block_size = scratch.block_size
         self.qkv = prepare_projection(source, weights.qkv, scratch.qkv,
             session=session, name=name + ".qkv", workspace=workspace).functional(session=session)
         self.q_norm = _norm(weights.query_norm, config.text["rms_norm_eps"])
         self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
-        self.inverse = _inverse(a, source.device)
+        self.inverse = _inverse(a, source.device) if inverse is None else inverse
         self.history_key, self.history_value = (pool.reserved_region(f"draft{index}.{kind}")
                                                for kind in ("key", "value"))
         rows = metadata.lengths.numel()
         count = (a.window + self.block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
             scratch.window_key[:rows * count], scratch.window_value[:rows * count], metadata,
-            session=session, name=name + ".staging").functional(session=session)
+            zero_pad=False, session=session, name=name + ".staging").functional(session=session)
         self.pages = persistent_copy(
             torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count))
         staged_key = scratch.window_key[:rows * count]
@@ -305,12 +411,37 @@ class DraftAttention:
     def functional(self):
         return self
 
-    def project(self, source, metadata):
+    def project(self, source, metadata, *, rotary_cos_sin=None):
         m = metadata
-        q_width = self.query_shape[1] * self.query_shape[2]
-        kv_width = self.key_shape[1] * self.key_shape[2]
+        q_heads, key_dim = self.query_shape[1], self.query_shape[2]
+        kv_heads, value_dim = self.key_shape[1], self.value_shape[2]
+        q_width = q_heads * key_dim
+        kv_width = kv_heads * key_dim
         projected = self.qkv(source)
-        q, k, v = projected.split((q_width, kv_width, self.value_shape[1] * self.value_shape[2]), -1)
+        if (isinstance(self.q_norm, Qwen3RMSNorm) and isinstance(self.k_norm, Qwen3RMSNorm)
+                and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+                and projected.shape[0] == self.query_shape[0]
+                and self.key_shape[2] == key_dim and self.value_shape[1] == kv_heads
+                and self.inverse.ndim == 1 and self.inverse.numel() * 2 == key_dim
+                and projected.is_cuda and projected.dtype == torch.bfloat16):
+            cos_sin = rotary_cos_sin
+            if cos_sin is None:
+                rope_pos = rotary_positions(m)
+                if (rope_pos.device == projected.device and self.inverse.device == projected.device
+                        and rope_pos.ndim in (1, 2) and rope_pos.shape[0] == projected.shape[0]):
+                    cos_sin = _rotary_cos_sin(rope_pos, self.inverse, projected.dtype)
+            if cos_sin is not None and can_qkv_qwen3_norm_rope(
+                projected, self.q_norm.weight, self.k_norm.weight, cos_sin,
+                q_heads=q_heads, kv_heads=kv_heads, head_dim=key_dim, value_dim=value_dim,
+                eps=self.q_norm.variance_epsilon,
+            ):
+                query, key, value = qkv_qwen3_norm_rope(
+                    projected, self.q_norm.weight, self.k_norm.weight, cos_sin,
+                    q_heads=q_heads, kv_heads=kv_heads, head_dim=key_dim,
+                    eps=self.q_norm.variance_epsilon,
+                )
+                return projected, query, key, value
+        q, k, v = projected.split((q_width, kv_width, kv_heads * value_dim), -1)
         query = _rotary(self.q_norm(q.view(self.query_shape)), rotary_positions(m), self.inverse)
         key = _rotary(self.k_norm(k.view(self.key_shape)), rotary_positions(m), self.inverse)
         value = v.view(self.value_shape).contiguous()
@@ -323,13 +454,16 @@ class DraftAttention:
         return self.attention(query, k_cache=staged_key, v_cache=staged_value,
                               cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
 
-    def __call__(self, source, metadata):
-        _, query, key, value = self.project(source, metadata)
+    def __call__(self, source, metadata, *, rotary_cos_sin=None):
+        _, query, key, value = self.project(source, metadata, rotary_cos_sin=rotary_cos_sin)
         attended = self.attend(query, key, value, metadata)
         return self.reduce(self.output(attended.flatten(1)))
 
 
 class PreparedDraft:
+    logit_slice = None
+    logit_pre_sliced = False
+    selector_pre_sliced = False
     embedding_norm = None
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, embedding_runtime,
@@ -337,14 +471,36 @@ class PreparedDraft:
                  output_multiplier, final_logit_softcapping, examples=None,
                  convolution_runtime=None, templates=None, attention_factory=DraftAttention,
                  shortlist_only=False, shortlist_runtime=None,
+                 logit_slice: tuple[int, int] | None = None,
                  selector_softcap_mode="before_correction", valid_vocabulary=None,
                  embedding_norm_weight=None):
         if selector_softcap_mode not in ("before_correction", "after_correction"):
             raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
+        rows = metadata.starts.numel()
+        if rows <= 0 or scratch.tokens != rows * scratch.block_size:
+            raise ValueError("DFlash2 draft requires complete proposal blocks for every batch row")
+        if logit_slice is not None:
+            if metadata.sample_indices.numel() != scratch.tokens:
+                raise ValueError("draft logit_slice requires sample indices covering every block position")
+            if (not isinstance(logit_slice, tuple) or len(logit_slice) != 2
+                    or type(logit_slice[0]) is not int or type(logit_slice[1]) is not int):
+                raise ValueError("draft logit_slice must be an integer (start, stop) pair")
+            start, stop = logit_slice
+            if not 0 <= start < stop <= scratch.block_size:
+                raise ValueError(
+                    f"draft logit_slice {(start, stop)} must satisfy 0 <= start < stop <= {scratch.block_size}"
+                )
+            self.logit_slice = (start, stop)
+            self.logit_pre_sliced = True
+            self.selector_pre_sliced = True
+            output_positions = stop - start
+        else:
+            output_positions = scratch.block_size
+        head_rows = rows * output_positions
         valid_vocab = scratch.vocabulary_size if valid_vocabulary is None else valid_vocabulary
-        self.logit_shape = (scratch.tokens, valid_vocab)
+        self.logit_shape = (head_rows, valid_vocab)
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
-        self.local_logit_shape = (scratch.tokens, scratch.local_vocabulary_size)
+        self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
         s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
              if templates is None else templates)
@@ -352,18 +508,22 @@ class PreparedDraft:
             runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
+        _, conv_group = conv_geometry(c)
+        shared_inverse = (_inverse(c.attention, embedding.device)
+                          if attention_factory is DraftAttention and weights.draft.layers else None)
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
             attention_source, mlp_source = s.convolution["before"], s.convolution["before"]
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=scratch.block_size,
-                group_size=16, session=session, name=prefix + "." + kind, buffers=s.convolution,
+                group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
                 coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
                 operation.functional(session=session)
+            attention_kwargs = {"inverse": shared_inverse} if shared_inverse is not None else {}
             attention = attention_factory(index, layer, attention_source, c, weights.shard, s, metadata, pool,
                 runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
-                workspace=workspace)
+                workspace=workspace, **attention_kwargs)
             mlp = PreparedMLP(mlp_source, layer.mlp, s.mlp.gate_up, s.mlp.intermediate, s.mlp.output,
                 session=session, name=prefix + ".mlp", workspace=workspace).functional(session=session)
             reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=runtime, coordinator=coordinator,
@@ -376,10 +536,13 @@ class PreparedDraft:
         self.top_k = c.text["dflash_config"]["selector_top_k"]
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
+        head_hidden = s.hidden[:head_rows]
+        head_local_logits = s.local_logits[:head_rows]
+        head_gathered_logits = s.gathered_logits[:head_rows]
         if self.shortlist_output:
             if self.world_size > 1 and shortlist_runtime is None:
                 raise ValueError("distributed DFlash2 shortlist selection requires shortlist_runtime")
-            self.head = PreparedVocabularyProjection(s.hidden, head, s.local_logits, s.local_logits,
+            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_local_logits,
                 runtime=None, coordinator=coordinator, session=session, name=name + ".head",
                 activation_mode="a16", workspace=workspace, gather=False).functional(session=session)
             self.vocab_offset = persistent_copy(torch.tensor(
@@ -387,23 +550,23 @@ class PreparedDraft:
             if self.world_size > 1:
                 self.shortlist_cols = ((self.top_k * 4 + 63) // 64) * 64
                 send = declaration_tensor(examples, "dflash.draft.shortlist_send",
-                    (scratch.tokens, self.shortlist_cols), torch.bfloat16, embedding.device)
+                    (head_rows, self.shortlist_cols), torch.bfloat16, embedding.device)
                 gathered = declaration_tensor(examples, "dflash.draft.shortlist_gathered",
-                    (scratch.tokens, self.shortlist_cols * self.world_size), torch.bfloat16, embedding.device)
+                    (head_rows, self.shortlist_cols * self.world_size), torch.bfloat16, embedding.device)
                 self.shortlist_gather = PreparedAllGather(send, gathered, runtime=shortlist_runtime,
                     coordinator=coordinator, session=session, name=name + ".shortlist_gather").functional(session=session)
             else:
                 self.shortlist_cols = 0
                 self.shortlist_gather = None
         else:
-            self.head = PreparedVocabularyProjection(s.hidden, head, s.local_logits, s.gathered_logits,
+            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_gathered_logits,
                 runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
                 activation_mode="a16", workspace=workspace).functional(session=session)
             self.vocab_offset = None
             self.shortlist_cols = 0
             self.shortlist_gather = None
         post_softcap = final_logit_softcapping if selector_softcap_mode == "after_correction" else None
-        self.selector = PreparedCandidateSelector(s.hidden.view(-1, scratch.block_size, s.hidden.shape[-1]),
+        self.selector = PreparedCandidateSelector(head_hidden.view(rows, output_positions, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
             name=name + ".selector", post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
         self.block_size = scratch.block_size
@@ -412,17 +575,47 @@ class PreparedDraft:
         self.multiplier = output_multiplier
         self.softcap = final_logit_softcapping if selector_softcap_mode == "before_correction" else None
 
+    @property
+    def _output_positions(self) -> int:
+        return self.block_size if self.logit_slice is None else self.logit_slice[1] - self.logit_slice[0]
+
     def release_outputs(self):
         return self
 
     def _shortlist_from_local_logits(self, local_logits):
         local_vocab = local_logits.shape[-1]
         padded = local_vocab * self.world_size != self.vocabulary_size
+        monotonic = self.multiplier > 0 and (self.softcap is None or self.softcap > 0)
+        if monotonic and can_shortlist_topk(
+            local_logits, self.vocab_offset, top_k=self.top_k,
+            vocabulary_size=self.vocabulary_size, world_size=self.world_size,
+            shortlist_cols=self.shortlist_cols if self.shortlist_gather is not None else 0,
+        ):
+            if self.shortlist_gather is not None:
+                packet = shortlist_topk_pack(
+                    local_logits, self.vocab_offset, top_k=self.top_k,
+                    vocabulary_size=self.vocabulary_size,
+                    multiplier=self.multiplier, softcap=self.softcap,
+                    padded=padded, shortlist_cols=self.shortlist_cols,
+                )
+                gathered = self.shortlist_gather(packet)
+                unary, ids = shortlist_topk_merge(
+                    gathered, top_k=self.top_k,
+                    world_size=self.world_size, shortlist_cols=self.shortlist_cols,
+                )
+            else:
+                unary, ids = shortlist_topk(
+                    local_logits, self.vocab_offset, top_k=self.top_k,
+                    vocabulary_size=self.vocabulary_size,
+                    multiplier=self.multiplier, softcap=self.softcap,
+                    padded=padded,
+                )
+            positions = self._output_positions
+            return unary.view(-1, positions, self.top_k), ids.view(-1, positions, self.top_k)
         valid_col = None
         if padded:
             col_ids = torch.arange(local_vocab, device=local_logits.device, dtype=torch.int32) + self.vocab_offset
             valid_col = col_ids < self.vocabulary_size
-        monotonic = self.multiplier > 0 and (self.softcap is None or self.softcap > 0)
         if monotonic:
             if padded:
                 local_logits = torch.where(valid_col[None, :], local_logits, -torch.inf)
@@ -455,32 +648,107 @@ class PreparedDraft:
             all_ids = g_words[:, :, self.top_k:2 * self.top_k].reshape(local_logits.shape[0], self.world_size * self.top_k)
             unary, best = all_vals.topk(self.top_k, dim=-1, sorted=False)
             ids = all_ids.gather(-1, best)
-        return unary.view(-1, self.block_size, self.top_k), ids.long().view(-1, self.block_size, self.top_k)
+        positions = self._output_positions
+        return unary.view(-1, positions, self.top_k), ids.long().view(-1, positions, self.top_k)
 
     def forward(self, metadata):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         if self.embedding_norm is not None:
             embedding = self.embedding_norm(embedding)
-        for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
-            normalized = norm(embedding)
-            attention_input, attention_coefficients = conv.prepare(normalized)
-            attention_output = attention(attention_input, metadata=m)
-            embedding = embedding + conv.finish(attention_output, attention_coefficients)
-            normalized = post_norm(embedding)
-            mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
-            mlp_output = reduce(mlp(mlp_input))
-            embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
-        hidden = self.norm(embedding[m.sample_indices])
+        sample_indices = m.sample_indices
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            sample_indices = sample_indices.view(-1, self.block_size)[:, start:stop].reshape(-1)
+        num_layers = len(self.layers)
+        if num_layers == 0:
+            if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(
+                embedding, self.norm.weight, indices=sample_indices
+            ):
+                hidden = qwen3_rmsnorm(
+                    embedding, self.norm.weight, self.norm.variance_epsilon, indices=sample_indices
+                )
+            else:
+                hidden = self.norm(embedding[sample_indices])
+        else:
+            first_norm = self.layers[0][0]
+            if isinstance(first_norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(embedding, first_norm.weight):
+                normalized = qwen3_rmsnorm(embedding, first_norm.weight, first_norm.variance_epsilon)
+            else:
+                normalized = first_norm(embedding)
+            cached_inverse = None
+            cached_cos_sin = None
+            rope_pos = None
+            for layer_index, (_, conv, attention, post_norm, mlp_conv, mlp, reduce) in enumerate(self.layers):
+                attention_input, attention_coefficients = conv.prepare(normalized)
+                if type(attention) is DraftAttention:
+                    inv = attention.inverse
+                    if inv is cached_inverse:
+                        cos_sin = cached_cos_sin
+                    else:
+                        cos_sin = None
+                        if (isinstance(attention.q_norm, Qwen3RMSNorm)
+                                and isinstance(attention.k_norm, Qwen3RMSNorm)
+                                and inv.is_cuda and inv.ndim == 1
+                                and attention_input.is_cuda and attention_input.dtype == torch.bfloat16):
+                            if rope_pos is None:
+                                rope_pos = rotary_positions(m)
+                            if (rope_pos.device == inv.device and rope_pos.ndim in (1, 2)
+                                    and rope_pos.shape[0] == attention_input.shape[0]):
+                                cos_sin = _rotary_cos_sin(rope_pos, inv, attention_input.dtype)
+                                cached_inverse = inv
+                                cached_cos_sin = cos_sin
+                    attention_output = attention(attention_input, metadata=m, rotary_cos_sin=cos_sin)
+                else:
+                    attention_output = attention(attention_input, metadata=m)
+                if (isinstance(conv, PreparedGroupedConvolution) and isinstance(post_norm, Qwen3RMSNorm)
+                        and conv.can_fuse_residual_norm(
+                            attention_output, attention_coefficients, embedding, post_norm.weight
+                        )):
+                    embedding, normalized = conv.finish_residual_norm(
+                        attention_output, attention_coefficients, embedding,
+                        post_norm.weight, post_norm.variance_epsilon,
+                    )
+                else:
+                    embedding = embedding + conv.finish(attention_output, attention_coefficients)
+                    normalized = post_norm(embedding)
+                mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
+                mlp_output = reduce(mlp(mlp_input))
+                if layer_index + 1 < num_layers:
+                    next_norm = self.layers[layer_index + 1][0]
+                    if (isinstance(mlp_conv, PreparedGroupedConvolution) and isinstance(next_norm, Qwen3RMSNorm)
+                            and mlp_conv.can_fuse_residual_norm(
+                                mlp_output, mlp_coefficients, embedding, next_norm.weight
+                            )):
+                        embedding, normalized = mlp_conv.finish_residual_norm(
+                            mlp_output, mlp_coefficients, embedding,
+                            next_norm.weight, next_norm.variance_epsilon,
+                        )
+                    else:
+                        embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
+                        normalized = next_norm(embedding)
+                else:
+                    if (isinstance(mlp_conv, PreparedGroupedConvolution) and isinstance(self.norm, Qwen3RMSNorm)
+                            and mlp_conv.can_fuse_residual_norm(
+                                mlp_output, mlp_coefficients, embedding, self.norm.weight, indices=sample_indices
+                            )):
+                        hidden = mlp_conv.finish_residual_norm(
+                            mlp_output, mlp_coefficients, embedding,
+                            self.norm.weight, self.norm.variance_epsilon, indices=sample_indices,
+                        )
+                    else:
+                        embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
+                        hidden = self.norm(embedding[sample_indices])
+        positions = self._output_positions
         if self.shortlist_output:
             local_logits = self.head(hidden)
             shortlist = self._shortlist_from_local_logits(local_logits)
-            selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+            selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
             return hidden, shortlist, selector_features
         logits = self.head(hidden)
         unary = logits[:, :self.vocabulary_size].float() * self.multiplier
         logits = unary if self.softcap is None else (unary / self.softcap).tanh() * self.softcap
-        selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+        selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
         return hidden, logits, selector_features
 
     def __call__(self, metadata):
@@ -573,7 +841,7 @@ class PooledDraftAttention:
         count = (a.window + block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staged_key, self.staged_value = scratch.window_key[:rows * count], scratch.window_value[:rows * count]
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
-            self.staged_key, self.staged_value, metadata, session=session, name=name + ".staging")
+            self.staged_key, self.staged_value, metadata, zero_pad=False, session=session, name=name + ".staging")
         self.pages = torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count)
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,

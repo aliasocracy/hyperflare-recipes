@@ -39,12 +39,13 @@ def test_markov_bias_and_sampled_distribution_replay():
     with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
         markov = PreparedMarkov(weights, pending, runtime=None, coordinator=None,
                                 session=session, name="kimi.markov")
+        markov_logits = torch.empty((batch, vocab), device=device, dtype=torch.float32)
         proposal = PreparedDraftDistribution(torch.zeros(batch, 1, vocab, device=device), state,
             slots, epochs, live, prefix, seed=seeds, offset=offsets, sampled=torch.zeros_like(seeds))
-        proposal.bind_logits(head, markov.logits)
+        proposal.bind_logits(head, markov_logits)
         proposal.prepare()
         def forward():
-            markov()
+            markov_logits.copy_(markov(pending))
             proposal()
         compiled = compile_forward(forward)
         compiled()
@@ -56,12 +57,21 @@ def test_markov_bias_and_sampled_distribution_replay():
             for iteration in range(12):
                 pending.copy_((torch.arange(batch, device=device) + iteration) % vocab)
                 offsets.fill_(4 * iteration)
+                torch.cuda.synchronize()
+                allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
                 graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
                 expected = weights.draft.markov_embedding[pending].float() @ weights.draft.markov_head.float().T
-                torch.testing.assert_close(markov.logits, expected, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(markov_logits, expected, rtol=1e-5, atol=1e-6)
                 assert proposal.valid.all()
                 assert (proposal.probabilities[:, 0].count_nonzero(-1) > 1).all()
                 torch.testing.assert_close(proposal.probabilities.sum(-1), torch.ones(batch, 1, device=device))
+                values, ids = (head.float() + expected).double().topk(64, dim=-1)
+                expected_probs = torch.zeros((batch, vocab), dtype=torch.float64, device=device)
+                expected_probs.scatter_(1, ids, values.softmax(-1))
+                torch.testing.assert_close(proposal.probabilities[:, 0].double(), expected_probs,
+                                           atol=1e-6, rtol=1e-5)
                 observed.append(proposal.sampled.clone())
             assert torch.stack(observed).unique().numel() > batch
         finally:

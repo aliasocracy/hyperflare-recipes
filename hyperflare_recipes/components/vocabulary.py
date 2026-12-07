@@ -12,6 +12,38 @@ from hyperflare_recipes.components.collectives import PreparedAllGather
 from .linear import QuantizedProjection, UnquantizedProjection
 
 
+class WidenedQuantizedProjection:
+    """A b12x projection of BF16 rows by a packed weight, delivered as FP32 rows.
+
+    b12x's packed-weight kernels accumulate in FP32 and store BF16. This projection
+    widens that BF16 result, so a consumer of FP32 logits binds a quantized vocabulary
+    shard with the output layout it gives an unquantized one. `rounded` is the BF16
+    declaration storage of the kernel's output, `[rows, weight.out_features]`.
+    """
+
+    def __init__(self, source, weight, output, *, session, name, activation_mode="a16", workspace=None,
+                 rounded=None):
+        if output.dtype != torch.float32 or output.shape != (source.shape[0], weight.out_features):
+            raise ValueError("widened projection requires an FP32 [rows, out_features] output")
+        if rounded is None:
+            rounded = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
+        elif rounded.shape != output.shape or rounded.dtype != torch.bfloat16 or rounded.device != output.device:
+            raise ValueError("widened projection requires BF16 kernel output storage of the FP32 output's shape")
+        self.output = output
+        self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
+                                              activation_mode=activation_mode, workspace=workspace)
+
+    def functional(self, *, session):
+        """Allocate the kernel's BF16 output and the FP32 result inside each forward."""
+        self.projection.functional(session=session)
+        self.output = None
+        return self
+
+    def __call__(self, source):
+        projected = self.projection(source)
+        return projected.float() if self.output is None else self.output.copy_(projected)
+
+
 class PreparedVocabularyProjection:
     """Project replicated hidden rows with a contiguous vocabulary weight shard.
 
@@ -47,7 +79,8 @@ class PreparedVocabularyProjection:
             self.projection = TensorFP8Projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         else:
-            self.projection = QuantizedProjection(source, weight, local_output,
+            projection = WidenedQuantizedProjection if local_output.dtype == torch.float32 else QuantizedProjection
+            self.projection = projection(source, weight, local_output,
                 session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace)
         self.local_only = not gather
         if self.local_only:
@@ -117,6 +150,34 @@ class PreparedVocabularyProjection:
 _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
+def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
+    """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    global_scale = (6.0 * 448.0) / max_abs.float().clamp_min(1e-8)
+    values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
+    scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
+    bounds = torch.tensor(_E2M1_BOUNDS, device=device)
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        block = read_chunk(start, end).view(-1, columns // 16, 16)
+        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
+        effective = scale.float() / global_scale
+        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
+        codes = (
+            torch.bucketize(quantized.abs(), bounds, out_int32=True).to(torch.uint8)
+            | ((quantized < 0).to(torch.uint8) << 3)
+        )
+        codes = codes.view(-1, columns)
+        values[start:end] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        scales[start:end] = scale.view(-1, columns // 16)
+    gain = persistent_empty((1,), dtype=torch.float32, device=device)
+    gain.copy_((1.0 / global_scale).reshape(1).float())
+    return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+                       global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
+
+
 @torch.no_grad()
 def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
@@ -125,9 +186,8 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     proposal distribution only has to be the q that generated it, so verification
     keeps the BF16 head and stays exact.
     """
-    from b12x.quantization import swizzle_block_scale
-    from b12x.gemm.blockscaled import pack_weight
-
+    if rows_per_chunk < 1:
+        raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
     rows, columns = weight.shape
     # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
     if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
@@ -135,28 +195,99 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
     for start in range(0, rows, rows_per_chunk):
         max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
-    global_scale = (6.0 * 448.0) / max_abs.float().clamp_min(1e-8)
-    values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=weight.device)
-    scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=weight.device)
-    bounds = torch.tensor(_E2M1_BOUNDS, device=weight.device)
-    for start in range(0, rows, rows_per_chunk):
-        block = weight[start:start + rows_per_chunk].float().view(-1, columns // 16, 16)
-        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
-        effective = scale.float() / global_scale
-        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
-        codes = (torch.bucketize(quantized.abs(), bounds) | ((quantized < 0).long() << 3)).to(torch.uint8)
-        codes = codes.view(-1, columns)
-        values[start:start + rows_per_chunk] = codes[:, 0::2] | (codes[:, 1::2] << 4)
-        scales[start:start + rows_per_chunk] = scale.view(-1, columns // 16)
-    gain = persistent_empty((1,), dtype=torch.float32, device=weight.device)
-    gain.copy_((1.0 / global_scale).reshape(1).float())
-    return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
-                       global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
+    return _quantize_nvfp4_blocks(
+        rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+        read_chunk=lambda start, end: weight[start:end].float(),
+    )
+
+
+@torch.no_grad()
+def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+    """Quantize a BF16, MXFP8, or block-FP8 draft projection weight to NVFP4 without full BF16 materialization."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from .block_fp8 import BlockFP8Weight
+
+    if rows_per_chunk < 1:
+        raise ValueError("NVFP4 draft projection conversion requires a positive chunk size")
+    if isinstance(weight, torch.Tensor):
+        if (weight.ndim != 2 or weight.dtype != torch.bfloat16
+                or weight.shape[1] % 128 or weight.shape[0] % 64 or not weight.is_contiguous()):
+            raise ValueError(
+                "NVFP4 draft projection requires a contiguous BF16 matrix with 64-aligned rows and 128-aligned columns"
+            )
+        rows, columns = weight.shape
+        max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
+        for start in range(0, rows, rows_per_chunk):
+            max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+        return _quantize_nvfp4_blocks(
+            rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+            read_chunk=lambda start, end: weight[start:end].float(),
+        )
+    if isinstance(weight, MXFP8LinearWeight):
+        vals_fp8 = weight.weight.values
+        if vals_fp8.ndim != 2:
+            raise ValueError("NVFP4 draft projection requires 2D MXFP8 values")
+        rows, columns = vals_fp8.shape
+        device = vals_fp8.device
+        if (vals_fp8.dtype != torch.float8_e4m3fn or columns % 128 or rows % 64
+                or not vals_fp8.is_contiguous() or weight.padded_in_features != columns
+                or weight.in_features != columns):
+            raise ValueError(
+                "NVFP4 draft projection requires contiguous MXFP8 storage of 64-aligned rows and 128-aligned columns"
+            )
+        if weight.weight.scale_rows is None:
+            raise ValueError("NVFP4 draft projection requires MXFP8 weights with retained scale_rows")
+        scales_e8m0 = weight.weight.scale_rows.view(torch.uint8).reshape(rows, columns // 32)
+        max_abs = torch.zeros((), dtype=torch.float32, device=device)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            block_max = vals_fp8[start:end].float().view(-1, columns // 32, 32).abs().amax(-1)
+            scale = torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0)
+            max_abs = torch.maximum(max_abs, (block_max * scale).amax())
+        return _quantize_nvfp4_blocks(
+            rows, columns, device=device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+            read_chunk=lambda start, end: (
+                vals_fp8[start:end].float().view(-1, columns // 32, 32)
+                * torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0).unsqueeze(-1)
+            ),
+        )
+    if isinstance(weight, BlockFP8Weight):
+        vals_fp8 = weight.values
+        scales_fp32 = weight.scales
+        if vals_fp8.ndim != 2:
+            raise ValueError("NVFP4 draft projection requires 2D block-FP8 values")
+        rows, columns = vals_fp8.shape
+        device = vals_fp8.device
+        if (vals_fp8.dtype != torch.float8_e4m3fn or scales_fp32.dtype != torch.float32
+                or rows % 128 or columns % 128
+                or not vals_fp8.is_contiguous() or not scales_fp32.is_contiguous()
+                or scales_fp32.device != device
+                or scales_fp32.shape != (rows // 128, columns // 128)):
+            raise ValueError(
+                "NVFP4 draft projection requires contiguous block-FP8 storage with 128-aligned dimensions and FP32 scales"
+            )
+        max_abs = torch.zeros((), dtype=torch.float32, device=device)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            block_max = vals_fp8[start:end].float().view(-1, columns // 128, 128).abs().amax(-1)
+            row_blocks = torch.arange(start, end, device=device) // 128
+            scale = scales_fp32[row_blocks].abs()
+            max_abs = torch.maximum(max_abs, (block_max * scale).amax())
+        return _quantize_nvfp4_blocks(
+            rows, columns, device=device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+            read_chunk=lambda start, end: (
+                vals_fp8[start:end].float().view(-1, columns // 128, 128)
+                * scales_fp32[torch.arange(start, end, device=device) // 128].unsqueeze(-1)
+            ),
+        )
+    raise ValueError(
+        f"NVFP4 draft projection requires BF16, MXFP8LinearWeight, or BlockFP8Weight; got {type(weight).__name__}"
+    )
 
 
 @torch.no_grad()
 def mxfp8_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
-    """Prepare an MXFP8 proposal head while retaining the BF16 target weights.
+    """Quantize a BF16 [vocab, hidden] vocabulary or proposal head shard to MXFP8.
 
     Each 32-value input block uses E4M3 values and a power-of-two scale rounded
     upward from its maximum magnitude. Chunking bounds conversion storage.

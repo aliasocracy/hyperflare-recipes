@@ -12,7 +12,7 @@ import weakref
 import pytest
 import torch
 
-from hyperflare_recipes.components import block_fp8, linear
+from hyperflare_recipes.components import block_fp8, linear, tensor_fp8
 from hyperflare_recipes.components import weights as linear_weights
 from ignition.preparation.scratch import ScratchArena
 from hyperflare_recipes.fixtures import bf16_gemv, blockscaled_gemm
@@ -224,3 +224,26 @@ def test_prepare_projection_refuses_a_bias_it_would_drop(weight):
     with pytest.raises(ValueError, match="bias is not supported"):
         linear.prepare_projection(None, weight, None, session=None, name="projection", workspace=None,
                                   bias=torch.zeros(2))
+
+
+@pytest.mark.parametrize("weight", [
+    linear_weights.GroupedLinearWeights(parts=(torch.empty(2, 2),), widths=(2,)),
+    torch.empty(2, 2, dtype=torch.bfloat16),
+    block_fp8.BlockFP8Weight(values=torch.empty(2, 2), scales=torch.empty(1, 1)),
+    tensor_fp8.TensorFP8Weight(packed=object(), input_scale=torch.ones(1)),
+], ids=["grouped", "bf16", "block_fp8", "tensor_fp8"])
+def test_prepare_projection_refuses_encoded_for_unsupported_weights(weight):
+    with pytest.raises(ValueError, match="encoded requires a blockscaled QuantizedProjection"):
+        linear.prepare_projection(None, weight, None, session=None, name="projection", workspace=None,
+                                  encoded=object())
+
+
+def test_mxfp8_scale_mma_storage_inverts_mma_permute():
+    physical = (torch.arange(2 * 3 * 32 * 4 * 4, dtype=torch.int64) % 256).to(torch.uint8).reshape(1, 2, 3, 32, 4, 4)
+    scale_mma = physical.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    recovered = linear.mxfp8_scale_mma_storage(scale_mma)
+    assert recovered.dtype == torch.uint8
+    assert recovered.shape == physical.shape
+    assert recovered.is_contiguous()
+    assert recovered.data_ptr() == physical.data_ptr()
+    assert torch.equal(recovered, physical)

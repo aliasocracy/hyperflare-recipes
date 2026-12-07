@@ -49,7 +49,7 @@ class LayerWeights:
 class MTPWeights:
     attention: dict[str, object]
     mlp: MoEWeights
-    tensors: dict[str, torch.Tensor]
+    tensors: dict[str, object]
     # Proposal head; None uses the target vocabulary projection at checkpoint precision.
     draft_head: object | None = None
 
@@ -75,11 +75,16 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
-             expand_expert_scales=False, language_model_only=False, tiered_packer=None):
+             expand_expert_scales=False, draft_head_quantization=None, draft_projection_quantization=None,
+             language_model_only=False, tiered_packer=None):
         import torch
 
         from .model import create_model_tree
 
+        if draft_head_quantization not in (None, "nvfp4"):
+            raise ValueError(f"unsupported GLM draft_head_quantization: {draft_head_quantization!r}")
+        if draft_projection_quantization not in (None, "nvfp4"):
+            raise ValueError(f"unsupported GLM draft_projection_quantization: {draft_projection_quantization!r}")
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("GLM model weights require a CUDA device")
@@ -114,11 +119,27 @@ class ModelWeights:
                     loader.load_mlp(index, scale_scratch=scales, tiered_packer=tiered_packer),
                     loader.load_residual(index),
                 ))
-            draft = loader.load_mtp(scales) if mtp else None
-            if draft is not None and isinstance(head, torch.Tensor):
-                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
+            draft = (
+                loader.load_mtp(scales, temporary_draft_proj=draft_projection_quantization is not None)
+                if mtp else None
+            )
+            if draft is not None and (
+                isinstance(head, torch.Tensor)
+                or draft_head_quantization is not None
+                or draft_projection_quantization is not None
+            ):
+                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head, nvfp4_draft_projection
 
-                draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                if isinstance(head, torch.Tensor):
+                    draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                elif draft_head_quantization == "nvfp4":
+                    draft = replace(draft, draft_head=nvfp4_draft_projection(head))
+                if draft_projection_quantization == "nvfp4":
+                    tensors = dict(draft.tensors)
+                    tensors["eh_proj"] = nvfp4_draft_projection(tensors["eh_proj"])
+                    attn = dict(draft.attention)
+                    attn["o_proj"] = nvfp4_draft_projection(attn["o_proj"])
+                    draft = replace(draft, tensors=tensors, attention=attn)
         vision = None
         if not language_model_only:
             from .vision import VisionWeights
@@ -177,10 +198,10 @@ class GlmWeightLoader(DirectWeightLoader):
             raise ValueError("GLM decoder layer must be in [0, 45]")
         return f"{TEXT_PREFIX}.layers.{layer}"
 
-    def _projection(self, prefix, *, rows=None, columns=None):
-        return self.load_linear(prefix, rows=rows, columns=columns)
+    def _projection(self, prefix, *, rows=None, columns=None, temporary=False):
+        return self.load_linear(prefix, rows=rows, columns=columns, temporary=temporary)
 
-    def load_attention(self, layer):
+    def load_attention(self, layer, *, temporary_o_proj=False):
         prefix = self._layer(layer) + ".self_attn"
         if layer < 45 and layer % 4 != 3:
             return self._load_kda(prefix)
@@ -194,7 +215,7 @@ class GlmWeightLoader(DirectWeightLoader):
             raise ValueError(f"{prefix}.kv_b_proj: MLA absorption requires BF16 or MXFP8 weights")
         result["kv_b_proj"] = self.load_linear_group(
             (f"{prefix}.kv_b_proj",), row_ranges=(self.shard.partition(64 * 512, alignment=512),))
-        result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=head_channels)
+        result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=head_channels, temporary=temporary_o_proj)
         for name in ("q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight",
                      "indexer.k_norm.bias", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate"):
             result[name] = self.load_tensor(f"{prefix}.{name}")
@@ -218,6 +239,11 @@ class GlmWeightLoader(DirectWeightLoader):
             for name in ("q", "k", "v")
         ]).squeeze(1)
         return result
+
+    def _a4_prefill_enabled(self) -> bool:
+        from hyperflare_recipes.components.sm103 import is_sm103
+
+        return self.expert_activation == "a16" and not is_sm103(self.device)
 
     def load_mlp(self, layer, *, scale_scratch=None, tiered_packer=None):
         prefix = self._layer(layer) + ".mlp"
@@ -251,7 +277,7 @@ class GlmWeightLoader(DirectWeightLoader):
             correction,
             experts,
             shared,
-            experts_a4_prefill=csf and self.expert_activation == "a16",
+            experts_a4_prefill=csf and self._a4_prefill_enabled(),
         )
 
     def load_experts(self, layer, *, expert_ids=None, scale_scratch=None):
@@ -278,6 +304,7 @@ class GlmWeightLoader(DirectWeightLoader):
             prefixes, hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
             scale_vectors=_expert_scales(self._sources, prefixes), scale_scratch=scale_scratch,
             swiglu_limit=10.0, activation_mode=self.expert_activation,
+            a4_prefill=True if self._a4_prefill_enabled() else None,
         )
 
     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
@@ -299,11 +326,16 @@ class GlmWeightLoader(DirectWeightLoader):
         return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
             (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
 
-    def load_mtp(self, scale_scratch):
+    def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
         prefix = self._layer(45)
-        return MTPWeights(self.load_attention(45), self.load_mlp(45, scale_scratch=scale_scratch),
-            {name: self.load_tensor(f"{prefix}.{name}.weight") for name in (
-                "enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm")})
+        return MTPWeights(
+            self.load_attention(45, temporary_o_proj=temporary_draft_proj),
+            self.load_mlp(45, scale_scratch=scale_scratch),
+            {
+                name: self.load_tensor(f"{prefix}.{name}.weight", temporary=temporary_draft_proj and name == "eh_proj")
+                for name in ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm")
+            },
+        )
 
     def load_residual(self, layer):
         import torch

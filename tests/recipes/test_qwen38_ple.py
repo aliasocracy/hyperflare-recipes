@@ -133,7 +133,8 @@ def test_export_metadata_preserves_hashes_encoding_scale_and_source_spans(tmp_pa
     sources = tuple(tuple(FileSource(tmp_path / f"{plane}-{part}", 37 + part, 90 + part)
                           for part in range(2)) for plane in ("weights", "scales"))
     table = PLETable(dict(vocab_size=248320, ngram_size=3, heads_per_ngram=2), layout,
-                     None, torch.tensor([0.125], dtype=torch.float32), None, None, None,
+                     None, torch.tensor([0.125], dtype=torch.float32), None,
+                     torch.empty((1, 10), dtype=torch.uint8), None,
                      None, None, sources, 0.125)
     metadata = table.export_metadata()
     assert metadata["pad_token_id"] == 248044

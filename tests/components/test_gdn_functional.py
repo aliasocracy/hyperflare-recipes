@@ -250,6 +250,43 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         assert not output[count:].any()
 
 
+def test_commit_wave_schedule_preserves_request_boundaries_and_wave_bounds():
+    schedule = gdn_recovery._commit_wave_schedule(batch=32, req_lh=36 * 24, tiles=4, wave_ctas=940)
+    assert len(schedule) == 128
+    assert sum(count for _, count in schedule) == 32 * 36 * 24
+    for start, count in schedule:
+        assert count * 4 <= 940
+        assert start // (36 * 24) == (start + count - 1) // (36 * 24)
+
+    packed = gdn_recovery._commit_wave_schedule(batch=8, req_lh=48, tiles=4, wave_ctas=940)
+    assert packed == ((0, 192), (192, 192))
+
+
+def test_commit_wave_ctas_ignores_negative_register_sentinel_and_validates_heads(monkeypatch):
+    props = SimpleNamespace(
+        max_threads_per_multi_processor=1536,
+        regs_per_multiprocessor=65536,
+        shared_memory_per_multiprocessor=101376,
+        multi_processor_count=100,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: props)
+    compiled = SimpleNamespace(n_regs=-1, metadata=SimpleNamespace(shared=0))
+    # 1536 / 32 / 4 = 12 CTAs per SM across 100 SMs; n_regs=-1 must not divide by zero.
+    assert gdn_recovery._commit_wave_ctas(compiled, torch.device("cpu"), num_warps=4) == 1200
+
+    backing = torch.zeros((2, 4 * 128 * 128 * 4), dtype=torch.uint8)
+    states = {0: backing.view(torch.float32).view(2, 4, 128, 128)}
+    records = gdn_recovery.GDNLayerRecords.allocate((0,), 1, torch.device("cpu"), key_heads=2, value_heads=4)
+    metadata = SimpleNamespace(query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+                               state_indices=torch.zeros((1, 8), dtype=torch.int64),
+                               num_seqs=torch.tensor([1], dtype=torch.int32))
+    counts = torch.zeros((1,), dtype=torch.int32)
+    for key_heads, value_heads in ((0, 4), (-2, 4), (4, 2), (3, 4)):
+        with pytest.raises(ValueError, match="positive key_heads dividing value_heads"):
+            gdn_recovery.PreparedGDNCommit(backing, states, records, metadata, counts,
+                                           key_heads=key_heads, value_heads=value_heads)
+
+
 def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_paths(monkeypatch):
     from b12x._lib.scratch import ScratchBufferSpec
     from ignition.preparation.scratch import ScratchArena

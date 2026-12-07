@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared conditional scores match compiled unfused scores and native replay."""
+"""Prepared conditional scores match eager IEEE-754 unfused scores and native replay."""
 
 import os
 
@@ -70,9 +70,7 @@ def _assert_request_unchanged(state, before):
 
 
 def _check_scores(reference, candidate, *, mutations=True):
-    baseline_call = compile_forward(reference.prepare_scores)
     candidate_call = compile_forward(candidate.prepare_scores)
-    baseline_call()
     candidate_call()
     before = _request_snapshot(candidate.state)
     for phase in range(4 if mutations else 1):
@@ -97,11 +95,18 @@ def _check_scores(reference, candidate, *, mutations=True):
         for name in ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"):
             _exact(getattr(candidate, name), getattr(reference, name))
         _assert_request_unchanged(candidate.state, before)
-        baseline_safe, baseline_params = baseline_call()
+        # Poison candidate outputs so the compiled call must rewrite every value bit-for-bit.
+        candidate.scores.fill_(float("nan"))
+        candidate.maximum.fill_(float("nan"))
+        candidate.valid.zero_()
+        candidate.packed_top_k.fill_(-1)
+        candidate.packed_top_p.fill_(float("nan"))
+        # _target_scores_kernel uses IEEE-754 div_rn without FMA contraction, so compiled candidate
+        # matches eager reference bit-for-bit (Inductor-compiled reference uses approximate division).
         safe, params = candidate_call()
         torch.cuda.synchronize()
-        _exact(safe, baseline_safe)
-        _exact(params, baseline_params)
+        _exact(safe, eager_safe)
+        _exact(params, eager_params)
         assert params.shape == (candidate.slots.numel(), 6)
         for name in ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"):
             _exact(getattr(candidate, name), getattr(reference, name))
@@ -200,7 +205,7 @@ def test_native_filtered_target_probabilities_match_with_reusable_scratch():
         def run(distribution=distribution, verify=verify):
             distribution()
             verify()
-        call = compile_forward(run)
+        call = run if name == "unfused" else compile_forward(run)
         call()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -279,7 +284,7 @@ def test_native_c32_full_vocabulary_filter_and_verification():
         def run(distribution=distribution, verify=verify):
             distribution()
             verify()
-        call = compile_forward(run)
+        call = run if name == 'reference' else compile_forward(run)
         call()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -343,9 +348,8 @@ def test_target_score_aot_storage_binding_and_serialization(tmp_path):
     reference()
     candidate()
     _exact(candidate.probabilities, reference.probabilities)
-    reference_compiled = aot_forward(reference)
-    reference_compiled(reference)
     compiled = aot_forward(candidate)
+    candidate.probabilities.fill_(float("nan"))
     compiled(candidate)
     _exact(candidate.probabilities, reference.probabilities)
     saved = tmp_path / "target-filter.bin"

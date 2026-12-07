@@ -521,6 +521,9 @@ def test_qwen4_prepared_hyperconnection_dispatch_cpu_mock(monkeypatch):
         stub.norm_gain = torch.empty((8192,), dtype=torch.float32, device="meta")
         down_rows = 272 if has_inj else 256
         stub.down = SimpleNamespace(weight=torch.empty((down_rows, 8192), dtype=torch.bfloat16, device="meta"))
+        gate = object.__new__(hc_mod.PreparedHyperconnectionGate)
+        gate.weight = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+        stub.gate = gate
         fake_cuda_dev = torch.device("cuda:0")
         stub.scratch = SimpleNamespace(
             normalized=_SliceStub("norm", device=fake_cuda_dev),

@@ -580,8 +580,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             vram_pin_step[dst_vram] = step_clock;
             vram_last_use[dst_vram] = step_clock;
 
-            uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-            uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+            uint32_t cslot = 0;
+            uint64_t cookie = 0;
+            next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_DEMAND);
 
             TransferCommand cmd{};
             cmd.priority = PRIO_DEMAND;
@@ -659,8 +660,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 if (old_e >= 0) {
                     s_vscore[vic_vi] = UINT64_MAX;
                     s_rscore[best_ri] = UINT64_MAX;
-                    uint64_t d2h_cookie = static_cast<uint64_t>(++dir_meta[9]);
-                    uint32_t d2h_cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+                    uint32_t d2h_cslot = 0;
+                    uint64_t d2h_cookie = 0;
+                    next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, d2h_cslot, d2h_cookie, PRIO_WARM);
 
                     int old_idx = layer * E + old_e;
                     if (vram_slot[old_idx] == vic_vram) vram_slot[old_idx] = -1;
@@ -703,7 +705,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, s_tail);
+        commit_ring_tail(hdr, ring_cap, s_tail);
     }
     }  // if (M > 0)
 

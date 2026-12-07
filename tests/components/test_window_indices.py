@@ -207,7 +207,21 @@ def test_standalone_attention_refreshes_its_own_window_metadata(monkeypatch):
             return self
         def __call__(self, *args, **kwargs):
             return self.output.clone()
-    monkeypatch.setattr(attention, "QuantizedProjection", lambda source, weight, out, **kwargs: Operation(out))
+    class FakeProjection:
+        def __new__(cls, source, weight, out, **kwargs):
+            return Operation(out)
+
+    monkeypatch.setattr(attention, "QuantizedProjection", FakeProjection)
+    class FakeAngles(Operation):
+        split = True
+        def __init__(self, positions, *args, **kwargs):
+            super().__init__(torch.zeros((positions.numel(), 64)))
+            self.values = self.output
+        def apply(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(attention, "PreparedRotaryAngles", FakeAngles)
+    monkeypatch.setattr(attention, "_q_kv_norm_rope", lambda projected, *args: (scratch.query_low.clone(), scratch.window_values.clone()))
     monkeypatch.setattr(attention, "PreparedRMSNorm", lambda source, weight, out, **kwargs: Operation(out))
     monkeypatch.setattr(attention, "PreparedGroupedOutputProjection", lambda source, weight, out, **kwargs: Operation(out))
     monkeypatch.setattr(attention, "PreparedCompressedCacheWriter", lambda source, *args, **kwargs: Operation(source))
@@ -218,8 +232,9 @@ def test_standalone_attention_refreshes_its_own_window_metadata(monkeypatch):
             return query.clone()
     monkeypatch.setattr(attention, "PreparedCompressedMLA", lambda query, *args, **kwargs: Consumer(query))
     weights = dict.fromkeys(("qkv_a", "q_b", "q_norm", "kv_norm", "output", "sink"))
+    rotary = SimpleNamespace(frequencies=(torch.ones(32), torch.ones(32)), apply=lambda *args, **kwargs: None)
     operation = PreparedAttention(0, weights, torch.zeros((24, 5120)), scratch, metadata, pool,
-        SimpleNamespace(apply=lambda *args, **kwargs: None), mode="verify", world=4,
+        rotary, mode="verify", world=4,
         session=None, name="attention", workspace=None)
     assert operation.owns_window_metadata
     oracle = LiteralDeepSeek41WindowIndices(metadata, mode="verify", tokens=24, page_size=134, width=128)

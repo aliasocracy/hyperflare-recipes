@@ -9,6 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from hyperflare_recipes.recipes.inkling2.bootstrap import (
+    preparation_identity,
+    preparation_identity_payload,
+)
 from hyperflare_recipes.recipes.inkling2.config import ModelConfig, TextConfig
 
 
@@ -21,12 +25,29 @@ def test_small_preparation_identity(small):
     model = ModelConfig.from_dict(small)
     assert type(model.text) is TextConfig
     assert model.text.cache_config is model.text
-    identity = {"text": model.text.__dict__ | {"local_layers": sorted(model.text.local_layers)},
-        "quantization": model.quantization, "headers": ["00" * 32], "world_size": 4,
-        "decoder_layers": 48, "contract": "inkling2.paged-text.v1"}
-    # Computed with the NVFP4 geometry fixture on upstream 25b49519.
-    assert hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest() == (
-        "f176fc401bd5c041af8487a122f2bd4e2629a54a547cdc4c7324f786f66c0e65")
+    headers = ["00" * 32]
+    payload = preparation_identity_payload(model, headers, world_size=4, decoder_layers=48)
+    assert payload["contract"] == "inkling2.paged-text.v2"
+    base_digest = preparation_identity(model, headers, world_size=4, decoder_layers=48)
+    assert base_digest == hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+    # Every preparation option that changes weights or execution graphs must mutate the identity.
+    variants = (
+        dict(draft_head_quantization="nvfp4"),
+        dict(draft_body_quantization="mxfp8"),
+        dict(markov_head_quantization="fp8"),
+        dict(online_mxfp8=True, online_mxfp8_scope="all"),
+        dict(online_mxfp8=True, online_mxfp8_scope="with-vocabulary-head"),
+        dict(expert_scale_compression="csf"),
+        dict(row_shard_prefill=True),
+    )
+    digests = {base_digest}
+    for kwargs in variants:
+        digest = preparation_identity(model, headers, world_size=4, decoder_layers=48, **kwargs)
+        assert digest not in digests, f"identity collision for {kwargs}"
+        digests.add(digest)
 
 
 @pytest.mark.parametrize("flag", ["pre_norm_pre_affine", "final_norm_pre_affine"])

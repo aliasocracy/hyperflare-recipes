@@ -2945,8 +2945,9 @@ __global__ void issue_prefetch_kernel(
                 if (do_direct) {
                     int32_t dst = static_cast<int32_t>(s_vbase + free_vi);
                     s_slot_scores[free_vi] = UINT64_MAX;
-                    uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-                    uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+                    uint32_t cslot = 0;
+                    uint64_t cookie = 0;
+                    next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_PREFETCH);
 
                     TransferCommand cmd{};
                     cmd.priority = PRIO_PREFETCH;
@@ -2988,8 +2989,9 @@ __global__ void issue_prefetch_kernel(
                         if (old_e >= 0) {
                             s_slot_scores[vic_vi] = UINT64_MAX;
                             s_rslot_scores[cold_ri] = UINT64_MAX;
-                            uint64_t d2h_cookie = static_cast<uint64_t>(++dir_meta[9]);
-                            uint32_t d2h_cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+                            uint32_t d2h_cslot = 0;
+                            uint64_t d2h_cookie = 0;
+                            next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, d2h_cslot, d2h_cookie, PRIO_WARM);
 
                             int old_idx = target_layer * E + old_e;
                             if (vram_slot[old_idx] == vic_vram) vram_slot[old_idx] = -1;
@@ -3043,8 +3045,9 @@ __global__ void issue_prefetch_kernel(
                     if (dst < 0) {
                         s_stop = 1;
                     } else {
-                        uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-                        uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+                        uint32_t cslot = 0;
+                        uint64_t cookie = 0;
+                        next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_PREFETCH);
 
                         TransferCommand cmd{};
                         cmd.priority = PRIO_PREFETCH;
@@ -3114,7 +3117,7 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
         if (tid == 0 && s_tail > s_start_tail) {
-            commit_ring_tail(hdr, s_tail);
+            commit_ring_tail(hdr, ring_cap, s_tail);
         }
         return;
     }
@@ -3160,8 +3163,9 @@ __global__ void issue_prefetch_kernel(
 
             if (tid == 0) {
                 int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
-                uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-                uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+                uint32_t cslot = 0;
+                uint64_t cookie = 0;
+                next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_WARM);
 
                 TransferCommand cmd{};
                 cmd.opcode = OPCODE_DISK_TO_HOST;
@@ -3195,7 +3199,7 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
         if (tid == 0 && s_tail > s_start_tail) {
-            commit_ring_tail(hdr, s_tail);
+            commit_ring_tail(hdr, ring_cap, s_tail);
         }
         return;
     }
@@ -3267,8 +3271,11 @@ __global__ void issue_prefetch_kernel(
             int best_e = s_top_ids[p];
             int idx = target_layer * E + best_e;
             int32_t dst = static_cast<int32_t>(base + chosen_i);
-            uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-            uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+            uint32_t cslot = 0;
+            uint64_t cookie = 0;
+            next_cookie_slot(
+                static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie,
+                is_nvme_warm ? PRIO_WARM : PRIO_PREFETCH);
 
             TransferCommand cmd{};
             cmd.extent_id = static_cast<uint32_t>(idx);
@@ -3343,7 +3350,7 @@ __global__ void issue_prefetch_kernel(
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, s_tail);
+        commit_ring_tail(hdr, ring_cap, s_tail);
     }
 }
 

@@ -187,7 +187,7 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
     monkeypatch.setattr(PreparedTieredRoutedExperts, "__init__", _fake_init)
     inst = PreparedRoutedExperts(
         source, scales, ids, weights, output, session="sess", name="l2.experts",
-        workspace="ws", a4_prefill=True, reserve_sms=2,
+        workspace="ws", a4_prefill=True, a4_prefill_terms=2, reserve_sms=2,
     )
     assert isinstance(inst, PreparedTieredRoutedExperts)
     assert captured["rt"] is fake_rt
@@ -196,7 +196,354 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
     assert captured["kwargs"]["name"] == "l2.experts"
     assert captured["kwargs"]["workspace"] == "ws"
     assert captured["kwargs"]["a4_prefill"] is True
+    assert captured["kwargs"]["a4_prefill_terms"] == 2
     assert captured["kwargs"]["reserve_sms"] == 2
+
+
+def test_prepared_tiered_routed_experts_validates_and_forwards_a4_prefill_terms(tmp_path, monkeypatch):
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+
+    staged_calls = []
+    monkeypatch.setattr(
+        experts_mod,
+        "PreparedRoutedExperts",
+        lambda *a, **kw: staged_calls.append(kw) or SimpleNamespace(plan="stub_plan"),
+    )
+    cfg = TieredMoeConfig(
+        num_layers=2,
+        num_experts=64,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=4,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        s_active_decode=16,
+        s_active_prefill=32,
+    )
+    rt = SimpleNamespace(
+        stream_handle=0,
+        layout=SimpleNamespace(slab_bytes=4096, b_w1=1024, b_w2=1024, b_w1s=512, b_w2s=512),
+        config=cfg,
+        layer_scales=(_dummy_scales(layer=0), _dummy_scales(layer=1)),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+        staged_experts_weights=object(),
+    )
+    src = torch.zeros((4, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 4), dtype=torch.int32)
+    wts = torch.ones((4, 4), dtype=torch.float32)
+    out = torch.zeros((4, 64), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a4_prefill=True"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.bad", a4_prefill=False, a4_prefill_terms=2,
+        )
+    with pytest.raises(TypeError, match="integer"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.bool", a4_prefill=True, a4_prefill_terms=True,
+        )
+    with pytest.raises(ValueError, match="1 or 2"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.range", a4_prefill=True, a4_prefill_terms=3,
+        )
+
+    PreparedTieredRoutedExperts(
+        src, rt, 0, ids, wts, out,
+        session=SimpleNamespace(), name="tiered.ok", a4_prefill=True, a4_prefill_terms=2,
+    )
+    assert staged_calls[-1]["a4_prefill"] is True
+    assert staged_calls[-1]["a4_prefill_terms"] == 2
+
+
+def test_tiered_staging_preserves_a4_prefill_scales_capability(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(runtime_mod, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+    monkeypatch.setattr(runtime_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(runtime_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(
+        runtime_mod.fused_moe,
+        "PreparedExperts",
+        lambda *, plan, _impl: SimpleNamespace(plan=plan, _impl=_impl),
+    )
+
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=1,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        s_active_decode=2,
+        s_active_prefill=2,
+    )
+    packer = packer_mod.TieredExpertExtentPacker(cfg)
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+    # Calibrated b12x A16 experts with a4_prefill_scales=True produce a 1-element shared a1_gscale.
+    src_impl = _FakeImpl(
+        plan=impl_plan,
+        a1_gscale=torch.tensor([2.5]),
+        w1_fp4=torch.zeros((2, 64, 32), dtype=torch.uint8),
+        w1_blockscale=torch.zeros((2, 64, 4), dtype=torch.uint8),
+        w1_alphas=torch.tensor([3.0, 4.0]),
+        a2_gscale=torch.tensor([5.0, 6.0]),
+        w2_fp4=torch.zeros((2, 64, 16), dtype=torch.uint8),
+        w2_blockscale=torch.zeros((2, 64, 2), dtype=torch.uint8),
+        w2_alphas=torch.tensor([7.0, 8.0]),
+        a4_prefill_scales=True,
+    )
+    prepared = SimpleNamespace(
+        plan=outer_plan,
+        _impl=src_impl,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+    )
+    scales = packer.ingest_layer(0, prepared, device=torch.device("cpu"))
+    assert packer.layout is not None
+    assert packer.layout.template_a4_prefill_scales is True
+    assert scales.a1_gscale.shape == (2,) and scales.a1_gscale.is_contiguous()
+    assert torch.equal(scales.a1_gscale, torch.tensor([2.5, 2.5]))
+
+    rt = runtime_mod.TieredMoeRuntime.__new__(runtime_mod.TieredMoeRuntime)
+    rt.config = cfg
+    rt.layout = packer.layout
+    rt.device = torch.device("cpu")
+    rt.staged_experts_weights = None
+    staged = rt.ensure_staging()
+    assert staged._impl.a4_prefill_scales is True
+    # Mirror demand_and_wait.cu staged scale gather (stg_a1g[u] = layer_a1g[e]) for nonzero expert e=1.
+    active_expert_ids = torch.tensor([1], dtype=torch.int64)
+    rt.stg_a1g[0] = scales.a1_gscale[active_expert_ids[0]]
+    rt.stg_w1a[0] = scales.w1_alphas[active_expert_ids[0]]
+    rt.stg_a2g[0] = scales.a2_gscale[active_expert_ids[0]]
+    rt.stg_w2a[0] = scales.w2_alphas[active_expert_ids[0]]
+    assert float(staged._impl.a1_gscale[0]) == 2.5
+    assert float(staged._impl.w1_alphas[0]) == 4.0
+    assert float(staged._impl.a2_gscale[0]) == 6.0
+    assert float(staged._impl.w2_alphas[0]) == 8.0
+
+
+def test_tiered_packer_scale_cache_transition_and_mixed_capability_rejection(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    import json
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+
+    def _make_prepared(*, a4: bool, a1g: torch.Tensor, a2g: torch.Tensor):
+        impl = _FakeImpl(
+            plan=impl_plan,
+            a1_gscale=a1g,
+            w1_fp4=torch.zeros((2, 64, 32), dtype=torch.uint8),
+            w1_blockscale=torch.zeros((2, 64, 4), dtype=torch.uint8),
+            w1_alphas=torch.ones(2),
+            a2_gscale=a2g,
+            w2_fp4=torch.zeros((2, 64, 16), dtype=torch.uint8),
+            w2_blockscale=torch.zeros((2, 64, 2), dtype=torch.uint8),
+            w2_alphas=torch.ones(2),
+            a4_prefill_scales=a4,
+        )
+        return SimpleNamespace(
+            plan=outer_plan,
+            _impl=impl,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+        )
+
+    extents_dir = tmp_path / "extents"
+    cfg = TieredMoeConfig(
+        num_layers=2,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=1,
+        extents_dir=extents_dir,
+        predictor_mode="none",
+        s_active_decode=2,
+        s_active_prefill=2,
+    )
+
+    # 1. Mixed-capability layers must be rejected with the offending layer index.
+    mixed = packer_mod.TieredExpertExtentPacker(
+        TieredMoeConfig(
+            num_layers=2,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+            top_k=1,
+            extents_dir=tmp_path / "mixed",
+            predictor_mode="none",
+            s_active_decode=2,
+            s_active_prefill=2,
+        )
+    )
+    mixed.ingest_layer(0, _make_prepared(a4=False, a1g=torch.ones(2), a2g=torch.ones(2)), device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="layer 1.*a4_prefill_scales"):
+        mixed.ingest_layer(1, _make_prepared(a4=True, a1g=torch.tensor([2.0]), a2g=torch.tensor([7.0, 8.0])), device=torch.device("cpu"))
+
+    # 2. Pack two uncalibrated layers ([1, 1]) to disk.
+    uncal = packer_mod.TieredExpertExtentPacker(cfg)
+    for layer in range(2):
+        uncal.load_or_ingest(
+            layer,
+            lambda: _make_prepared(a4=False, a1g=torch.ones(2), a2g=torch.ones(2)),
+            device=torch.device("cpu"),
+        )
+    uncal.finalize()
+
+    # 3. Re-export into the same offload directory with calibrated A4 prefill ([2] scalar a1_gscale, [7, 8] a2_gscale).
+    cal_loads: list[int] = []
+    cal = packer_mod.TieredExpertExtentPacker(cfg)
+    cal_l0 = cal.load_or_ingest(
+        0,
+        lambda: cal_loads.append(0) or _make_prepared(a4=True, a1g=torch.tensor([2.0]), a2g=torch.tensor([7.0, 8.0])),
+        device=torch.device("cpu"),
+    )
+    assert cal.can_reuse_cached_scales(1) is False
+    cal_l1 = cal.load_or_ingest(
+        1,
+        lambda: cal_loads.append(1) or _make_prepared(a4=True, a1g=torch.tensor([3.0]), a2g=torch.tensor([9.0, 10.0])),
+        device=torch.device("cpu"),
+    )
+    cal.finalize()
+    assert cal_loads == [0, 1]
+    assert torch.equal(cal_l0.a1_gscale, torch.tensor([2.0, 2.0]))
+    assert torch.equal(cal_l1.a1_gscale, torch.tensor([3.0, 3.0]))
+    assert torch.equal(cal_l1.a2_gscale, torch.tensor([9.0, 10.0]))
+
+    # 4. Subsequent calibrated run reuses the freshly replaced layer_scales.pt and matches fresh prep exactly.
+    reuse_loads: list[int] = []
+    cal_reuse = packer_mod.TieredExpertExtentPacker(cfg)
+    cal_reuse.load_or_ingest(
+        0,
+        lambda: reuse_loads.append(0) or _make_prepared(a4=True, a1g=torch.tensor([2.0]), a2g=torch.tensor([7.0, 8.0])),
+        device=torch.device("cpu"),
+    )
+    assert cal_reuse.can_reuse_cached_scales(1) is True
+    reuse_l1 = cal_reuse.load_or_ingest(
+        1,
+        lambda: reuse_loads.append(1) or _make_prepared(a4=True, a1g=torch.tensor([3.0]), a2g=torch.tensor([9.0, 10.0])),
+        device=torch.device("cpu"),
+    )
+    assert reuse_loads == [0]
+    assert torch.equal(reuse_l1.a1_gscale, cal_l1.a1_gscale)
+    assert torch.equal(reuse_l1.a2_gscale, cal_l1.a2_gscale)
+
+    # 5. Legacy geometry-only manifest + bare-list layer_scales.pt is rejected and replaced on calibrated export.
+    manifest_path = extents_dir / "extents_manifest.json"
+    legacy_meta = json.loads(manifest_path.read_text())
+    legacy_meta.pop("scales_version", None)
+    legacy_meta.pop("a4_prefill_scales", None)
+    manifest_path.write_text(json.dumps(legacy_meta))
+    torch.save(
+        [{"a1_gscale": torch.ones(2), "w1_alphas": torch.ones(2), "a2_gscale": torch.ones(2), "w2_alphas": torch.ones(2)}] * 2,
+        extents_dir / "layer_scales.pt",
+    )
+    legacy_cal = packer_mod.TieredExpertExtentPacker(cfg)
+    legacy_cal.load_or_ingest(
+        0,
+        lambda: _make_prepared(a4=True, a1g=torch.tensor([2.0]), a2g=torch.tensor([7.0, 8.0])),
+        device=torch.device("cpu"),
+    )
+    assert legacy_cal.can_reuse_cached_scales(1) is False
+    legacy_l1 = legacy_cal.load_or_ingest(
+        1,
+        lambda: _make_prepared(a4=True, a1g=torch.tensor([3.0]), a2g=torch.tensor([9.0, 10.0])),
+        device=torch.device("cpu"),
+    )
+    legacy_cal.finalize()
+    assert torch.equal(legacy_l1.a2_gscale, torch.tensor([9.0, 10.0]))
+    saved_blob = torch.load(extents_dir / "layer_scales.pt", map_location="cpu", weights_only=True)
+    assert isinstance(saved_blob, dict) and saved_blob["version"] == packer_mod.SCALES_CACHE_VERSION
+    assert saved_blob["a4_prefill_scales"] is True
+
+    # 6. Cached 1-element a1_gscale entries are also normalized on load_cached_layer.
+    saved_blob["layers"][1]["a1_gscale"] = torch.tensor([4.5])
+    torch.save(saved_blob, extents_dir / "layer_scales.pt")
+    norm_cached = packer_mod.TieredExpertExtentPacker(cfg)
+    norm_cached.load_or_ingest(
+        0,
+        lambda: _make_prepared(a4=True, a1g=torch.tensor([2.0]), a2g=torch.tensor([7.0, 8.0])),
+        device=torch.device("cpu"),
+    )
+    cached_l1 = norm_cached.load_cached_layer(1, device=torch.device("cpu"))
+    assert cached_l1.a1_gscale.shape == (2,) and cached_l1.a1_gscale.is_contiguous()
+    assert torch.equal(cached_l1.a1_gscale, torch.tensor([4.5, 4.5]))
 
 
 def test_prepared_tiered_routed_experts_selects_tiled_prefill_against_s_active_decode(tmp_path, monkeypatch):
@@ -519,7 +866,13 @@ def test_deepseek41_tp2_offload_planning_and_rank_extent_namespacing(tmp_path: P
     assert 5 << 30 < est_tp2 < 20 << 30
 
     # TP2 ranks get distinct per-rank extent directories even when sharing --offload-extents-dir.
-    params_dir = replace(off_params.tiered_moe_offload, extents_dir=str(tmp_path / "ext"))
+    pred_path = tmp_path / "predictor.safetensors"
+    pred_path.write_bytes(b"")
+    params_dir = replace(
+        off_params.tiered_moe_offload,
+        extents_dir=str(tmp_path / "ext"),
+        predictor_weights=str(pred_path),
+    )
     att0 = TieredMoeAttachment.configure(
         params_dir, model_tag="deepseek41", num_layers=40, num_experts=384, hidden_size=5120,
         intermediate_size=1152, top_k=6, kernel_cache=tmp_path, router_score_mode="sqrtsoftplus",

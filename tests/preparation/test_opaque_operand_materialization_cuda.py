@@ -122,20 +122,19 @@ class PendingForward:
         self.stream_handle = self.stream.cuda_stream
 
     def __call__(self):
-        from tests.preparation import test_graph_local_scratch_cuda as serial
-        from tests.preparation.test_graph_local_overlap_cuda import _start
+        from tests.preparation.test_graph_local_overlap_cuda import _prepared_out, _start
         from hyperflare_recipes.components.projection_overlap import _join
 
         source = self.source * 2 + .125
         auxiliary, auxiliary_scratch = torch.empty_like(source), torch.empty_like(source)
         _start(source, self.zero, auxiliary, auxiliary_scratch, 2, self.stream_handle)
         main, main_scratch = torch.empty_like(source), torch.empty_like(source)
-        serial._prepared_out(self.source, self.zero, main, main_scratch, 4)
+        _prepared_out(self.source, self.zero, main, main_scratch, 4)
         _join(source, main, [auxiliary], auxiliary_scratch, self.stream_handle)
         self.output[0].copy_(auxiliary)
         self.output[1].copy_(main)
         tail, tail_scratch = torch.empty_like(source), torch.empty_like(source)
-        serial._prepared_out(self.source, self.output[0, :1], tail, tail_scratch, 8)
+        _prepared_out(self.source, self.output[0, :1], tail, tail_scratch, 8)
         self.output[2].copy_(tail)
 
 

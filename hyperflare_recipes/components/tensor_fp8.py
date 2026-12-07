@@ -53,6 +53,7 @@ class TensorFP8Projection:
                 or output.dtype != source.dtype or output.device != source.device):
             raise ValueError("tensor-FP8 projection requires matching BF16 input and output matrices")
         self.weight, self.output = weight, output
+        self.output_layout = None
         for tensor in (weight.packed.values, weight.packed.scale_mma, weight.packed.block_scale,
                        weight.packed.output_scale, weight.input_scale):
             record_numeric_tensor(tensor)
@@ -118,7 +119,15 @@ class TensorFP8Projection:
                 _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,
                                self.weight.packed.output_scale, output)
                 return output
-            return blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
+            result = blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
+            if self.output_layout is not None:
+                shape, stride, dtype = self.output_layout
+                if tuple(result.shape) != shape or result.dtype != dtype:
+                    raise ValueError("tensor-FP8 projection result shape or dtype differs from prepared layout")
+                if result.stride() != stride:
+                    output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                    return output.copy_(result)
+            return result
         quantized.copy_((source.float() / self.weight.input_scale).clamp(-448, 448))
         if self.use_scaled_mm:
             _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,

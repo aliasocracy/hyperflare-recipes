@@ -6,6 +6,7 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.steering import bind_steering_contract
 
 VOCABULARY = 248320
 INPUT_VOCABULARY = 248320
@@ -38,8 +39,10 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=()):
+def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
+            regions=(), steering=False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    core_parameters = bind_steering_contract(inputs, enabled=steering)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
@@ -69,4 +72,5 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
-        graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND)
+        graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND,
+        core_parameters=core_parameters)

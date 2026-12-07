@@ -13,7 +13,9 @@ from hyperflare_recipes.components.collectives import (
     PreparedGatherShards,
     PreparedReduceScatter,
     StreamEventSlot,
+    _collective_reserve_sms,
     _roce,
+    _roce_reserve_sms,
     dma_gather_enqueue,
     dma_reduce_enqueue,
     order_barrier,
@@ -136,7 +138,7 @@ class PreparedGlmLayer:
                  replicated_attention=None, runtime_weights=False, full_attention_input=None,
                  rank_index=None, segment_eye=None, kda_segment_pool=None, kda_local_conv=None,
                  row_shard_buffers=None, contiguous_shards=False, mlp_quarters=False, gathered_mlp=None,
-                 num_valid_tokens=None):
+                 num_valid_tokens=None, next_row_shard_attention=None):
         if module.block_type not in ("linear_attention", "indexed_attention"):
             raise ValueError("prepared GLM layer requires canonical KDA or sparse MLA attention")
         self.module, self.scratch, self.output = module, scratch, output
@@ -169,7 +171,8 @@ class PreparedGlmLayer:
                               runtime_weights=runtime_weights,
                               rank_index=rank_index, segment_eye=segment_eye,
                               kda_segment_pool=kda_segment_pool, kda_local_conv=kda_local_conv,
-                              row_shard_buffers=row_shard_buffers, num_valid_tokens=num_valid_tokens)
+                              row_shard_buffers=row_shard_buffers, num_valid_tokens=num_valid_tokens,
+                              next_row_shard_attention=next_row_shard_attention)
             return
 
         if gathered_input is None:
@@ -272,9 +275,14 @@ class PreparedGlmLayer:
             self.mlp_gather_b = PreparedGatherShards(scratch.mlp_hc.normalized, mlp_buf,
                 name=f"{name}.mlp_gather.1", **collective)
         if isinstance(mlp_weights, MoEWeights):
-            # Reserve 8 SMs for concurrent PCIe DMA wait_flag / weight-gather kernels on
-            # workspace.auxiliary_stream so resident cooperative MoE cannot deadlock them.
-            moe_reserve_sms = 8 if (mode == "prefill" and workspace.overlap) else 0
+            # Reserve at least 8 SMs (or the collective runtime's requirement if larger) for
+            # concurrent auxiliary-stream DMA / collective / weight-gather kernels so resident
+            # cooperative MoE cannot deadlock them.
+            moe_reserve_sms = (
+                max(8, _collective_reserve_sms(collective["runtime"]))
+                if (mode == "prefill" and workspace.overlap)
+                else 0
+            )
             self.mlp = PreparedGlmMoe(module.mlp, mlp_buf, mlp_weights, scratch.mlp,
                                       session=session, name=f"{name}.moe", workspace=workspace,
                                       prefill=mode == "prefill", reserve_sms=moe_reserve_sms)
@@ -307,8 +315,9 @@ class PreparedGlmLayer:
 
         def _make_async(op, kind, parallel_plans):
             if not op.single:
+                required_sms = _collective_reserve_sms(op.runtime)
                 for plan in parallel_plans:
-                    workspace.register_parallel(op.plan, plan)
+                    workspace.register_parallel(op.plan, plan, reserve_sms=required_sms)
             return AsyncOrderedCollective(op, kind=kind, stream_handle=self.stream_handle, handoff_ev=self._ev_handoff)
 
         if self.row_shard_kda:
@@ -332,12 +341,14 @@ class PreparedGlmLayer:
             self.cr_mlp_gather_b = self.cr_mlp_reduce_a = self.cr_mlp_reduce_b = None
             for op in self.mlp_gather_q:
                 if not op.single:
+                    required_sms = _collective_reserve_sms(op.runtime)
                     for plan in (*attn_plans, *mlp_hc_plans, *mlp_plans):
-                        workspace.register_parallel(op.plan, plan)
+                        workspace.register_parallel(op.plan, plan, reserve_sms=required_sms)
             for op in self.mlp_reduce_q:
                 if not op.single:
+                    required_sms = _collective_reserve_sms(op.runtime)
                     for plan in (*mlp_plans, *post_plans, *attn_hc_plans, *attn_plans):
-                        workspace.register_parallel(op.plan, plan)
+                        workspace.register_parallel(op.plan, plan, reserve_sms=required_sms)
             self._ev_gather_q = tuple(StreamEventSlot() for _ in range(4))
             self._ev_reduce_q = tuple(StreamEventSlot() for _ in range(4))
             self._dma_events = (*self._ev_gather_q, *self._ev_reduce_q)
@@ -394,7 +405,7 @@ class PreparedGlmLayer:
                      gathered_input, max_cache_pages, context, kda_records,
                      row_shard_attention=False, replicated_attention=None, runtime_weights=False, rank_index=None,
                      segment_eye=None, kda_segment_pool=None, kda_local_conv=None, row_shard_buffers=None,
-                     num_valid_tokens=None):
+                     num_valid_tokens=None, next_row_shard_attention=None):
         reduce, suffix = (PreparedAllReduce, "reduce") if gathered_input is None else (PreparedReduceScatter, "scatter")
         self.attention_gather = self.mlp_gather = None
         self.sinit_gather = self.halo_gather = self.scan_gather = self.cache_gather = None
@@ -463,11 +474,19 @@ class PreparedGlmLayer:
                 name=f"{name}.mlp_gather", **collective)
             mlp_input = gathered_input
         if isinstance(mlp_weights, MoEWeights):
-            # Reserve 4 SMs for concurrent RoCE weight-gather kernels (gridX=4) during
-            # async RoCE row-sharded prefill so persistent MoE does not starve aux comms.
+            # Reserve SMs for concurrent RoCE weight-gather kernels (gridX=pipe_blocks,
+            # default 4) during async RoCE row-sharded prefill so persistent MoE does
+            # not starve aux comms. Keep the reservation whenever the current layer OR
+            # layer L+1 is row-sharded so non-rs -> rs transitions (e.g. MLA before KDA)
+            # reserve for layer L+1's overlapped weight gather without dropping the
+            # reservation on rs -> non-rs transitions or the final row-sharded layer.
+            next_overlaps_weight_gather = (
+                self.row_shard_kda or self.row_shard_mla or bool(next_row_shard_attention)
+            )
             moe_reserve_sms = (
-                4 if (mode == "prefill" and (self.row_shard_kda or self.row_shard_mla)
-                      and _roce(collective["runtime"]) and workspace.overlap)
+                _roce_reserve_sms(collective["runtime"])
+                if (mode == "prefill" and next_overlaps_weight_gather
+                    and _roce(collective["runtime"]) and workspace.overlap)
                 else 0
             )
             self.mlp = PreparedGlmMoe(module.mlp, mlp_input, mlp_weights, scratch.mlp,

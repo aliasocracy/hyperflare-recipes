@@ -23,7 +23,6 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 from hyperflare_recipes.components.sm103_expert_mover import (
-    PredictorConfig,
     SM103ExpertMoverRuntime,
     attach_worker_metrics_to_export_manifest,
     query_green_context_compute_sms,
@@ -156,7 +155,7 @@ def terminal_prefill_capacities(
         has_terminal_op = hasattr(contract_proto, "TERMINAL_PREFILL")
     if not has_terminal_op:
         return ()
-    window = 128 if draft_window is None else max(128, int(draft_window))
+    window = 256 if draft_window is None else max(256, int(draft_window))
     if not any(cap <= window for cap in capacities):
         return ()
     return tuple(cap for cap in capacities if cap > window)
@@ -1127,17 +1126,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             worker_sm_count=parallax.worker_sm_count,
             queue_capacity=parallax.queue_capacity,
         )
-        mover.attach_predictors(
-            PredictorConfig(
-                decay_shift=parallax.decay_shift,
-                promote_threshold=parallax.promote_threshold,
-                min_age_steps=parallax.min_age_steps,
-                interval_steps=parallax.interval_steps,
-                cooldown_steps=parallax.cooldown_steps,
-                max_enqueues=parallax.max_enqueues,
-                max_predict_rows=parallax.max_predict_rows,
-            )
-        )
+        mover.attach_predictors(parallax.predictor_config())
 
     max_csf_row_bytes = max((layer.experts.csf_row_bytes for layer in weights.layers if not layer.experts.is_full_hbm), default=0)
     prefill_stager = (

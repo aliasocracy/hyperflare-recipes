@@ -173,9 +173,10 @@ def test_compilation_sees_every_recovery_store():
 
     from hyperflare_recipes.components import gdn_recovery
 
-    def mutated(kernel, names, options):
+    def mutated(kernel, names, options, dtypes=None):
         constants = {name: value for name, value in options.items()}
-        kwargs = {name: torch.empty(1, device="cuda") for name in names}
+        dtypes = dtypes or {}
+        kwargs = {name: torch.empty(1, dtype=dtypes.get(name, torch.float32), device="cuda") for name in names}
         return set(get_mutated_tensors(kernel_side_table.add_kernel(kernel),
                                        kernel_side_table.add_constant_args(constants), kwargs, {}))
 
@@ -192,10 +193,12 @@ def test_compilation_sees_every_recovery_store():
         {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8,
          "GROUP": 4, "SCALE": 0.1, "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "slot_stride": 1})
     assert prepare == {"Queries", "Keys", "Decay", "Beta"}
-    commit = mutated(gdn_recovery._commit, ("State", "LayerOffsets", "Delta", "KeyRecords", "Decay", "Slots",
-        "Counts", "NumSeqs"), {**geometry, "ROWS_CAPACITY": 3, "state_stride": 1, "slot_stride": 1, "STATE_ALIGNMENT": 1})
-    # The analysis may conservatively report every operand; it must include the state backing.
-    assert "State" in commit
+    commit_dtypes = {"LayerOffsets": torch.int64, "Slots": torch.int64, "Counts": torch.int32, "NumSeqs": torch.int32}
+    for num_layers in (0, 2):
+        commit = mutated(gdn_recovery._commit, ("State", "LayerOffsets", "Delta", "KeyRecords", "Decay", "Slots",
+            "Counts", "NumSeqs"), {**geometry, "ROWS_CAPACITY": 3, "state_stride": 1, "slot_stride": 1,
+            "lh_start": 0, "STATE_ALIGNMENT": 1, "NUM_LAYERS": num_layers}, dtypes=commit_dtypes)
+        assert commit == {"State"}
 
 
 @pytest.mark.parametrize("width", [13, 16])

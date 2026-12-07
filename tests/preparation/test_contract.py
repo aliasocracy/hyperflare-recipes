@@ -48,7 +48,10 @@ def test_recipe_declares_sources_storage_cursors_and_frontend(recipe, page, lag,
     init = next(g for g in encoded.graphs if g.kind == p.INIT)
     assert next(b for b in init.inputs if b.source == p.SAMPLING_SEED).indexing == p.ACTIVE_ROW
     assert encoded.frontend.tools.kind in (p.QWEN_CODER, p.GLM_ARGUMENT_TAGS, p.DSML)
-    fixture = json.loads((Path(__file__).parents[2] / "helios/tests/support/contracts" / f"{recipe}.json").read_text())
+    fixture_path = Path(__file__).parents[2] / "helios/tests/support/contracts" / f"{recipe}.json"
+    if not fixture_path.is_file():
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
+    fixture = json.loads(fixture_path.read_text())
     assert fixture["frontend"] == contract["frontend"]
     assert fixture["vision"] == contract["vision"]
 

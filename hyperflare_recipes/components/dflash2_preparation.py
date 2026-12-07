@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import torch
 
 from .dflash2 import DraftScratch, PreparedContext, PreparedDraft
+from .dflash2_geometry import conv_geometry
 from .speculation import SpeculativeRngState
 
 
@@ -18,6 +19,7 @@ class DFlash2Preparation:
                  verification_width=8, study_width=None, runtime=None,
                  vocabulary_runtime=None, coordinator=None, block_size=None, gather_runtime=None, examples=None,
                  result_runtime=None, shortlist_runtime=None, block_proposal_broadcast=False, shortlist_only=False,
+                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
                  final_logit_softcapping=None, selector_softcap_mode="before_correction",
                  valid_vocabulary=None, embedding_norm_weight=None,
                  ):
@@ -34,6 +36,9 @@ class DFlash2Preparation:
         self.gather_runtime = gather_runtime
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
+        self.vocabulary_top_k = vocabulary_top_k
+        self.target_topk_runtime = target_topk_runtime
+        self.logprob_runtime = logprob_runtime
         self.markov_runtime = None
         self.owners = []
         self.forwards = SimpleNamespace(decoder=decoder,
@@ -49,6 +54,11 @@ class DFlash2Preparation:
         block_size = width if block_size is None else block_size
         if type(block_size) is not int or not width <= block_size <= 16:
             raise ValueError("DFlash2 proposal block must cover the verification width through sixteen tokens")
+        if block_size > weights.config.draft.attention.window:
+            raise ValueError("DFlash2 proposal block must not exceed the draft sliding window")
+        conv_kernel_size, _ = conv_geometry(weights.config.draft)
+        if width > 1 and block_size < conv_kernel_size:
+            raise ValueError("DFlash2 proposal block must cover the draft convolution kernel size")
         self.block_size, self.logit_offset = block_size, 1
         self.draft_scratch = DraftScratch.allocate(weights.config.draft, weights.shard,
             requests.capacity * block_size, pool.backing.device, block_size=block_size)

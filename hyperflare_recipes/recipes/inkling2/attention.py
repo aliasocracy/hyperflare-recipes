@@ -22,9 +22,10 @@ import triton.language as tl
 
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
 from hyperflare_recipes.components.head_gate import PreparedHeadGate
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
 from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -78,26 +79,27 @@ class AttentionWeights:
     `relative_rows` its contiguous `[extent, 16]` transpose.
     """
 
-    projections: tuple[torch.Tensor, ...]
+    projections: tuple[object, ...]
     query_clip_scale: torch.Tensor
     relative_clip_scale: torch.Tensor
     relative_projection: torch.Tensor
     relative_rows: torch.Tensor
     key_convolution: torch.Tensor
     value_convolution: torch.Tensor
-    output: torch.Tensor
+    output: object
 
 
-def fuse_projections(placed, columns: Columns, *, local):
+def fuse_projections(placed, columns: Columns, *, local, online_mxfp8=False):
     """Concatenate a rank's projection rows in `Columns` order; padding rows are zero."""
     from ignition.preparation.persistent import persistent_zeros
 
     names = {"query": "query", "gate": "output_gate", "key": "key", "value": "value", "relative": "relative_query",
              "sink": "sink", "key_lags": "key_convolution_dynamic", "value_lags": "value_convolution_dynamic"}
     fused = []
+    allocate = torch.zeros if online_mxfp8 else persistent_zeros
     for stream, width in zip(columns.streams, columns.widths(), strict=True):
         hidden = placed["query"].shape[1]
-        weight = persistent_zeros((width, hidden), dtype=torch.bfloat16, device=placed["query"].device)
+        weight = allocate((width, hidden), dtype=torch.bfloat16, device=placed["query"].device)
         offset = 0
         for name, rows in stream:
             source = placed[names[name]]
@@ -105,11 +107,11 @@ def fuse_projections(placed, columns: Columns, *, local):
                 raise ValueError(f"{names[name]} has {tuple(source.shape)} rows, the fused projection requires {rows}")
             weight[offset:offset + rows].copy_(source)
             offset += rows
-        fused.append(weight)
+        fused.append(quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight)
     return tuple(fused)
 
 
-def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_inputs=False):
+def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_inputs=False, online_mxfp8=False):
     """Serving attention tensors from one rank's placed checkpoint roles (`weights.checkpoint_layout`)."""
     from ignition.preparation.persistent import persistent_copy
 
@@ -119,9 +121,10 @@ def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_in
         key, value = placed["key_convolution"], placed["value_convolution"]
     else:
         key, value = placed["key_convolution_static"], placed["value_convolution_static"]
-    return AttentionWeights(fuse_projections(placed, columns, local=local), placed["query_clip_scale"],
-        placed["relative_clip_scale"], projection, persistent_copy(projection.t().contiguous()), key, value,
-        placed["output"])
+    output = quantize_bf16_linear_as_mxfp8(placed["output"]) if online_mxfp8 else placed["output"]
+    return AttentionWeights(fuse_projections(placed, columns, local=local, online_mxfp8=online_mxfp8),
+        placed["query_clip_scale"], placed["relative_clip_scale"], projection,
+        persistent_copy(projection.t().contiguous()), key, value, output)
 
 
 @dataclass(frozen=True)
@@ -175,11 +178,26 @@ def rotated_ring(metadata, ring, window, row_pages):
     return pages.int(), lengths.int()
 
 
+def rotated_verify_ring(metadata, ring, window, row_pages):
+    """Page tables and lengths for local speculative verification with private tail pages.
+
+    Committed pages before `starts // PAGE_TOKENS` are read directly from the rotated ring;
+    the page containing `starts` and any following candidate page come from private tail pages.
+    """
+    m = metadata
+    count = ring // PAGE_TOKENS
+    first = (m.starts - window + 1).clamp_min(0) // PAGE_TOKENS
+    columns = torch.arange(count + 1, device=m.starts.device)
+    pages = m.state_rows[:, None] * row_pages + (first[:, None] + columns).remainder(count)
+    lengths = torch.where(m.lengths > 0, m.starts + m.lengths - first * PAGE_TOKENS, 0)
+    return pages.int(), lengths.int()
+
+
 class PreparedAttention(torch.nn.Module):
     """A rank's attention for prefill, decode or speculative verification."""
 
     def __init__(self, layer, weights: AttentionWeights, text, cache: LayerCache, metadata, *, mode, tokens,
-                 session, workspace, name, examples=None, tuning_page_count=None):
+                 session, workspace, name, examples=None, tuning_page_count=None, output_dtype=torch.float32):
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"unsupported Inkling attention mode: {mode}")
@@ -194,7 +212,7 @@ class PreparedAttention(torch.nn.Module):
             dynamic_heads=0 if self.local else self.kv_heads)
         self.value_convolution = PreparedCausalConvolution(weights.value_convolution, cache.value_history,
             dynamic_heads=0 if self.local else self.kv_heads)
-        device = weights.output.device
+        device = weights.query_clip_scale.device
         examples = {} if examples is None else examples
 
         def example(role, shape, dtype=torch.bfloat16):
@@ -202,14 +220,22 @@ class PreparedAttention(torch.nn.Module):
             return declaration_tensor(examples, role, shape, dtype, device)
 
         source = example("inkling.attention.source", (tokens, text.hidden))
-        self.projections = tuple(UnquantizedProjection(source, weight,
-            example(f"inkling.attention.projection{index}", (tokens, width)), session=session,
-            name=f"{name}.projection{index}").functional(session=session)
-            for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True)))
+        self.projections = tuple(
+            prepare_projection(
+                source, weight, example(f"inkling.attention.projection{index}", (tokens, width)),
+                session=session, name=f"{name}.projection{index}", workspace=workspace,
+                activation_mode="a16" if not isinstance(weight, torch.Tensor) else "auto",
+            ).functional(session=session)
+            for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True))
+        )
         attended = example("inkling.attention.attended", (tokens, self.heads * self.dim))
-        self.output_projection = UnquantizedProjection(attended, weights.output,
-            example("inkling.attention.partial", (tokens, text.hidden), torch.float32),
-            session=session, name=f"{name}.output").functional(session=session)
+        partial_dtype = output_dtype if isinstance(weights.output, torch.Tensor) else torch.bfloat16
+        self.output_projection = prepare_projection(
+            attended, weights.output,
+            example("inkling.attention.partial", (tokens, text.hidden), partial_dtype),
+            session=session, name=f"{name}.output", workspace=workspace,
+            activation_mode="a16" if not isinstance(weights.output, torch.Tensor) else "auto",
+        ).functional(session=session)
         query = example("inkling.attention.query", (tokens, self.heads, self.dim))
         output = example("inkling.attention.output", (tokens, self.heads, self.dim))
         sink = example("inkling.attention.sink", (tokens, self.heads), torch.float32)
@@ -229,35 +255,18 @@ class PreparedAttention(torch.nn.Module):
         slots = example("inkling.attention.slots", (tokens,), torch.int64)
         requests = metadata.lengths.numel()
         self.writer = None
-        self._stage_compiled = self._retain_compiled = None
-        self._stage_opts = self._retain_opts = None
-        self._stage_grid = self._retain_grid = None
+        self._stage_compiled = self._stage_tail_compiled = self._retain_compiled = None
+        self._stage_opts = self._stage_tail_opts = self._retain_opts = None
+        self._stage_grid = self._stage_tail_grid = self._retain_grid = None
+        self.tail_pages = 0
+        tail_arguments = {}
+        tail_functional = {}
         if self.local and mode in ("prefill", "verify"):
-            self.staged_pages = -(-(self.window - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
-            count = requests * self.staged_pages
-            cache_key = example("inkling.attention.staged_key", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
-            cache_value = example("inkling.attention.staged_value", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
-            pages = torch.arange(count, dtype=torch.int32, device=device).view(requests, self.staged_pages)
-            self.staged_table = pages
-            cap = self.staged_pages * PAGE_TOKENS
             row_elems = self.kv_heads * self.dim
             block_e = triton.next_power_of_2(row_elems)
-            out_len = example("inkling.attention.staged_lengths", (requests,), torch.int32)
             row_stride = cache.key_rings.stride(0)
             if cache.value_rings.stride(0) != row_stride or cache.key_rings.stride(1) != 1 or cache.value_rings.stride(1) != 1:
                 raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-            self._stage_opts = dict(
-                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=cap,
-                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
-            )
-            self._stage_grid = (requests, cap, 1)
-            self._stage_compiled = prepare_triton(
-                _stage_kv_kernel,
-                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                 metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
-                 cache_key, cache_value, out_len),
-                self._stage_grid, **self._stage_opts,
-            ).compiled
             retain_w = min(metadata.max_query_tokens, self.ring)
             counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
             self._retain_opts = dict(
@@ -271,6 +280,49 @@ class PreparedAttention(torch.nn.Module):
                  metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
                 self._retain_grid, **self._retain_opts,
             ).compiled
+            if mode == "prefill":
+                self.staged_pages = -(-(self.window - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
+                count = requests * self.staged_pages
+                cache_key = example("inkling.attention.staged_key", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
+                cache_value = example("inkling.attention.staged_value", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
+                pages = torch.arange(count, dtype=torch.int32, device=device).view(requests, self.staged_pages)
+                self.staged_table = pages
+                cap = self.staged_pages * PAGE_TOKENS
+                out_len = example("inkling.attention.staged_lengths", (requests,), torch.int32)
+                self._stage_opts = dict(
+                    RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=cap,
+                    ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+                )
+                self._stage_grid = (requests, cap, 1)
+                self._stage_compiled = prepare_triton(
+                    _stage_kv_kernel,
+                    (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
+                     metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
+                     cache_key, cache_value, out_len),
+                    self._stage_grid, **self._stage_opts,
+                ).compiled
+            else:
+                cache_key, cache_value = cache.key, cache.value
+                pages = example("inkling.attention.verify_ring_table", (requests, self.ring // PAGE_TOKENS + 1), torch.int32)
+                self.tail_pages = -(-(PAGE_TOKENS - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
+                tail_count = requests * self.tail_pages
+                tail_cap = self.tail_pages * PAGE_TOKENS
+                tail_key = example("inkling.attention.tail_key", (tail_count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
+                tail_value = example("inkling.attention.tail_value", (tail_count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
+                tail_arguments = dict(tail_key=tail_key, tail_value=tail_value)
+                tail_functional = dict(tail_key=None, tail_value=None)
+                self._stage_tail_opts = dict(
+                    RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, PAGE_LEN=PAGE_TOKENS, CAPACITY=tail_cap,
+                    ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+                )
+                self._stage_tail_grid = (requests, tail_cap, 1)
+                self._stage_tail_compiled = prepare_triton(
+                    _stage_tail_kv_kernel,
+                    (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
+                     metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
+                     tail_key, tail_value),
+                    self._stage_tail_grid, **self._stage_tail_opts,
+                ).compiled
         else:
             cache_key, cache_value = cache.key, cache.value
             pages = (example("inkling.attention.ring_table", (requests, self.ring // PAGE_TOKENS), torch.int32)
@@ -288,13 +340,14 @@ class PreparedAttention(torch.nn.Module):
             metadata.query_start_loc, output, sink=sink, mode="extend" if mode == "prefill" else mode,
             width=metadata.max_query_tokens, window=self.window - 1 if self.local else -1,
             tuning_page_count=min(tuning_page_count or cache_key.shape[0], cache_key.shape[0]),
-            session=session, workspace=workspace, name=f"{name}.attention", **bias_arguments)
+            session=session, workspace=workspace, name=f"{name}.attention", **bias_arguments, **tail_arguments)
         self.attention = self.attention.functional(session=session,
-            k_cache=None if self.local and mode in ("prefill", "verify") else cache.key,
-            v_cache=None if self.local and mode in ("prefill", "verify") else cache.value,
+            k_cache=None if self.local and mode == "prefill" else cache.key,
+            v_cache=None if self.local and mode == "prefill" else cache.value,
             cache_seqlens=None, page_table=None, cu_seqlens_q=None, sink=None,
             **({"relative_bias_factors": None, "relative_bias_projection": None} if mode == "prefill"
-               else {"relative_bias": None}))
+               else {"relative_bias": None}),
+            **tail_functional)
 
     def project(self, streams, metadata):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
@@ -306,14 +359,19 @@ class PreparedAttention(torch.nn.Module):
         heads, kv_heads, dim = self.heads, self.kv_heads, self.dim
         key_raw, value_raw = parts["key"], parts["value"]
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
-        key, key_previous = self.key_convolution(key_raw, m,
-            dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
-        value, value_previous = self.value_convolution(value_raw, m,
-            dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
+        k_dyn = None if self.local else parts["key_lags"].reshape(dynamic_shape)
+        v_dyn = None if self.local else parts["value_lags"].reshape(dynamic_shape)
+        if self.mode == "decode" and tokens == m.state_rows.numel():
+            key = self.key_convolution.forward_and_commit(key_raw, m, dynamic=k_dyn)
+            value = self.value_convolution.forward_and_commit(value_raw, m, dynamic=v_dyn)
+            key_previous = value_previous = None
+        else:
+            key, key_previous = self.key_convolution(key_raw, m, dynamic=k_dyn)
+            value, value_previous = self.value_convolution(value_raw, m, dynamic=v_dyn)
+            if self.mode != "verify":
+                self.key_convolution.commit(key_previous, key_raw, m)
+                self.value_convolution.commit(value_previous, value_raw, m)
         tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
-        if self.mode != "verify":
-            self.key_convolution.commit(key_previous, key_raw, m)
-            self.value_convolution.commit(value_previous, value_raw, m)
         query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
                         tau=tau)
         key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
@@ -393,11 +451,24 @@ class PreparedAttention(torch.nn.Module):
                                   cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc)
         return attended
 
+    def _stage_tail_kv(self, key, value, m):
+        requests = m.lengths.numel()
+        count = requests * self.tail_pages
+        tail_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        tail_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        launch_triton(
+            _stage_tail_kv_kernel, self._stage_tail_compiled,
+            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
+             m.state_rows, m.starts, m.lengths, m.query_start_loc, tail_key, tail_value),
+            self._stage_tail_grid, **self._stage_tail_opts,
+        )
+        return tail_key, tail_value
+
     def _verify(self, v, m):
         if self.local:
-            cache_key, cache_value, lengths = self._stage_kv(v["key"], v["value"], m)
-            pages = self.staged_table
-            kwargs = dict(k_cache=cache_key, v_cache=cache_value)
+            tail_key, tail_value = self._stage_tail_kv(v["key"], v["value"], m)
+            pages, lengths = rotated_verify_ring(m, self.ring, self.window, self.cache.ring_row_pages)
+            kwargs = dict(tail_key=tail_key, tail_value=tail_value)
         else:
             self.writer(v["key"], v["value"], _page_slots(m))
             lengths, pages = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int(), m.page_table
@@ -453,6 +524,50 @@ def _stage_kv_kernel(
     else:
         qstart = tl.load(QueryStartLoc + b).to(tl.int64)
         idx = tl.minimum(tl.maximum(qstart + pos - start, 0), MAX_TOKENS - 1)
+        val_offset = idx * ROW_ELEMS
+        k_bf = tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        v_bf = tl.load(ValVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        k_fp8 = tl.minimum(tl.maximum(k_bf, -448.0), 448.0).to(tl.float8e4nv)
+        v_fp8 = tl.minimum(tl.maximum(v_bf, -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(OutKey + out_offset + cols, k_fp8, mask=mask)
+        tl.store(OutVal + out_offset + cols, v_fp8, mask=mask)
+
+
+@triton.jit
+def _stage_tail_kv_kernel(
+    KeyRings, ValRings, KeyVals, ValVals,
+    StateRows, Starts, Lengths, QueryStartLoc,
+    OutKey, OutVal,
+    RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr, PAGE_LEN: tl.constexpr, CAPACITY: tl.constexpr,
+    ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    """Stage only the committed partial page and candidate K/V into private verify tail pages."""
+    b = tl.program_id(0).to(tl.int64)
+    j = tl.program_id(1).to(tl.int64)
+    start = tl.load(Starts + b).to(tl.int64)
+    length = tl.load(Lengths + b).to(tl.int64)
+    prefix = start % PAGE_LEN
+    out_offset = (b * CAPACITY + j) * ROW_ELEMS
+    cols = tl.arange(0, BLOCK_E)
+    mask = cols < ROW_ELEMS
+
+    if length <= 0 or j >= prefix + length:
+        z = tl.zeros((BLOCK_E,), dtype=tl.float8e4nv)
+        tl.store(OutKey + out_offset + cols, z, mask=mask)
+        tl.store(OutVal + out_offset + cols, z, mask=mask)
+    elif j < prefix:
+        srow = tl.load(StateRows + b).to(tl.int64)
+        pos = start - prefix + j
+        slot = pos % RING_LEN
+        ring_offset = srow * RING_ROW_STRIDE + slot * ROW_ELEMS
+        k = tl.load(KeyRings + ring_offset + cols, mask=mask)
+        v = tl.load(ValRings + ring_offset + cols, mask=mask)
+        tl.store(OutKey + out_offset + cols, k, mask=mask)
+        tl.store(OutVal + out_offset + cols, v, mask=mask)
+    else:
+        qstart = tl.load(QueryStartLoc + b).to(tl.int64)
+        idx = tl.minimum(tl.maximum(qstart + j - prefix, 0), MAX_TOKENS - 1)
         val_offset = idx * ROW_ELEMS
         k_bf = tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
         v_bf = tl.load(ValVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)

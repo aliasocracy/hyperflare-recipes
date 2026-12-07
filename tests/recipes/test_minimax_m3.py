@@ -177,7 +177,7 @@ def test_rectangular_verification_is_retained_for_explicit_diagnostics():
     )
     config = PreparationConfig(parameters=params, diagnostic_graphs=("speculative4x8",))
     assert config.packed_speculative_shapes == ()
-    assert set(config.speculative_shapes) == {(batch, width) for batch in (1, 2, 4) for width in range(1, 9)}
+    assert set(config.speculative_shapes) == {(batch, width) for batch in (1, 2, 4) for width in (1, 2, 4, 8)}
 
 
 @pytest.mark.parametrize("mutator", [

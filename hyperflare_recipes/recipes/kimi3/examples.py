@@ -94,7 +94,7 @@ class ExampleArena:
 
 def declaration_tensor(examples, role, shape, dtype, device):
     """Allocate or reuse a declaration tensor, backing large Kimi roles in an attached ExampleArena."""
-    arena = examples.get("__arena__")
+    arena = None if examples is None else examples.get("__arena__")
     if arena is None:
         return _base_declaration_tensor(examples, role, shape, dtype, device)
     device = torch.device(device)

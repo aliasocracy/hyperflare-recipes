@@ -98,6 +98,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 
 # Prefill chunks of at least this many tokens all-reduce through the copy-engine ring.
 _DMA_PREFILL_TOKENS = 1024
+_LOGPROB_GATHER_COLUMNS = 512
 
 
 def _default_parameters() -> Qwen38Parameters:
@@ -160,6 +161,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -216,6 +221,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
         if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None and self.shard_hyperconnections:
+            raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -223,6 +230,13 @@ class PreparationConfig(BasePreparationConfig):
         max_context = max(MAX_SCALED_CONTEXT, self.geometry.max_position_embeddings)
         if self.device < 0 or not 64 <= self.context <= max_context or self.context % 64:
             raise ValueError(f"device must be nonnegative and context must be 64-aligned in [64,{max_context}]")
+        if self.mtp and self.speculative_method == "dflash2":
+            draft_limit = draft_spec(self.geometry).expected.get("max_position_embeddings")
+            if draft_limit is not None and self.context > draft_limit:
+                raise ValueError(
+                    f"context {self.context:,} exceeds DFlash2 draft "
+                    f"max_position_embeddings {draft_limit:,}"
+                )
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if self.pages is not None and (type(self.pages) is not int or self.pages <= 0):
@@ -330,7 +344,7 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None):
+def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -340,6 +354,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
              "headers": manifest.headers_sha256,
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+    if steering_sha256 is not None:
+        value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -429,6 +445,8 @@ class _CollectiveRuntimes(NamedTuple):
     hidden_gather: object = None
     result: object = None
     shortlist_gather: object = None
+    target_topk_gather: object = None
+    logprob_gather: object = None
     qsa_decode_gather: object = None
     qsa_prefill_gather: object = None
 
@@ -443,6 +461,7 @@ def _collective_runtimes(
     geometry: QwenGeometry | None = None,
     sample_rows: int | None = None,
     draft_config=None,
+    dflash_vocabulary_top_k: int | None = None,
 ) -> _CollectiveRuntimes:
     """Allocate rank collectives, sharing one RoCEnante channel across separate hosts."""
     world_size = 1 if config.devices is None else len(config.devices)
@@ -458,7 +477,12 @@ def _collective_runtimes(
         sample_rows += bool(config.mixed_shapes)
     has_dflash = config.mtp and config.speculative_method == "dflash2"
     draft_rows = config.request_capacity * draft_config.block_size if has_dflash else 0
-    vocabulary_rows = max(sample_rows, draft_rows)
+    mixed_rows = max((batch * width + 1 for _, batch, width, _ in config.mixed_shapes), default=0)
+    vocabulary_rows = (
+        max(config.request_capacity, mixed_rows, 1)
+        if has_dflash and dflash_vocabulary_top_k is not None
+        else max(sample_rows, draft_rows)
+    )
     hidden_rows = (
         max(sample_rows, draft_rows, min(config.token_capacity, draft_config.attention.window))
         if has_dflash
@@ -499,10 +523,16 @@ def _collective_runtimes(
     )
     if coordinator is not None and coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
+        from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
 
         # Ranks on separate Sparks reduce and gather through one RoCEnante runtime: decode rows
         # one-shot, prefill chunks through the pipelined two-shot path.
         result_bytes = max((packed_broadcast_layout(layout.values())[1] for layout in result_layouts), default=0)
+        dflash_sparse_gather_bytes = (
+            sample_rows * max(topk_packet_bf16_cols(dflash_vocabulary_top_k), _LOGPROB_GATHER_COLUMNS) * 2
+            if (has_dflash and dflash_vocabulary_top_k is not None)
+            else 0
+        )
         collective = create_roce_runtime(
             group,
             device,
@@ -512,6 +542,7 @@ def _collective_runtimes(
             gather_bytes=max(
                 vocabulary_rows * (g.vocab_size // world_size) * 2,
                 hidden_rows * (g.hidden_size // world_size) * 2,
+                dflash_sparse_gather_bytes,
                 qsa_decode_max_rows * DECODE_GATHER_COLUMNS * 2,
                 qsa_prefill_max_rows * PREFILL_GATHER_COLUMNS * 2,
                 (result_bytes + 15) // 16 * 16,
@@ -520,6 +551,7 @@ def _collective_runtimes(
             ring=config.roce_ring,
             ring_open=config.roce_chain,
         )
+        has_sparse_dflash = has_dflash and dflash_vocabulary_top_k is not None
         return _CollectiveRuntimes(
             collective=collective,
             prefill=collective,
@@ -527,6 +559,8 @@ def _collective_runtimes(
             hidden_gather=collective if has_dflash else None,
             result=collective,
             shortlist_gather=collective if has_dflash else None,
+            target_topk_gather=collective if has_sparse_dflash else None,
+            logprob_gather=collective if has_sparse_dflash else None,
             qsa_decode_gather=collective if qsa_decode_max_rows > 0 else None,
             qsa_prefill_gather=collective if qsa_prefill_max_rows > 0 else None,
         )
@@ -543,7 +577,7 @@ def _collective_runtimes(
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
     result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
-    hidden_gather = shortlist_gather = None
+    hidden_gather = shortlist_gather = target_topk_gather = logprob_gather = None
     if has_dflash:
         hidden_gather = create_all_gather_runtime(group, device, max_rows=hidden_rows, columns=g.hidden_size, ipc=ipc)
         shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"]
@@ -551,6 +585,16 @@ def _collective_runtimes(
         shortlist_gather = create_all_gather_runtime(
             group, device, max_rows=draft_rows, columns=shortlist_cols * world_size, ipc=ipc
         )
+        if dflash_vocabulary_top_k is not None:
+            from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
+
+            topk_cols = topk_packet_bf16_cols(dflash_vocabulary_top_k)
+            target_topk_gather = create_all_gather_runtime(
+                group, device, max_rows=sample_rows, columns=topk_cols * world_size, ipc=ipc
+            )
+            logprob_gather = create_all_gather_runtime(
+                group, device, max_rows=sample_rows, columns=_LOGPROB_GATHER_COLUMNS * world_size, ipc=ipc
+            )
     qsa_decode_gather = (
         create_all_gather_runtime(
             group, device, max_rows=qsa_decode_max_rows, columns=DECODE_GATHER_COLUMNS * world_size, ipc=ipc
@@ -572,6 +616,8 @@ def _collective_runtimes(
         hidden_gather=hidden_gather,
         result=result,
         shortlist_gather=shortlist_gather,
+        target_topk_gather=target_topk_gather,
+        logprob_gather=logprob_gather,
         qsa_decode_gather=qsa_decode_gather,
         qsa_prefill_gather=qsa_prefill_gather,
     )
@@ -633,8 +679,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         force_moe_decode_a16=config.force_moe_decode_a16,
         expert_scale_compression=config.expert_scale_compression,
         tiered_packer=tiered.packer,
-        include_replicated_row_shard=include_replicated_row_shard)
+        include_replicated_row_shard=include_replicated_row_shard,
+        steering_sidecar=config.steering_sidecar)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    has_steering = getattr(weights, "steering", None) is not None
+    steering_hex = weights.steering.sha256.hex() if has_steering else None
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -656,6 +705,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
         draft_config = load_draft_config(config.draft_snapshot, geometry=g)
+        draft_config.validate_context(config.context)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
@@ -671,6 +721,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             draft_head = converters[config.draft_head_quantization](head)
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
+    active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
+    from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
+
+    dflash_vocabulary_top_k = bounded_vocabulary_top_k(active_recipe.sampling_defaults) if has_dflash else None
     if config.mtp:
         sample_rows = (
             max((b * w for b, w, _ in config.speculative_round_shapes), default=config.request_capacity)
@@ -689,6 +743,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         hidden_gather_collective,
         result_collective,
         shortlist_gather_collective,
+        target_topk_gather_collective,
+        logprob_gather_collective,
         qsa_decode_gather_collective,
         qsa_prefill_gather_collective,
     ) = _collective_runtimes(
@@ -700,6 +756,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         geometry=g,
         sample_rows=sample_rows,
         draft_config=draft_config,
+        dflash_vocabulary_top_k=dflash_vocabulary_top_k,
     )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
     session = preparation_session(
@@ -712,7 +769,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                    **({"expert_scale_compression": config.expert_scale_compression}
-                      if config.expert_scale_compression is not None else {})},
+                      if config.expert_scale_compression is not None else {}),
+                   **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {})},
         forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -738,7 +796,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots)
+            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
@@ -786,7 +844,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                          draft_embedding=draft_embedding, gather_runtime=hidden_gather_collective,
                                          result_runtime=result_collective, shortlist_runtime=shortlist_gather_collective,
                                          qsa_gather_runtime=qsa_decode_gather_collective,
-                                         block_proposal_broadcast=True, shortlist_only=True)
+                                         block_proposal_broadcast=True, shortlist_only=True,
+                                         vocabulary_top_k=dflash_vocabulary_top_k,
+                                         target_topk_runtime=target_topk_gather_collective,
+                                         logprob_runtime=logprob_gather_collective)
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
@@ -978,7 +1039,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
-                        fields = state_fields + (forward_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
+                        snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+                        fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))
                         add(f"{mode}{capacity}" + suffix, maintenance, mode, capacity, 1, fields, enabled=enabled)
@@ -1093,15 +1155,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             for layer, value in (final_cache or cache).items()
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
-        active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
-            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
+            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if g.strict_frontend_hashes:
@@ -1116,7 +1177,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_fixed_width=config.speculative_fixed_width)
         resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
-            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
+            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
@@ -1138,7 +1199,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             resources=resources, server_config=server_config, memory_report=memory, session=session,
             close_resources=(table, *((scoring,) if scoring is not None else ()),
                              *tiered.close_resources(),
-                             *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
+                             *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
     except BaseException:

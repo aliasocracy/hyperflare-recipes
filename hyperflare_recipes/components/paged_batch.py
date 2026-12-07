@@ -4,12 +4,13 @@
 
 """Packed request metadata for windowed and compressed-history attention."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import torch
 
 from ignition.components.sampling import ERROR, RUNNING
 from ignition.components.state import gather_rows, scatter_rows
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.token_state import PreparedTokenState
 
 PAGE_TOKENS = 128
@@ -60,9 +61,10 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity):
+    def allocate(cls, tokens, blocks, device, *, capacity, steering=False):
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
 
@@ -75,10 +77,15 @@ class BatchInputs:
             zeros(tokens, torch.int64),
             zeros((capacity, blocks)) - 1,
             zeros(capacity),
+            steering_scales=zeros(capacity, torch.float32) if steering else None,
         )
 
     def buffers(self):
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if getattr(self, name) is not None
+        }
 
 
 @dataclass(frozen=True)
@@ -118,9 +125,11 @@ class Metadata:
     live_counts: torch.Tensor
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
+    steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, rows, blocks, device, *, samples=None, buffers=None, max_query_tokens=None):
+    def allocate(cls, tokens, rows, blocks, device, *, samples=None, buffers=None, max_query_tokens=None,
+                 steering=False):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
             raise ValueError("per-request query capacity must be a positive integer")
@@ -142,9 +151,10 @@ class Metadata:
             per_token,
             zeros(2),
             query_capacity,
+            steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
         )
 
-    def set(self, starts, lengths, state_rows, pages, tokens, live_rows):
+    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None):
         rows, width = tokens.shape
         offsets = torch.arange(self.token_ids.numel(), device=tokens.device)
         ends = lengths.cumsum(0)
@@ -170,10 +180,16 @@ class Metadata:
         self.sample_indices.copy_(
             (begins[:, None] + columns).clamp(0, self.token_ids.numel() - 1).reshape(-1)
         )
+        if self.steering_scale is not None:
+            if steering_scales is None:
+                raise ValueError("steering metadata requires submission-row steering scales")
+            self.steering_scale.copy_(
+                gather_token_steering_scale(steering_scales, request, self.positions >= 0)
+            )
 
     @classmethod
     def pack(cls, starts, lengths, state_rows, pages, tokens, live_rows, *, token_capacity,
-             sample_count=None, max_query_tokens=None, rotary_offset=None):
+             sample_count=None, max_query_tokens=None, rotary_offset=None, steering_scales=None):
         """Return packed metadata with forward-local destinations.
 
         ``rotary_offset`` supplies each row's rotary offset from its token index,
@@ -245,7 +261,7 @@ class Metadata:
                     out_live_counts,
                     out_rotary_positions,
                 )
-                return cls(
+                packed = cls(
                     out_token_ids,
                     out_sample_indices,
                     out_query_start_loc,
@@ -260,6 +276,7 @@ class Metadata:
                     query_capacity,
                     rotary_positions=out_rotary_positions,
                 )
+                return cls._with_steering_scale(packed, steering_scales)
         offsets = torch.arange(token_capacity, device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths
@@ -283,14 +300,26 @@ class Metadata:
             torch.cat((ends[-1:].to(torch.int32), live_rows.clamp(0, rows).reshape(1).to(torch.int32))),
             query_capacity,
         )
+        packed = cls._with_steering_scale(packed, steering_scales)
         if rotary_offset is None:
             return packed
         positions = packed.positions
         return replace(packed, rotary_positions=torch.where(
             positions >= 0, positions + rotary_offset[request], -1)[:, None])
 
+    @staticmethod
+    def _with_steering_scale(packed: "Metadata", steering_scales: torch.Tensor | None) -> "Metadata":
+        if steering_scales is None:
+            return packed
+        return replace(
+            packed,
+            steering_scale=gather_token_steering_scale(steering_scales, packed.requests, packed.positions >= 0),
+        )
+
 
 class PreparedBatch:
+    _has_steering: bool = False
+
     def __init__(
         self,
         inputs,
@@ -311,6 +340,7 @@ class PreparedBatch:
         self.rows, self.tokens, self.mode = metadata.starts.numel(), metadata.token_ids.numel(), mode
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
+        self._has_steering = getattr(metadata, "steering_scale", None) is not None
         if mode not in ("prefill", "decode") or mode == "prefill" and self.rows != 1:
             raise ValueError("Paged prefill requires one packed sequence")
         self.pool = pool
@@ -414,6 +444,14 @@ class PreparedBatch:
         live = offsets < ends[-1]
         pages = torch.where(active[:, None], b.page_tables[slots], -1)
         tokens = b.token_ids[:self.tokens] if self.mode == "prefill" else pending_tokens[request]
+        token_positions = torch.where(live, positions[request] + offsets - starts[request], -1)
+        steering_scales = getattr(b, "steering_scales", None)
+        if self._has_steering:
+            if steering_scales is None:
+                raise ValueError("steering metadata requires submission-row steering scales")
+            steering_scale = gather_token_steering_scale(steering_scales, request, token_positions >= 0)
+        else:
+            steering_scale = None
         return Metadata(
             torch.where(live, tokens, 0),
             (ends - 1).clamp(min=0).to(torch.int64).expand(self.sample_count),
@@ -422,11 +460,12 @@ class PreparedBatch:
             positions,
             lengths,
             request,
-            torch.where(live, positions[request] + offsets - starts[request], -1),
+            token_positions,
             pages,
             pages.expand(self.tokens, -1) if self.rows == 1 else pages[request],
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
+            steering_scale=steering_scale,
         )
 
     def finish(self, metadata):

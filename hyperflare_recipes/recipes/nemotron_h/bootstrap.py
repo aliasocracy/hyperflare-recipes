@@ -66,7 +66,7 @@ _DMA_PREFILL_TOKENS = 1024
 
 
 def _default_parameters() -> NemotronHParameters:
-    return RECIPE.parameters
+    return replace(RECIPE.parameters, speculation=None)
 
 
 @dataclass(frozen=True)
@@ -109,6 +109,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, NemotronHParameters):
             raise TypeError("Nemotron-H PreparationConfig requires NemotronHParameters")
+        if self.draft_checkpoint is not None and self.parameters.speculation is None:
+            raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")

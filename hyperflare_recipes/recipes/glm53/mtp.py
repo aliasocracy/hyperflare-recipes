@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention.dsa_indexer import glm_pool
+from b12x.gemm.blockscaled import NVFP4LinearWeight
 from flashinfer.triton.norm import rms_norm, rms_norm_add_residual
 
 from hyperflare_recipes.components.collectives import (
@@ -256,8 +257,14 @@ class PreparedMTP:
         self.embedding = PreparedEmbedding(weights.tree.model.language_model.embed_tokens.weight,
             metadata.token_ids[:s_rows], self.embedded[:s_rows], num_rows=metadata.num_tokens,
             session=session, name=f"{name}.embedding")
-        self.projection = UnquantizedProjection(self.joined[:s_rows], weights.mtp.tensors["eh_proj"],
-            self.residual[:s_rows], session=session, name=f"{name}.eh_proj")
+        eh_proj = weights.mtp.tensors["eh_proj"]
+        eh_activation_mode = (
+            "a16" if isinstance(eh_proj, NVFP4LinearWeight) and getattr(eh_proj, "activation_global_scale", None) is None
+            else "auto"
+        )
+        self.projection = prepare_projection(self.joined[:s_rows], eh_proj,
+            self.residual[:s_rows], session=session, name=f"{name}.eh_proj",
+            activation_mode=eh_activation_mode, workspace=workspace)
         if self.row_shard:
             self.shard_qkv_a_proj = prepare_projection(self.normalized[:s_rows],
                 weights.mtp.attention["qkv_a_proj"], scratch.attention.projected_input[:s_rows],

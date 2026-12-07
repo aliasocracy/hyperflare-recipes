@@ -134,7 +134,7 @@ def test_overlap_pending_retains_branch_operands_until_join(monkeypatch):
     owner.output_layouts = tuple(((2, 8), (8, 1), torch.bfloat16) for _ in range(4))
     owner.workspace_nbytes = 256
     owner.encoded_layouts = [((2, 8), torch.float8_e4m3fn), ((2, 1), torch.float32)]
-    owner.weights, owner.scales, owner.gains, owner.scale_kinds = [], [], [], []
+    owner.weights, owner.scales, owner.activation_scales, owner.gains, owner.scale_kinds = [], [], [], [], []
     owner.plans, owner.encoding_offsets, owner.quantizers = [], [], []
     owner.activation, owner.limit, owner.round_silu = "swiglu", float("inf"), True
     owner.stream_handle, owner.launch_order = 1, 0
@@ -146,8 +146,8 @@ def test_overlap_pending_retains_branch_operands_until_join(monkeypatch):
     result = owner.finish(pending, torch.zeros_like(source))
     assert result is pending.outputs[2] and pending.gate is pending.outputs[3]
     assert calls[0][1][0] is calls[1][1][0] is source
-    assert calls[0][1][5] is calls[1][1][6] is pending.outputs
-    assert calls[0][1][6] is calls[1][1][7] is pending.workspace
+    assert calls[0][1][6] is calls[1][1][7] is pending.outputs
+    assert calls[0][1][7] is calls[1][1][8] is pending.workspace
     assert calls[0][1][-3] is calls[1][1][-3] is pending.encoded
     assert owner.outputs is None
 

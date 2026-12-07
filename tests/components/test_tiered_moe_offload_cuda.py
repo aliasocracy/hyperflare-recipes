@@ -24,6 +24,9 @@ OPCODE_DISK_TO_HOST = 1
 OPCODE_HOST_TO_DEV = 2
 OPCODE_DISK_TO_DEV = 3
 OPCODE_DEV_TO_HOST = 5
+PRIO_DEMAND = 0
+PRIO_PREFETCH = 1
+PRIO_WARM = 2
 STATE_RUNNING = 1
 STATE_STOPPED = 2
 FLAG_DEVICE_COMPLETIONS = 1 << 0
@@ -60,6 +63,7 @@ class _HostTransferWorker:
         self.use_device_completions = use_device_completions
         self.device = device_pool.device
         self.commands_seen: list[tuple[int, int, int, int]] = []
+        self.command_meta: list[tuple[int, int, int, int, int]] = []
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -133,6 +137,7 @@ class _HostTransferWorker:
                     _res,
                 ) = struct.unpack_from(CMD_FMT, self.host_buf, slot_off)
                 self.commands_seen.append((opcode, extent_id, host_off, dev_off))
+                self.command_meta.append((opcode, _prio, comp_slot, signal_value, _res))
 
                 if opcode == OPCODE_DISK_TO_HOST:
                     self.host_pool[host_off : host_off + nbytes].copy_(self.disk_slabs[extent_id, :nbytes])
@@ -2262,3 +2267,93 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
     finally:
         rt.close()
 
+
+def test_tiered_moe_cuda_completion_slot_partition_and_ring_coherency(kernel_mod):
+    """Verify Demand vs Background completion-slot partitioning and full ring-command coherency."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E = 2, 16
+    slab_bytes = 4096
+    s_active = 4
+    vram_slots = s_active + 4 * L  # 4 persistent VRAM slots/layer
+    ram_slots = E * L              # all experts in RAM
+    comp_slots = 256               # [0, 128) PRIO_DEMAND, [128, 256) PRIO_PREFETCH/PRIO_WARM
+    half = comp_slots // 2
+
+    disk_slabs = torch.randint(0, 256, (L * E, slab_bytes), dtype=torch.uint8)
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=64, completion_slots=comp_slots,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=64, completion_slots=comp_slots, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        # Interleave demand transfers (PRIO_DEMAND) and background prefetches (PRIO_PREFETCH)
+        # across > 128 demand transfers so the demand partition wraps cleanly without touching [128, 256).
+        logits_scratch = torch.zeros((2 * 8 * E,), dtype=torch.float32, device=device)
+        h_in = torch.ones((1, 16), dtype=torch.bfloat16, device=device)
+        w_router = torch.zeros((E, 16), dtype=torch.bfloat16, device=device)
+        out_ids = torch.zeros((1, 2), dtype=torch.int32, device=device)
+        out_wts = torch.zeros((1, 2), dtype=torch.float32, device=device)
+
+        for step in range(80):
+            e_a = 4 + (step * 2) % (E - 4)
+            e_b = 4 + (step * 2 + 1) % (E - 4)
+            r_ids = torch.tensor([[e_a, e_b]], dtype=torch.int32, device=device)
+            r_wts = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state, r_ids, r_wts, None, out_ids, out_wts, *active,
+                    0, E, s_active, -1, -1,
+                )
+                mod.tiered_moe_wait_only(
+                    state[0], state[1], state[2],
+                    state[3], state[4], state[5], state[6],
+                    state[9], state[10],
+                    state[13], state[16], state[18], state[20],
+                    active[0], active[1], active[3], active[4], 0, E,
+                )
+            compute_stream.synchronize()
+            # Trigger background prefetch on layer 1 for a cold expert
+            w_router.zero_()
+            w_router[4 + (step % (E - 4)), :] = 10.0
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_direct_prefetch(
+                    *state, h_in, None, logits_scratch,
+                    w_router, None, 1, 2,
+                    w_router, None, 1, 0,
+                    1, 0, 16,
+                )
+            compute_stream.synchronize()
+            worker.wait_idle()
+
+        demand_slots = [cs for (_, prio, cs, _, _) in worker.command_meta if prio == PRIO_DEMAND]
+        bg_slots = [cs for (_, prio, cs, _, _) in worker.command_meta if prio in (PRIO_PREFETCH, PRIO_WARM)]
+        assert len(demand_slots) >= 130, f"expected >= 130 demand commands, got {len(demand_slots)}"
+        assert len(bg_slots) >= 8, f"expected >= 8 background commands, got {len(bg_slots)}"
+        assert all(0 <= cs < half for cs in demand_slots), f"demand leaked outside [0, {half}): {demand_slots[:16]}"
+        assert all(half <= cs < comp_slots for cs in bg_slots), f"bg leaked outside [{half}, {comp_slots}): {bg_slots[:16]}"
+        # Verify wrap-around occurred in the demand partition and all ring metadata is coherent
+        assert len(set(demand_slots)) == half
+        prev_sig = 0
+        for op, prio, cs, sig, res in worker.command_meta:
+            assert op in (OPCODE_DISK_TO_HOST, OPCODE_HOST_TO_DEV, OPCODE_DISK_TO_DEV, OPCODE_DEV_TO_HOST)
+            assert res == 0
+            assert sig > prev_sig
+            prev_sig = sig
+    finally:
+        worker.stop()
+        control.close()

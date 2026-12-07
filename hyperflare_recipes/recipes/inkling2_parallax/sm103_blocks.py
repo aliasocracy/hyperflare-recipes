@@ -2066,19 +2066,27 @@ class PreparedSm103RecurrentProposalHead:
     ):
         rows, device = tokens.numel(), tokens.device
         rank = weights.embedding.shape[1]
-        hidden = weights.context_weight.shape[1] // 2
-        self.rank, self.hidden, self.rows, self.softcap = rank, hidden, rows, float(weights.softcap)
-        self.embedding_w = weights.embedding
-        self.state_w = weights.state_weight
-        split_cache = shared_scratch.setdefault("_recurrent_ctx_split", {}) if shared_scratch is not None else None
-        split_key = (weights.context_weight.data_ptr(), tuple(weights.context_weight.shape))
-        if split_cache is not None and split_key in split_cache:
-            self.w_hidden, self.w_context = split_cache[split_key]
+        if getattr(weights, "hidden_weight", None) is not None:
+            self.w_hidden = weights.hidden_weight
+            self.w_context = weights.context_weight
+            hidden = self.w_hidden.shape[1]
+            self.rank, self.hidden, self.rows, self.softcap = rank, hidden, rows, float(weights.softcap)
+            self.embedding_w = weights.embedding
+            self.state_w = weights.state_weight
         else:
-            self.w_hidden = persistent_copy(weights.context_weight[:, :hidden].contiguous())
-            self.w_context = persistent_copy(weights.context_weight[:, hidden:].contiguous())
-            if split_cache is not None:
-                split_cache[split_key] = (self.w_hidden, self.w_context)
+            hidden = weights.context_weight.shape[1] // 2
+            self.rank, self.hidden, self.rows, self.softcap = rank, hidden, rows, float(weights.softcap)
+            self.embedding_w = weights.embedding
+            self.state_w = weights.state_weight
+            split_cache = shared_scratch.setdefault("_recurrent_ctx_split", {}) if shared_scratch is not None else None
+            split_key = (weights.context_weight.data_ptr(), tuple(weights.context_weight.shape))
+            if split_cache is not None and split_key in split_cache:
+                self.w_hidden, self.w_context = split_cache[split_key]
+            else:
+                self.w_hidden = persistent_copy(weights.context_weight[:, :hidden].contiguous())
+                self.w_context = persistent_copy(weights.context_weight[:, hidden:].contiguous())
+                if split_cache is not None:
+                    split_cache[split_key] = (self.w_hidden, self.w_context)
         self.context_bias = weights.bias.contiguous()
         self.head_bias = weights.head_bias.contiguous()
         head_rows = weights.head.shape[0] if isinstance(weights.head, torch.Tensor) else weights.head.out_features

@@ -16,11 +16,12 @@ from hyperflare_recipes.recipes.qwen38.recipe import RECIPE
 @pytest.mark.parametrize('prefill', [64, 4096, 16384])
 @pytest.mark.parametrize('width', [1, 6, 8])
 def test_preparation_pages_cover_prefill_and_partial_verification_pages(concurrency, prefill, width):
+    drafts = width - 1
     params = replace(
         PreparationConfig().parameters,
         max_concurrency=concurrency,
         prefill_chunk=prefill,
-        speculation=replace(RECIPE.speculation, draft_tokens=width - 1),
+        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0),
     )
     config = PreparationConfig(parameters=params)
     # A row beginning at the last token of a page needs a second page for wider verification.

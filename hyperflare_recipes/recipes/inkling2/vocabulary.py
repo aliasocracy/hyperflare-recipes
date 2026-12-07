@@ -16,6 +16,12 @@ from __future__ import annotations
 import torch
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
+
+
+def head_rows(weight):
+    """Number of vocabulary rows held by a BF16 or quantized head shard."""
+    return weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
 
 
 def embedding_rows(table, ids, first):
@@ -33,18 +39,25 @@ def embedding_rows(table, ids, first):
 class PreparedLogits:
     """FP32 logits of this rank's vocabulary columns with the softcap and the valid-vocabulary mask."""
 
-    def __init__(self, weight, text, rank, *, tokens, session, name, examples=None):
+    def __init__(self, weight, text, rank, *, tokens, session, name, workspace=None, examples=None):
         from ignition.preparation.examples import declaration_tensor
 
         examples = {} if examples is None else examples
-        device = weight.device
+        columns = head_rows(weight)
+        device = (weight.device if isinstance(weight, torch.Tensor)
+                  else weight.weight.values.device if hasattr(weight, "weight") else weight.values.device)
         source = declaration_tensor(examples, "inkling.logits.source", (tokens, text.hidden), torch.bfloat16, device)
-        output = declaration_tensor(examples, "inkling.logits.local", (tokens, weight.shape[0]), torch.float32, device)
-        self.projection = UnquantizedProjection(source, weight, output, session=session,
-                                                name=f"{name}.projection").functional(session=session)
+        output = declaration_tensor(examples, "inkling.logits.local", (tokens, columns), torch.float32, device)
+        if isinstance(weight, torch.Tensor):
+            projection = UnquantizedProjection(source, weight, output, session=session, name=f"{name}.projection")
+        else:
+            rounded = declaration_tensor(examples, "inkling.logits.local_bf16", (tokens, columns), torch.bfloat16, device)
+            projection = WidenedQuantizedProjection(source, weight, output, session=session, name=f"{name}.projection",
+                                                    activation_mode="a16", workspace=workspace, rounded=rounded)
+        self.projection = projection.functional(session=session)
         self.softcap = text.softcap
         # Rank-dependent values are device data, so every rank binds the same compiled code.
-        self.valid_columns = rank * weight.shape[0] + torch.arange(weight.shape[0], device=device) < text.valid_vocabulary
+        self.valid_columns = rank * columns + torch.arange(columns, device=device) < text.valid_vocabulary
 
     def __call__(self, hidden):
         logits = self.projection(hidden)

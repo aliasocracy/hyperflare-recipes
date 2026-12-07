@@ -8,6 +8,36 @@ import json
 from pathlib import Path
 
 
+def _matches(actual, expected) -> bool:
+    if type(expected) in (int, bool):
+        return type(actual) is type(expected) and actual == expected
+    if type(expected) is float:
+        return type(actual) in (int, float) and actual == expected
+    return actual == expected
+
+
+def conv_geometry(config) -> tuple[int, int]:
+    """Return validated (conv_kernel_size, conv_group_size) from a DFlash2 draft config."""
+    options = config.text.get("dflash_config")
+    if not isinstance(options, dict):
+        raise ValueError("DFlash2 requires a dflash_config mapping")
+    taps, group = options.get("conv_kernel_size"), options.get("conv_group_size")
+    if type(taps) is not int or taps <= 0:
+        raise ValueError("DFlash2 requires a positive conv_kernel_size")
+    if type(group) is not int or group <= 0:
+        raise ValueError("DFlash2 requires a positive conv_group_size")
+    return taps, group
+
+
+def conv_channels(config) -> int:
+    """Return dynamic convolution coefficient channels for a DFlash2 draft config."""
+    taps, group = conv_geometry(config)
+    hidden = config.text["hidden_size"]
+    if hidden % group:
+        raise ValueError("DFlash2 conv_group_size must divide hidden_size")
+    return 2 * taps * (hidden // group)
+
+
 @dataclass(frozen=True)
 class DraftAttentionGeometry:
     heads: int
@@ -40,19 +70,25 @@ class DFlash2Config:
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
             use_sliding_window=True, is_causal=expected.get("is_causal", False))
-        if any(text.get(name) != value for name, value in required.items()):
+        if any(name not in text or not _matches(text[name], value) for name, value in required.items()):
             raise ValueError("unsupported DFlash2 decoder arithmetic")
-        options = text.get("dflash_config", {})
+        options = text.get("dflash_config")
+        if not isinstance(options, dict):
+            raise ValueError("DFlash2 requires a dflash_config mapping")
         for name, value in expected.items():
             actual = options if name == "dflash_config" else text.get(name)
-            matches = (all(actual.get(key) == entry for key, entry in value.items())
-                       if name == "dflash_config" else actual == value)
+            matches = (all(key in actual and _matches(actual[key], entry) for key, entry in value.items())
+                       if name == "dflash_config" else name in text and _matches(actual, value))
             if not matches:
                 raise ValueError(f"DFlash2 checkpoint disagrees with its declared {name}")
         for name in ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
                      "num_key_value_heads", "head_dim", "sliding_window"):
             if type(text.get(name)) is not int or text[name] <= 0:
                 raise ValueError(f"DFlash2 requires a positive {name}")
+        if "max_position_embeddings" in text:
+            limit = text["max_position_embeddings"]
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("DFlash2 requires a positive max_position_embeddings")
         if (text["num_attention_heads"] % text["num_key_value_heads"]
                 or text.get("layer_types") != ["sliding_attention"] * text["num_hidden_layers"]):
             raise ValueError("DFlash2 requires grouped-query sliding attention in every layer")
@@ -60,29 +96,50 @@ class DFlash2Config:
         if (rope.get("rope_type") != "default" or float(rope.get("rope_theta", 0)) <= 0
                 or float(text.get("rms_norm_eps", 0)) <= 0):
             raise ValueError("DFlash2 requires default rotary embeddings and positive normalization epsilon")
-        if (text["hidden_size"] != target_hidden or text.get("vocab_size") != target_vocabulary
-                or text.get("num_target_layers") not in (None, target_layers)):
+        num_target_layers = text.get("num_target_layers")
+        if (text["hidden_size"] != target_hidden
+                or type(text.get("vocab_size")) is not int or text["vocab_size"] != target_vocabulary
+                or (num_target_layers is not None
+                    and (type(num_target_layers) is not int or num_target_layers != target_layers))):
             raise ValueError("DFlash2 draft does not match the target model")
+        for name in ("block_size", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
+            if type(options.get(name)) is not int or options[name] <= 0:
+                raise ValueError(f"DFlash2 requires a positive {name}")
+        if options["block_size"] > text["sliding_window"]:
+            raise ValueError("DFlash2 block_size must not exceed sliding_window")
+        if options["conv_kernel_size"] > options["block_size"]:
+            raise ValueError("DFlash2 conv_kernel_size must not exceed block_size")
+        if text["hidden_size"] % options["conv_group_size"]:
+            raise ValueError("DFlash2 conv_group_size must divide hidden_size")
         taps = options.get("target_layer_ids", [])
         max_tap = target_layers if allow_final_norm_tap else target_layers - 1
         if (not taps or any(type(index) is not int or not 0 <= index <= max_tap for index in taps)
                 or taps != sorted(set(taps))
                 or (allow_final_norm_tap and taps[-1] != target_layers)):
             raise ValueError("DFlash2 target layers must be distinct ordered decoder indices")
-        if not 0 <= options.get("mask_token_id", -1) < target_vocabulary:
+        mask_token_id = options.get("mask_token_id", -1)
+        if type(mask_token_id) is not int or not 0 <= mask_token_id < target_vocabulary:
             raise ValueError("DFlash2 mask token must belong to the target vocabulary")
         expected_options = expected.get("dflash_config", {})
         expected_softcap = expected_options.get("final_logit_softcapping", None)
         expected_mode = expected_options.get("selector_softcap_mode", "before_correction")
-        if text.get("output_multiplier", 1.) != 1. or options.get("output_multiplier", 1.) != 1.:
+        for source in (text, options):
+            multiplier = source.get("output_multiplier", 1.)
+            if type(multiplier) is bool or multiplier != 1.:
+                raise ValueError("unsupported DFlash2 output transform")
+        raw_softcap = text.get("final_logit_softcapping", None)
+        if type(raw_softcap) is bool or (raw_softcap is not None and not _matches(raw_softcap, expected_softcap)):
             raise ValueError("unsupported DFlash2 output transform")
-        if text.get("final_logit_softcapping", None) not in (None, expected_softcap):
-            raise ValueError("unsupported DFlash2 output transform")
-        if options.get("final_logit_softcapping", None) != expected_softcap:
+        opt_softcap = options.get("final_logit_softcapping", None)
+        if type(opt_softcap) is bool or not _matches(opt_softcap, expected_softcap):
             raise ValueError("unsupported DFlash2 output transform")
         mode = options.get("selector_softcap_mode", "before_correction")
         if mode not in ("before_correction", "after_correction") or mode != expected_mode:
             raise ValueError("unsupported DFlash2 selector softcap mode")
+        for source in (text, options):
+            scale = source.get("input_embedding_scale", 1.)
+            if type(scale) is bool or scale != 1.:
+                raise ValueError("unsupported DFlash2 input embedding scale")
         return cls(text)
 
     @property
@@ -110,6 +167,22 @@ class DFlash2Config:
         return self.text["dflash_config"]["block_size"]
 
     @property
+    def conv_kernel_size(self):
+        return self.text["dflash_config"]["conv_kernel_size"]
+
+    @property
+    def conv_group_size(self):
+        return self.text["dflash_config"]["conv_group_size"]
+
+    @property
+    def conv_channels(self) -> int:
+        return conv_channels(self)
+
+    @property
+    def max_position_embeddings(self) -> int | None:
+        return self.text.get("max_position_embeddings")
+
+    @property
     def noise_token(self):
         return self.text["dflash_config"]["mask_token_id"]
 
@@ -118,6 +191,14 @@ class DFlash2Config:
         c = self.text
         return DraftAttentionGeometry(c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"],
             c["head_dim"], c["head_dim"], c["rope_parameters"]["rope_theta"], c["sliding_window"])
+
+    def validate_context(self, context: int) -> None:
+        """Reject a serving context exceeding the draft's declared max_position_embeddings."""
+        limit = self.max_position_embeddings
+        if limit is not None and context > limit:
+            raise ValueError(
+                f"context {context:,} exceeds DFlash2 draft max_position_embeddings {limit:,}"
+            )
 
     def validate_shard(self, shard):
         self.attention.local(shard)

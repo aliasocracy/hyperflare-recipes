@@ -107,6 +107,8 @@ def test_functional_commit_matches_bound_request_and_completion_state(scenario, 
         rng.generation.copy_(state.generation)
         rng.target_offset.copy_(torch.tensor([11, 23]))
         completion = completion_outputs(torch.zeros((2, 2, 20), dtype=torch.int64)) if native else None
+        if completion is not None:
+            completion.requested.fill_(True)
         commit = PreparedSpeculativeStateCommit(state, acceptance, inputs, slots, generations, live,
             completion, torch.tensor([0], dtype=torch.int32) if native else None,
             torch.tensor([13]) if native else None, logprobs=NoLogprobs() if native else None, rng=rng)

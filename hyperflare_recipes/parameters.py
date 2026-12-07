@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 
 from ignition.errors import UsageError
 from ignition.parameters import (
+    EXPLICIT_FLAGS_ATTR,
     ParameterContext,
     ParameterGroup,
     ParameterScope,
@@ -290,10 +291,15 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    inherit_draft_body_methods: tuple[str, ...] | None = None
+    inherit_draft_body_scopes: tuple[str, ...] = ("all",)
+    requires_speculation: bool = False
 
     def __post_init__(self):
         if self.default_scope not in self.supported_scopes:
             raise ValueError("online MXFP8 default_scope must belong to supported_scopes")
+        if type(self.requires_speculation) is not bool:
+            raise TypeError("online MXFP8 requires_speculation must be a boolean")
 
     @property
     def effective_scope(self) -> str:
@@ -309,6 +315,28 @@ class OnlineMXFP8Parameters(ParameterGroup):
         patched = replace(self, scope=self.default_scope)
         super(OnlineMXFP8Parameters, patched).add_arguments(parser, context, include_multi_host=include_multi_host)
 
+    def explicit_speculation_flags(self, args: Any, context: ParameterContext) -> list[str]:
+        given = super().explicit_speculation_flags(args, context)
+        if not self.requires_speculation:
+            return given
+        recorded = getattr(args, EXPLICIT_FLAGS_ATTR, None)
+        if isinstance(recorded, dict):
+            if "online_mxfp8" in recorded:
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and "online_mxfp8_scope" in recorded:
+                given.append("--online-mxfp8-scope")
+        else:
+            if bool(getattr(args, "online_mxfp8", False)):
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and getattr(args, "online_mxfp8_scope", None) is not None:
+                given.append("--online-mxfp8-scope")
+        return given
+
+    def reset_speculation_fields(self) -> OnlineMXFP8Parameters:
+        if not self.requires_speculation:
+            return super().reset_speculation_fields()
+        return replace(self, enabled=False, scope=None)
+
     def validate(self, context: ParameterContext) -> None:
         if self.scope is not None:
             if self.scope not in self.supported_scopes:
@@ -317,6 +345,10 @@ class OnlineMXFP8Parameters(ParameterGroup):
                 )
             if self.scope != "all" and not self.enabled:
                 raise UsageError("online MXFP8 scope requires --online-mxfp8")
+        if self.requires_speculation and self.enabled:
+            root = context.root
+            if root is None or root.speculation is None:
+                raise UsageError(f"--online-mxfp8: {context.alias} requires speculation")
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         eff_scope = self.effective_scope
@@ -326,14 +358,23 @@ class OnlineMXFP8Parameters(ParameterGroup):
         ]
         root = context.root
         draft_quant = None if root is None else getattr(root, "draft_quantization", None)
-        body_methods = ("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods
+        body_methods = (
+            self.inherit_draft_body_methods
+            if self.inherit_draft_body_methods is not None
+            else (("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods)
+        )
+        spec = None if root is None else root.speculation
+        spec_method = (
+            None if spec is None else (
+                draft_quant.effective_method(spec) if draft_quant is not None else spec.method
+            )
+        )
         if (
             self.inherit_dflash2_draft_body
-            and root is not None
-            and root.speculation is not None
-            and root.speculation.method in body_methods
+            and spec is not None
+            and spec_method in body_methods
             and self.enabled
-            and eff_scope == "all"
+            and eff_scope in self.inherit_draft_body_scopes
         ):
             explicit_body = None if draft_quant is None else draft_quant.draft_body_quantization
             if explicit_body is None:
@@ -376,6 +417,7 @@ class DraftQuantizationParameters(ParameterGroup):
         default_label="checkpoint precision",
         help="prepare a separate quantized vocabulary head for learned draft proposals;"
              " target verification retains its precision",
+        help_extra=lambda g, _: g.draft_head_help_extra,
     )
     draft_body_quantization: str | None = param(
         None,
@@ -399,9 +441,16 @@ class DraftQuantizationParameters(ParameterGroup):
         help="prepare the draft Markov transition projection in a quantized format",
     )
     draft_head_choices: tuple[str, ...] = ()
+    draft_head_help_extra: str | None = None
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
+    default_method: str | None = None
     markov_head_choices: tuple[str, ...] = ()
+
+    def effective_method(self, speculation) -> str | None:
+        if speculation is None:
+            return None
+        return speculation.method if speculation.method is not None else self.default_method
 
     def validate(self, context: ParameterContext) -> None:
         alias = context.alias
@@ -420,7 +469,11 @@ class DraftQuantizationParameters(ParameterGroup):
                 if label == "--draft-body-quantization":
                     raise UsageError("draft body quantization requires positive learned draft depth")
                 raise UsageError("draft head quantization requires positive learned draft depth")
-        if self.draft_body_quantization is not None and spec is not None and spec.method not in self.draft_body_methods:
+        method = self.effective_method(spec)
+        if (self.draft_body_quantization is not None and spec is not None
+                and method not in self.draft_body_methods):
+            if not self.draft_body_methods:
+                raise UsageError(f"--draft-body-quantization is not supported for {alias}")
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
 

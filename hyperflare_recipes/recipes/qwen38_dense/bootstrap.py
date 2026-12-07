@@ -245,6 +245,10 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+        if config.mtp:
+            from hyperflare_recipes.components.model import validate_max_position_embeddings
+
+            validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.mtp else [])
     transient = contextlib.ExitStack()

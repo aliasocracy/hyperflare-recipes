@@ -92,6 +92,7 @@ class DynamicExpertMoverConfig:
     cooldown_steps: int = 16
     max_enqueues: int = 1
     max_predict_rows: int = 128
+    max_score_multiplier: int = 16
 
     def __post_init__(self):
         if any(type(v) is not int for v in vars(self).values()):
@@ -116,6 +117,7 @@ class DynamicExpertMoverConfig:
             cooldown_steps=self.cooldown_steps,
             max_enqueues=self.max_enqueues,
             max_predict_rows=self.max_predict_rows,
+            max_score_multiplier=self.max_score_multiplier,
         )
 
     def to_dict(self):
@@ -130,6 +132,7 @@ class DynamicExpertMoverConfig:
             "cooldown_steps": self.cooldown_steps,
             "max_enqueues": self.max_enqueues,
             "max_predict_rows": self.max_predict_rows,
+            "max_score_multiplier": self.max_score_multiplier,
         }
 
 

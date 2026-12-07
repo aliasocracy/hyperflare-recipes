@@ -22,11 +22,13 @@ from hyperflare_recipes.components.collectives import (
     PreparedGatherShards,
     StreamEventSlot,
     _roce,
+    _roce_reserve_sms,
     _row_shard_capacity_bytes,
     dma_gather_enqueue,
     ordered_gather_shards,
     stream_event_wait,
 )
+from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
 from hyperflare_recipes.components.weights import GroupedLinearWeights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
@@ -40,7 +42,7 @@ def _is_mxfp8_weight(weight) -> bool:
 
 def _mxfp8_scale_phys(weight) -> torch.Tensor:
     """Return the zero-copy contiguous [1, m_tiles, k_tiles, 32, 4, 4] byte view of scale_mma."""
-    return weight.weight.scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+    return mxfp8_scale_mma_storage(weight.weight.scale_mma)
 
 
 def _mxfp8_from_parts(values: torch.Tensor, scale_phys_u8: torch.Tensor, *,
@@ -257,10 +259,11 @@ class AttentionWeightGatherer:
     def register_parallel(self, workspace: ScratchArena, plans):
         if (not self.pipelined and not self.async_roce) or not isinstance(workspace, ScratchArena) or not workspace.overlap:
             return
+        required_sms = _roce_reserve_sms(self.runtime) if self.is_roce else 2
         for g in self._gathers:
             if not g.single:
                 for p in plans:
-                    workspace.register_parallel(g.plan, p)
+                    workspace.register_parallel(g.plan, p, reserve_sms=required_sms)
 
     def functional(self, *, session):
         for g in self._gathers:

@@ -512,3 +512,83 @@ def test_compiled_warmup_leaves_same_host_and_pcie_waits_alone():
         assert not hasattr(pcie, "spin_limit")
     with warmup_wait(None, SimpleNamespace(spans_hosts=True)), warmup_wait(runtime, None):
         assert runtime.spin_limit == 20_000_000
+
+
+def test_shared_zero_addend_reuses_single_storage_per_session_and_releases_on_gc():
+    import gc
+    import torch
+
+    from hyperflare_recipes.components import collectives
+
+    class _Session:
+        pass
+
+    session_a = _Session()
+    session_b = _Session()
+    small = torch.empty((64, 128), dtype=torch.bfloat16)
+    large = torch.empty((256, 128), dtype=torch.bfloat16)
+
+    collectives._register_zero_addend(session_a, small)
+    collectives._register_zero_addend(session_a, large)
+    # Registering sizes alone does not allocate a backing tensor.
+    assert session_a not in collectives._ZERO_ADDENDS
+
+    z_small = collectives._shared_zero_addend(session_a, small)
+    z_large = collectives._shared_zero_addend(session_a, large)
+    assert z_small.shape == small.shape and z_large.shape == large.shape
+    assert z_small.untyped_storage().data_ptr() == z_large.untyped_storage().data_ptr()
+    assert torch.count_nonzero(z_small) == 0 and torch.count_nonzero(z_large) == 0
+
+    # Separate sessions never alias storage across allocator pools.
+    z_other = collectives._shared_zero_addend(session_b, small)
+    assert z_other.untyped_storage().data_ptr() != z_small.untyped_storage().data_ptr()
+
+    # Releasing the session drops weak cache entries so memory is reclaimed.
+    del z_small, z_large, session_a
+    gc.collect()
+    assert len(collectives._ZERO_ADDENDS) == 1
+    assert session_b in collectives._ZERO_ADDENDS
+    del z_other, session_b
+    gc.collect()
+    assert len(collectives._ZERO_ADDENDS) == 0
+
+
+def test_shared_zero_addend_falls_back_for_unweakrefable_scopes_and_noncontiguous_inputs():
+    import torch
+
+    from hyperflare_recipes.components import collectives
+
+    class _WeakRuntime:
+        pass
+
+    class _SlotsOnly:
+        __slots__ = ()
+
+    class _Unhashable:
+        __hash__ = None
+
+    runtime = _WeakRuntime()
+    # Non-weakrefable or unhashable sessions must not alias onto the runtime or crash.
+    for bad_session in (object(), _SlotsOnly(), _Unhashable()):
+        assert collectives._zero_addend_scope(bad_session, runtime) is None
+    assert collectives._zero_addend_scope(None, _SlotsOnly()) is None
+    assert collectives._zero_addend_scope(None, runtime) is runtime
+
+    source = torch.empty((16, 32), dtype=torch.bfloat16)
+    for scope in (None, object(), _SlotsOnly(), _Unhashable()):
+        collectives._register_zero_addend(scope, source)
+        z = collectives._shared_zero_addend(scope, source)
+        assert z.shape == source.shape and z.dtype == source.dtype
+        assert torch.count_nonzero(z) == 0
+    assert runtime not in collectives._ZERO_ADDENDS
+    assert runtime not in collectives._ZERO_ADDEND_MAX
+
+    # Non-contiguous sources bypass shared storage and return a zero tensor matching torch.zeros_like.
+    strided = torch.empty((16, 64), dtype=torch.bfloat16)[:, ::2]
+    assert not strided.is_contiguous()
+    collectives._register_zero_addend(runtime, strided)
+    assert runtime not in collectives._ZERO_ADDEND_MAX
+    z_strided = collectives._shared_zero_addend(runtime, strided)
+    assert z_strided.shape == strided.shape and z_strided.dtype == strided.dtype
+    assert torch.count_nonzero(z_strided) == 0
+    assert runtime not in collectives._ZERO_ADDENDS

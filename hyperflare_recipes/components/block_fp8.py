@@ -165,6 +165,8 @@ class BlockFP8Projection:
                           workspace_nbytes=self.workspace_nbytes)
         if self.output is None and self.output_layout is not None:
             shape, stride, dtype = self.output_layout
+            if tuple(result.shape) == shape and result.stride() == stride and result.dtype == dtype:
+                return result
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
             return output.copy_(result)
         return result if self.output is None else self.output.copy_(result)

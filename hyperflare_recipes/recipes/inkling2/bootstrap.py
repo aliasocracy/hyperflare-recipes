@@ -26,6 +26,7 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import create_all_reduce_runtime, create_all_gather_runtime
+from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -40,6 +41,7 @@ from ignition.progress import phase
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .vocabulary import head_rows
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE, resolve_speculative_method
@@ -53,7 +55,7 @@ def _default_parameters() -> Inkling2Parameters:
 
 
 def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
-    """Split every prefill capacity > 128 so Helios infers a 128-token terminal prefill window."""
+    """Split every prefill capacity > 256 so Helios infers a 256-token terminal prefill window."""
     return terminal_prefill_capacities(prefill_capacities, has_terminal_op=has_terminal_op)
 
 
@@ -102,6 +104,26 @@ class PreparationConfig(BasePreparationConfig):
             return None
         return self.parameters.draft_quantization.markov_head_quantization
 
+    @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
+    def online_mxfp8(self) -> bool:
+        return self.parameters.online_mxfp8.enabled
+
+    @property
+    def online_mxfp8_scope(self) -> str:
+        return self.parameters.online_mxfp8.effective_scope
+
+    @property
+    def mxfp8_vocabulary_head(self) -> bool:
+        return self.online_mxfp8 and self.online_mxfp8_scope == "with-vocabulary-head"
+
+    @property
+    def row_shard_prefill(self) -> bool:
+        return bool(self.parameters.row_shard_prefill)
+
     def __post_init__(self):
         if not isinstance(self.parameters, Inkling2Parameters):
             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
@@ -129,10 +151,6 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"unsupported Inkling 2 speculative method: {self.speculative_method!r}")
         if self.drafting and self.speculative_method == "dflash2" and self.draft_snapshot is None:
             raise ValueError("Inkling 2 DFlash2 preparation requires a draft checkpoint")
-        if self.draft_body_quantization not in (None, "mxfp8"):
-            raise ValueError(f"unsupported DFlash2 draft body quantization: {self.draft_body_quantization!r}")
-        if self.draft_body_quantization is not None and (not self.drafting or self.speculative_method != "dflash2"):
-            raise ValueError("Inkling 2 draft body quantization requires --speculative-method dflash2")
         if self.mtp_only and (not self.drafting or max(self.speculative_widths, default=1) <= 1
                               or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -140,12 +158,22 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 verification widths must be in [1, 8]")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {self.draft_head_quantization!r}")
-        if self.markov_head_quantization not in (None, "nvfp4"):
+        if self.draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError(f"unsupported draft body quantization: {self.draft_body_quantization!r}")
+        if self.markov_head_quantization not in (None, "nvfp4", "mxfp8", "fp8"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {self.markov_head_quantization!r}")
         if self.markov_head_quantization is not None and self.speculative_method == "dflash2":
             raise ValueError("Inkling 2 DFlash2 does not use a Markov head")
-        if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and not self.drafting:
-            raise ValueError("DSpark proposal head quantization requires drafting")
+        if (self.draft_head_quantization is not None or self.draft_body_quantization is not None
+                or self.markov_head_quantization is not None) and not self.drafting:
+            raise ValueError("DSpark proposal quantization requires drafting")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError(f"unsupported Inkling 2 expert scale compression: {self.expert_scale_compression!r}")
+        if self.row_shard_prefill:
+            if len(self.devices) < 2:
+                raise ValueError("--row-shard-prefill requires tensor parallelism")
+            if self.hosts is None or len(set(self.hosts)) < 2:
+                raise ValueError("--row-shard-prefill requires multi-host RoCE tensor parallelism")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -216,6 +244,47 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
     return runtime, vocabulary, sampling, logprob
 
 
+def preparation_identity_payload(
+    model, headers, *, world_size, decoder_layers,
+    drafting=False, speculative_method="dspark", draft_headers=None,
+    draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
+    online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None,
+    row_shard_prefill=False,
+):
+    """Build the canonical Inkling 2 preparation/tuning cache identity payload."""
+    payload = {
+        "text": model.text.__dict__ | {"local_layers": sorted(model.text.local_layers)},
+        "quantization": model.quantization,
+        "headers": list(headers),
+        "world_size": world_size,
+        "decoder_layers": decoder_layers,
+        "contract": "inkling2.paged-text.v2",
+    }
+    if drafting and speculative_method != "dspark":
+        payload["speculative_method"] = speculative_method
+        payload["draft"] = model.draft.text
+        payload["draft_headers"] = list(draft_headers or ())
+    if draft_head_quantization is not None:
+        payload["draft_head_quantization"] = draft_head_quantization
+    if draft_body_quantization is not None:
+        payload["draft_body_quantization"] = draft_body_quantization
+    if markov_head_quantization is not None:
+        payload["markov_head_quantization"] = markov_head_quantization
+    if online_mxfp8:
+        payload["online_mxfp8"] = True
+        payload["online_mxfp8_scope"] = online_mxfp8_scope
+    if expert_scale_compression is not None:
+        payload["expert_scale_compression"] = expert_scale_compression
+    if row_shard_prefill:
+        payload["row_shard_prefill"] = True
+    return payload
+
+
+def preparation_identity(model, headers, **kwargs) -> str:
+    payload = preparation_identity_payload(model, headers, **kwargs)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
 class _Softcapped:
     def __init__(self, projection, softcap):
         self.projection, self.softcap = projection, softcap
@@ -270,7 +339,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
                                     draft_snapshot=config.draft_snapshot,
-                                    draft_body_quantization=config.draft_body_quantization)
+                                    draft_body_quantization=config.draft_body_quantization,
+                                    online_mxfp8=config.online_mxfp8,
+                                    mxfp8_vocabulary_head=config.mxfp8_vocabulary_head,
+                                    expert_scale_compression=config.expert_scale_compression)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -308,26 +380,27 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + width), device=device)
         coordinator = CollectivePreparation(group) if group is not None else None
-        local_vocabulary = weights.head.shape[0]
         runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
-            hidden=text.hidden, local_vocabulary=local_vocabulary,
+            hidden=text.hidden, local_vocabulary=head_rows(weights.head),
             draft_block=model.draft.block_size)
-        identity_payload = {"text": model.text.__dict__ | {"local_layers": sorted(model.text.local_layers)},
-            "quantization": model.quantization, "headers": headers, "world_size": world,
-            "decoder_layers": len(weights.layers), "contract": "inkling2.paged-text.v1"}
-        if config.drafting and config.speculative_method != "dspark":
-            draft_headers = [e.header_sha256 for e in inspect_indexed_checkpoint(config.draft_snapshot).shards]
-            identity_payload["speculative_method"] = config.speculative_method
-            identity_payload["draft"] = model.draft.text
-            identity_payload["draft_headers"] = draft_headers
-        if config.draft_body_quantization is not None:
-            identity_payload["draft_body_quantization"] = config.draft_body_quantization
-        if config.draft_head_quantization is not None:
-            identity_payload["draft_head_quantization"] = config.draft_head_quantization
-        if config.markov_head_quantization is not None:
-            identity_payload["markov_head_quantization"] = config.markov_head_quantization
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
+        draft_headers = (
+            [e.header_sha256 for e in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+            if config.drafting and config.speculative_method != "dspark"
+            else None
+        )
+        identity = preparation_identity(
+            model, headers, world_size=world, decoder_layers=len(weights.layers),
+            drafting=config.drafting, speculative_method=config.speculative_method,
+            draft_headers=draft_headers,
+            draft_head_quantization=config.draft_head_quantization,
+            draft_body_quantization=config.draft_body_quantization,
+            markov_head_quantization=config.markov_head_quantization,
+            online_mxfp8=config.online_mxfp8,
+            online_mxfp8_scope=config.online_mxfp8_scope,
+            expert_scale_compression=config.expert_scale_compression,
+            row_shard_prefill=config.row_shard_prefill,
+        )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
             tuning_replica=config.tuning_replica,
@@ -363,7 +436,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
     decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
     collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                       vision_state=vision_state, examples=examples)
+                       vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill)
     speculation = None
     prefill_context_factory = None
     if config.drafting:
@@ -503,7 +576,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         signatures={name: signatures[name] for name in graphs}, max_active=config.max_active, session=session,
         server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=completion.zero_ranges(),
+        export_zero_ranges=(*storage_ranges(weights.scale_scratch), *completion.zero_ranges()),
         resources=(weights, pool, requests, inputs, admission, commands, completion, forwards, arena, session,
                    compiled, stream, graph_pool, coordinator, runtime, vocabulary_runtime, sampling_runtime, logprob_runtime, speculation, vision_state),
         # Ranks on separate hosts share one runtime across these roles; close it once.

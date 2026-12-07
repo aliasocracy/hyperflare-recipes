@@ -75,6 +75,7 @@ class PreparedTieredRoutedExperts:
         workspace: Any = None,
         router_plan: Any = None,
         a4_prefill: bool = False,
+        a4_prefill_terms: int | None = None,
         routing: Any = None,
         router: Any = None,
         route_output: Any = None,
@@ -110,6 +111,7 @@ class PreparedTieredRoutedExperts:
             workspace=workspace,
             router_plan=router_plan,
             a4_prefill=a4_prefill,
+            a4_prefill_terms=a4_prefill_terms,
             reserve_sms=reserve_sms,
             spec_width=effective_width,
         )
@@ -128,9 +130,13 @@ class PreparedTieredRoutedExperts:
         workspace: Any = None,
         router_plan: Any = None,
         a4_prefill: bool = False,
+        a4_prefill_terms: int | None = None,
         reserve_sms: int = 0,
         spec_width: int = 1,
     ) -> None:
+        from hyperflare_recipes.components.moe import validate_a4_prefill_terms
+
+        validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(a4_prefill))
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
@@ -380,6 +386,7 @@ class PreparedTieredRoutedExperts:
                 workspace=workspace,
                 router_plan=None,  # ids/weights are rewritten by tiered_moe_demand_and_remap before b12x runs.
                 a4_prefill=a4_prefill,
+                a4_prefill_terms=a4_prefill_terms,
                 reserve_sms=reserve_sms,
             )
             self.plan = self.staged.plan

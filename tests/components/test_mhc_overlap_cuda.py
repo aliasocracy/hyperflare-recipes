@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,12 @@ from hyperflare_recipes.components.projection_overlap import (
 )
 from hyperflare_recipes.components.rotary import PreparedRotaryAngles, _rotate_grouped
 from ignition.preparation.scratch import ScratchArena
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and an assigned SM120+ GPU",
+)
 
 
 def _require_sm120():
@@ -165,7 +172,7 @@ def test_register_tc_gemv_rope_matches_unfused(head_dim: int, tokens: int, split
 @pytest.mark.parametrize("tokens", [1, 8, 13, 16, 32, 64, 127, 128])
 def test_split_lagged_mhc_eager_and_compiled_match_reference(monkeypatch, tokens: int):
     _require_sm120()
-    from b12x.moe.fused_moe import _binding_ops
+    from b12x.moe import fused_moe
     from b12x.norm.mhc import _split_lagged
 
     max_tokens = int(getattr(_split_lagged, "SPLIT_LAGGED_MAX_TOKENS", 8))
@@ -268,7 +275,7 @@ def test_split_lagged_mhc_eager_and_compiled_match_reference(monkeypatch, tokens
 
     sentinel_plan = object()
     monkeypatch.setattr(
-        _binding_ops,
+        fused_moe,
         "supports_prequant_mxfp8",
         lambda plan, m: plan is sentinel_plan and int(m) == tokens,
     )

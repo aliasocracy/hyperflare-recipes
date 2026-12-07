@@ -23,8 +23,14 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 
+def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
+    """Return the Dynamo-safe contiguous [1, m_tiles, k_tiles, 32, 4, 4] uint8 view of scale_mma."""
+    # Inverse of dense_scale_view_from_storage's permute(3, 4, 1, 5, 2, 0).
+    return scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+
+
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None, source_activation="identity", compute_sms: int | None = None):
+                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -34,6 +40,8 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
     if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
         raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
+    if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+        raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
                                        activation_mode=activation_mode, staging=staging)
@@ -46,7 +54,7 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,
-                               compute_sms=compute_sms)
+                               compute_sms=compute_sms, encoded=encoded)
 
 
 def _resolve_projection_output(
@@ -548,7 +556,7 @@ class QuantizedProjection:
                 w_values, w_scales = self.parts[0], self.parts[1]
             else:
                 packed = weight.weight
-                w_values, w_scales = packed.values, mxfp8.dense_scale_storage(packed.scale_mma)
+                w_values, w_scales = packed.values, mxfp8_scale_mma_storage(packed.scale_mma)
             gemm.mxfp8_mm_bases(encoded_bases[0], encoded_bases[2],
                 w_values, w_scales, output, workspace, plan=self.plan)
             return output

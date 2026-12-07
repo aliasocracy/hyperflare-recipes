@@ -52,7 +52,8 @@ __global__ void tiered_moe_init_kernel(
         return;
     }
 
-    if (L <= 0 || E <= 0 || E > SMEM_CAP || slab_bytes <= 0 || hdr->ring_capacity < 2 || hdr->completion_slots < 2) {
+    const uint32_t comp_slots = hdr->completion_slots;
+    if (L <= 0 || E <= 0 || E > SMEM_CAP || slab_bytes <= 0 || hdr->ring_capacity < 2 || comp_slots < 2) {
         *status_out = 1;
         return;
     }
@@ -102,7 +103,7 @@ __global__ void tiered_moe_init_kernel(
     dir_meta[15] = 0;
 
     // Reset tables and completion slots so re-initialization starts from clean cookie state.
-    for (uint32_t i = 0; i < hdr->completion_slots; ++i) {
+    for (uint32_t i = 0; i < comp_slots; ++i) {
         comp[i] = 0;
     }
     for (int i = 0; i < L * E; ++i) {
@@ -235,7 +236,7 @@ __global__ void tiered_moe_init_kernel(
     int batch_cnt = 0;
     const int batch_limit = max(1, min(MAX_INIT_BATCH, min(
         static_cast<int>(hdr->ring_capacity / 2),
-        static_cast<int>(hdr->completion_slots / 2))));
+        static_cast<int>(comp_slots / 2))));
 
     auto flush_init_batch = [&]() -> bool {
         for (int b = 0; b < batch_cnt; ++b) {
@@ -259,7 +260,7 @@ __global__ void tiered_moe_init_kernel(
                 int32_t rs = static_cast<int32_t>(rbase + i);
                 uint32_t cslot = 0;
                 uint64_t cookie = 0;
-                next_cookie_slot(hdr, dir_meta, cslot, cookie);
+                next_cookie_slot(comp_slots, dir_meta, cslot, cookie, PRIO_DEMAND);
 
                 TransferCommand cmd{};
                 cmd.opcode = OPCODE_DISK_TO_HOST;
@@ -293,7 +294,7 @@ __global__ void tiered_moe_init_kernel(
                 int32_t vs = static_cast<int32_t>(vbase + i);
                 uint32_t cslot = 0;
                 uint64_t cookie = 0;
-                next_cookie_slot(hdr, dir_meta, cslot, cookie);
+                next_cookie_slot(comp_slots, dir_meta, cslot, cookie, PRIO_DEMAND);
 
                 TransferCommand cmd{};
                 cmd.opcode = OPCODE_HOST_TO_DEV;
@@ -332,7 +333,7 @@ __global__ void tiered_moe_init_kernel(
             int32_t s = static_cast<int32_t>(vbase + i);
             uint32_t cslot = 0;
             uint64_t cookie = 0;
-            next_cookie_slot(hdr, dir_meta, cslot, cookie);
+            next_cookie_slot(comp_slots, dir_meta, cslot, cookie, PRIO_DEMAND);
 
             TransferCommand cmd{};
             cmd.opcode = OPCODE_DISK_TO_DEV;
@@ -364,7 +365,7 @@ __global__ void tiered_moe_init_kernel(
             int32_t s = static_cast<int32_t>(rbase + i);
             uint32_t cslot = 0;
             uint64_t cookie = 0;
-            next_cookie_slot(hdr, dir_meta, cslot, cookie);
+            next_cookie_slot(comp_slots, dir_meta, cslot, cookie, PRIO_DEMAND);
 
             TransferCommand cmd{};
             cmd.opcode = OPCODE_DISK_TO_HOST;

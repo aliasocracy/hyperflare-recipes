@@ -132,7 +132,7 @@ def test_dcp8_reduction_capacity_covers_packed_selected_ids_not_hidden_activatio
         parameters=replace(
             base,
             context_parallel=HybridContextParallelParameters(size=8),
-            speculation=replace(base.speculation, token_capacity=32, graph_budget=16),
+            speculation=replace(RECIPE.speculation, token_capacity=32, graph_budget=16),
         ),
         draft_checkpoint=Path("draft"),
     )

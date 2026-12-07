@@ -77,6 +77,7 @@ class Inkling2ParallaxConfig:
     cooldown_steps: int = 16
     max_enqueues: int = 1
     max_predict_rows: int = 128
+    max_score_multiplier: int = 0
 
     @property
     def hbm_slots(self) -> int:
@@ -84,6 +85,22 @@ class Inkling2ParallaxConfig:
 
     def is_full_layer(self, layer_idx: int) -> bool:
         return int(layer_idx) in self.full_hbm_layers
+
+    def predictor_config(self, **overrides):
+        from hyperflare_recipes.components.sm103_expert_mover import PredictorConfig
+
+        params = {
+            "decay_shift": self.decay_shift,
+            "promote_threshold": self.promote_threshold,
+            "min_age_steps": self.min_age_steps,
+            "interval_steps": self.interval_steps,
+            "cooldown_steps": self.cooldown_steps,
+            "max_enqueues": self.max_enqueues,
+            "max_predict_rows": self.max_predict_rows,
+            "max_score_multiplier": self.max_score_multiplier,
+        }
+        params.update(overrides)
+        return PredictorConfig(**params)
 
 
 @weight_container((

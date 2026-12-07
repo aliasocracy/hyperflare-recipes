@@ -43,10 +43,35 @@ def test_private_commit_every_accepted_prefix(width, clipping):
 
 
 def test_native_width_requires_matching_completion_capacity():
+    from types import SimpleNamespace
     from ignition.components.completion import CompletionOutputs
     from hyperflare_recipes.components.speculation import PreparedSpeculativeCommit
-    from ignition.preparation.execution import GraphSignature
-    from tests.preparation.test_execution import _execution
+    from ignition.preparation.execution import GraphSignature, PreparedExecution
+
+    def _tensor(dtype, shape):
+        strides, running = [], 1
+        for extent in reversed(shape):
+            strides.insert(0, running)
+            running *= extent
+        return SimpleNamespace(dtype=f"torch.{dtype}", shape=shape, stride=lambda: tuple(strides))
+
+    def _execution(**changes):
+        arguments = dict(
+            device=0,
+            graphs={"decode": object(), "prefill": object()},
+            signatures={
+                "decode": GraphSignature("decode", 1, 1, ("tokens",)),
+                "prefill": GraphSignature("prefill", 1, 16, ("tokens", "fresh")),
+            },
+            buffers={
+                "frame_index": _tensor("int32", (1,)),
+                "submission_sequence": _tensor("int64", (1,)),
+                "completion_records": _tensor("int64", (2, 4, 32)),
+                "tokens": _tensor("int64", (16,)),
+                "fresh": _tensor("bool", (1,)),
+            },
+        )
+        return PreparedExecution(**(arguments | changes))
 
     completion = CompletionOutputs.allocate((2, 4, 24), device="cpu")
     for width in (13, 16, 32):

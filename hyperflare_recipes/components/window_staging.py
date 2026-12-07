@@ -3,15 +3,10 @@
 from dataclasses import dataclass
 
 import torch
-from b12x.attention import paged, paged_kv_write
-from b12x.preparation import (
-    CompileJob,
-    PreparedCall,
-    attach_programs,
-    load_programs,
-    program_cache,
-)
-from b12x.preparation.types import plan_from_handle, require_prepared
+import triton
+import triton.language as tl
+from b12x.attention import paged_kv_write
+from b12x.preparation import PreparedCall
 
 from ignition.preparation.tuning import declare
 
@@ -26,58 +21,155 @@ class Query:
     window: int
     history_dtype: str
     first_position: int
+    zero_pad: bool = True
 
 
-CONTRACT = native_contract(component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,))
+CONTRACT = native_contract(
+    component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,), semantic_version=2
+)
 
 
-def _operands(history_dtype):
-    import cutlass
+@triton.jit
+def _load_history_u8(ptrs, mask, HIST_IS_FP8: tl.constexpr):
+    if HIST_IS_FP8:
+        # Canonicalize negative FP8 E4M3 NaN (0xFF) to positive NaN (0x7F) to match window_attention.stage_windows.
+        raw = tl.load(ptrs, mask=mask, other=0.0).to(tl.uint8, bitcast=True)
+        return tl.where(raw == 255, 127, raw)
+    return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
-    history = cutlass.Float8E4M3FN if history_dtype == "float8_e4m3fn" else cutlass.BFloat16
-    return ((4, history), (4, history), (3, cutlass.BFloat16), (3, cutlass.BFloat16),
-            (4, cutlass.Uint8), (4, cutlass.Uint8), (1, cutlass.Int64), (1, cutlass.Int64),
-            (1, cutlass.Int32), (1, cutlass.Int32), (1, cutlass.Int32))
+
+@triton.jit
+def _window_stage_kernel(
+    HK, HV, Key, Value, OK, OV,
+    Starts, States, Offsets, Lengths, Counts,
+    HK_SR, HK_SP, HK_SH, HV_SR, HV_SP, HV_SH,
+    K_ST, K_SH, V_ST, V_SH,
+    OK_SR, OK_SP, OK_SH, OV_SR, OV_SP, OV_SH,
+    HIST_ROWS, KEY_ROWS,
+    CAPACITY: tl.constexpr, WINDOW: tl.constexpr, FIRST_POS: tl.constexpr,
+    HEADS: tl.constexpr, DIM: tl.constexpr, DIM_BLOCK: tl.constexpr,
+    BLOCK_P: tl.constexpr, HIST_IS_FP8: tl.constexpr, ZERO_PAD: tl.constexpr,
+):
+    """Copy circular history and append BF16->FP8 candidates into linear staged windows.
+
+    Grid is ``(cdiv(CAPACITY, BLOCK_P), rows * HEADS, 2)``, where ``program_id(2)`` selects
+    key (0) or value (1). When ``ZERO_PAD`` is False, tiles at or beyond ``live_len`` exit
+    without writing; downstream paged attention masks slots at or beyond ``live_len`` and
+    skips inactive rows.
+    """
+    tile_p = tl.program_id(0)
+    row_head = tl.program_id(1)
+    is_value = tl.program_id(2)
+    row = row_head // HEADS
+    head = row_head % HEADS
+    p0 = tile_p * BLOCK_P
+
+    length = tl.load(Lengths + row)
+    start = tl.load(Starts + row).to(tl.int64)
+    count = tl.load(Counts + row).to(tl.int64)
+    first = tl.maximum(start - WINDOW, FIRST_POS)
+    live_len = tl.where(length > 0, tl.minimum(tl.maximum(start + count - first, 0), CAPACITY), 0)
+
+    if not ZERO_PAD:
+        if p0 >= live_len:
+            return
+
+    ps = p0 + tl.arange(0, BLOCK_P)
+    cols = tl.arange(0, DIM_BLOCK)
+    p_in_cap = ps < CAPACITY
+    col_valid = cols < DIM
+    tile_mask = p_in_cap[:, None] & col_valid[None, :]
+
+    row_i64 = row.to(tl.int64)
+    head_i64 = head.to(tl.int64)
+    if is_value == 0:
+        hist_ptr, hist_sr, hist_sp, hist_sh = HK, HK_SR, HK_SP, HK_SH
+        cand_ptr, cand_st, cand_sh = Key, K_ST, K_SH
+        out_ptr, out_sr, out_sp, out_sh = OK, OK_SR, OK_SP, OK_SH
+    else:
+        hist_ptr, hist_sr, hist_sp, hist_sh = HV, HV_SR, HV_SP, HV_SH
+        cand_ptr, cand_st, cand_sh = Value, V_ST, V_SH
+        out_ptr, out_sr, out_sp, out_sh = OV, OV_SR, OV_SP, OV_SH
+
+    out_ptrs = out_ptr + row_i64 * out_sr + ps[:, None].to(tl.int64) * out_sp + head_i64 * out_sh + cols[None, :]
+
+    if p0 >= live_len:
+        tl.store(out_ptrs, tl.zeros((BLOCK_P, DIM_BLOCK), dtype=tl.float8e4nv), mask=tile_mask)
+        return
+
+    state = tl.load(States + row).to(tl.int64)
+    state = tl.where(state < 0, state + HIST_ROWS, state)
+    state_valid = (state >= 0) & (state < HIST_ROWS)
+    hist_len = tl.minimum(tl.maximum(start - first, 0), live_len)
+
+    if p0 + BLOCK_P <= hist_len:
+        # Pure history tile: copy history without candidate blending (direct FP8 byte copy when HIST_IS_FP8).
+        ring0 = (first + p0) % WINDOW
+        ring0 = tl.where(ring0 < 0, ring0 + WINDOW, ring0)
+        if ring0 + BLOCK_P <= WINDOW:
+            ring = ring0 + tl.arange(0, BLOCK_P).to(tl.int64)
+        else:
+            ring = (first + ps.to(tl.int64)) % WINDOW
+            ring = tl.where(ring < 0, ring + WINDOW, ring)
+        hist_ptrs = hist_ptr + state * hist_sr + ring[:, None] * hist_sp + head_i64 * hist_sh + cols[None, :]
+        h_u8 = _load_history_u8(hist_ptrs, tile_mask & state_valid, HIST_IS_FP8)
+        tl.store(out_ptrs, h_u8.to(tl.float8e4nv, bitcast=True), mask=tile_mask)
+        return
+
+    # Boundary tile mixing history suffix, newly projected BF16 candidates, and optional zero tail.
+    abs_p = first + ps.to(tl.int64)
+    is_live = p_in_cap & (ps < live_len)
+    is_hist = is_live & (abs_p < start)
+    is_cand = is_live & (abs_p >= start)
+
+    ring = abs_p % WINDOW
+    ring = tl.where(ring < 0, ring + WINDOW, ring)
+    hist_ptrs = hist_ptr + state * hist_sr + ring[:, None] * hist_sp + head_i64 * hist_sh + cols[None, :]
+    h_u8 = _load_history_u8(hist_ptrs, is_hist[:, None] & col_valid[None, :] & state_valid, HIST_IS_FP8)
+
+    q_offset = tl.load(Offsets + row).to(tl.int64)
+    cand_row = tl.minimum(tl.maximum(q_offset + abs_p - start, 0), KEY_ROWS - 1)
+    cand_ptrs = cand_ptr + cand_row[:, None] * cand_st + head_i64 * cand_sh + cols[None, :]
+    cand_mask = is_cand[:, None] & col_valid[None, :]
+    c_u8 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+
+    out_u8 = tl.where(is_hist[:, None], h_u8, tl.where(is_cand[:, None], c_u8, 0))
+    store_mask = tile_mask if ZERO_PAD else (is_live[:, None] & col_valid[None, :])
+    tl.store(out_ptrs, out_u8.to(tl.float8e4nv, bitcast=True), mask=store_mask)
 
 
-@program_cache(scope="preparation")
-def compile_staging(payload, ordinal):
-    q = Query(**dict(payload))
-    return paged.compile_window_stage(
-        heads=q.heads,
-        dim=q.dim,
-        capacity=q.capacity,
-        window=q.window,
-        history_dtype=q.history_dtype,
-        first_position=q.first_position,
-        device_ordinal=ordinal,
+def _stage_config(rows: int, heads: int, capacity: int, dim: int) -> tuple[int, int, int]:
+    dim_block = max(16, triton.next_power_of_2(dim))
+    if dim_block <= 128:
+        if rows * heads >= 32 and capacity >= 64:
+            return dim_block, 64, 8
+        return dim_block, 32, 4
+    return dim_block, max(8, 4096 // dim_block), 4
+
+
+def _launch_window_stage(
+    history_key, history_value, key, value, output_key, output_value,
+    starts, states, offsets, lengths, counts,
+    *, rows: int, capacity: int, window: int, first_position: int, zero_pad: bool,
+    ok_strides: tuple[int, int, int], ov_strides: tuple[int, int, int],
+) -> None:
+    heads, dim = key.shape[1], key.shape[2]
+    dim_block, block_p, num_warps = _stage_config(rows, heads, capacity, dim)
+    ok_sr, ok_sp, ok_sh = ok_strides
+    ov_sr, ov_sp, ov_sh = ov_strides
+    grid = (triton.cdiv(capacity, block_p), rows * heads, 2)
+    torch.library.wrap_triton(_window_stage_kernel)[grid](
+        history_key, history_value, key, value, output_key, output_value,
+        starts, states, offsets, lengths, counts,
+        history_key.stride(0), history_key.stride(1), history_key.stride(2),
+        history_value.stride(0), history_value.stride(1), history_value.stride(2),
+        key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+        ok_sr, ok_sp, ok_sh, ov_sr, ov_sp, ov_sh,
+        history_key.shape[0], key.shape[0],
+        capacity, window, first_position, heads, dim, dim_block, block_p,
+        history_key.dtype == torch.float8_e4m3fn, zero_pad,
+        num_warps=num_warps,
     )
-
-
-@dataclass(frozen=True)
-class State:
-    query: Query
-    program: object
-
-
-def _run(arguments, state):
-    paged.run_window_stage(
-        state.program, arguments, history_dtype=state.query.history_dtype
-    )
-
-
-@torch.library.custom_op("flare::window_stage", mutates_args=("output_key", "output_value"))
-def _execute(history_key: torch.Tensor, history_value: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-             output_key: torch.Tensor, output_value: torch.Tensor, starts: torch.Tensor, states: torch.Tensor,
-             offsets: torch.Tensor, lengths: torch.Tensor, counts: torch.Tensor, handle: int) -> None:
-    plan = plan_from_handle(handle)
-    _run((history_key, history_value, key, value, output_key, output_value, starts, states, offsets, lengths, counts),
-         require_prepared(plan, plan.component_id, key.device))
-
-
-@_execute.register_fake
-def _fake(history_key, history_value, key, value, output_key, output_value, starts, states, offsets, lengths, counts, handle):
-    pass
 
 
 def _row_spans(tensor):
@@ -101,11 +193,14 @@ def _overlap(left, right):
     return False
 
 
+_OPERAND_RANKS = (4, 4, 3, 3, 4, 4, 1, 1, 1, 1, 1)
+
+
 class PreparedWindowStaging:
     """Gather paired history and candidates with BF16 selection and FP8 saturation."""
 
     def __init__(self, history_key, history_value, key, value, output_key, output_value, metadata, *,
-                 counts=None, first_position=0, session, name):
+                 counts=None, first_position=0, zero_pad=True, session, name):
         _check_layout = paged_kv_write.check_layout
 
         m = metadata
@@ -120,74 +215,77 @@ class PreparedWindowStaging:
                 or output_key.ndim != 4 or output_key.shape[2:] != key.shape[1:]
                 or output_key.dtype != torch.float8_e4m3fn or output_value.dtype != output_key.dtype
                 or output_key.shape[0] * output_key.shape[1] % rows or output_key.numel() == 0
-                or type(first_position) is not int):
+                or rows * key.shape[1] > 65535
+                or type(first_position) is not int or type(zero_pad) is not bool):
             raise ValueError("window staging requires matching positive BF16 candidates, BF16/FP8 history and FP8 output geometry")
         capacity = output_key.shape[0] * output_key.shape[1] // rows
         self.page_shapes = tuple(output_key.shape), tuple(output_value.shape)
         outputs = tuple(t.view(rows, capacity, *key.shape[1:]) for t in (output_key, output_value))
         counts = m.lengths if counts is None else counts
-        self.arguments = (history_key, history_value, key, value, *outputs,
-                          m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
-        for index, tensor in enumerate(self.arguments):
-            rank, _ = _operands(str(history_key.dtype).removeprefix("torch."))[index]
+        checked = (history_key, history_value, key, value, *outputs,
+                   m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
+        for index, (tensor, rank) in enumerate(zip(checked, _OPERAND_RANKS, strict=True)):
             _check_layout(f"window staging operand {index}", tensor, device=key.device, rank=rank, align=4)
         for tensor, dtype, size in ((m.starts, torch.int64, rows), (m.state_rows, torch.int64, rows),
                 (m.query_start_loc, torch.int32, rows + 1), (m.lengths, torch.int32, rows), (counts, torch.int32, rows)):
             if tensor.dtype != dtype or tensor.numel() != size:
                 raise ValueError("window staging metadata has incompatible dtype or row count")
         for output in outputs:
-            if any(_overlap(output, source) for source in (*self.arguments[:4], *self.arguments[6:])):
+            if any(_overlap(output, source) for source in (*checked[:4], *checked[6:])):
                 raise ValueError("window staging output must not overlap inputs")
         if _overlap(*outputs):
             raise ValueError("window staging outputs must not overlap")
-        q = Query(key.shape[1], key.shape[2], capacity, history_key.shape[1],
-                  str(history_key.dtype).removeprefix("torch."), first_position)
-        payload = CONTRACT.encode_query(q)
-        arguments = self.arguments
-        device_index = key.device.index
-
-        def materialize(tactic):
-            program = compile_staging(payload, device_index)
-            load_programs({"stage": program})
-            return attach_programs(State(q, program), program)
-
-        self.plan = native_plan(contract=CONTRACT, query=q, device=key.device, scratch_bytes=lambda t: 0,
-            materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
-                "hyperflare_recipes.components.window_staging:compile_staging", payload, d.ordinal),))
-        declare(session, (self.plan.request(name=name,
-            prepare_call=lambda state: PreparedCall(run=lambda: _run(arguments, state))),))
-        self._functional_layout = None
+        self.rows = rows
+        self.capacity = capacity
+        self.window = history_key.shape[1]
+        self.first_position = first_position
+        self.zero_pad = zero_pad
+        self.arguments = (history_key, history_value, key, value, output_key, output_value,
+                          m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
+        self.output_views = outputs
+        self.output_strides = (tuple(outputs[0].stride()[:3]), tuple(outputs[1].stride()[:3]))
+        self._functional = False
+        self.plan = None
+        if session is not None:
+            # RecordedPreparationSession.tune() requires at least one declared request when staging is prepared standalone.
+            q = Query(key.shape[1], key.shape[2], capacity, self.window,
+                      str(history_key.dtype).removeprefix("torch."), first_position, zero_pad)
+            self.plan = native_plan(contract=CONTRACT, query=q, device=key.device,
+                                    scratch_bytes=lambda t: 0, materialize=lambda t: None)
+            declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(run=lambda: None)),))
 
     def functional(self, *, session):
         """Allocate staged cache windows inside the compiled forward."""
         del session
-        if self._functional_layout is None:
+        if not self._functional:
             a = self.arguments
-            output_key, output_value = a[4], a[5]
-            self._functional_layout = (
-                tuple(a[0].shape), tuple(a[1].shape), tuple(a[2].shape), tuple(a[3].shape),
-                tuple(output_key.shape), output_key.dtype, tuple(output_value.shape), output_value.dtype,
-                tuple(a[6].shape), tuple(a[7].shape), tuple(a[8].shape), tuple(a[9].shape),
-            )
+            output_key, output_value = self.output_views
+            self._functional = True
             self.history_key, self.history_value = a[:2]
             self.key_shape, self.key_dtype = tuple(a[2].shape), a[2].dtype
             self.value_shape, self.value_dtype = tuple(a[3].shape), a[3].dtype
+            self.output_dtype, self.output_value_dtype = output_key.dtype, output_value.dtype
             self.metadata_shapes = tuple(tuple(t.shape) for t in a[6:10])
-            self.rows = a[6].numel()
-            self.metadata = None
-            self.counts = None
-            self.plan_handle = self.plan.handle
             self.arguments = None
+            self.output_views = None
         return self
 
     def __call__(self, key=None, value=None, counts=None, metadata=None):
-        if self._functional_layout is None:
-            _execute(*self.arguments, self.plan.handle)
-            return self.arguments[4], self.arguments[5]
-        if key is None or value is None or tuple(key.shape) != self.key_shape or tuple(value.shape) != self.value_shape:
-            raise ValueError("functional window staging requires candidate tensors with prepared geometry")
-        if metadata is None:
-            metadata = self.metadata
+        if not self._functional:
+            _launch_window_stage(
+                *self.arguments, rows=self.rows, capacity=self.capacity, window=self.window,
+                first_position=self.first_position, zero_pad=self.zero_pad,
+                ok_strides=self.output_strides[0], ov_strides=self.output_strides[1],
+            )
+            return self.output_views
+        device = self.history_key.device
+        if (key is None or value is None
+                or tuple(key.shape) != self.key_shape or tuple(value.shape) != self.value_shape
+                or key.dtype != self.key_dtype or value.dtype != self.value_dtype
+                or key.device != device or value.device != device
+                or key.stride(-1) != 1 or value.stride(-1) != 1
+                or key.stride(0) < 0 or key.stride(1) < 0 or value.stride(0) < 0 or value.stride(1) < 0):
+            raise ValueError("functional window staging requires CUDA BF16 candidates with prepared geometry and unit inner stride")
         if metadata is None:
             raise ValueError("functional window staging requires runtime metadata")
         starts, states, offsets, lengths = (metadata.starts, metadata.state_rows,
@@ -196,20 +294,22 @@ class PreparedWindowStaging:
             raise ValueError("functional window staging metadata differs from prepared geometry")
         for tensor, dtype in ((starts, torch.int64), (states, torch.int64),
                               (offsets, torch.int32), (lengths, torch.int32)):
-            if tensor.device != key.device or tensor.dtype != dtype:
-                raise ValueError("functional window staging metadata has incompatible device or dtype")
-        (_, _, _, _, out_key_shape, out_dtype, out_value_shape, out_value_dtype,
-         _, _, _, _) = self._functional_layout
-        rows = self.rows
-        capacity = out_key_shape[1]
-        output_key = torch.empty(self.page_shapes[0], dtype=out_dtype, device=key.device)
-        output_value = torch.empty(self.page_shapes[1], dtype=out_value_dtype, device=value.device)
+            if tensor.device != device or tensor.dtype != dtype or not tensor.is_contiguous():
+                raise ValueError("functional window staging metadata must be contiguous on the prepared device with matching dtype")
         selected_counts = lengths if counts is None else counts
-        if (selected_counts.device != key.device or selected_counts.dtype != torch.int32
-                or selected_counts.numel() != rows):
-            raise ValueError("functional window staging counts differ from prepared geometry")
-        _execute(self.history_key, self.history_value, key, value,
-                 output_key.view(rows, capacity, *key.shape[1:]),
-                 output_value.view(rows, capacity, *value.shape[1:]),
-                 starts, states, offsets, lengths, selected_counts, self.plan_handle)
+        if (selected_counts.device != device or selected_counts.dtype != torch.int32
+                or selected_counts.ndim != 1 or selected_counts.numel() != self.rows
+                or not selected_counts.is_contiguous()):
+            raise ValueError("functional window staging counts must be a contiguous 1D int32 tensor matching prepared row count")
+        output_key = torch.empty(self.page_shapes[0], dtype=self.output_dtype, device=device)
+        output_value = torch.empty(self.page_shapes[1], dtype=self.output_value_dtype, device=device)
+        heads, dim = key.shape[1], key.shape[2]
+        contiguous_strides = (self.capacity * heads * dim, heads * dim, dim)
+        _launch_window_stage(
+            self.history_key, self.history_value, key, value, output_key, output_value,
+            starts, states, offsets, lengths, selected_counts,
+            rows=self.rows, capacity=self.capacity, window=self.window,
+            first_position=self.first_position, zero_pad=self.zero_pad,
+            ok_strides=contiguous_strides, ov_strides=contiguous_strides,
+        )
         return output_key, output_value

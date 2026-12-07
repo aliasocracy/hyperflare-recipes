@@ -707,7 +707,7 @@ def test_sm103_16k_prefill_chunk_capacities_and_terminal_window(options, tmp_pat
             ),
         ),
     )
-    assert cfg.prefill_capacities == (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384)
+    assert cfg.prefill_capacities == (256, 512, 1024, 2048, 4096, 8192, 12288, 16384)
     assert cfg.decode_tokens == 128  # C=16 * width 8 == 128 <= 192
 
     layout = StateLayout.from_specs((("consumed_tokens", (1,), torch.int64),))
@@ -734,7 +734,7 @@ def test_sm103_16k_prefill_chunk_capacities_and_terminal_window(options, tmp_pat
     pf_caps = {int(name.removeprefix("prefill")) for name, g in by_name.items() if g["kind"] == p.PREFILL}
     tp_caps = {int(name.removeprefix("terminal_prefill")) for name, g in by_name.items() if g["kind"] == p.TERMINAL_PREFILL}
     assert 16384 in pf_caps and 16384 in tp_caps
-    assert len(tp_caps) == 10
+    assert len(tp_caps) == 7
     assert max(pf_caps - tp_caps) == 256
 
 

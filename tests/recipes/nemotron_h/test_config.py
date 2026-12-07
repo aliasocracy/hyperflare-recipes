@@ -110,7 +110,7 @@ def test_host_ragged_rounds_separate_target_rows_from_sample_rows():
         speculation=replace(RECIPE.speculation, draft_tokens=7, token_capacity=8),
     )
     config = PreparationConfig(parameters=params, draft_checkpoint=Path("lilicorr"))
-    assert (4, 8, 5) in config.speculative_round_shapes
+    assert (4, 8, 6) in config.speculative_round_shapes
     assert config.decode_tokens == 8
     assert config.decode_samples == 32
     assert RECIPE.speculation.packed_verification
@@ -121,6 +121,6 @@ def test_host_ragged_rounds_separate_target_rows_from_sample_rows():
     fixed = replace(config, parameters=fixed_params)
     assert {width for _, width, _ in fixed.speculative_round_shapes} == {1, 4}
     assert fixed.decode_tokens == 8 and fixed.decode_samples == 16
-    plain = replace(config, draft_checkpoint=None)
+    plain = replace(config, parameters=replace(config.parameters, speculation=None), draft_checkpoint=None)
     assert plain.speculative_round_shapes == ()
     assert plain.decode_tokens == plain.decode_samples == 4

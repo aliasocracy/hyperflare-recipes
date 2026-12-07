@@ -31,10 +31,11 @@ def test_joint_catalog_covers_both_axes_without_cross_product(concurrency, width
         assert {(b, 1, p) for b in (batch,) for p in prompts} <= set(shapes)
         for width in widths:
             assert any(b == batch and w == width for b, w, _ in shapes) == (width == 1 or batch * width <= budget)
+    drafts = max(widths) - 1
     params = replace(
         PreparationConfig().parameters,
         max_concurrency=concurrency,
-        speculation=replace(RECIPE.speculation, draft_tokens=max(widths) - 1),
+        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0),
         mixed_prefill=MixedPrefillParameters(enabled=True),
     )
     config = PreparationConfig(parameters=params)
@@ -76,7 +77,7 @@ def test_plan_and_preparation_use_identical_catalogs(mixed, monkeypatch):
             speculation=replace(RECIPE.speculation, token_capacity=None),
             mixed_prefill=MixedPrefillParameters(enabled=True),
         )
-    ).mixed_shapes) == 42
+    ).mixed_shapes) == 14
     assert PreparationConfig(
         parameters=replace(base, max_concurrency=1, speculation=RECIPE.speculation,
                            mixed_prefill=MixedPrefillParameters(enabled=True))

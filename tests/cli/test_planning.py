@@ -1060,6 +1060,46 @@ def test_glm53_declares_w4a16_a4_prefill_in_b12x_environment():
     assert RECIPE.b12x_environment.get("B12X_W4A16_A4_PREFILL") == "1"
 
 
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_glm53_nvfp4_draft_head_accounts_for_persistent_memory_and_manifest(world_size):
+    from hyperflare_recipes.recipes.glm53.recipe import RECIPE, _nvfp4_draft_head_bytes
+    from ignition.parameters import ParameterContext, ParameterScope
+
+    mxfp8_ckpt = RECIPE.checkpoints[0]
+    bf16_head_ckpt = RECIPE.checkpoints[1]
+    assert mxfp8_ckpt.expansion_bytes == 0
+    assert bf16_head_ckpt.expansion_bytes > 0
+
+    devices = tuple(replace(gpu(i, 240), total_bytes=240 * GIB) for i in range(world_size))
+    selected = tuple(range(world_size))
+    base_params = replace(RECIPE.parameters, max_concurrency=4)
+    nvfp4_params = replace(
+        base_params,
+        draft_quantization=replace(base_params.draft_quantization, draft_head_quantization="nvfp4"),
+        draft_projection_quantization="nvfp4",
+    )
+
+    base_plan = planning.plan(RECIPE, mxfp8_ckpt, devices, selected=selected, parameters=base_params, reserve_bytes=0)
+    nvfp4_plan = planning.plan(RECIPE, mxfp8_ckpt, devices, selected=selected, parameters=nvfp4_params, reserve_bytes=0)
+    assert nvfp4_plan.weights_bytes == base_plan.weights_bytes + _nvfp4_draft_head_bytes(world_size)
+
+    # Checkpoints whose expansion_bytes already cover the NVFP4 draft head must not double-count it.
+    bf16_base = planning.plan(RECIPE, bf16_head_ckpt, devices, selected=selected, parameters=base_params, reserve_bytes=0)
+    bf16_nvfp4 = planning.plan(RECIPE, bf16_head_ckpt, devices, selected=selected, parameters=nvfp4_params, reserve_bytes=0)
+    assert bf16_nvfp4.weights_bytes == bf16_base.weights_bytes
+
+    # Manifest, to_dict(), and reproduction_args record both draft quantization settings.
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=mxfp8_ckpt, world_size=world_size, gpus=devices, root=nvfp4_params)
+    manifest = dict((k, (s, v)) for k, s, v in nvfp4_params.manifest_parameters(ctx))
+    assert manifest["speculation.draft_head_quantization"] == (ParameterScope.DRAFT_WEIGHT, "nvfp4")
+    assert manifest["speculation.draft_projection_quantization"] == (ParameterScope.DRAFT_WEIGHT, "nvfp4")
+    as_dict = nvfp4_plan.to_dict()
+    assert as_dict["speculation"]["draft_head_quantization"] == "nvfp4"
+    assert as_dict["speculation"]["draft_projection_quantization"] == "nvfp4"
+    repro = nvfp4_params.reproduction_args(ctx)
+    assert "--draft-head-quantization" in repro and "--draft-projection-quantization" in repro
+
+
 def test_recipe_prepare_forwards_plan_context_headroom_and_options(monkeypatch, tmp_path):
     from types import SimpleNamespace
     import sys

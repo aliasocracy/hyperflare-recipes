@@ -146,6 +146,10 @@ def test_example_arena_disjoint_namespaces_validation_and_fallback():
     with pytest.raises(KeyError, match="undeclared ExampleArena namespace"):
         arena.allocate("unknown", (1024,), torch.bfloat16)
 
+    # Passing examples=None delegates to standalone allocation, matching ignition.preparation.examples.
+    standalone = declaration_tensor(None, "dspark.markov.local", (4, 128), torch.float32, "cpu")
+    assert standalone.shape == (4, 128) and standalone.dtype == torch.float32 and standalone.eq(0).all()
+
     arena.release()
     assert arena.slab is None
     with pytest.raises(RuntimeError, match="already been released"):

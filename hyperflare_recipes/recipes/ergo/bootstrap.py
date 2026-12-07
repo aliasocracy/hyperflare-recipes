@@ -65,7 +65,7 @@ from .weights import ModelWeights
 
 
 def _default_parameters() -> ErgoParameters:
-    return RECIPE.parameters
+    return replace(RECIPE.parameters, speculation=None)
 
 
 @dataclass(frozen=True)
@@ -145,6 +145,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("minimum page capacity must be a positive integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
+        if self.draft_checkpoint is not None and self.parameters.speculation is None:
+            raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (
             not self.drafting
             or max(self.speculative_widths, default=1) <= 1

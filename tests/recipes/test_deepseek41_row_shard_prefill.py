@@ -1665,7 +1665,7 @@ def test_prepared_decoder_boundary_roce_encoder_only_and_terminal():
     assert attn_mix.shape == (128, 4) and torch.all(attn_mix == 0.5)
 
 
-def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram():
+def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram(monkeypatch):
     from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention, PreparedCompressor
 
     # 1. PreparedAttention._run overlaps cr_window_gather with _project_q_b_with_rope before window_writer.
@@ -1742,13 +1742,10 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
 
     comp.cr_gates_gather = FakeGatesGather()
     comp.gates_gather = object()
-    import b12x.attention.mla_compress._impl as mla_compress_impl
-    orig_run_ratio2 = mla_compress_impl._run_ratio2
-    try:
-        mla_compress_impl._run_ratio2 = lambda *args: comp_events.append("compress_ratio2")
-        comp(torch.ones((2, 5120), dtype=torch.bfloat16), md, torch.arange(4, dtype=torch.int64))
-    finally:
-        mla_compress_impl._run_ratio2 = orig_run_ratio2
+    import b12x.attention.mla_compress as mla_compress
+
+    monkeypatch.setattr(mla_compress, "run_ratio2", lambda *args: comp_events.append("compress_ratio2"))
+    comp(torch.ones((2, 5120), dtype=torch.bfloat16), md, torch.arange(4, dtype=torch.int64))
     assert comp_events == ["proj_gates", "gates_start", "proj_values", "gates_finish", "values_gather", "compress_ratio2"]
 
     # 3. PreparedLayer._run_row_shard_roce overlaps cr_ffn_vals and ffn_engram_overlaps,
