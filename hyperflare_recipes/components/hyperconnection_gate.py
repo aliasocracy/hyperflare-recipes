@@ -290,13 +290,19 @@ def _is_sm121(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
 
 
+# On SM121 (48-SM GB10), _hc_gate_bptr_4acc beats autotuned b12x projection_gate
+# through rank == 320 (including Qwen4 R=256 and Qwen3.8 R=320), while larger
+# bottleneck ranks (R >= 384) regress against b12x due to L2 weight reuse.
+_SM121_TRITON_GATE_MAX_RANK = 320
+
+
 def _supports_triton_gate_geometry(
     rank: int,
     hidden: int,
     streams: int,
     device: torch.device,
 ) -> bool:
-    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank == 256)
+    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank <= _SM121_TRITON_GATE_MAX_RANK)
     return (
         arch_ok
         and streams == 4
@@ -348,12 +354,7 @@ class PreparedHyperconnectionGate:
         is_sm120 = _is_sm120(source.device)
         is_sm121 = _is_sm121(source.device)
         triton_base = (
-            (is_sm120 or (is_sm121 and rank == 256))
-            and streams == 4
-            and rank > 0
-            and rank % 32 == 0
-            and hidden > 0
-            and hidden % 32 == 0
+            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
@@ -387,7 +388,7 @@ class PreparedHyperconnectionGate:
             self.implementation = "triton_bptr_4acc"
             if is_sm121:
                 bm = 64
-                evict_norm = rows >= 256
+                evict_norm = True
             else:
                 bm = 128 if rows >= 512 else 64
                 evict_norm = rows >= 4096

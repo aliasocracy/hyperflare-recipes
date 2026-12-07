@@ -391,12 +391,6 @@
     SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
     and exported-core serving pass numerical parity on each target.
 
-[ ] Qualify the Triton block-pointer hyperconnection gate (`_hc_gate_bptr_4acc`)
-    on SM121 for non-256 bottleneck ranks (such as Qwen3.8 `rank=320`, `hidden=2560`).
-    SM121 eligibility is currently restricted to `rank == 256`. Close when SM121
-    launch tuning, numerical parity, and `tests/recipes/test_qwen38_hyperconnection_gate_cuda.py`
-    pass for those ranks.
-
 [ ] Measure native serving throughput and speculative acceptance for tiered MoE
     offload with default speculative draft depth 5 versus depth 3
     (`TieredMoeOffloadParameters.default_draft_tokens`). Existing DeepSeek V4.1

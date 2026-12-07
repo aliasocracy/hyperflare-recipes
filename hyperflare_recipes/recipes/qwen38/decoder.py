@@ -665,7 +665,6 @@ class PreparedDecoder:
 
         allow_hc_triton_gate = allow_triton_gate or (
             _is_sm121(scratch.hidden.device)
-            and g.hc_lowrank == 256
             and state.tokens >= 128
         )
         if (
