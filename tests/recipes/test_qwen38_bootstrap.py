@@ -504,7 +504,7 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
     import hyperflare_recipes.components.collectives as collectives_mod
     import ignition.components.sampling as sampling_mod
 
-    events = {"combine_norm": [], "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
+    events = {"combine_norm": [], "hc_triton_gate": {}, "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
 
     class DummyOp:
         def __init__(self, *args, **kwargs):
@@ -556,7 +556,12 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
             return broadcast
 
     monkeypatch.setattr(embedding_mod, "PreparedEmbedding", DummyOp)
-    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", DummyOp)
+    class RecordingHC(DummyOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            events["hc_triton_gate"][kwargs.get("name", "")] = kwargs.get("allow_triton_gate")
+
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", RecordingHC)
     monkeypatch.setattr(attention_mod, "PreparedAttention", DummyOp)
     monkeypatch.setattr(gdn_mod, "PreparedGDN", DummyOp)
     monkeypatch.setattr(moe_mod, "PreparedQwenMoe", DummyOp)
@@ -959,3 +964,32 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
     errors = ctx.Queue()
     mp.spawn(_tp2_dma_and_barrier_worker, args=(2, port, errors), nprocs=2, join=True)
     assert errors.empty(), errors.get()
+
+
+@pytest.mark.parametrize(
+    "mode,verification,tokens,expected_flag",
+    [
+        ("decode", False, 64, False),
+        ("decode", False, 128, True),
+        ("prefill", True, 64, False),
+        ("prefill", True, 128, True),
+        ("prefill", False, 64, True),
+    ],
+)
+def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
+    monkeypatch, mode, verification, tokens, expected_flag
+):
+    """PreparedDecoder forwards allow_triton_gate for unsharded rank=320 on SM121 at >=128 tokens for decode/verification."""
+    import hyperflare_recipes.components.hyperconnection_gate as hc_gate_mod
+
+    decoder_mod, weights, scratch, state, qsa_states, events = _build_stub_decoder_env(
+        monkeypatch, tokens=tokens, rows=1, mode=mode, hc_lowrank=320, world_size=1
+    )
+    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: True)
+    decoder_mod.PreparedDecoder(
+        weights, scratch, state, qsa_states, None, None, None,
+        None, None, None, session=None, name="sm121_r320", verification=verification,
+    )
+    assert events["hc_triton_gate"]["sm121_r320.layer0.attn_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.layer0.mlp_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.final_mixer"] is expected_flag

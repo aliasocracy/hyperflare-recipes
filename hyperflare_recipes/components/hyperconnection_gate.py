@@ -291,8 +291,9 @@ def _is_sm121(device: torch.device) -> bool:
 
 
 # On SM121 (48-SM GB10), _hc_gate_bptr_4acc beats autotuned b12x projection_gate
-# through rank == 320 (including Qwen4 R=256 and Qwen3.8 R=320), while larger
-# bottleneck ranks (R >= 384) regress against b12x due to L2 weight reuse.
+# across measured pairs (H=2048, R=128), (H=2048, R=256), and (H=2560, R=320),
+# while larger measured pairs (H=3072, R=384) and (H=4096, R=512) regress against
+# b12x due to L2 weight reuse.
 _SM121_TRITON_GATE_MAX_RANK = 320
 
 

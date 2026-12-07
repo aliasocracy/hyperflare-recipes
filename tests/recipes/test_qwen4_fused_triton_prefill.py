@@ -237,6 +237,7 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         assert supports_triton_gate(64, 128, 2048, 4, cuda_dev) is (cap == (12, 1))
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is (cap == (12, 1))
         assert supports_triton_gate(64, 320, 2560, 4, cuda_dev) is (cap == (12, 1))
+        assert supports_triton_gate(64, 352, 2560, 4, cuda_dev) is False
         assert supports_triton_gate(64, 384, 3072, 4, cuda_dev) is False
         assert supports_triton_gate(64, 512, 4096, 4, cuda_dev) is False
         assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
@@ -1109,7 +1110,7 @@ def test_qwen4_prepared_ple_fused_cuda():
     _assert_close_rel("next_norm", got_next, canon_next)
 
 
-def test_sm121_rank256_triton_gate_options_and_mxfp8_rejection(monkeypatch):
+def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
     from hyperflare_recipes.components import hyperconnection_gate as gate_mod
 
     warmed = []
@@ -1149,24 +1150,26 @@ def test_sm121_rank256_triton_gate_options_and_mxfp8_rejection(monkeypatch):
             assert gate._grid == (((rows + 63) // 64) * (hidden // 32), 1, 1)
             assert len(warmed) == 1
 
-    # SM121 rank > 320 falls back to b12x projection_gate rather than Triton.
+    # SM121 rank > 320 (including first excluded aligned rank 352 and rank 384) falls back to b12x.
     declared = []
     monkeypatch.setattr(gate_mod, "declare", lambda session, reqs: declared.append(reqs))
-    warmed.clear()
-    fallback_gate = gate_mod.PreparedHyperconnectionGate(
-        _FakeCudaTensor((256, 384)),
-        _FakeCudaTensor((4 * 3072, 384)),
-        _FakeCudaTensor((256, 4 * 3072)),
-        _FakeCudaTensor((256, 3072)),
-        workspace=None,
-        session=None,
-        name="sm121_r384_256",
-        allow_triton_gate=True,
-    )
-    assert fallback_gate.implementation is None
-    assert fallback_gate.plan is not None
-    assert len(warmed) == 0
-    assert len(declared) == 1
+    for hidden, rank in ((2560, 352), (3072, 384)):
+        warmed.clear()
+        before = len(declared)
+        fallback_gate = gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((256, rank)),
+            _FakeCudaTensor((4 * hidden, rank)),
+            _FakeCudaTensor((256, 4 * hidden)),
+            _FakeCudaTensor((256, hidden)),
+            workspace=None,
+            session=None,
+            name=f"sm121_r{rank}_256",
+            allow_triton_gate=True,
+        )
+        assert fallback_gate.implementation is None
+        assert fallback_gate.plan is not None
+        assert len(warmed) == 0
+        assert len(declared) == before + 1
 
     with pytest.raises(ValueError, match="SM120"):
         gate_mod.PreparedHyperconnectionGate(
