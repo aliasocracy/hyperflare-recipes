@@ -142,7 +142,11 @@ def test_resume_projection_matches_gather_byte_geometry(monkeypatch, dtype, quan
     )
     assert operation.local_logits is None and operation.logits is None
     assert operation.state.hidden is None
-    assert operation.projection.projection.dtype == dtype
+    if quantized and dtype == torch.float32:
+        assert isinstance(operation.projection.projection, vocabulary.WidenedQuantizedProjection)
+        assert operation.projection.projection.projection.dtype == torch.bfloat16
+    else:
+        assert operation.projection.projection.dtype == dtype
     assert operation.completion.logits is None
     if quantized:
         assert observed["workspace"] is arena
