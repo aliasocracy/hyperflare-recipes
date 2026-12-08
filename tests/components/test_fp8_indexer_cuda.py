@@ -35,12 +35,15 @@ def test_rotated_fp8_selection_preserves_cache_and_replay_storage(mode, rows):
     width = torch.tensor([records], device=device, dtype=torch.int32)
     output = torch.empty((rows, 512), device=device, dtype=torch.int32)
     arena, examples = ScratchArena(device), {}
-    matrix = torch.ones((1, 1), device=device)
-    for _ in range(7):
-        matrix = torch.cat((torch.cat((matrix, matrix), 1), torch.cat((matrix, -matrix), 1)), 0)
-
     def rotated_quantized(value):
-        rotated = (value.float() @ matrix * 128**-0.5).bfloat16().float()
+        rotated = value.float()
+        stride = 1
+        while stride < 128:
+            pairs = rotated.reshape(*rotated.shape[:-1], -1, 2, stride)
+            rotated = torch.stack((pairs[..., 0, :] + pairs[..., 1, :],
+                                   pairs[..., 0, :] - pairs[..., 1, :]), dim=-2).reshape_as(rotated)
+            stride *= 2
+        rotated = (rotated * 128**-0.5).bfloat16().float()
         scale = torch.exp2(torch.ceil(torch.log2(rotated.abs().amax(-1).clamp_min(1e-4) / 448)))
         quantized = (rotated / scale[..., None]).to(torch.float8_e4m3fn)
         return quantized.float(), scale
