@@ -97,13 +97,13 @@ def test_query_chain_with_main_stream_collectives():
                     query.copy_(local_query)
                     absorbed.copy_(local_absorbed)
                     gathered.copy_(result)
-                    main_output.copy_(main)
+                    main_output.copy_(main.view_as(main_output))
 
                 cases.append((rows, source, query, absorbed, gathered, main_output, reduced,
                               projection, absorb, forward))
             session.tune(show_progress=False)
-            arena.release_preparation()
             assert arena.auxiliary_stream != torch.cuda.current_stream(device)
+            arena.release_preparation()
             pool = torch.cuda.graph_pool_handle()
             for case in cases:
                 rows, *_, forward = case
