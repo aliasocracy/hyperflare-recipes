@@ -120,6 +120,7 @@ def _make_manifest(directory: Path, tensors: dict[str, torch.Tensor], qcfg: dict
         metadata_path=directory,
         tensors=indexed.tensors,
         shards=indexed.shards,
+        index_path=indexed.index_path,
         geometry=SimpleNamespace(
             num_hidden_layers=4,
             num_experts=experts,

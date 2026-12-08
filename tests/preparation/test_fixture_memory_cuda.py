@@ -3,6 +3,7 @@
 
 """Projection trials release completed expert fixtures before allocating their inputs."""
 
+from contextlib import contextmanager
 import os
 import weakref
 
@@ -16,6 +17,25 @@ from ignition.preparation.tuning import RecordedPreparationSession
 
 pytestmark = pytest.mark.skipif(os.getenv("FLARE_RUN_CUDA_TESTS") != "1",
                                reason="requires an assigned, otherwise unused GPU")
+
+
+@contextmanager
+def _memory_headroom(device: torch.device, headroom_bytes: int, *, min_free: int, message: str):
+    """Cap PyTorch CUDA allocations to current reserved bytes plus headroom without exhausting unified RAM."""
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    allocated = torch.cuda.memory_allocated(device)
+    reserved = torch.cuda.memory_reserved(device)
+    free, total = torch.cuda.mem_get_info(device)
+    assert free > min_free, message
+    limit = max(reserved, allocated + headroom_bytes)
+    fraction = min(1.0, limit / total)
+    torch.cuda.set_per_process_memory_fraction(fraction, device)
+    try:
+        yield
+    finally:
+        torch.cuda.set_per_process_memory_fraction(1.0, device)
+        torch.cuda.empty_cache()
 
 
 @torch.no_grad()
@@ -65,12 +85,8 @@ def test_projection_can_follow_expert_tuning_under_memory_pressure():
         session._tune_status = "tuning"
         previous = weakref.ref(session.benchmark_resource("expert", lambda: ExpertBenchmarkInputs(
             expert_source, experts=896, top_k=16, allocate_router=RouterScratch.allocate)))
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        free = torch.cuda.mem_get_info(device)[0]
-        assert free > 512 << 20, "assign a GPU with at least 512 MiB free"
-        reserve = torch.empty(free - (40 << 20), dtype=torch.uint8, device=device)
-        try:
+        with _memory_headroom(device, 40 << 20, min_free=512 << 20,
+                              message="assign a GPU with at least 512 MiB free"):
             # The 56 MiB input cannot coexist with the completed expert's cached fixture.
             with pytest.raises(torch.OutOfMemoryError):
                 input_factory(source, output)()
@@ -78,9 +94,6 @@ def test_projection_can_follow_expert_tuning_under_memory_pressure():
             assert previous() is None
             operands.produce()
             torch.cuda.synchronize()
-        finally:
-            del reserve
-            torch.cuda.empty_cache()
         torch.testing.assert_close(operands.source, operands.seed.to(operands.source.device), rtol=0, atol=0)
 
 
@@ -105,37 +118,32 @@ def test_attention_trials_share_output_and_restore_host_seeds_without_device_tem
         arguments = dict(q=q, k=k, v=v, out=output, cu_seqlens_q=cu,
                          max_seqlen_q=rows, max_seqlen_k=rows, causal=False, softmax_scale=128**-.5)
         acquire = varlen_attention.input_factory(arguments)
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        free = torch.cuda.mem_get_info(device)[0]
-        assert free > 1 << 30, "assign a GPU with at least 1 GiB free"
-        reserve = torch.empty(free - (900 << 20), dtype=torch.uint8, device=device)
         baseline = torch.cuda.memory_allocated()
         graph = None
-        try:
-            first, second = [varlen_attention.benchmark_call(operation.plan.prepared.state,
-                arguments=arguments, inputs=acquire, workspace=arena) for _ in range(2)]
-            fixture = first.owners[0]
-            assert fixture is second.owners[0]
-            assert torch.cuda.memory_allocated() - baseline < 770 << 20
-            first.produce()
-            first.invoke()
-            expected = output.cpu()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+        with _memory_headroom(device, 900 << 20, min_free=1 << 30,
+                              message="assign a GPU with at least 1 GiB free"):
+            try:
+                first, second = [varlen_attention.benchmark_call(operation.plan.prepared.state,
+                    arguments=arguments, inputs=acquire, workspace=arena) for _ in range(2)]
+                fixture = first.owners[0]
+                assert fixture is second.owners[0]
+                assert torch.cuda.memory_allocated() - baseline < 770 << 20
                 first.produce()
                 first.invoke()
-            for value in (fixture.q, fixture.k, fixture.v, output):
-                value.fill_(float("nan"))
-            before = torch.cuda.memory_stats()["allocation.all.allocated"]
-            graph.replay()
-            torch.cuda.synchronize()
-            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
-        finally:
-            if graph is not None:
-                graph.reset()
-            del reserve
-            torch.cuda.empty_cache()
+                expected = output.cpu()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    first.produce()
+                    first.invoke()
+                for value in (fixture.q, fixture.k, fixture.v, output):
+                    value.fill_(float("nan"))
+                before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            finally:
+                if graph is not None:
+                    graph.reset()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
         generator = torch.Generator(device=device).manual_seed(89017)
         for name, template in zip(("q", "k", "v"), (q, k, v), strict=True):
@@ -184,37 +192,32 @@ def test_projection_trials_fit_bounded_memory_at_encoder_and_draft_capacities(ro
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         operation = UnquantizedProjection(source, weight, output, session=session, name="projection")
         acquire = input_factory(source, output)
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        free = torch.cuda.mem_get_info(device)[0]
-        assert free > 1 << 30, "assign a GPU with at least 1 GiB free"
-        reserve = torch.empty(free - (900 << 20), dtype=torch.uint8, device=device)
         baseline = torch.cuda.memory_allocated()
         graph = None
-        try:
-            first, second = [benchmark_call(operation.plan.prepared.state,
-                inputs=acquire, weight=weight, bias=None) for _ in range(2)]
-            fixture = first.owners[0]
-            assert fixture is second.owners[0]
-            assert torch.cuda.memory_allocated() - baseline < source.nbytes + output.nbytes + (2 << 20)
-            first.produce()
-            first.invoke()
-            expected = fixture.output.cpu()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                second.produce()
-                second.invoke()
-            fixture.source.fill_(float("nan"))
-            fixture.output.fill_(float("nan"))
-            before = torch.cuda.memory_stats()["allocation.all.allocated"]
-            graph.replay()
-            torch.cuda.synchronize()
-            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
-        finally:
-            if graph is not None:
-                graph.reset()
-            del reserve
-            torch.cuda.empty_cache()
+        with _memory_headroom(device, 900 << 20, min_free=1 << 30,
+                              message="assign a GPU with at least 1 GiB free"):
+            try:
+                first, second = [benchmark_call(operation.plan.prepared.state,
+                    inputs=acquire, weight=weight, bias=None) for _ in range(2)]
+                fixture = first.owners[0]
+                assert fixture is second.owners[0]
+                assert torch.cuda.memory_allocated() - baseline < source.nbytes + output.nbytes + (2 << 20)
+                first.produce()
+                first.invoke()
+                expected = fixture.output.cpu()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    second.produce()
+                    second.invoke()
+                fixture.source.fill_(float("nan"))
+                fixture.output.fill_(float("nan"))
+                before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            finally:
+                if graph is not None:
+                    graph.reset()
         torch.testing.assert_close(fixture.output.cpu(), expected, rtol=0, atol=0)
         generator = torch.Generator(device=device).manual_seed(0xB12)
         reference = torch.randn(source.shape, device=device, dtype=source.dtype, generator=generator).mul_(.125)
