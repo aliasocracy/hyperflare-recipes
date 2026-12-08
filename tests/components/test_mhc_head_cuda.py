@@ -32,7 +32,7 @@ def test_learned_head_replays_fp32_mixing_and_bf16_output(tokens):
     with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
         head = PreparedMHCHead(residual, weights, output, rms_eps=1e-20, hc_eps=1e-6,
                                session=session, name="head")
-        compiled = compile_forward(lambda: head(residual))
+        compiled = compile_forward(lambda: output.copy_(head(residual)))
         compiled()
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):

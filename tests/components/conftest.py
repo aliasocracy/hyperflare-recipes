@@ -10,8 +10,8 @@ def megamoe_core_storage():
     import torch
     from ignition.preparation.core_storage import CoreStorage
 
+    torch.cuda.set_device(0)
     storage = CoreStorage()
     with storage:
-        torch.cuda.set_device(0)
         yield storage
     storage.close()
