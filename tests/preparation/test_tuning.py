@@ -464,6 +464,11 @@ def test_qwen_recipe_preserves_preparation_cache_identity(backend):
         "workload_schema": "qwen38-active-operators-v1",
         "numerical_policy": "qsa16-gdn-sequential-k1-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32",
     }
+    session.declare((declaration("op"),))
+    report = session.tune()
+    assert report["search_limits"]["qsa"] == (
+        "library default partition policy (attention_splits=0); eligible direct-KV warp configurations"
+    )
 
 
 def test_worker_budget_accounts_for_all_preparing_ranks(backend, monkeypatch):

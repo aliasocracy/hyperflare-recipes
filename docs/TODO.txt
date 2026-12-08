@@ -269,10 +269,6 @@
     by continuation. Close when matched TP4 PCIe and RoCE export and
     serving runs pass parity and performance validation.
 
-[ ] Correct the QSA tuning label in hyperflare_recipes/recipes/qwen38/tuning.py, which
-    reads "fixed attention_splits=16" while the QSA declaration uses the
-    library's default partition policy (docs/model-development.md).
-
 [ ] Qualify GLM full-model numerical acceptance for its sparse-selection and
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
