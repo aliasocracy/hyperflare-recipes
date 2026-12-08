@@ -414,9 +414,10 @@
     CPU and single-GPU SM120 CUDA tests; close after matched TP4 checkpoint
     export and native serving validation complete.
 
-[ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
-    SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
-    and exported-core serving pass numerical parity on each target.
+[ ] Qualify multi-host RoCE sharded QSA on TP4 RoCE, SM120, and SM103
+    (TP2 ConnectX-7 RoCE on SM121/GB10 is qualified). Close when
+    `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py` and exported-core
+    serving pass numerical parity on each remaining target.
 
 [ ] Measure native serving throughput and speculative acceptance for tiered MoE
     offload with default speculative draft depth 5 versus depth 3
@@ -425,12 +426,6 @@
     is covered only by parameter-resolution tests. Close when a regenerated
     offload core at draft depth 5 is compared against depth 3 under matched
     prompts and cache budgets.
-
-[ ] Run a full single-GPU (TP1) SM121 `ignition export` for `qwen4-35b-a3b`
-    to measure exported `graph_bytes` / `operator_scratch_bytes` and KV-page
-    capacity impact of the unsharded SM121 QSA score workspace cap (~1.008 GiB
-    at 4,096 prefill rows). Close when TP1 SM121 export and serving parity are
-    recorded.
 
 [ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) locked-environment serving
     and architecture qualification: pin companion `local-inference-lab/flashinfer#228`
