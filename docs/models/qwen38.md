@@ -56,17 +56,20 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2.
-  `qwen4-35b-a3b` (`local-inference-lab/Qwen4-35B-A3B-NVFP4` with
-  `--mtp-expert-quantization nvfp4`) is qualified end to end on GB10 (SM121) at
-  TP1 (`25,460 MiB` fixed mappings, `1,544 MiB` shared CUDA graph capture pool,
-  `101,376` KV pages / `6,488,064` KV tokens at `4 GiB` reserve) and at TP2 over
-  ConnectX-7 RoCE (`14,562 MiB` per-rank fixed mappings, `926 MiB` shared CUDA
-  graph capture pool, `220,544` KV pages / `14,114,816` KV tokens at `4 GiB`
-  reserve, with sharded QSA parity verified in
+  `qwen4-35b-a3b` (`local-inference-lab/Qwen4-35B-A3B-NVFP4@2dcbb0bf` with
+  `--mtp-expert-quantization nvfp4 --autotune-effort off`, pending
+  `core_storage.transient(allow_pinned=True)` in `qwen38/bootstrap.py` and
+  `libc` `memfd_create` fallback on `uv` standalone Python for multi-host join)
+  is qualified on GB10 (SM121) at TP1 (`25,460 MiB` fixed mappings, `1,544 MiB`
+  shared CUDA graph capture pool, `101,376` KV pages / `6,488,064` KV tokens at
+  `4 GiB` reserve) and at TP2 over ConnectX-7 RoCE (`14,562 MiB` per-rank fixed
+  mappings, `926 MiB` shared CUDA graph capture pool, `220,544` KV pages /
+  `14,114,816` KV tokens at `4 GiB` reserve, with sharded QSA parity verified in
   `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py` and native `flare run`
-  serving across long-context prompts, vision, and MTP speculation).
-  `qwen3.8-flash` TP4 and `qwen4-35b-a3b` TP4 RoCE, SM120, and SM103 remain
-  open in [docs/TODO.txt](../TODO.txt).
+  serving across long-context prompts, vision, and MTP speculation); default
+  autotuning on GB10 is not yet qualified. `qwen3.8-flash` TP4 and multi-host
+  RoCE sharded QSA on TP4 RoCE, SM120, and SM103 remain open in
+  [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 
