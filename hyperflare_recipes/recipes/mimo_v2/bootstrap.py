@@ -176,7 +176,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
     release_unused()
     sequence = torch.zeros(1, dtype=torch.int64, device=device)

@@ -203,7 +203,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
         from huggingface_hub import snapshot_download

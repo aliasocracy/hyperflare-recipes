@@ -1481,7 +1481,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
     torch.cuda.empty_cache()
 
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     with phase(progress, "Prepare and tune SM103 kernels") as stage, transient:
         free_b, total_b = torch.cuda.mem_get_info(device)
         if progress is not None:

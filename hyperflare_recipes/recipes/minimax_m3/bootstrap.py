@@ -273,7 +273,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError("prepared context exceeds the checkpoint's rotary position extent")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     layout = continuation_layout(weights.config, shard)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:

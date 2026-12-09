@@ -371,7 +371,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         world_size=shard.world_size,
     )
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
-    with core_storage.transient():
+    with core_storage.transient(allow_pinned=True):
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
                                     draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,

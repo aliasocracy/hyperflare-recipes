@@ -223,7 +223,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         manifest = inspect_indexed_checkpoint(snapshot)
     transient = contextlib.ExitStack()
     if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+        transient.enter_context(core_storage.transient(allow_pinned=True))
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
         from huggingface_hub import snapshot_download

@@ -240,7 +240,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                 draft_head_quantization=config.draft_head_quantization,
                                 markov_head_quantization=config.markov_head_quantization)

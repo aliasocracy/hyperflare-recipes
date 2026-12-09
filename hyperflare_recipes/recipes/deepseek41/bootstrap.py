@@ -797,10 +797,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 device.index, config.sm103.dynamic_mover.worker_sm_count
             )
             deep_gemm.set_num_sms(compute_sm_count)
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             parameters = ReferenceParameters(checkpoint)
             parameters.load_ordinary(device)
-            with core_storage.transient():
+            with core_storage.transient(allow_pinned=True):
                 sequence = torch.zeros(1, dtype=torch.int64, device=device)
                 frame = torch.zeros(1, dtype=torch.int32, device=device)
                 delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
@@ -819,7 +819,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
             del parameters
             gc.collect()
             release_unused()
-            with core_storage.transient():
+            with core_storage.transient(allow_pinned=True):
                 _bind_reference_draft_heads(model, config)
                 if config.sm103.host_embed_tokens:
                     from .reference_model import relocate_embed_tokens_to_host
@@ -828,7 +828,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
                 target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
                 kernel_cache=config.kernel_cache, session=session,
@@ -880,7 +880,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     modes = serving_modes(config.dspark, config.mtp_only)
 
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     _bind_reference_draft_heads(model, config)
     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
 
