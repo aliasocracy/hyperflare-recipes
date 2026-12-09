@@ -384,7 +384,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     del manifest
     release_unused()
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     geometry = RankGeometry.of(text, world)
     draft = model.draft if config.drafting else None
     layout = continuation_layout(text, geometry, draft, shard=shard)

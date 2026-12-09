@@ -897,7 +897,6 @@ class Sm103RoutedExperts:
 
         def prepare_call(state):
             scratch = planned_scratch(plan.memory_requirements().scratch, workspace)
-            self.scratch = scratch
             binding = _bind(plan, state, source, ids, weights, output, scratch)
             return PreparedCall(run=binding.run, owners=prime_owners(workspace, scratch, binding))
 

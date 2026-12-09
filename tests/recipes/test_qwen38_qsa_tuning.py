@@ -86,9 +86,20 @@ def test_active_qsa_fixture_preserves_inputs_layout_and_restores_selector_state(
 
 
 def test_qsa_candidate_inputs_release_private_pages_after_the_race():
+    from contextlib import contextmanager
+
+    calls = []
+
+    @contextmanager
+    def transient(*, allow_pinned=False):
+        calls.append(("enter", allow_pinned))
+        yield
+        calls.append(("exit", allow_pinned))
+
     caps, binding, dynamic = _operands(16, 1)
-    acquire = qsa_fixtures.input_factory(caps, binding, dynamic)
+    acquire = qsa_fixtures.input_factory(caps, binding, dynamic, storage=SimpleNamespace(transient=transient))
     fixture = acquire()
+    assert calls == [("enter", True), ("exit", True)]
     assert acquire() is fixture
     owner = ref(fixture)
     del fixture

@@ -313,3 +313,50 @@ def test_contract_preserves_cache_planes_and_complete_round_bindings(vision):
 def test_unsupported_tensor_parallel_geometry_rejects(world):
     with pytest.raises(ValueError, match="parallelism of four"):
         ModelConfig.from_dict(configuration()).validate_shard(TensorParallelShard(0, world))
+
+
+def test_dspark_server_config_serializes_through_core_proto_serving():
+    from ignition.preparation import core_proto, runtime_core_pb2 as p
+    from hyperflare_recipes.recipes.minimax_m3 import bootstrap
+
+    config = bootstrap.PreparationConfig()
+    assert config.dspark
+    raw = bootstrap._server_config(
+        identity="minimax-m3-test",
+        config=config,
+        pages=16,
+        state_rows=32,
+        snapshots=8,
+        frontend={"tokenizer": {"eos_token": "[e~["}, "eos_token_ids": [17]},
+        assets={"tokenizer": {}, "chat_template": {}},
+        model_contract=None,
+    )
+    index = p.ModelIndex(version=4, ranks=[p.BundleIndex()])
+    core_proto.serving(index, raw)
+    assert index.contract.model_id == "MiniMax-M3.1-Flash"
+    assert list(index.contract.speculative_widths) == list(config.speculative_widths)
+    assert index.contract.speculative_fixed_width == (config.speculative_fixed_width or 0)
+    assert index.contract.speculative_token_capacity == bootstrap.speculative_token_capacity(
+        config.max_active, max(config.speculative_widths), config.speculative_token_capacity
+    )
+
+
+def test_dspark_memory_report_retains_packed_speculation_metadata():
+    from hyperflare_recipes.recipes.minimax_m3 import bootstrap
+
+    config = bootstrap.PreparationConfig()
+    shapes = ((4, 1), (8, 1))
+    packed_shapes = ((4, 5), (8, 5))
+    report = bootstrap._speculation_memory(config, shapes, packed_shapes)
+    assert report == dict(
+        draft_prefix_selection=config.draft_prefix_selection,
+        speculative_shapes=shapes,
+        packed_speculative_shapes=packed_shapes,
+        speculative_graph_budget=config.speculative_graph_budget,
+        packed_speculative_graphs=len(packed_shapes),
+    )
+
+    plain = bootstrap.PreparationConfig(parameters=replace(config.parameters, speculation=None))
+    plain_report = bootstrap._speculation_memory(plain, (), ())
+    assert plain_report == dict(draft_prefix_selection="cpu", speculative_shapes=())
+

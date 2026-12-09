@@ -254,7 +254,11 @@ def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth,
     state, inputs, owner = f.state, f.inputs, f.owner
     originals = {name: value.clone() for name, value in vars(state).items()}
     rng_originals = {name: value.clone() for name, value in vars(f.rng).items()}
-    input_originals = {field.name: getattr(inputs, field.name).clone() for field in fields(inputs)}
+    input_originals = {
+        field.name: value.clone()
+        for field in fields(inputs)
+        if (value := getattr(inputs, field.name)) is not None
+    }
     offset = owner.offset.clone()
     generation = owner.generation.clone()
     generator = torch.Generator().manual_seed(719)

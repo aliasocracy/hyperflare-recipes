@@ -123,6 +123,38 @@ def test_paged_tail_preserves_committed_prefix_with_one_target_page():
     assert context_slots(m, torch.tensor([8])).tolist() == [383, -1, -1, -1, -1, -1, -1, -1]
 
 
+def test_fp8_staging_saturates_proposals_and_rejects_unsupported_dtypes():
+    window, block = 1024, 8
+    history_window = torch.zeros(2, window, 1, 2, dtype=torch.float8_e4m3fn)
+    history_window[1, :3].fill_(torch.tensor(1.5, dtype=torch.float8_e4m3fn))
+    proposal = torch.tensor([500.0, -600.0, 2.0, -3.5, 0.0, 448.0, -448.0, 1.25],
+                            dtype=torch.bfloat16)[:, None, None].expand(block, 1, 2)
+    m_window = Metadata.pack(torch.tensor([3]), torch.tensor([block]), torch.tensor([1]),
+        torch.tensor([[0] * 16], dtype=torch.int32), torch.zeros(1, block, dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32), token_capacity=block, sample_count=block)
+    staged_window = stage_window(history_window, proposal, m_window, 9).flatten(0, 1)
+    expected_proposal = proposal.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert staged_window.dtype == torch.float8_e4m3fn
+    assert torch.equal(staged_window[:3].view(torch.uint8), history_window[1, :3].view(torch.uint8))
+    assert torch.equal(staged_window[3:3 + block].view(torch.uint8), expected_proposal.view(torch.uint8))
+    assert not staged_window[3 + block:].view(torch.uint8).count_nonzero()
+
+    history_paged = torch.zeros(3, 128, 1, 2, dtype=torch.float8_e4m3fn)
+    history_paged[2, :127].fill_(torch.tensor(-2.0, dtype=torch.float8_e4m3fn))
+    m_paged = Metadata.pack(torch.tensor([127]), torch.tensor([block]), torch.tensor([1]),
+        torch.tensor([[2]], dtype=torch.int32), torch.zeros(1, block, dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32), token_capacity=block, sample_count=block)
+    staged_paged = stage_paged_tail(history_paged, proposal, m_paged, 2).flatten(0, 1)
+    assert staged_paged.dtype == torch.float8_e4m3fn
+    assert torch.equal(staged_paged[:127].view(torch.uint8), history_paged[2, :127].view(torch.uint8))
+    assert torch.equal(staged_paged[127:135].view(torch.uint8), expected_proposal.view(torch.uint8))
+    assert not staged_paged[135:].view(torch.uint8).count_nonzero()
+
+    unsupported = torch.zeros(2, window, 1, 2, dtype=torch.float32)
+    with pytest.raises(ValueError, match="unsupported DSpark KV dtype transition"):
+        stage_window(unsupported, proposal, m_window, 9)
+
+
 def test_rotary_uses_full_head_fp32_angles_and_output_rounding():
     values = torch.arange(128).view(1, 1, 128).bfloat16()
     inverse = 1 / (1e6 ** (torch.arange(0, 128, 2).float() / 128))

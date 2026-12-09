@@ -2175,7 +2175,7 @@ def main() -> None:
                 weights, d_scratch, d_meta_alloc, pool,
                 session=session, name="profile_draft", workspace=arena, shared_scratch=shared_scratch,
             )
-            with storage.transient():
+            with storage.transient(allow_pinned=True):
                 session.tune(show_progress=False)
 
             prev_tok = torch.tensor([1024], dtype=torch.int64, device=device)

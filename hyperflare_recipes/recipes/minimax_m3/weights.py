@@ -5,7 +5,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
 
 import torch
 
@@ -49,9 +49,10 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None,
              expert_scale_compression=None, dspark=False, vision=True):
         before = allocated_tensor_bytes(device)
+        target_loading = nullcontext if core_storage is None else partial(core_storage.transient, allow_pinned=expert_scale_compression is not None)
         loading = nullcontext if core_storage is None else core_storage.transient
-        with loading(), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
-                                          expert_scale_compression=expert_scale_compression) as loader:
+        with target_loading(), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
+                                                   expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             embedding = loader.load_tensor(TEXT_PREFIX + ".embed_tokens.weight",
                 extent=(slice(None), slice(*shard.partition(config.hidden, alignment=64))))

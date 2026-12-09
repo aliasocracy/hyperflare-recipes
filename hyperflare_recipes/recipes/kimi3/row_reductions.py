@@ -1073,6 +1073,7 @@ class RowReductionTuning:
         if not groups:
             return []
         import gc
+        import torch.distributed as dist
 
         report = []
         for batch in _batch_groups(groups):
@@ -1127,10 +1128,30 @@ class RowReductionTuning:
                                 self.coordinator.barrier(f"Kimi row reference {i}", self.coordinator.ranks)
                                 compiled[names["separate"]]()
                                 fixture.reference()
+                            local_ok = True
+                            for i in range(len(fixture.patterns)):
+                                fixture.produce(i)
+                                torch.cuda.synchronize(self.device)
+                                self.coordinator.barrier(f"Kimi row fused precheck {i}", self.coordinator.ranks)
+                                compiled[names["fused"]]()
+                                torch.cuda.synchronize(self.device)
+                                try:
+                                    fixture.validate()
+                                except AssertionError:
+                                    local_ok = False
+                            group = getattr(self.coordinator, "group", None)
+                            if group is not None:
+                                ok_all = [None] * len(self.coordinator.ranks)
+                                dist.all_gather_object(ok_all, local_ok, group=group)
+                                fused_ok = all(ok_all)
+                            else:
+                                fused_ok = local_ok
                             producers = tuple(partial(fixture.produce, i) for i in range(3))
                             plan = representative.control_plan
                             candidates = {}
                             for kind, name in names.items():
+                                if kind == "fused" and not fused_ok:
+                                    continue
                                 func = compiled[name]
                                 call = PreparedCall(
                                     run=func,
@@ -1189,7 +1210,7 @@ class RowReductionTuning:
                             fixture.validate()
                             for target in targets_for_plan:
                                 target.fused = result["implementation"] == "fused"
-                            report.append(dict(geometry=vars(geometry), **result))
+                            report.append(dict(geometry=vars(geometry), fused_precheck_ok=fused_ok, **result))
                         finally:
                             fixture.release_patterns()
             finally:

@@ -46,8 +46,8 @@ def test_noncausal_seven_position_block_preserves_each_query_window(start):
             window=window - 1, session=session, workspace=arena, name="dspark.window")
 
         def forward():
-            stage_window(history_key, key, staged_key, metadata, window)
-            stage_window(history_value, value, staged_value, metadata, window)
+            staged_key.copy_(stage_window(history_key, key, staged_key.shape, metadata, window))
+            staged_value.copy_(stage_window(history_value, value, staged_value.shape, metadata, window))
             attention()
 
         compiled = torch.compile(forward, fullgraph=True)

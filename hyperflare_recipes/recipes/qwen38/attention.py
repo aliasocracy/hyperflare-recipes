@@ -550,7 +550,6 @@ class PreparedAttention:
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
-            self.workspace = storage
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 

@@ -67,7 +67,8 @@ def observe_moe(moe, readback):
 
     def project(source):
         logits = projection(source)
-        readback.router_logits.copy_(logits)
+        router_logits = logits[:, :moe.num_experts] if moe._packed_router_gate else logits
+        readback.router_logits.copy_(router_logits)
         return logits
 
     def route(logits):

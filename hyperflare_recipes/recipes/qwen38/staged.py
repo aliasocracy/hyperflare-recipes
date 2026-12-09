@@ -189,14 +189,16 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     has_concurrent = moe.concurrent_shared is not None
     conc_defer = bool(getattr(moe.concurrent_shared, "defer_launch", False)) if has_concurrent else False
     reduces_into = bool(getattr(exp, "reduces_into_shared", False))
+    packed_router_gate = bool(getattr(moe, "_packed_router_gate", False))
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, binding_impl)
+        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl)
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
     return (
         "tiered",
         has_concurrent,
         conc_defer,
+        packed_router_gate,
         exp.is_tiled_prefill,
         exp._use_direct_pool_decode,
         exp._use_direct_pool_prefill,

@@ -549,7 +549,7 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
     monkeypatch.setattr(
         SharedExpertWeights,
         "load",
-        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+        classmethod(lambda cls, loader, layer, *, gate=None: SimpleNamespace(gate="gate_w" if gate is None else gate)),
     )
     monkeypatch.setattr(
         SharedExpertWeights,
@@ -564,7 +564,7 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
         device=torch.device("cuda", 0),
         shard=TensorParallelShard(0, 2),
         force_moe_decode_a16=True,
-        load_tensor=lambda name: f"tensor:{name}",
+        load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
         load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
     )
     moe_w = QwenMoeWeights.load(fake_loader, 1)
@@ -597,7 +597,7 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
     monkeypatch.setattr(
         SharedExpertWeights,
         "load",
-        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+        classmethod(lambda cls, loader, layer, *, gate=None: SimpleNamespace(gate="gate_w" if gate is None else gate)),
     )
     replicated_calls = []
     monkeypatch.setattr(
@@ -616,7 +616,7 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
             device=device,
             shard=TensorParallelShard(0, world),
             force_moe_decode_a16=a16,
-            load_tensor=lambda name: f"tensor:{name}",
+            load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
         )
 

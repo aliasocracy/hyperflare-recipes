@@ -820,3 +820,89 @@ def test_declared_container_fields_exist_on_their_dataclasses():
             missing[key] = absent
     assert declared_containers >= 49
     assert not missing, missing
+
+
+def test_qwen_moe_packed_router_and_gate_weight_declaration():
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderLayerWeights
+    from hyperflare_recipes.recipes.qwen38.moe import QwenMoeWeights, SharedExpertWeights
+
+    num_experts, hidden = 16, 32
+    router_and_gate = torch.zeros((num_experts + 16, hidden), dtype=torch.bfloat16)
+    router = router_and_gate[:num_experts]
+    shared_gate = router_and_gate[num_experts:num_experts + 1]
+    shared = SharedExpertWeights(
+        gate_up=torch.zeros((16, hidden), dtype=torch.bfloat16),
+        down=torch.zeros((hidden, 8), dtype=torch.bfloat16),
+        gate=shared_gate,
+    )
+    moe = QwenMoeWeights(
+        router=router,
+        experts={'packed': torch.zeros((4, 4), dtype=torch.uint8)},
+        shared=shared,
+        router_and_gate=router_and_gate,
+    )
+
+    class FakeMlp(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = torch.nn.Module()
+            self.gate.weight = torch.nn.Parameter(router, requires_grad=False)
+            self.shared_expert_gate = torch.nn.Module()
+            self.shared_expert_gate.weight = torch.nn.Parameter(shared_gate, requires_grad=False)
+
+    class FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = FakeMlp()
+
+    class FakeLanguageModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Parameter(torch.zeros((8, hidden), dtype=torch.bfloat16), requires_grad=False)
+            self.layers = torch.nn.ModuleList([FakeLayer()])
+
+    class FakeTree(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = FakeLanguageModel()
+
+    @dataclass(frozen=True)
+    class FakeModelWeights:
+        tree: torch.nn.Module
+        layers: tuple
+
+    weights = FakeModelWeights(tree=FakeTree(), layers=(DecoderLayerWeights(attention={}, moe=moe),))
+    declaration = declare_weights(
+        {'weights': weights},
+        components={'tree.model.language_model.embed_tokens': 'embedding'},
+        layers=('layers', 'tree.model.language_model.layers'),
+    )
+    payload = weight_payload_declaration(declaration)
+    views = {view['name']: view for view in payload['views']}
+    base = router_and_gate.data_ptr()
+    end = base + router_and_gate.nbytes
+
+    assert views['weights.layers[0].moe.router_and_gate']['address'] == base
+    assert views['weights.layers[0].moe.router_and_gate']['shape'] == [num_experts + 16, hidden]
+    assert views['weights.layers[0].moe.router_and_gate']['group'] == 'layer-000'
+    assert views['weights.layers[0].moe.router']['address'] == base
+    assert views['weights.layers[0].moe.shared.gate']['address'] == base + num_experts * hidden * 2
+    assert views['weights.tree.model.language_model.layers[0].mlp.gate.weight']['address'] == base
+    assert (
+        views['weights.tree.model.language_model.layers[0].mlp.shared_expert_gate.weight']['address']
+        == base + num_experts * hidden * 2
+    )
+
+    catalog = rebuild_weights_metadata(declaration)
+    assert not catalog['unavailable']
+    by_name = {entry['name']: entry for entry in catalog['tensors']}
+    for key in (
+        'weights.layers[0].moe.router_and_gate',
+        'weights.layers[0].moe.router',
+        'weights.layers[0].moe.shared.gate',
+        'weights.tree.model.language_model.layers[0].mlp.gate.weight',
+        'weights.tree.model.language_model.layers[0].mlp.shared_expert_gate.weight',
+    ):
+        entry = by_name[key]
+        assert base <= entry['address'] and entry['address'] + entry['extent'] <= end

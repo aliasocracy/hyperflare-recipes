@@ -209,14 +209,18 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
+    # Class default preserved for lightweight test subclasses that bypass __init__.
+    online_mxfp8: bool = False
+
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-                 expert_scale_compression=None, **kwargs):
+                 expert_scale_compression=None, online_mxfp8=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
         self.expert_scale_compression = expert_scale_compression
+        self.online_mxfp8 = bool(online_mxfp8)
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     @cached_property
@@ -337,6 +341,47 @@ class QwenWeightLoader(DirectWeightLoader):
                 ),
                 "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
             }
+        if (
+            self.online_mxfp8
+            and pack_ba
+            and all(self.linear_format(part) == "mxfp8" for part in qkvz_parts)
+            and all(self.linear_format(part) == "bfloat16" for part in ba_parts)
+        ):
+            import torch
+            from b12x.gemm.blockscaled import pack_weight
+            from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+            from ignition.preparation.persistent import persistent_cat, persistent_empty
+
+            qkvz = self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value), temporary=True)
+            ba_bf16 = self.load_linear_group(ba_parts, row_ranges=(heads, heads), temporary=True)
+            if not bool(torch.isfinite(ba_bf16).all()):
+                raise ValueError(f"{prefix}.in_proj_ba contains nonfinite BF16 weights")
+            ba_mx = quantize_mxfp8_rows_torch(ba_bf16)
+            qkvz_vals = qkvz.weight.values
+            qkvz_scales = qkvz.weight.scale_rows.view(torch.uint8).reshape(qkvz_vals.shape[0], -1)
+            ba_scales = ba_mx.scale_rows.view(torch.uint8).reshape(ba_bf16.shape[0], -1)
+            total_rows = qkvz_vals.shape[0] + ba_mx.values.shape[0]
+            pad_rows = (-total_rows) % QKVZBA_ROW_ALIGNMENT
+            if pad_rows:
+                val_pad = torch.zeros(
+                    (pad_rows, qkvz_vals.shape[1]), dtype=qkvz_vals.dtype, device=qkvz_vals.device,
+                )
+                scale_pad = torch.full(
+                    (pad_rows, qkvz_scales.shape[1]), 127, dtype=torch.uint8, device=qkvz_scales.device,
+                )
+                values = persistent_cat((qkvz_vals, ba_mx.values, val_pad), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales, scale_pad), dim=0)
+                del val_pad, scale_pad
+            else:
+                values = persistent_cat((qkvz_vals, ba_mx.values), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales), dim=0)
+            del qkvz, ba_bf16, ba_mx, qkvz_vals, qkvz_scales, ba_scales
+            packed = pack_weight(values, scales, recipe="mxfp8", allocate=persistent_empty)
+            del values, scales
+            return {
+                "in_proj_qkvzba": packed,
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
         result = {
             "in_proj_qkvz": self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value)),
             "in_proj_ba": self.load_linear_group(ba_parts, row_ranges=(heads, heads)),
@@ -363,14 +408,21 @@ class QwenWeightLoader(DirectWeightLoader):
         return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
+        from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
+        indexer_prefix = f"{prefix}.indexer.index_qk_proj"
         out = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
                 row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
-            "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
+            "indexer.index_qk_proj": (
+                quantize_bf16_linear_as_mxfp8(self.load_linear(indexer_prefix, temporary=True))
+                if self.online_mxfp8 and self.linear_format(indexer_prefix) == "bfloat16"
+                else self.load_linear(indexer_prefix)
+            ),
         }
         k_scale_name = f"{prefix}.k_proj.k_scale"
         v_scale_name = f"{prefix}.v_proj.v_scale"

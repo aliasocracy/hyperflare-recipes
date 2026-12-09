@@ -186,7 +186,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     transient = contextlib.ExitStack()
     if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+        transient.enter_context(core_storage.transient(allow_pinned=True))
 
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS

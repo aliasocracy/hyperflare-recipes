@@ -12,6 +12,7 @@ from tokenizers import Tokenizer
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.frontend import prepare_frontend as _prepare_frontend
+from hyperflare_recipes.components.frontend_assets import verified_file_asset, verified_text_asset
 
 from .recipe import SAMPLING_DEFAULTS  # noqa: F401
 
@@ -70,9 +71,6 @@ def prepare_frontend(snapshot, *, eos_token_ids):
 
 def runtime_assets(snapshot):
     snapshot = Path(snapshot)
-    tokenizer = snapshot / "tokenizer.json"
-    with tokenizer.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
     upstream = snapshot / "chat_template.jinja"
     upstream_digest = hashlib.sha256(upstream.read_bytes()).hexdigest()
     if upstream_digest != UPSTREAM_CHAT_TEMPLATE_SHA256:
@@ -80,11 +78,8 @@ def runtime_assets(snapshot):
             f"checkpoint chat template does not match expected Amazon-FMR/Ergo source: "
             f"its SHA-256 is {upstream_digest}, expected {UPSTREAM_CHAT_TEMPLATE_SHA256}"
         )
-    bundled = (Path(__file__).with_name("assets") / "chat_template.jinja").read_bytes()
+    bundled = (Path(__file__).with_name("assets") / "chat_template.jinja").read_text(encoding="utf-8")
     return {
-        "tokenizer": {"path": str(tokenizer), "sha256": digest},
-        "chat_template": {
-            "text": bundled.decode("utf-8"),
-            "sha256": hashlib.sha256(bundled).hexdigest(),
-        },
+        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
+        "chat_template": verified_text_asset(bundled),
     }

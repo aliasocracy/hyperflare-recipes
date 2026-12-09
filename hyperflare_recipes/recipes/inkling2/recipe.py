@@ -197,7 +197,7 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
             markov_head_choices=("nvfp4", "mxfp8", "fp8"),
         ),
     ),
-    ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
+    ranks=MappingProxyType({4: RankCosts(29_130_752, 589_824, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
 
 
@@ -226,7 +226,7 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         revision="657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2", architecture="Inkling2LoopForConditionalGeneration",
         served_model_name="TML-d24-varloop-research",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
-    ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
+    ranks=MappingProxyType({1: RankCosts(102_891_520, 2_359_296, 3 << 30)}),
     plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(

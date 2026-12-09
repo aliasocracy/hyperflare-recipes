@@ -544,7 +544,9 @@ class PreparedMSAIndexer:
             num_index_heads=query.shape[1],
             page_size=cache.shape[1],
             max_q_per_request=(
-                1 if query.shape[0] == page_table.shape[0] else max_q_per_request
+                1 if max_q_per_request is None and query.shape[0] == page_table.shape[0]
+                else None if max_q_per_request is None
+                else min(max_q_per_request, query.shape[0])
             ),
         )
         self.plan = plan_msa(

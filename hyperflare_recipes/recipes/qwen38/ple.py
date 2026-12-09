@@ -51,7 +51,7 @@ def _supports_fused_ple_triton(
         and hidden_size % 512 == 0
         and mode == "prefill"
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
         and 0 < sequences <= _PLE_MAX_INLINE_SEQS
     )
 
@@ -755,7 +755,7 @@ class PLETable:
             hashes[target] = list(getattr(self.layout.geometry, name))
         weight_shape = getattr(self.layout, "weight_shape", None)
         caps = self.layout.caps
-        fp8 = self.scales is None
+        fp8 = self.scales is None and len(self.sources) == 1
         if weight_shape is not None:
             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
             embedding_width = caps.embedding_dim // caps.head_count

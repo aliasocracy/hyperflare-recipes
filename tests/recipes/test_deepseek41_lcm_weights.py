@@ -612,16 +612,17 @@ def test_annotate_deepseek41_weights_bit_exact_across_tp1_tp2_tp4():
         for s in range(4):
             assert sh1[(name, s)] == sh2[(name, s)] == sh4[(name, s)], f"shard {s} mismatch for {name}"
 
-    # shared.gate_up.scale_mma and shared.down.scale_mma are Partitioned at TP1/TP2 and Opaque at TP4.
+    # shared.gate_up.scale_mma and shared.down.scale_mma cannot align 128-element MMA tiles across
+    # LCM=4 on N=2304 (2304 / 4 = 576, 576 % 128 != 0), so all TP ranks uniformly mark them Opaque
+    # (preventing schema divergence under --fail-on-divergence while still partitioning at LCM=2/6).
     tp12_only = ({name for name, _ in sh1} & {name for name, _ in sh2}) - {name for name, _ in sh4}
-    assert any("shared.gate_up.weight.scale_mma" in name for name in tp12_only)
-    assert any("shared.down.weight.scale_mma" in name for name in tp12_only)
-    for name in tp12_only:
-        assert name in opq4, f"expected {name} to be Opaque at TP4"
-        for s in range(4):
-            assert sh1[(name, s)] == sh2[(name, s)], f"TP1/TP2 shard {s} mismatch for {name}"
+    assert not tp12_only
+    for suffix in ("shared.gate_up.weight.scale_mma", "shared.down.weight.scale_mma"):
+        assert any(suffix in name for name in opq1), f"expected {suffix} Opaque at TP1 (lcm=4)"
+        assert any(suffix in name for name in opq2), f"expected {suffix} Opaque at TP2 (lcm=4)"
+        assert any(suffix in name for name in opq4), f"expected {suffix} Opaque at TP4 (lcm=4)"
 
-    # Expected Opaque views: TP2 values_tiled, engram projections, draft experts, TP4 scale_mma.
+    # Expected Opaque views: TP2 values_tiled, engram projections, draft experts, shared scale_mma (lcm=4).
     assert any("wo_a.values_tiled" in name for name in opq2)
     assert any("engram['projection']" in name for name in opq1)
     assert any("engram['projection_full']" in name for name in opq2)
@@ -1261,3 +1262,242 @@ def test_draft_main_projection_lcm_schema_consistent_across_tp123_and_tp1234():
     assert {make_weights(w, 3) for w in (1, 3)} == {"Replicated"}
     # Pure TP1,2,4 (LCM=4): 5120 % 256 == 0, so all worlds share Partitioned.
     assert {make_weights(w, 4) for w in (1, 2, 4)} == {"Partitioned"}
+
+
+def test_vocabulary_parallel_world_sizes_and_tp1_dfly2_rejection(monkeypatch):
+    from ignition.errors import UsageError
+    from ignition.parameters import SpeculationParameters
+
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: False))
+
+    sm120 = _sm120_gpus(4)
+    sm121 = tuple(
+        planning.Gpu(i, "NVIDIA GB10", f"GB10-{i}", 121 << 30, 110 << 30, (12, 1), integrated=True)
+        for i in range(4)
+    )
+
+    resident_vp = replace(RECIPE.parameters, vocabulary_parallel_sampling=True)
+    ctx_res_sm120 = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], gpus=sm120)
+    assert resident_vp._allowed_vocabulary_parallel_world_sizes(ctx_res_sm120) == (2, 4, 6)
+    resident_vp.validate(replace(ctx_res_sm120, world_size=2, gpus=sm120[:2]))
+    with pytest.raises(UsageError, match="has no TP1 gather"):
+        resident_vp.validate(replace(ctx_res_sm120, world_size=1, gpus=sm120[:1]))
+
+    offload_vp = replace(
+        resident_vp,
+        tiered_moe_offload=replace(resident_vp.tiered_moe_offload, enabled=True),
+    )
+    assert offload_vp._allowed_vocabulary_parallel_world_sizes(ctx_res_sm120) == (1, 2, 4, 6)
+    assert offload_vp.filter_world_sizes((1, 2, 3, 4, 6), ctx_res_sm120) == (1, 2, 4, 6)
+    offload_vp.validate(replace(ctx_res_sm120, world_size=1, gpus=sm120[:1]))
+    offload_vp.validate(replace(ctx_res_sm120, world_size=2, gpus=sm120[:2]))
+    assert PreparationConfig(parameters=offload_vp, devices=(0,)).devices == (0,)
+
+    ctx_sm121 = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], gpus=sm121)
+    assert resident_vp._allowed_vocabulary_parallel_world_sizes(ctx_sm121) == (2, 3, 4, 6)
+    assert offload_vp._allowed_vocabulary_parallel_world_sizes(ctx_sm121) == (1, 2, 3, 4, 6)
+
+    dfly2_offload_vp = replace(
+        offload_vp,
+        speculation=SpeculationParameters(
+            draft_tokens=5,
+            max_draft_tokens=5,
+            token_capacity=128,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+            graph_budget=64,
+            method="dfly2",
+        ),
+    )
+    assert dfly2_offload_vp._allowed_vocabulary_parallel_world_sizes(ctx_res_sm120) == (2, 4, 6)
+    with pytest.raises(UsageError, match="has no TP1 gather"):
+        dfly2_offload_vp.validate(replace(ctx_res_sm120, world_size=1, gpus=sm120[:1]))
+    with pytest.raises(ValueError, match="DFly2 requires tensor parallelism"):
+        PreparationConfig(parameters=dfly2_offload_vp, devices=(0,), draft_checkpoint="/tmp/dfly2")
+    assert PreparationConfig(
+        parameters=dfly2_offload_vp, devices=(0, 1), draft_checkpoint="/tmp/dfly2",
+    ).devices == (0, 1)
+
+
+def test_tp4_shared_extents_adjust_headroom_bytes_guards_chunk_sm121_and_large_vram(tmp_path):
+    base = planning.HEADROOM_BYTES
+    chunk_excess = 512 << 20
+    sm120_96g = _sm120_gpus(4)
+    sm120_141g = tuple(
+        planning.Gpu(i, "RTX PRO 141G", f"BIG-{i}", 141 << 30, 140 << 30, (12, 0))
+        for i in range(4)
+    )
+    sm121_spark = tuple(
+        planning.Gpu(i, "NVIDIA GB10", f"GB10-{i}", 121 << 30, 110 << 30, (12, 1), integrated=True)
+        for i in range(4)
+    )
+
+    shared_params = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(
+            RECIPE.parameters.tiered_moe_offload, enabled=False, extents_dir=str(tmp_path / "ext"),
+        ),
+    )
+    offload_params = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(
+            RECIPE.parameters.tiered_moe_offload, enabled=True, extents_dir=str(tmp_path / "ext"),
+        ),
+    )
+    resident_params = RECIPE.parameters
+
+    def _ctx(gpus, world_size=4):
+        return ParameterContext(
+            recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], gpus=gpus, world_size=world_size, command="export",
+        )
+
+    # TP=4 shared-extents on 96 GiB discrete SM120 subtracts base headroom while keeping chunk excess.
+    assert shared_params.adjust_headroom_bytes(base, _ctx(sm120_96g)) == 0
+    assert shared_params.adjust_headroom_bytes(base + chunk_excess, _ctx(sm120_96g)) == chunk_excess
+
+    # End-to-end planning verifies default prefill_chunk=4096 vs prefill_chunk=8192 (+512 MiB).
+    plan_4k = planning.plan(
+        RECIPE, RECIPE.checkpoints[0], sm120_96g,
+        parameters=replace(shared_params, prefill_chunk=4096, reserve_bytes=0),
+    )
+    plan_8k = planning.plan(
+        RECIPE, RECIPE.checkpoints[0], sm120_96g,
+        parameters=replace(shared_params, prefill_chunk=8192, reserve_bytes=0),
+    )
+    assert plan_4k.headroom_bytes == 0
+    assert plan_8k.headroom_bytes == chunk_excess
+
+    # Plain resident, offload-enabled, SM121 unified-memory, >100 GiB GPUs, and empty GPUs stay unchanged.
+    assert resident_params.adjust_headroom_bytes(base, _ctx(sm120_96g)) == base
+    assert offload_params.adjust_headroom_bytes(base, _ctx(sm120_96g)) == base
+    assert shared_params.adjust_headroom_bytes(base, _ctx(sm121_spark)) == base
+    assert shared_params.adjust_headroom_bytes(base, _ctx(sm120_141g)) == base
+    assert shared_params.adjust_headroom_bytes(base, _ctx(())) == base
+    assert shared_params.adjust_headroom_bytes(base, _ctx(sm120_96g[:3], world_size=3)) == base
+
+
+def test_shared_mlp_scale_mma_lcm_annotations_across_lcm2_4_6_12():
+    """For moe_intermediate_size=2304, shared.{gate_up,down}.weight.scale_mma stays Partitioned
+    at LCM=2/6 (1152/384 % 128 == 0) and uniformly falls back to Opaque at LCM=4/12 (576/192 % 128 != 0)."""
+    from ignition.preparation.rebuild_manifest import lookup_partition
+
+    @dataclass
+    class _FakeMxfp8Weight:
+        values: torch.Tensor
+        scale_rows: torch.Tensor
+        scale_mma: torch.Tensor
+
+    @dataclass
+    class _FakeLinear:
+        weight: _FakeMxfp8Weight
+
+    hidden = 256
+    inter = 2304
+    o_groups = 8
+    o_lora_rank = 128
+
+    def annotate_kinds(world: int, lcm: int) -> dict[str, str]:
+        shard = TensorParallelShard(0, world)
+        local_i = inter // world
+        local_g = max(1, (o_groups + world - 1) // world)
+        q_b = _FakeLinear(
+            weight=_FakeMxfp8Weight(
+                values=torch.zeros((local_g * 128, 128), dtype=torch.uint8),
+                scale_rows=torch.zeros((local_g * 128, 4), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, local_g, 4, 1, 1), dtype=torch.uint8),
+            )
+        )
+        wo_a = _FakeMxfp8Weight(
+            values=torch.zeros((local_g * o_lora_rank, 128), dtype=torch.uint8),
+            scale_rows=torch.zeros((local_g * o_lora_rank, 4), dtype=torch.uint8),
+            scale_mma=torch.zeros((32, 4, local_g, 4, 1, 1), dtype=torch.uint8),
+        )
+        wo_b = _FakeLinear(
+            weight=_FakeMxfp8Weight(
+                values=torch.zeros((hidden, local_g * o_lora_rank), dtype=torch.uint8),
+                scale_rows=torch.zeros((hidden, local_g * o_lora_rank // 32), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, hidden // 128, 4, local_g, 1), dtype=torch.uint8),
+            )
+        )
+        gate_up = _FakeLinear(
+            weight=_FakeMxfp8Weight(
+                values=torch.zeros((2 * local_i, hidden), dtype=torch.uint8),
+                scale_rows=torch.zeros((2 * local_i, hidden // 32), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, (2 * local_i + 127) // 128, 4, hidden // 128, 1), dtype=torch.uint8),
+            )
+        )
+        down = _FakeLinear(
+            weight=_FakeMxfp8Weight(
+                values=torch.zeros((hidden, local_i), dtype=torch.uint8),
+                scale_rows=torch.zeros((hidden, local_i // 32), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, hidden // 128, 4, (local_i + 127) // 128, 1), dtype=torch.uint8),
+            )
+        )
+        layer = LayerWeights(
+            attention={
+                "qkv_a": torch.zeros((4, 4)),
+                "q_b": q_b,
+                "output": SimpleNamespace(wo_a=wo_a, wo_b=wo_b, groups=local_g),
+                "q_norm": torch.zeros((4,)),
+                "kv_norm": torch.zeros((4,)),
+                "sink": torch.zeros((local_g * 8,)),
+            },
+            experts=ExpertWeights(
+                router=torch.zeros((4, 4)),
+                correction=torch.zeros((4,)),
+                vision_correction=None,
+                shared=SimpleNamespace(gate_up=gate_up, down=down),
+                experts=torch.zeros((4,)),
+            ),
+            residual=torch.zeros((4,)),
+            engram=None,
+        )
+        cfg = SimpleNamespace(
+            text={
+                "hidden_size": hidden,
+                "vocab_size": 1280,
+                "o_groups": o_groups,
+                "o_lora_rank": o_lora_rank,
+                "moe_intermediate_size": inter,
+                "n_routed_experts": 384,
+            },
+            quantization={"weight_block_size": [32, 32]},
+        )
+        weights = ModelWeights(
+            config=cfg,
+            embedding=torch.zeros((4, 4)),
+            layers=(layer,),
+            norm=torch.zeros((4,)),
+            head=torch.zeros((1280 // world, 4)),
+            draft=None,
+            vision=None,
+            shard=shard,
+            allocated_bytes=0,
+            replicated_attention=None,
+        )
+        annotate_deepseek41_weights(weights, lcm_shards=lcm)
+        return {
+            "gate_up.values": type(lookup_partition(gate_up.weight.values)).__name__,
+            "gate_up.scale_rows": type(lookup_partition(gate_up.weight.scale_rows)).__name__,
+            "gate_up.scale_mma": type(lookup_partition(gate_up.weight.scale_mma)).__name__,
+            "down.values": type(lookup_partition(down.weight.values)).__name__,
+            "down.scale_rows": type(lookup_partition(down.weight.scale_rows)).__name__,
+            "down.scale_mma": type(lookup_partition(down.weight.scale_mma)).__name__,
+        }
+
+    for lcm, worlds, expected_scale_mma in (
+        (2, (1, 2), "Partitioned"),
+        (6, (1, 2, 3, 6), "Partitioned"),
+        (4, (1, 2, 4), "Opaque"),
+        (12, (1, 2, 3, 4, 6), "Opaque"),
+    ):
+        for w in worlds:
+            kinds = annotate_kinds(w, lcm)
+            assert kinds == {
+                "gate_up.values": "Partitioned",
+                "gate_up.scale_rows": "Partitioned",
+                "gate_up.scale_mma": expected_scale_mma,
+                "down.values": "Partitioned",
+                "down.scale_rows": "Partitioned",
+                "down.scale_mma": expected_scale_mma,
+            }, f"unexpected shared MLP partition schema for lcm={lcm}, world={w}: {kinds}"

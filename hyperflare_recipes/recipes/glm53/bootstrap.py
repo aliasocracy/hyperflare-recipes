@@ -44,6 +44,7 @@ from hyperflare_recipes.components.head_exchange import create_head_exchange
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.components.image_specs import GLM53_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -831,8 +832,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         "state_row_bytes": pool.backing.nbytes // max(1, state_rows + 1)}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    assets = {role: {"path": str(snapshot / filename)}
-        for role, filename in (("tokenizer", "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     if template is not None:
         assets["chat_template"] = template
     generation = json.loads((snapshot / "generation_config.json").read_text())

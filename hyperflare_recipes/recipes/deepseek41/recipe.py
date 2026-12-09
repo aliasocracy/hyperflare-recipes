@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ignition import planning
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
 )
@@ -161,7 +162,7 @@ class DeepSeek41Parameters(RecipeParameters):
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
     @staticmethod
@@ -173,9 +174,14 @@ class DeepSeek41Parameters(RecipeParameters):
             return False
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        sizes = list(self.vocabulary_parallel_world_sizes)
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
-            return (3, *self.vocabulary_parallel_world_sizes)
-        return self.vocabulary_parallel_world_sizes
+            sizes.append(3)
+        if self.tiered_moe_offload.enabled and not (
+            self.speculation is not None and self.speculation.method == "dfly2"
+        ):
+            sizes.append(1)
+        return tuple(sorted(set(sizes)))
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
@@ -314,6 +320,22 @@ class DeepSeek41Parameters(RecipeParameters):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
             # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
             return 0
+        if (
+            not self.tiered_moe_offload.enabled
+            and context.world_size == 4
+            and self.tiered_moe_offload.uses_shared_extents
+            and context.gpus
+            and all(
+                gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+                for gpu in context.gpus
+            )
+            and min(gpu.total_bytes for gpu in context.gpus) <= (100 << 30)
+        ):
+            # TP=4 shared-slab MXFP4 on 96 GiB discrete SM120 GPUs keeps ~2.72 GiB free before
+            # tuning at concurrency 64; _TUNING_GROWTH_BYTES (1 GiB) reserves base physical
+            # headroom while plan.reserve_bytes adds on top, so subtract only the base planning
+            # headroom and preserve chunk-size headroom above 4,096 tokens.
+            return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:

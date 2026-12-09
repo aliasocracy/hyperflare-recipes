@@ -43,6 +43,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from hyperflare_recipes.components.image_specs import MIMO_V2_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -176,7 +177,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
     release_unused()
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
@@ -531,12 +532,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {
-        role: {"path": str(path)}
-        for role, path in (
-            ("tokenizer", snapshot / "tokenizer.json"),
-        )
-    }
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     assets["chat_template"] = chat_template_asset(snapshot)
     cache_regions = [history_region(buffers, "cache." + name, tensor, contract_proto.PAGED_KEY_VALUE)
         for name, tensor in pool.pages.items()]

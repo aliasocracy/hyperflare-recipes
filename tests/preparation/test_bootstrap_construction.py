@@ -323,7 +323,8 @@ def _install_boundaries(monkeypatch, checkpoint):
         "F8_E8M0": torch.float8_e8m0fnu,
     }
 
-    def load_tensor(loader, name, *, extent=None):
+    def load_tensor(loader, name, *, extent=None, temporary=False):
+        del temporary
         record = manifest.tensors[name]
         value = torch.empty(record.shape, dtype=dtypes[record.dtype], device=loader.device)
         return value if extent is None else value[extent].contiguous()
@@ -736,8 +737,8 @@ def test_real_moe_constructor_rejects_incompatible_loaded_geometry(
     session, _signatures, constructors = _install_boundaries(monkeypatch, checkpoint)
     load = QwenWeightLoader.load_tensor
 
-    def malformed(loader, name):
-        value = load(loader, name)
+    def malformed(loader, name, *, temporary=False):
+        value = load(loader, name, temporary=temporary)
         if name == "model.language_model.layers.0.mlp.gate.weight":
             return value[:-1]
         return value

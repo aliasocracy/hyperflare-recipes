@@ -249,6 +249,22 @@ def _measure_batch(fixtures, session, namespace):
         torch.cuda.empty_cache()
 
 
+def _run_local_slots(registry, session, device, coordinator):
+    with trial_session(session, device=device, coordinator=coordinator) as trials:
+        grouped = {}
+        for geometry, bindings in registry.slot_groups.items():
+            for local, merge in bindings:
+                grouped.setdefault((geometry, merge.implementation), []).append((local, merge))
+        fixtures = [
+            (SlotTrial(registry.context, registry.reduction, geometry, control, trials, f"slot_trial.{index}",
+                       defer_patterns=True),
+             bindings)
+            for index, ((geometry, control), bindings) in enumerate(grouped.items())
+        ]
+        trials.tune(show_progress=False)
+        return _measure_batch(fixtures, trials, registry.cache_root)
+
+
 def tune_local_slots(registry, session, *, transient=None):
     if not registry.slot_groups:
         return []
@@ -258,16 +274,7 @@ def tune_local_slots(registry, session, *, transient=None):
     device = registry.context.shards.index.device
     coordinator = registry.context.coordinator
     with scope():
-        with trial_session(session, device=device, coordinator=coordinator) as trials:
-            grouped = {}
-            for geometry, bindings in registry.slot_groups.items():
-                for local, merge in bindings:
-                    grouped.setdefault((geometry, merge.implementation), []).append((local, merge))
-            fixtures = [
-                (SlotTrial(registry.context, registry.reduction, geometry, control, trials, f"slot_trial.{index}",
-                           defer_patterns=True),
-                 bindings)
-                for index, ((geometry, control), bindings) in enumerate(grouped.items())
-            ]
-            trials.tune(show_progress=False)
-            return _measure_batch(fixtures, trials, registry.cache_root)
+        results = _run_local_slots(registry, session, device, coordinator)
+        gc.collect()
+        torch.cuda.empty_cache()
+    return results

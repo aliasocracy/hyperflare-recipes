@@ -9,6 +9,8 @@ from pathlib import Path
 from ignition.preparation.frontend import prepare_frontend as _prepare_frontend
 from ignition.preparation.frontend import annotated_template_asset, tokenizer_settings
 
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
+
 
 def prepare_frontend(snapshot, *, eos_token_ids):
     from tokenizers import Tokenizer
@@ -41,5 +43,5 @@ def template_asset(snapshot):
 
 def runtime_assets(snapshot):
     """Describe the checkpoint vocabulary and validated annotated template for native export."""
-    return {"tokenizer": {"path": str(Path(snapshot) / "tokenizer.json")},
+    return {"tokenizer": verified_file_asset(Path(snapshot) / "tokenizer.json"),
             "chat_template": template_asset(snapshot)}

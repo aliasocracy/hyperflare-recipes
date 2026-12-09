@@ -270,7 +270,9 @@ def verify_prepared_scratch_arena(model, decoders, owners, evidence):
                     audit.projection(f"{name}.attention.projection.{key}", projection)
                 audit.moe(name + ".moe.experts", moe.experts)
                 for key in ("up_projection", "down_projection", "gate_projection"):
-                    audit.projection(f"{name}.moe.shared.{key}", getattr(moe.shared, key))
+                    projection = getattr(moe.shared, key)
+                    if projection is not None:
+                        audit.projection(f"{name}.moe.shared.{key}", projection)
                 audit.projection(name + ".moe.router", moe.router_projection)
             ple = decoder.ple
             audit.plan_owners(prefix + ".ple.embedding", ple.embedding_plan)

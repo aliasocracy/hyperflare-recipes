@@ -1,3 +1,10 @@
+[ ] Qualify packed persistent weight routing and retired loading-pool lifetimes
+    on GPU against the locked Ignition revision for Step-5 (uncompressed strict
+    and compressed scale_scratch decoder layers), Muse Spark (BF16 residual
+    gates and strict exit), MiniMax M3 (uncompressed strict and compressed
+    target loading), and MiMo V2 (packed FP8 QKV and grouped projections across
+    pool retirement), including an affected core export and native replay.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently
@@ -217,9 +224,10 @@
     NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
     287-token prompt; image answers and token identity assertions pass.
 
-[ ] Validate native debug-serve asset descriptors for Step-5, MiniMax M3,
-    MiMo V2, Qwen3.8 dense, and DeepSeek V4.1. Their tokenizer descriptors omit
-    sha256 before PreparedModel.start_server; launches remain untested.
+[ ] Run live native debug-serve launches (PreparedModel.start_server) for
+    Step-5, MiniMax M3, MiMo V2, Qwen3.8 dense, and DeepSeek V4.1 checkpoints;
+    descriptors emit verified sha256 hashes (covered by helper and
+    runtime_assets unit tests), while full-checkpoint launches remain untested.
 
 [ ] Validate the shared MXFP8 projection FP32 split-reduction default on Qwen3.8
     MoE, GLM KDA/MLA, and other attention consumers with their checkpoints.
@@ -261,6 +269,14 @@
 [ ] Qualify DeepSeek V4.1 --vocabulary-parallel-sampling above one concurrent
     request at TP4. Close when complete-model serving passes at the recipe's
     default concurrency.
+
+[ ] Qualify DeepSeek V4.1 --vocabulary-parallel-sampling at TP2 on single-host
+    SM120 PCIe (resident TrellisMX and --enable-offload) and verify unified
+    multi-TP exports combining TP1 offload (single-GPU full-vocabulary
+    execution with vocabulary-parallel markov_head LCM layout) with TP2/TP4.
+    Compare tokens, probabilities, and logprobs against full-vocabulary
+    references. Close when TP2 export and native flare run serving pass parity
+    and multi-request validation.
 
 [ ] Qualify compact vocabulary-parallel verification and overlapped
     DSpark context in DeepSeek V4.1 exports. Compare tokens, probabilities,
@@ -437,3 +453,17 @@
     TrellisMX offload targets. Close once locked exported-core serving passes
     on each supported SM120 topology and unsupported architectures remain
     explicitly rejected.
+
+[ ] Qualify SM120 TP2 row-sharded A4 prefill
+    (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
+    `router_and_gate` gate reuse (SM121 TP1 default-on fused PLE + packed
+    `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
+    --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
+    and KLD ablation are verified on GB10).
+    
+[ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
+    SM121, and measure live MTP mean accepted tokens per round against matched
+    BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
+    `--no-compile`, as compiled export is blocked by pre-existing
+    `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
+    acceptance-rate comparisons are recorded.

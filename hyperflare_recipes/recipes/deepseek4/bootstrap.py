@@ -44,6 +44,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
 from hyperflare_recipes.components.image_specs import DEEPSEEK4_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
@@ -240,7 +241,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                 draft_head_quantization=config.draft_head_quantization,
                                 markov_head_quantization=config.markov_head_quantization)
@@ -589,12 +590,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
     frontend = Path(__file__).parent / "assets"
-    assets = {
-        role: {"path": str(path)}
-        for role, path in (
-            ("tokenizer", metadata_path / "tokenizer.json"),
-        )
-    }
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {
         "identity": identity,

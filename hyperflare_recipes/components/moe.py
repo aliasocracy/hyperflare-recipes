@@ -366,7 +366,6 @@ class PreparedRoutedExperts:
 
         def prepare_call(state):
             scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
-            self.scratch = scratch
             route_inputs = dict(route_input_templates)
             if route_inputs:
                 route_inputs["router_logits"] = torch.zeros_like(route_inputs["router_logits"])

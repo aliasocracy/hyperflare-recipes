@@ -327,9 +327,9 @@ class DraftScratch:
         return (self,)
 
 
-def stage_window(history, values, output, metadata, window):
+def stage_window(history, values, shape, metadata, window):
     rows = metadata.lengths.numel()
-    capacity = output.shape[0] * output.shape[1] // rows
+    capacity = shape[0] * shape[1] // rows
     offsets = torch.arange(capacity, device=values.device)[None]
     prefix = metadata.starts.clamp(min=0, max=window)[:, None]
     positions = metadata.starts[:, None] - prefix + offsets
@@ -338,7 +338,7 @@ def stage_window(history, values, output, metadata, window):
     current = values[indices]
     valid = (metadata.lengths[:, None] > 0) & (offsets < prefix + metadata.lengths[:, None])
     result = torch.where(offsets[:, :, None, None] < prefix[:, :, None, None], previous.float(), current.float())
-    output.view(rows, capacity, *values.shape[1:]).copy_(torch.where(valid[:, :, None, None], result, 0).clamp(-448, 448).to(FP8))
+    return torch.where(valid[:, :, None, None], result, 0).clamp(-448, 448).to(FP8).reshape(shape)
 
 
 class _Attention(torch.nn.Module):
@@ -373,10 +373,8 @@ class _Attention(torch.nn.Module):
         norm_rope(q.view(self.query_shape), self.weights.query_norm, metadata.positions, self.inverse, self.eps, query, fp8=True)
         norm_rope(k.view(self.key_shape), self.weights.key_norm, metadata.positions, self.inverse, self.eps, key)
         value = v.view(self.key_shape).contiguous()
-        window_key = torch.empty(self.window_shape, dtype=FP8, device=hidden_states.device)
-        window_value = torch.empty_like(window_key)
-        stage_window(self.key_cache, key, window_key, metadata, self.d.window)
-        stage_window(self.value_cache, value, window_value, metadata, self.d.window)
+        window_key = stage_window(self.key_cache, key, self.window_shape, metadata, self.d.window)
+        window_value = stage_window(self.value_cache, value, self.window_shape, metadata, self.d.window)
         lengths = torch.where(metadata.lengths > 0, metadata.starts.clamp(max=self.d.window).int() + metadata.lengths, 0)
         attended = self.attention(query, k_cache=window_key, v_cache=window_value,
                                   cache_seqlens=lengths, cu_seqlens_q=metadata.query_start_loc)

@@ -20,7 +20,7 @@ _TILED_REDUCE_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 
 
 @triton.autotune(configs=[_COMBINE_NORM_CONFIG], key=[])
-@triton.jit(do_not_specialize=["INJ_STRIDE"])
+@triton.jit(do_not_specialize=["INJ_STRIDE", "SHARED_GATE_STRIDE"])
 def _combine_norm_512(
     STATE,
     BLOCK,
@@ -31,6 +31,7 @@ def _combine_norm_512(
     COMBINED,
     NORMALIZED,
     INJ_STRIDE,
+    SHARED_GATE_STRIDE,
     EPS: tl.constexpr,
     H: tl.constexpr,
     S: tl.constexpr,
@@ -59,7 +60,7 @@ def _combine_norm_512(
 
     if H == 2560:
         if FUSE_MLP:
-            sg = tl.sigmoid(tl.load(SHARED_GATE + tok).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            sg = tl.sigmoid(tl.load(SHARED_GATE + tok * SHARED_GATE_STRIDE).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             b0 = (
                 tl.load(BLOCK + b_base + k).to(tl.float32)
                 + (tl.load(PROJ_SHARED + b_base + k).to(tl.float32) * sg).to(tl.bfloat16).to(tl.float32)
@@ -127,7 +128,7 @@ def _combine_norm_512(
         tl.store(NORMALIZED + s_base + 2048 + k, (f4 * inv_rms * tl.load(GAIN + g_base + 2048 + k).to(tl.float32)).to(tl.bfloat16))
     elif H == 2048:
         if FUSE_MLP:
-            sg = tl.sigmoid(tl.load(SHARED_GATE + tok).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            sg = tl.sigmoid(tl.load(SHARED_GATE + tok * SHARED_GATE_STRIDE).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             b0 = (
                 tl.load(BLOCK + b_base + k).to(tl.float32)
                 + (tl.load(PROJ_SHARED + b_base + k).to(tl.float32) * sg).to(tl.bfloat16).to(tl.float32)
@@ -184,7 +185,7 @@ def _combine_norm_512(
         tl.store(NORMALIZED + s_base + 1536 + k, (f3 * inv_rms * tl.load(GAIN + g_base + 1536 + k).to(tl.float32)).to(tl.bfloat16))
     else:
         if FUSE_MLP:
-            sg = tl.sigmoid(tl.load(SHARED_GATE + tok).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            sg = tl.sigmoid(tl.load(SHARED_GATE + tok * SHARED_GATE_STRIDE).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         sq_vec = tl.zeros((512,), dtype=tl.float32)
         for off in tl.static_range(0, H, 512):
             if FUSE_MLP:
@@ -292,6 +293,7 @@ def warmup_combine_norm(
             combined,
             normalized,
             injection_logits.stride(0),
+            shared_gate.stride(0),
         ),
         grid,
         num_warps=_COMBINE_NORM_CONFIG.num_warps,
@@ -365,11 +367,12 @@ def launch_combine_norm(
                 f"fused MLP combine_norm requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
         if (
-            shared_gate.shape != (expected_tokens, 1)
+            shared_gate.ndim != 2
+            or shared_gate.shape != (expected_tokens, 1)
             or shared_gate.dtype != torch.bfloat16
-            or not shared_gate.is_contiguous()
+            or shared_gate.stride(1) != 1
         ):
-            raise ValueError("fused MLP combine_norm requires contiguous BF16 [tokens, 1] shared_gate")
+            raise ValueError("fused MLP combine_norm requires row-contiguous BF16 [tokens, 1] shared_gate")
     combined = torch.empty_like(state) if out_combined is None else out_combined
     normalized = torch.empty_like(state) if out_normalized is None else out_normalized
     proj = block_output if shared_projected is None else shared_projected
@@ -384,6 +387,7 @@ def launch_combine_norm(
         combined,
         normalized,
         injection_logits.stride(0),
+        gate.stride(0),
         **options,
     )
     return combined, normalized
@@ -810,8 +814,13 @@ def launch_tiled_combine_down(
             raise ValueError(
                 f"fused MLP tiled combine_down requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
-        if shared_gate.ndim != 2 or shared_gate.shape != (tokens, 1) or shared_gate.dtype != torch.bfloat16:
-            raise ValueError("fused MLP tiled combine_down requires BF16 [tokens, 1] shared_gate")
+        if (
+            shared_gate.ndim != 2
+            or shared_gate.shape != (tokens, 1)
+            or shared_gate.dtype != torch.bfloat16
+            or shared_gate.stride(1) != 1
+        ):
+            raise ValueError("fused MLP tiled combine_down requires row-contiguous BF16 [tokens, 1] shared_gate")
     device = state.device
     combined = torch.empty_like(state)
     normalized = torch.empty_like(state)

@@ -309,7 +309,7 @@ def test_remaining_recipes_emit_valid_codec_layouts():
     ink_layout = StateLayout.from_specs([
         ("layer0.key", (256, 2, 256), torch.float8_e4m3fn),
         ("layer1.key", (128 * 512,), torch.uint8),
-        ("draft0.key", (128 * 512 * 2,), torch.uint8),
+        ("draft0.key", (128 * 512,), torch.uint8),
         ("draft.rnn_context", (4096,), torch.bfloat16),
         ("last_hidden", (4096,), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
@@ -318,7 +318,7 @@ def test_remaining_recipes_emit_valid_codec_layouts():
         layout=ink_layout,
         pages={
             "layer1.key": torch.zeros((2, 128 * 512), dtype=torch.uint8),
-            "draft0.key": torch.zeros((2, 128 * 512 * 2), dtype=torch.uint8),
+            "draft0.key": torch.zeros((2, 128 * 512), dtype=torch.uint8),
         },
     )
     ink_buffers = {"state_pool": torch.zeros((2, ink_layout.row_bytes), dtype=torch.uint8)}
@@ -329,7 +329,8 @@ def test_remaining_recipes_emit_valid_codec_layouts():
     )
     ink_key = {(f.buffer, f.offset): f.encoding for f in ink_parsed.cache.codec_layout.fields}
     assert ink_key[("cache.layer1.key", 0)] == E.FP8_PAGE_512
-    assert ink_key[("cache.draft0.key", 0)] == E.BFLOAT16
+    assert ink_key[("cache.draft0.key", 0)] == E.FP8_PAGE_512
+    assert ink_key[("state_pool", ink_layout.region("draft0.key").offset)] == E.FP8_PAGE_512
 
     # 6. inkling2_parallax (passes CONTINUATION_STATE inside regions!)
     px_layout = StateLayout.from_specs([
@@ -439,3 +440,62 @@ def test_remaining_recipes_emit_valid_codec_layouts():
         s5_pool,
         s5_buffers,
     )
+
+
+@pytest.mark.parametrize(
+    "world_size,expected_kv_encoding",
+    [
+        (1, c.CodecEncoding.BYTES),
+        (2, c.CodecEncoding.FP8_PAGE_512),
+        (4, c.CodecEncoding.BYTES),
+    ],
+)
+def test_inkling2_dspark_real_layout_codec_encodings(tmp_path, world_size, expected_kv_encoding):
+    from pathlib import Path
+    from hyperflare_recipes.recipes.inkling2 import pool
+    from hyperflare_recipes.recipes.inkling2.config import ModelConfig
+
+    E = c.CodecEncoding
+    fixtures = Path(__file__).parent / "fixtures"
+    (tmp_path / "config.json").write_text((fixtures / "inkling2_mini_config.json").read_text())
+    (tmp_path / "hf_quant_config.json").write_text((fixtures / "inkling2_mini_quant_config.json").read_text())
+    config = ModelConfig.load(tmp_path)
+    cache_text = config.text.cache_config
+    geom = pool.RankGeometry.of(cache_text, world_size)
+    layout = pool.continuation_layout(cache_text, geom, config.draft)
+    pages = {
+        name: torch.zeros((2, *shape), dtype=torch.uint8)
+        for name, shape in pool.page_specs(cache_text, geom, config.draft)
+    }
+    fake_pool = SimpleNamespace(layout=layout, pages=pages)
+    buffers = {"state_pool": torch.zeros((2, layout.row_bytes), dtype=torch.uint8)}
+    parsed = _assert_selene_plan_invariants(
+        inkling2_contract.prepare(
+            {}, buffers, fake_pool, vocabulary=config.text.valid_vocabulary, vision=False, drafting=True,
+        ),
+        fake_pool,
+        buffers,
+    )
+    by_key = {(f.buffer, f.offset): f for f in parsed.cache.codec_layout.fields}
+
+    for layer in range(config.draft.layers):
+        for kind in ("key", "value"):
+            name = f"draft{layer}.{kind}"
+            region = layout.region(name)
+            state_entry = by_key[("state_pool", region.offset)]
+            assert state_entry.length == region.nbytes
+            assert state_entry.encoding == expected_kv_encoding
+            if layer in config.draft.local_layers:
+                assert region.dtype == torch.float8_e4m3fn
+                assert region.shape == (config.draft.window, geom.kv_heads, geom.head_dim)
+            else:
+                assert region.dtype == torch.uint8
+                assert region.nbytes == geom.page_bytes
+                plane_entry = by_key[(f"cache.{name}", 0)]
+                assert plane_entry.length == geom.page_bytes
+                assert plane_entry.encoding == expected_kv_encoding
+
+    rnn_region = layout.region("draft.rnn_context")
+    assert by_key[("state_pool", rnn_region.offset)].encoding == E.BFLOAT16
+    assert inkling2_contract.checkpoint_encoding("other.key", torch.uint8, (128 * 512,)) == E.BYTES
+    assert inkling2_contract.checkpoint_encoding("cache.draft1.key", torch.uint8, (128 * 1024,)) == E.BYTES

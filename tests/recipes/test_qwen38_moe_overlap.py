@@ -118,9 +118,16 @@ def test_shared_routed_composition_and_arena_reuse(weights, rows, overlap, compi
         for _ in range(3):
             source.normal_(std=.1)
             input_copy.copy_(source)
-            projected, gate = moe.shared.project_runtime(input_copy)
+            if moe._packed_router_gate:
+                projected = moe.shared.project_mlp_runtime(input_copy)
+                combined = moe.router_projection(input_copy)
+                logits = combined[:, :moe.num_experts]
+                gate = combined[:, moe.num_experts:moe.num_experts + 1]
+            else:
+                projected, gate = moe.shared.project_runtime(input_copy)
+                logits = moe.router_projection(input_copy)
             expected_shared = moe.shared.finish_runtime(projected, gate)
-            selected = moe.routing(moe.router_projection(input_copy))
+            selected = moe.routing(logits)
             expected = moe.experts(input_copy, selected.ids, selected.weights) + expected_shared
             before = torch.cuda.memory_stats()["allocation.all.allocated"]
             graph.replay()
@@ -233,9 +240,16 @@ def test_aot_shared_expert_order_rebinds_without_recompilation(weights, tmp_path
                 restored(forward)
             for _ in range(2):
                 source.normal_(std=.1)
-                projected, gate = moe.shared.project_runtime(source)
+                if moe._packed_router_gate:
+                    projected = moe.shared.project_mlp_runtime(source)
+                    combined = moe.router_projection(source)
+                    logits = combined[:, :moe.num_experts]
+                    gate = combined[:, moe.num_experts:moe.num_experts + 1]
+                else:
+                    projected, gate = moe.shared.project_runtime(source)
+                    logits = moe.router_projection(source)
                 expected_shared = moe.shared.finish_runtime(projected, gate)
-                selected = moe.routing(moe.router_projection(source))
+                selected = moe.routing(logits)
                 expected = moe.experts(source, selected.ids, selected.weights) + expected_shared
                 allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
                 graph.replay()

@@ -3,8 +3,10 @@
 
 """MiniMax M3 prepared forwards preserve explicit runtime operands."""
 
+import os
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
@@ -124,3 +126,140 @@ def test_minimax_vision_attention_materializes_contiguous_runtime_qkv():
     assert auxiliary is None and output.shape == source.shape and observed
     expected_value = operation.qkv(source).chunk(3, -1)[2].reshape(2, 1, 80)
     torch.testing.assert_close(observed[0][2], expected_value, rtol=0, atol=0)
+
+
+def test_minimax_dspark_staged_window_matches_independent_reference():
+    from hyperflare_recipes.recipes.minimax_m3.draft import stage_window
+
+    torch.manual_seed(0)
+    rows, window, heads, dim = 3, 8, 1, 16
+    pages, page_size = 2, 8
+    capacity = pages * page_size
+    history = (torch.randn((4, window, heads, dim)) * 5.0).to(torch.float8_e4m3fn)
+    values = torch.randn((5, heads, dim)) * 100.0
+    values[0, 0, 0] = 600.0
+    values[1, 0, 1] = -600.0
+    values[3, 0, 2] = 500.0
+    values[4, 0, 3] = -500.0
+    metadata = SimpleNamespace(
+        starts=torch.tensor([3, 10, 10]),
+        lengths=torch.tensor([3, 2, 0], dtype=torch.int32),
+        state_rows=torch.tensor([2, 1, 3]),
+        query_start_loc=torch.tensor([0, 3, 5, 5], dtype=torch.int32),
+    )
+    shape = (rows * pages, page_size, heads, dim)
+    staged = stage_window(history, values, shape, metadata, window)
+
+    expected = torch.zeros((rows, capacity, heads, dim), dtype=torch.float32)
+    for row in range(rows):
+        length = int(metadata.lengths[row].item())
+        if length == 0:
+            continue
+        start = int(metadata.starts[row].item())
+        prefix = min(max(start, 0), window)
+        state_row = int(metadata.state_rows[row].item())
+        q_start = int(metadata.query_start_loc[row].item())
+        for offset in range(prefix):
+            pos = (start - prefix + offset) % window
+            expected[row, offset] = history[state_row, pos].float()
+        for offset in range(length):
+            expected[row, prefix + offset] = values[q_start + offset].float()
+    expected_fp8 = expected.clamp(-448, 448).to(torch.float8_e4m3fn).reshape(shape)
+
+    assert staged.dtype == torch.float8_e4m3fn
+    assert staged.shape == shape
+    torch.testing.assert_close(staged.float(), expected_fp8.float(), rtol=0, atol=0)
+    staged_rows = staged.view(rows, capacity, heads, dim).float()
+    assert staged_rows[0, 3, 0, 0].item() == 448.0
+    assert staged_rows[0, 4, 0, 1].item() == -448.0
+    assert staged_rows[1, 8, 0, 2].item() == 448.0
+    assert staged_rows[1, 9, 0, 3].item() == -448.0
+    assert staged_rows[0, 6:].abs().max().item() == 0.0
+    assert staged_rows[1, 10:].abs().max().item() == 0.0
+    assert staged_rows[2].abs().max().item() == 0.0
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    ("batch", "q_rows", "requested", "expected"),
+    [
+        (4, 4, None, 1),
+        (4, 8, None, 8),
+        (4, 4, 6, 4),
+        (12, 12, 6, 6),
+        (1, 2, 6, 2),
+        (2, 4, 6, 4),
+    ],
+)
+def test_prepared_msa_indexer_max_q_per_request_sizing(monkeypatch, batch, q_rows, requested, expected):
+    from hyperflare_recipes.components import msa_attention
+
+    captured = {}
+
+    def fake_plan(caps, **kwargs):
+        captured["caps"] = caps
+        return SimpleNamespace(request=lambda **kw: None)
+
+    monkeypatch.setattr(msa_attention, "plan_msa", fake_plan)
+    monkeypatch.setattr(msa_attention, "declare", lambda *args, **kwargs: None)
+    monkeypatch.setattr(msa_attention, "register_finalizer", lambda *args, **kwargs: None)
+
+    msa_attention.PreparedMSAIndexer(
+        query=torch.empty((q_rows, 4, 128), dtype=torch.float8_e4m3fn),
+        cache=torch.empty((16, 128, 128), dtype=torch.float8_e4m3fn),
+        page_table=torch.zeros((batch, 4), dtype=torch.int32),
+        lengths=torch.ones((batch,), dtype=torch.int32),
+        cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32),
+        positions=torch.zeros((q_rows,), dtype=torch.int32),
+        output=torch.empty((4, q_rows, 16), dtype=torch.int32),
+        session=SimpleNamespace(),
+        workspace=SimpleNamespace(),
+        name="test.indexer",
+        max_q_per_request=requested,
+    )
+    assert captured["caps"].max_q_per_request == expected
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an explicitly assigned CUDA device",
+)
+@pytest.mark.parametrize(("batch", "q_rows", "requested", "expected"), [(1, 2, 6, 2), (4, 4, 6, 4)])
+def test_prepared_msa_indexer_plans_explicit_multi_token_width_on_cuda(batch, q_rows, requested, expected):
+    from hyperflare_recipes.components.msa_attention import PreparedMSAIndexer
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    pages_per_req = 20
+    total_pages = batch * pages_per_req
+    per_req = q_rows // batch
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="msa-indexer",
+        workload_schema="msa-indexer",
+        numerical_policy="default",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        index = PreparedMSAIndexer(
+            query=torch.randn((q_rows, 4, 128), device=device).to(torch.float8_e4m3fn),
+            cache=torch.randn((total_pages, 128, 128), device=device).to(torch.float8_e4m3fn),
+            page_table=torch.arange(total_pages, dtype=torch.int32, device=device).view(batch, pages_per_req),
+            lengths=torch.full((batch,), 2049, dtype=torch.int32, device=device),
+            cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device=device) * per_req,
+            positions=torch.arange(q_rows, dtype=torch.int32, device=device) % per_req + (2049 - per_req),
+            output=torch.empty((4, q_rows, 16), device=device, dtype=torch.int32),
+            session=session,
+            workspace=arena,
+            name="test.indexer.cuda",
+            max_q_per_request=requested,
+        )
+        assert index.plan.query.max_q_per_request == expected
+        session.tune()
+        selected = index()
+    torch.cuda.synchronize(device)
+    assert selected.shape == (4, q_rows, 16)
+    assert ((selected >= -1) & (selected < pages_per_req)).all()
+    assert (selected >= 0).any()
+

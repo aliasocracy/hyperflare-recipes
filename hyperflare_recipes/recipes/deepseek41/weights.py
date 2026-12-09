@@ -542,10 +542,13 @@ def _annotate_mxfp8_dim1(
         else:
             annotate_partition(scale_rows, Opaque())
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+    # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
+    # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
+    # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
     m_tiles = int(scale_mma.shape[2])
     if (
         is_unpadded
-        and k_local % 128 == 0
+        and k_local % (128 * count) == 0
         and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
     ):
         annotate_partition(
@@ -587,7 +590,7 @@ def _annotate_mxfp8_dual_half(
             annotate_partition(scale_rows, Opaque())
     if (
         unpadded
-        and local_intermediate % 128 == 0
+        and local_intermediate % (128 * count) == 0
         and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
     ):
         annotate_partition(scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2))

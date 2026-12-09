@@ -1387,10 +1387,9 @@ def test_projection_candidates_share_private_strided_operands(backend):
 
     @contextmanager
     def transient(*, allow_pinned=False):
-        assert allow_pinned is True
-        allocations.append("enter")
+        allocations.append(("enter", allow_pinned))
         yield
-        allocations.append("exit")
+        allocations.append(("exit", allow_pinned))
 
     session = make_session(device=0, checkpoint="projection-fixtures",
                            benchmark_storage=SimpleNamespace(transient=transient))
@@ -1401,7 +1400,7 @@ def test_projection_candidates_share_private_strided_operands(backend):
     state = SimpleNamespace(run=lambda x, w, out, bias: out.copy_(x.float() @ w.float().T))
     acquire = input_factory(source, output, storage=session.benchmark_storage)
     first, second = (benchmark_call(state, inputs=acquire, weight=weight, bias=None) for _ in range(2))
-    assert allocations == ["enter", "exit"]
+    assert allocations == [("enter", True), ("exit", True)]
     assert first.owners[0] is second.owners[0]
     inputs = first.owners[0]
     assert inputs.source.stride() == source.stride() and inputs.output.stride() == output.stride()

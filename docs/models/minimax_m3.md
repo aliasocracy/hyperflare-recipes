@@ -1,7 +1,7 @@
 # MiniMax M3.1 Flash (`minimax_m3`)
 
 - **Checkpoint and topology:** `minimax-m3-1-flash` ->
-  `MiniMaxAI/MiniMax-M3.1-Flash@9e7ebaca` (235.1 GiB stored / device, TP4 on
+  `MiniMaxAI/MiniMax-M3.1-Flash@ce7f4df8` (235.1 GiB stored / device, TP4 on
   SM120/SM121, 1,048,576-token context, 128-token pages,
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1)`).
 - **Precision and features:** MXFP8 projections, NVFP4 routed experts, FP8

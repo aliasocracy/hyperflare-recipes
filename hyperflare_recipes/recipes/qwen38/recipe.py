@@ -88,7 +88,12 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        requires_speculation=True,
+        default_scope="draft",
+        supported_scopes=("all", "draft"),
+        inherit_draft_body_scopes=("all", "draft"),
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
@@ -191,16 +196,33 @@ class Qwen38Parameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
+        g = _geometry_for_context(context)
         if (
             self.mtp_expert_quantization == "nvfp4"
             and isinstance(checkpoint, Qwen38Checkpoint)
             and checkpoint.bf16_mtp_experts
             and context.world_size
         ):
-            g = _geometry_for_context(context)
             bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
             nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
             weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        if g.num_experts % 16 == 0:
+            # Permanent 15-row BF16 router_and_gate alignment pad per layer and rank
+            # (3,686,400 B for Qwen3.8; 2,457,600 B for Qwen4-35B), always loaded
+            # independently of --online-mxfp8.
+            weights_bytes += g.num_hidden_layers * 15 * g.hidden_size * 2
+        if (
+            self.online_mxfp8.enabled
+            and self.online_mxfp8.effective_scope == "all"
+            and context.world_size
+        ):
+            # Conservative BF16 -> MXFP8 target savings (2 B -> 17/16 B, saving 15/16 B/elem)
+            # on schema-guaranteed BF16 sharded lm_head. Projections that may already be
+            # pre-quantized in checkpoints (in_proj_ba, indexer.index_qk_proj, shared_expert)
+            # are not subtracted here so pre-quantized checkpoints are never underestimated.
+            world = context.world_size
+            lm_head_saving = ((g.vocab_size * g.hidden_size) // world) * 15 // 16
+            weights_bytes = max(1, weights_bytes - lm_head_saving)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:

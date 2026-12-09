@@ -46,11 +46,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     decoder-suffix truncation; see
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
-    on vocabulary-owning ranks (single-host PCIe requires TP4; cross-host SM121
-    RoCE supports TP3/TP4/TP6). Requires positive draft depth, BF16 or FP8
-    Markov weights (rejects NVFP4 Markov), and disabled top-k/top-p/min-p.
-    Changes Markov partition layout (needs fresh weight export). Qualified at
-    TP4 concurrency 1; higher concurrency is open in [docs/TODO.txt](../TODO.txt).
+    on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
+    cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits
+    TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
+    executes single-GPU full-vocabulary sampling while retaining the
+    vocabulary-parallel `markov_head` LCM partition layout). Requires positive
+    draft depth, BF16 or FP8 Markov weights (rejects NVFP4 Markov), and
+    disabled top-k/top-p/min-p. Changes Markov partition layout (needs fresh
+    weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
+    remain open in [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3

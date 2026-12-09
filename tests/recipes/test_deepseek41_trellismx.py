@@ -298,9 +298,9 @@ def test_has_trellismx_p8_attachment_handles_missing_optional_module(monkeypatch
 
 
 def test_deepseek41_trellismx_planning_for_2p35bpw_and_3bpw_without_env_vars(tmp_path, monkeypatch):
-    # Standard capability sets must stay intact (no TP=2 leak into vocabulary_parallel;
-    # TP=2/4 PCIe row-sharded prefill enabled, with TP=3 gated to TrellisMX/offload contexts).
-    assert RECIPE.parameters.vocabulary_parallel_world_sizes == (4, 6)
+    # TP=2/4/6 vocabulary-parallel sampling and TP=2/4 PCIe row-sharded prefill enabled,
+    # with TP=3 gated to RoCE/SM121 or b12x TP=3 DcpAllToAll support.
+    assert RECIPE.parameters.vocabulary_parallel_world_sizes == (2, 4, 6)
     assert RECIPE.parameters.row_shard_prefill_world_sizes == (2, 4)
 
     # Simulate _inspect_trellismx_replacement for 2.35 bpw (~151 GiB), 3.00 bpw (~193 GiB), and >4.25 bpw (300 GiB).

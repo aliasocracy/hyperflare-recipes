@@ -625,7 +625,6 @@ class PreparedShardedQSA:
         def prepare_select(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.select_binding_kwargs)
-            self.select_workspace = storage
             return PreparedCall(
                 run=lambda: materialized.run_for_preparation(binding, **self._select_dynamic_ex),
                 owners=prime_owners(workspace, storage, binding),

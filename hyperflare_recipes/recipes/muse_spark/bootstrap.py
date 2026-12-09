@@ -128,7 +128,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     del manifest
     release_unused()
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:

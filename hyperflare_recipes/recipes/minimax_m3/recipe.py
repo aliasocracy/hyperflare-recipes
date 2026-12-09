@@ -63,7 +63,7 @@ RECIPE = Recipe(
     checkpoints=(
         Checkpoint(
             alias="minimax-m3-1-flash", repository="MiniMaxAI/MiniMax-M3.1-Flash",
-            revision="9e7ebacac350497ad4a1272a2e817639bf11561c", architecture="MiniMaxM3SparseForConditionalGeneration",
+            revision="ce7f4df87d2e05262f5775f373dac4772f134041", architecture="MiniMaxM3SparseForConditionalGeneration",
             stored_bytes=252_405_263_874, device_bytes=252_405_263_874, draft_bytes=2_301_852_674,
             expansion_bytes=2 << 30,
             scale_compressed_device_bytes={"csf": 252_405_263_874},

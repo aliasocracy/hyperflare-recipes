@@ -50,6 +50,7 @@ from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
@@ -350,6 +351,8 @@ class PreparationConfig(BasePreparationConfig):
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
                 "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
             )
+        if self.is_dfly2 and len(self.devices) < 2:
+            raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
@@ -795,10 +798,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 device.index, config.sm103.dynamic_mover.worker_sm_count
             )
             deep_gemm.set_num_sms(compute_sm_count)
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             parameters = ReferenceParameters(checkpoint)
             parameters.load_ordinary(device)
-            with core_storage.transient():
+            with core_storage.transient(allow_pinned=True):
                 sequence = torch.zeros(1, dtype=torch.int64, device=device)
                 frame = torch.zeros(1, dtype=torch.int32, device=device)
                 delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
@@ -826,7 +829,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
                 target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
                 kernel_cache=config.kernel_cache, session=session,
@@ -877,9 +880,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     dspark_loaded = config.dspark and config.draft_tokens > 0
     modes = serving_modes(config.dspark, config.mtp_only)
 
+    with core_storage.transient():
+        _bind_reference_draft_heads(model, config)
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    _bind_reference_draft_heads(model, config)
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
 
     target_small_rows = sorted({
@@ -1184,7 +1188,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         _hc = int(getattr(model.cfg, "hc_mult", 4))
         _e = 64
         _k = 1
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
             _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
             _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
@@ -1284,8 +1288,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.empty_cache()
     release_unused()
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
@@ -1716,8 +1719,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         context_collective = _context_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             collective=collective)
+        use_vp_sampling = config.vocabulary_parallel_sampling and shard.world_size > 1
         sampling_collective = logprob_collective = None
-        if config.vocabulary_parallel_sampling and shard.world_size > 1:
+        if use_vp_sampling:
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=64 * shard.world_size,
                 ipc=core_storage.peer_storage))
@@ -1812,7 +1816,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 runtime=collective, vocabulary_runtime=vocabulary_collective,
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
-                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+                vocabulary_parallel_sampling=use_vp_sampling,
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -2069,8 +2073,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
@@ -2094,7 +2097,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
-        "vocabulary_parallel_sampling": config.vocabulary_parallel_sampling,
+        "vocabulary_parallel_sampling": use_vp_sampling,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
         "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264

@@ -14,7 +14,8 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   4× SM120 single-host or 4× SM121 multi-host RoCE (one rank/host; cross-host
   RoCEnante reductions round partial sums to BF16 vs FP32 on single-host).
   Target NVFP4 experts use A4 prefill and A16 decode/verification; DSpark uses
-  MXFP8 FFNs and BF16 attention/recurrent state. Vision uses padded 20-pixel
+  MXFP8 FFNs, BF16 attention projections, FP8 E4M3 draft KV caches, and BF16
+  recurrent state. Vision uses padded 20-pixel
   patches with 2×2 merge (4 images/request, 4 concurrent image slots).
 - **Optional flags (`Inkling2Parameters`):** `--packed-prefill` (text-only
   packed `TERMINAL_PREFILL` shapes, disabling vision and row-sharding on packed
@@ -38,8 +39,9 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   Blackwell SM120 (concurrency 8, chunk 4096, 1M-token context check) and on
   4× GB10 SM121 switched RoCE (concurrency 32, chunk 8192). Effort-zero output,
   long-context/large-vision numerics, single-host SM120 at concurrency 32,
-  `--roce-ring`/`--roce-chain`, and BF16-vs-FP32 cross-host reduction parity
-  remain open in [docs/TODO.txt](../TODO.txt).
+  `--roce-ring`/`--roce-chain`, BF16-vs-FP32 cross-host reduction parity, and
+  FP8 E4M3 draft KV qualification on Small TP4/SM121 remain open in
+  [docs/TODO.txt](../TODO.txt).
 
 ## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
 
@@ -56,7 +58,8 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   quantization; layers 20–23 use MXFP8 with upward-rounded UE8M0 block scales
   (prepared Triton expert kernels). Cross-pass routing/message-gating,
   sliding-window KV rings, and attention-residual mixture normalization run as
-  fused Triton kernels. DSpark (3 BF16 layers) taps unfolded visits 5/23/41 and
+  fused Triton kernels. DSpark (3 BF16 layers, FP8 E4M3 draft KV caches, and
+  BF16 recurrent context) taps unfolded visits 5/23/41 and
   final norm (`--speculative-method dflash2` also supported).
 - **Optional flags:** `--packed-prefill` (text-only packed `TERMINAL_PREFILL`
   shapes), `--draft-head-quantization`, `--draft-body-quantization`,

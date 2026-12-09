@@ -162,12 +162,19 @@ def test_glm_state_rows_and_pages_match_the_continuation_pool(world_size):
 def test_weights_exclude_the_draft_model_unless_drafts_are_learned(model):
     recipe, checkpoint = model.recipe, model.checkpoint
     world = recipe.tensor_parallel[0]
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+
     learned = recipe.weights_bytes(checkpoint, world, recipe.parameters)
     loaded = checkpoint.device_bytes + checkpoint.expansion_bytes
-    assert learned == -(-loaded // world) and 0 < checkpoint.draft_bytes < checkpoint.device_bytes
+    router_pad = (
+        QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
+        if model is QWEN and QWEN38_GEOMETRY.num_experts % 16 == 0
+        else 0
+    )
+    assert learned == -(-loaded // world) + router_pad and 0 < checkpoint.draft_bytes < checkpoint.device_bytes
     for speculation in (None,):
         assert recipe.weights_bytes(checkpoint, world, replace(recipe.parameters, speculation=speculation)) == -(
-            -(loaded - checkpoint.draft_bytes) // world)
+            -(loaded - checkpoint.draft_bytes) // world) + router_pad
     # Both recipes commit verified tokens into one live recurrent row.
     assert recipe.live_rows(4, recipe.speculation) == 1 + 4
     assert recipe.live_rows(4, None) == 1 + 4

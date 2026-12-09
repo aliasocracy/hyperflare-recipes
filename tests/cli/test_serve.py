@@ -521,6 +521,7 @@ def test_environment_selects_gpus_by_uuid_and_places_caches(monkeypatch, tmp_pat
 @pytest.mark.parametrize("inherited_cuda", (None, "/system/cuda"))
 def test_environment_leaves_pip_cuda_toolchain_selection_to_cutile(monkeypatch, tmp_path, configured, inherited_cuda):
     monkeypatch.setattr(environment.runtime_patches, "apply", lambda: ())
+    monkeypatch.setattr(environment, "_DEFAULT_LINUX_CUDA", tmp_path / "missing-cuda")
     package = tmp_path / "site-packages" / "nvidia"
     compiler = package / "cu13" / "bin" / "nvcc"
     compiler.parent.mkdir(parents=True)

@@ -372,7 +372,7 @@ def test_miniature_reference_core_export_and_fresh_process_flare_run(tmp_path):
                 benchmark_storage=storage,
             )
             session.__enter__()
-            with storage.transient():
+            with storage.transient(allow_pinned=True):
                 with torch.device("meta"):
                     raw_tree = V41Builder(parsed_cfg).build_model(vision_device="meta")
                 _materialize_synthetic_ordinary(raw_tree, parsed_cfg, torch.device("cuda", 0))
