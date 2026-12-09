@@ -436,3 +436,75 @@ def test_mini_loop_decoder_non_sampling_prefill_captures_dflash2_taps():
     assert torch.equal(auxiliary[:, 0:hidden], base + 1)
     assert torch.equal(auxiliary[:, hidden:2 * hidden], base + 6)
     assert torch.equal(auxiliary[:, 2 * hidden:3 * hidden], (base + 10) * 2.0)
+
+
+def test_prepared_ring_window_tracks_stage_prepared_boolean(monkeypatch):
+    """PreparedRingWindow checks boolean _stage_prepared rather than _stage_compiled."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2 import attention
+
+    prepared_kernels = []
+
+    def fake_prepare(kernel, args, grid, **opts):
+        token = SimpleNamespace(compiled=f"compiled:{kernel.__name__}")
+        prepared_kernels.append(token)
+        return token
+
+    launched = []
+
+    def fake_launch(kernel, compiled, arguments, grid, **options):
+        launched.append((kernel, compiled))
+
+    monkeypatch.setattr(attention, "prepare_triton", fake_prepare)
+    monkeypatch.setattr(attention, "launch_triton", fake_launch)
+
+    requests = 2
+    tokens = 4
+    kv_heads = 2
+    dim = 16
+    window = 64
+    ring = window - 1
+    row_elems = kv_heads * dim
+    key_rings = torch.zeros((requests, ring * row_elems), dtype=attention.KV_DTYPE)
+    value_rings = torch.zeros((requests, ring * row_elems), dtype=attention.KV_DTYPE)
+    key = torch.zeros((tokens, kv_heads, dim), dtype=attention.KV_DTYPE)
+    value = torch.zeros((tokens, kv_heads, dim), dtype=attention.KV_DTYPE)
+    counts = torch.zeros((requests,), dtype=torch.int32)
+    metadata = SimpleNamespace(
+        max_query_tokens=tokens,
+        state_rows=torch.arange(requests, dtype=torch.int32),
+        starts=torch.zeros((requests,), dtype=torch.int32),
+        lengths=torch.full((requests,), 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+    )
+
+    verify_ring = attention.PreparedRingWindow(
+        key_rings, value_rings, key, value, metadata,
+        ring=ring, window=window, tokens=tokens, counts=counts, mode="verify",
+    )
+    assert verify_ring._stage_prepared is False
+    with pytest.raises(RuntimeError, match="prefill mode"):
+        verify_ring.stage(key, value, metadata)
+
+    staged_pages = attention.PreparedRingWindow.staged_page_count(window, tokens)
+    staged_key = torch.zeros(
+        (requests * staged_pages, attention.PAGE_TOKENS, kv_heads, dim),
+        dtype=attention.KV_DTYPE,
+    )
+    staged_value = torch.zeros_like(staged_key)
+    staged_lengths = torch.zeros((requests,), dtype=torch.int32)
+    prefill_ring = attention.PreparedRingWindow(
+        key_rings, value_rings, key, value, metadata,
+        ring=ring, window=window, tokens=tokens, counts=counts, mode="prefill",
+        staged_key=staged_key, staged_value=staged_value, staged_lengths=staged_lengths,
+    )
+    assert prefill_ring._stage_prepared is True
+    # Replacing _stage_compiled with None simulates worker-serialized _Unavailable:
+    # stage() must branch only on _stage_prepared and never guard on _stage_compiled.
+    prefill_ring._stage_compiled = None
+    out_k, out_v, out_l = prefill_ring.stage(key, value, metadata)
+    assert out_k.shape == staged_key.shape
+    assert out_v.shape == staged_value.shape
+    assert out_l.shape == staged_lengths.shape
+    assert len(launched) == 1
+    assert launched[0][0] is attention._stage_kv_kernel

@@ -231,6 +231,7 @@ class PreparedRingWindow:
             self._retain_grid, **self._retain_opts,
         ).compiled
         self.staged_pages = 0
+        self._stage_prepared = False
         self._stage_compiled = self._stage_opts = self._stage_grid = None
         if mode == "prefill":
             if staged_key is None or staged_value is None or staged_lengths is None:
@@ -249,6 +250,7 @@ class PreparedRingWindow:
                  staged_key, staged_value, staged_lengths),
                 self._stage_grid, **self._stage_opts,
             ).compiled
+            self._stage_prepared = True
 
     def _validate_inputs(self, key, value, m):
         if m.lengths.numel() != self._requests:
@@ -258,7 +260,7 @@ class PreparedRingWindow:
             raise ValueError("ring window key and value shapes differ from the prepared capacity")
 
     def stage(self, key, value, m):
-        if self._stage_compiled is None:
+        if not self._stage_prepared:
             raise RuntimeError("ring staging is only prepared in prefill mode")
         self._validate_inputs(key, value, m)
         count = self._requests * self.staged_pages
