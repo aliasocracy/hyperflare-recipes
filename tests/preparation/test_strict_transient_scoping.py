@@ -732,3 +732,244 @@ finally:
     storage.close()
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
+
+def test_retain_prepared_workspace_noop_without_active_core_storage(monkeypatch):
+    """_retain_prepared_workspace is a no-op when no CoreStorage is active or no CUDA workspace exists."""
+    from dataclasses import dataclass
+
+    import hyperflare_recipes.components.weights as weights_mod
+
+    @dataclass(frozen=True)
+    class _Value:
+        workspace: torch.Tensor
+
+    @dataclass(frozen=True)
+    class _Rep:
+        value: _Value
+
+    @dataclass(frozen=True)
+    class _Impl:
+        representation: _Rep
+
+    @dataclass(frozen=True)
+    class _Prepared:
+        _impl: _Impl
+
+    cpu_ws = torch.zeros((16,), dtype=torch.int32)
+    prepared = _Prepared(_Impl(_Rep(_Value(workspace=cpu_ws))))
+
+    monkeypatch.setattr(weights_mod, "active_core_storage", lambda: None)
+    assert weights_mod._retain_prepared_workspace(prepared) is prepared
+
+    monkeypatch.setattr(weights_mod, "active_core_storage", lambda: object())
+    assert weights_mod._retain_prepared_workspace(prepared) is prepared
+
+
+def test_retain_prepared_workspace_relocates_and_deduplicates_on_cpu(monkeypatch):
+    """CPU CI covers retained_storage() routing, content preservation, dedup, tiers, and prepare_experts_weights."""
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+    import types
+
+    import hyperflare_recipes.components.weights as weights_mod
+
+    @dataclass(frozen=True)
+    class _Tier:
+        workspace: torch.Tensor | None
+
+    @dataclass(frozen=True)
+    class _TieredValue:
+        workspace: torch.Tensor
+        tiers: tuple[_Tier, ...] | list[_Tier]
+
+    @dataclass(frozen=True)
+    class _Rep:
+        value: _TieredValue
+
+    @dataclass(frozen=True)
+    class _Impl:
+        representation: _Rep
+
+    @dataclass(frozen=True)
+    class _Prepared:
+        _impl: _Impl
+
+    events = []
+
+    class _FakeCoreStorage:
+        def __init__(self):
+            self.depth = 0
+
+        @contextmanager
+        def retained_storage(self):
+            self.depth += 1
+            events.append(("enter", self.depth))
+            try:
+                yield
+            finally:
+                events.append(("exit", self.depth))
+                self.depth -= 1
+
+    fake_storage = _FakeCoreStorage()
+    monkeypatch.setattr(weights_mod, "active_core_storage", lambda: fake_storage)
+    monkeypatch.setattr(weights_mod, "_is_cuda_tensor", lambda v: isinstance(v, torch.Tensor))
+
+    orig_empty_like = torch.empty_like
+    alloc_depths = []
+
+    def _recording_empty_like(tensor, *args, **kwargs):
+        alloc_depths.append(fake_storage.depth)
+        return orig_empty_like(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty_like", _recording_empty_like)
+
+    shared = torch.tensor([3, 7, 11, 13], dtype=torch.int32)
+    offset_view = shared[1:]
+    distinct = torch.tensor([19, 23], dtype=torch.int32)
+    source = _Prepared(
+        _Impl(
+            _Rep(
+                _TieredValue(
+                    workspace=shared,
+                    tiers=[_Tier(shared), _Tier(offset_view), _Tier(distinct), _Tier(None)],
+                )
+            )
+        )
+    )
+
+    forwarded = {}
+    fake_moe = types.SimpleNamespace(
+        prepare_weights=lambda **kw: (forwarded.update(kw), source)[1]
+    )
+    import sys
+
+    fake_b12x_moe = types.ModuleType("b12x.moe")
+    fake_b12x_moe.fused_moe = fake_moe
+    monkeypatch.setitem(sys.modules, "b12x.moe", fake_b12x_moe)
+
+    relocated = weights_mod.prepare_experts_weights(plan="p", weights="w", allocate="alloc")
+    assert forwarded == {"plan": "p", "weights": "w", "allocate": "alloc"}
+
+    val = relocated._impl.representation.value
+    assert isinstance(val.tiers, list)
+    assert val.workspace is not shared
+    assert val.workspace is val.tiers[0].workspace
+    assert val.tiers[1].workspace is not val.workspace
+    assert val.tiers[2].workspace is not val.workspace
+    assert val.tiers[3].workspace is None
+    assert torch.equal(val.workspace, shared)
+    assert torch.equal(val.tiers[1].workspace, offset_view)
+    assert torch.equal(val.tiers[2].workspace, distinct)
+    assert alloc_depths == [1, 1, 1]
+    assert fake_storage.depth == 0
+    assert events == [("enter", 1), ("exit", 1)] * 3
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="explicit CUDA assignment required",
+)
+def test_w4a16_prepare_weights_workspace_exits_strict_transient_cleanly():
+    """prepare_experts_weights moves CUDA W4A16 workspaces out of strict CoreStorage.transient()."""
+    import subprocess
+    import sys
+
+    script = """
+from dataclasses import dataclass
+import torch
+from b12x.moe import fused_moe as moe
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.persistent import persistent_empty
+from hyperflare_recipes.components.weights import _retain_prepared_workspace, prepare_experts_weights
+
+device = torch.device("cuda", 0)
+torch.cuda.set_device(device)
+E, H, N = 2, 128, 128
+plan = moe.plan_weights(
+    source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+    activation=moe.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16),
+    geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=N),
+)
+
+def _make_packed():
+    w13 = persistent_empty((E, 2 * N, H // 2), dtype=torch.uint8, device=device).zero_()
+    w2 = persistent_empty((E, H, N // 2), dtype=torch.uint8, device=device).zero_()
+    s13 = torch.ones((E, 2 * N, H // 16), dtype=torch.float8_e4m3fn, device=device)
+    s2 = torch.ones((E, H, N // 16), dtype=torch.float8_e4m3fn, device=device)
+    g = torch.ones((E,), dtype=torch.float32, device=device)
+    return moe.PackedWeights(
+        w13=w13,
+        w2=w2,
+        w13_block_scales=s13,
+        w2_block_scales=s2,
+        w13_global_scales=g,
+        w2_global_scales=g,
+    )
+
+@dataclass(frozen=True)
+class _Tier:
+    workspace: torch.Tensor
+
+@dataclass(frozen=True)
+class _TieredValue:
+    workspace: torch.Tensor
+    tiers: tuple[_Tier, ...]
+
+@dataclass(frozen=True)
+class _Rep:
+    value: _TieredValue
+
+@dataclass(frozen=True)
+class _Impl:
+    representation: _Rep
+
+@dataclass(frozen=True)
+class _Prepared:
+    _impl: _Impl
+
+storage = CoreStorage(device=0)
+try:
+    with storage:
+        # A transient-allocated workspace retained across transient exit triggers pin detection
+        # (independent of whether upstream b12x still allocates its workspace via torch.zeros).
+        pinned_error = None
+        raw = None
+        try:
+            with storage.transient():
+                raw = torch.zeros((66,), dtype=torch.int32, device=device)
+        except RuntimeError as exc:
+            pinned_error = str(exc)
+        finally:
+            del raw
+            torch.cuda.empty_cache()
+        assert pinned_error is not None and "pinned allocation" in pinned_error, pinned_error
+
+        # Real b12x W4A16 prepare_weights routed through prepare_experts_weights exits strict
+        # CoreStorage.transient() cleanly with a live zero-initialized writable int32 workspace.
+        with storage.transient():
+            prepared = prepare_experts_weights(plan=plan, weights=_make_packed(), allocate=persistent_empty)
+        ws = prepared._impl.representation.value.workspace
+        assert ws.is_cuda and ws.dtype == torch.int32 and ws.numel() >= 2
+        assert bool((ws == 0).all())
+        ws[0] = 7
+        torch.cuda.synchronize(device)
+        assert int(ws[0].item()) == 7
+
+        # Multi-tier workspaces sharing one backing tensor remain shared and preserve contents.
+        with storage.transient():
+            shared = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+            other = torch.tensor([9, 8], dtype=torch.int32, device=device)
+            tiered = _retain_prepared_workspace(
+                _Prepared(_Impl(_Rep(_TieredValue(workspace=shared, tiers=(_Tier(shared), _Tier(other))))))
+            )
+            del shared, other
+        val = tiered._impl.representation.value
+        assert val.workspace is val.tiers[0].workspace
+        assert val.workspace is not val.tiers[1].workspace
+        assert torch.equal(val.workspace.cpu(), torch.tensor([1, 2, 3, 4], dtype=torch.int32))
+        assert torch.equal(val.tiers[1].workspace.cpu(), torch.tensor([9, 8], dtype=torch.int32))
+finally:
+    storage.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)

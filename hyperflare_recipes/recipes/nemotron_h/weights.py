@@ -13,7 +13,7 @@ from types import MappingProxyType
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
+from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, prepare_experts_weights
 from ignition.declaration import validate_relative_path
 from ignition.preparation.checkpoint import (
     CheckpointError,
@@ -347,7 +347,7 @@ class NemotronWeightLoader(DirectWeightLoader):
                 w13_seeds=w13_seeds, w13_scales=w13_scales,
                 w2_seeds=w2_seeds, w2_scales=w2_scales,
             )
-        return moe.prepare_weights(plan=plan, weights=weights, allocate=persistent_empty)
+        return prepare_experts_weights(plan=plan, weights=weights, allocate=persistent_empty)
 
     def _optional_input_scale_reciprocal(self, prefix):
         name = f"{prefix}.input_scale"
@@ -401,7 +401,7 @@ class NemotronWeightLoader(DirectWeightLoader):
                 mode=mode, nonlinearity="relu2", io_dtype=torch.bfloat16, a16_max_tokens=a16_max_tokens),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=intermediate_size),
         )
-        return moe.prepare_weights(
+        return prepare_experts_weights(
             plan=plan,
             weights=moe.NRV2Weights(w13_seeds=w13_seeds, w13_scales=w13_scales,
                                     w2_seeds=w2_seeds, w2_scales=w2_scales),

@@ -34,6 +34,87 @@ def transient_storage_context(core_storage):
     """Return a strict CoreStorage.transient() context when core_storage is present."""
     return nullcontext() if core_storage is None else core_storage.transient()
 
+
+def _is_cuda_tensor(value):
+    import torch
+
+    return isinstance(value, torch.Tensor) and value.is_cuda
+
+
+def _retain_prepared_workspace(prepared):
+    """Move mutable prepared-expert launch workspaces out of CoreStorage.transient().
+
+    b12x W4A16 weight preparers allocate a mutable int32 split-K barrier workspace
+    on the weight device via torch.zeros(). When weight loading runs inside
+    strict CoreStorage.transient(), keeping that retained mutable tensor in the
+    transient pool pins the pool on exit. Reallocating it inside
+    CoreStorage.retained_storage() preserves contents and shared workspace
+    identity across tiers while keeping temporary repacking buffers in the
+    transient pool.
+    """
+    if active_core_storage() is None:
+        return prepared
+    impl = getattr(prepared, "_impl", None)
+    rep = None if impl is None else getattr(impl, "representation", None)
+    value = None if rep is None else getattr(rep, "value", None)
+    if value is None:
+        return prepared
+    import torch
+
+    retained_by_storage = {}
+
+    def _move(tensor):
+        key = (
+            tensor.untyped_storage().data_ptr(),
+            tensor.storage_offset(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+            tensor.device,
+        )
+        moved = retained_by_storage.get(key)
+        if moved is None:
+            with retained_storage_context():
+                moved = torch.empty_like(tensor)
+                moved.copy_(tensor)
+            retained_by_storage[key] = moved
+        return moved
+
+    updates = {}
+    workspace = getattr(value, "workspace", None)
+    if _is_cuda_tensor(workspace):
+        updates["workspace"] = _move(workspace)
+    tiers = getattr(value, "tiers", None)
+    if isinstance(tiers, (tuple, list)):
+        moved_tiers = []
+        tiers_changed = False
+        for tier in tiers:
+            tier_workspace = getattr(tier, "workspace", None)
+            if _is_cuda_tensor(tier_workspace):
+                moved_tiers.append(replace(tier, workspace=_move(tier_workspace)))
+                tiers_changed = True
+            else:
+                moved_tiers.append(tier)
+        if tiers_changed:
+            updates["tiers"] = type(tiers)(moved_tiers)
+    if not updates:
+        return prepared
+    return replace(
+        prepared,
+        _impl=replace(
+            impl,
+            representation=replace(rep, value=replace(value, **updates)),
+        ),
+    )
+
+
+def prepare_experts_weights(*, plan, weights, **kwargs):
+    """Prepare b12x MoE weights and route any retained CUDA launch workspaces into retained storage."""
+    from b12x.moe import fused_moe as moe
+
+    return _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+
+
 # Weight-bearing fields of external b12x containers. Every other field of these
 # types is runtime state: scale-expansion scratch buffers, planner representations,
 # cached plans, and mutability counters, whose bytes are never stored as weights.
@@ -1279,7 +1360,7 @@ class DirectWeightLoader:
         plan = moe.plan_weights(source=moe.PackedSource(format=fmt),
             activation=moe.ActivationSpec(mode=mode, nonlinearity=activation, io_dtype=torch.bfloat16),
             geometry=moe.MoEGeometry(num_experts=len(prefixes), hidden_size=hidden_size, intermediate_size=local))
-        prepared = moe.prepare_weights(plan=plan, weights=moe.BlockQuantWeights(w1, w2, codec=fmt), allocate=persistent_empty)
+        prepared = prepare_experts_weights(plan=plan, weights=moe.BlockQuantWeights(w1, w2, codec=fmt), allocate=persistent_empty)
         _record_iq2_expert_provenance(prepared, prefixes=prefixes, sources=self._sources,
             projection_names=projection_names, weight_name='weight', first=first, last=last,
             hidden_size=hidden_size, local=local, codec=fmt)
@@ -1384,7 +1465,7 @@ class DirectWeightLoader:
         del up_gate, down, down_stage, source, packed, blocks
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
-        return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
 
@@ -1450,7 +1531,7 @@ class DirectWeightLoader:
                 self._copy(scales, scale[:, first // 32:last // 32] if is_down else scale[first:last])
         self._session.flush()
         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
-        return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
 
@@ -1487,7 +1568,7 @@ class DirectWeightLoader:
                     io_dtype=torch.bfloat16, rotation_dtype=torch.float16),
                 geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                     intermediate_size=last - first))
-            prepared = moe.prepare_weights(plan=plan, weights=weights, device=self.device,
+            prepared = prepare_experts_weights(plan=plan, weights=weights, device=self.device,
                 allocate=persistent_empty)
             direct_lut = lut_e4m3_direct_table(self.device, allocate=persistent_empty)
             record_numeric_tensor(direct_lut)
@@ -1710,7 +1791,7 @@ class DirectWeightLoader:
             w13_block_scales=swizzle_block_scale(s13, allocate=scale_allocate) if format == "nvfp4" else s13,
             w2_block_scales=swizzle_block_scale(s2, allocate=scale_allocate) if format == "nvfp4" else s2, **gains)
         del s13, s2, blocks
-        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
+        prepared = prepare_experts_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
         source_metadata = _snapshot_fp4_sources(self._sources, tuple(
             f'{prefix}.{projection}.{name}'
             for prefix in prefixes for projection in projection_names
@@ -1896,7 +1977,7 @@ class DirectWeightLoader:
             activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
                                           swiglu_limit=swiglu_limit),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
-        prepared = moe.prepare_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
+        prepared = prepare_experts_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
             w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
             w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
         _record_fp4_expert_owner_provenance(
@@ -2023,9 +2104,9 @@ class DirectWeightLoader:
             immutable_input_scales=True,
         )
         if expand:
-            prepared = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
+            prepared = prepare_experts_weights(plan=plan, weights=packed, allocate=persistent_empty)
         else:
-            prepared = moe.prepare_weights(plan=plan, weights=moe.Nvfp4CsfWeights(
+            prepared = prepare_experts_weights(plan=plan, weights=moe.Nvfp4CsfWeights(
                 packed=packed, w13_scales=scales13, w2_scales=scales2), allocate=persistent_empty)
         _record_fp4_expert_owner_provenance(
             prepared, prefixes=prefixes, sources=self._sources,
