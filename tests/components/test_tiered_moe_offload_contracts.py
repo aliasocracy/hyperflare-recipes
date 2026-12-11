@@ -3413,3 +3413,95 @@ def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
             PreparedTieredRoutedExperts(
                 src, rt, 0, ids, wts, out, session=None, name="l0.experts", reserve_sms=bad
             )
+
+
+def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypatch):
+    from hyperflare_recipes.components.tiered_moe import experts as experts_mod
+
+    assert experts_mod._P8_UNPACK_ARITY == 6
+    assert experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX == 5
+
+    recorded_wait_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(experts_mod, "_op_demand_and_remap", lambda *args: None)
+    monkeypatch.setattr(experts_mod, "_op_fork_direct_prefetch", lambda *args: None)
+    monkeypatch.setattr(experts_mod, "_op_wait_and_bind_p8", lambda *args: recorded_wait_calls.append(args))
+
+    device_pool = torch.zeros((4,), dtype=torch.uint8)
+    unpack_scratch = torch.zeros((4,), dtype=torch.uint8)
+    ram_slot_byte_off = torch.zeros((4,), dtype=torch.int64)
+
+    def _make_experts(*, predictor_mode: str) -> PreparedTieredRoutedExperts:
+        rt = SimpleNamespace(
+            config=SimpleNamespace(
+                num_experts=8,
+                predictor_mode=predictor_mode,
+                router_score_code=0,
+                max_bg_inflight=4,
+            ),
+            vram_slot_byte_off=torch.zeros((4,), dtype=torch.int64),
+            ram_slot_byte_off=ram_slot_byte_off,
+            expert_rate_all=torch.zeros((4,), dtype=torch.int32),
+            rate_bytes=torch.zeros((4,), dtype=torch.int64),
+            num_rates=2,
+            device_pool=device_pool,
+            trellis_unpack_scratch=unpack_scratch,
+            dir_meta=torch.zeros((16,), dtype=torch.int32),
+            _state_reads=torch.zeros((1,), dtype=torch.int32),
+            active_count=torch.zeros((1,), dtype=torch.int32),
+            _active_reads=(torch.zeros((1,), dtype=torch.int32),),
+            feat_scratch=torch.zeros((1,), dtype=torch.int32),
+            _pred_reads=torch.zeros((1,), dtype=torch.int32),
+            cache_dir=1234,
+        )
+        experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+        experts.runtime = rt
+        experts._is_trellis_p8 = True
+        experts._atoms_per_expert = 2
+        experts._atom_bytes = 64
+        experts._sfb_bytes = 16
+        experts._hidden_size = 64
+        experts.is_tiled_prefill = False
+        experts._use_direct_pool_decode = False
+        experts._slab_bytes = 128
+        experts.tokens = 2
+        experts._has_tl_dma = True
+        experts._layer_handle = 0
+        experts.s_active = 4
+        experts._w_router_dma = torch.zeros((1,))
+        experts._bias_dma = torch.zeros((1,))
+        experts._w_router_nvme = torch.zeros((1,))
+        experts._bias_nvme = torch.zeros((1,))
+        experts._tl_dma_handle = 1
+        experts._m_dma = 2
+        experts._tl_nvme_handle = -1
+        experts._m_nvme = 0
+        experts._w_eff = 1.0
+        experts.stream_handle = 42
+        experts._layer_w13_base_upload = torch.zeros((4,), dtype=torch.int64)
+        experts._layer_w2_base = torch.zeros((4,), dtype=torch.int64)
+        experts.staged = lambda src, local_ids, local_weights, **kwargs: src
+        return experts
+
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+
+    # Overlapped predictor decode path must force enable_ram_writeback=0 to prevent
+    # concurrent AsyncTransfer ring mutation (hdr->cmd_tail / dir_meta[9,11]) with the predictor stream.
+    overlapped = _make_experts(predictor_mode="direct")
+    out, pending = overlapped(src, ids, wts, defer_join=True)
+    assert out is src and pending is not None
+    assert len(recorded_wait_calls) == 1
+    overlapped_unpack = recorded_wait_calls[0][-experts_mod._P8_UNPACK_ARITY :]
+    assert overlapped_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
+    assert overlapped_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 0
+
+    # Non-overlapped decode path preserves enable_ram_writeback=1 for multi-atom canonical population.
+    non_overlapped = _make_experts(predictor_mode="none")
+    out_sync, pending_sync = non_overlapped(src, ids, wts, defer_join=True)
+    assert out_sync is src and pending_sync is None
+    assert len(recorded_wait_calls) == 2
+    sync_unpack = recorded_wait_calls[1][-experts_mod._P8_UNPACK_ARITY :]
+    assert sync_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
+    assert sync_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 1
+
