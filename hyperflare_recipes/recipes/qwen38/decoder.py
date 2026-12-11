@@ -874,7 +874,6 @@ class PreparedDecoder:
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
-            and not sharded_hc
             and not self.pipelined_prefill
             and not self.row_shard_dma
             and runtime is None
@@ -987,7 +986,8 @@ class PreparedDecoder:
                     partitions=getattr(state, "gdn_partitions", None),
                     input_encoded=layer_input_encoded,
                     ba_shard_tokens=ba_shard_tokens,
-                    ba_shard_cols=ba_shard_cols)
+                    ba_shard_cols=ba_shard_cols,
+                    allow_partial_input_encoded=(attn_mxfp8_mode == "bf16_and_mxfp8"))
             if layer_sharded and attention.all_inputs_encoded:
                 att_pack_mode = "mxfp8"
                 att_pack_cols = mxfp8_pack_cols

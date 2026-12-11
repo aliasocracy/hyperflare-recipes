@@ -269,6 +269,7 @@ class PreparedGDN:
         input_encoded=None,
         ba_shard_tokens: int | None = None,
         ba_shard_cols: int | None = None,
+        allow_partial_input_encoded: bool = False,
     ) -> None:
         _validate_geometry(module)
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
@@ -433,7 +434,9 @@ class PreparedGDN:
                 )
                 self.accepts_input_encoded = True
                 self.all_inputs_encoded = True
-            elif can_ba_shard or (can_encode_main and not ba_is_mxfp8 and ba_shard_tokens is None):
+            elif can_ba_shard or (
+                allow_partial_input_encoded and can_encode_main and not ba_is_mxfp8 and ba_shard_tokens is None
+            ):
                 self._input_encoded_keys = frozenset(main_keys)
                 self.accepts_input_encoded = True
 

@@ -134,7 +134,7 @@ def test_hc_gate_from_combined_mxfp8_bh128_parity_and_compile(
     torch.testing.assert_close(deq_got, deq_ref, atol=5e-2, rtol=5e-2)
 
 
-def test_enable_bf16_output_switches_tile_and_rewarms_broadcast_embed():
+def test_enable_bf16_output_preserves_tile_and_rewarms_broadcast_embed():
     device = torch.device("cuda")
     torch.manual_seed(202)
     rows, hidden, rank, streams, eps = 4096, 2048, 256, 4, 1e-6

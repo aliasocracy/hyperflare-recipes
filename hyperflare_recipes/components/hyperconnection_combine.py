@@ -248,6 +248,7 @@ def supports_triton_combine_norm(
     return (
         hidden > 0
         and hidden % 512 == 0
+        and (cap != (12, 1) or hidden in (2048, 2560))
         and streams == 4
         and tokens >= min_tokens
     )
@@ -690,13 +691,11 @@ def _combine_norm_down_tiled_split4_no_norm(
 
     pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
     k = tl.arange(0, BK)
-    FUSE_SMALL_TAIL: tl.constexpr = (OUT_ROWS > BN0) and (OUT_ROWS - BN0 <= 16)
-    if FUSE_SMALL_TAIL:
+    cols = tl.arange(0, BN0)
+    for col0 in tl.static_range(0, OUT_ROWS, BN0):
         c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-        w0_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, BN0), (0, 1))
-        wt_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, BN0), (BK, 16), (0, 1))
-        acc0 = tl.zeros((BM, BN0), dtype=tl.float32)
-        acct = tl.zeros((BM, 16), dtype=tl.float32)
+        w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
+        acc = tl.zeros((BM, BN0), dtype=tl.float32)
         for k0 in range(0, H, BK):
             if CHECK_M:
                 c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
@@ -704,31 +703,10 @@ def _combine_norm_down_tiled_split4_no_norm(
                 c = tl.load(c_ptr).to(tl.float32)
             g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
             n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-            acc0 = tl.dot(n, tl.load(w0_ptr, eviction_policy="evict_last"), acc0)
-            acct = tl.dot(n, tl.load(wt_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"), acct)
+            acc = tl.dot(n, tl.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"), acc)
             c_ptr = tl.advance(c_ptr, (0, BK))
-            w0_ptr = tl.advance(w0_ptr, (BK, 0))
-            wt_ptr = tl.advance(wt_ptr, (BK, 0))
-        tl.store(PARTIAL + pbase + tl.arange(0, BN0)[None, :], acc0, mask=mm[:, None])
-        ct = tl.arange(0, 16)
-        tl.store(PARTIAL + pbase + (BN0 + ct)[None, :], acct, mask=mm[:, None] & (ct[None, :] < (OUT_ROWS - BN0)))
-    else:
-        cols = tl.arange(0, BN0)
-        for col0 in tl.static_range(0, OUT_ROWS, BN0):
-            c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-            w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
-            acc = tl.zeros((BM, BN0), dtype=tl.float32)
-            for k0 in range(0, H, BK):
-                if CHECK_M:
-                    c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-                else:
-                    c = tl.load(c_ptr).to(tl.float32)
-                g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
-                n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-                acc = tl.dot(n, tl.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"), acc)
-                c_ptr = tl.advance(c_ptr, (0, BK))
-                w_ptr = tl.advance(w_ptr, (BK, 0))
-            tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
+            w_ptr = tl.advance(w_ptr, (BK, 0))
+        tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
 
 
 def _validate_tiled_combine_down_warmup(

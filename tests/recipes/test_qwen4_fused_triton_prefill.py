@@ -1385,7 +1385,7 @@ def test_prepared_gdn_mixed_mxfp8_qkvz_bf16_ba_input_encoding(monkeypatch):
         norm=SimpleNamespace(weight=_FakeCudaTensor((128,), torch.float32), eps=1e-6, activation="silu"),
     )
 
-    def _make_gdn(weights, *, input_encoded, ba_shard_tokens=None):
+    def _make_gdn(weights, *, input_encoded, ba_shard_tokens=None, allow_partial_input_encoded=False):
         source = _FakeCudaTensor((tokens, hidden), torch.bfloat16)
         qkvz_buf = _FakeCudaTensor((tokens, qkvz_dim), torch.bfloat16)
         ba_buf = _FakeCudaTensor((tokens, ba_dim), torch.bfloat16)
@@ -1437,6 +1437,7 @@ def test_prepared_gdn_mixed_mxfp8_qkvz_bf16_ba_input_encoding(monkeypatch):
             name="gdn_test",
             input_encoded=input_encoded,
             ba_shard_tokens=ba_shard_tokens,
+            allow_partial_input_encoded=allow_partial_input_encoded,
             partitions=SimpleNamespace(parts=()),
         )
 
@@ -1446,8 +1447,10 @@ def test_prepared_gdn_mixed_mxfp8_qkvz_bf16_ba_input_encoding(monkeypatch):
         "out_proj": _FakeMXFP8Weight(),
     }
 
-    # 1. Non-row-sharded (ba_shard_tokens=None): accepts partial encoded input for in_proj_qkvz only.
-    gdn_mixed = _make_gdn(mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None)
+    # 1. Explicit allow_partial_input_encoded=True (ba_shard_tokens=None): accepts partial encoded input for in_proj_qkvz only.
+    gdn_mixed = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=True
+    )
     assert gdn_mixed.accepts_input_encoded is True
     assert gdn_mixed.all_inputs_encoded is False
     assert gdn_mixed._input_encoded_keys == frozenset(("in_proj_qkvz",))
@@ -1462,18 +1465,32 @@ def test_prepared_gdn_mixed_mxfp8_qkvz_bf16_ba_input_encoding(monkeypatch):
     assert ("gdn_test.in_proj_qkvz", True) in proj_calls
     assert ("gdn_test.in_proj_ba", False) in proj_calls
 
-    # 2. Row-sharded without in_proj_ba_replicated (ba_shard_tokens=32): preserves all-or-nothing fallback.
-    gdn_sharded = _make_gdn(mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=32)
+    # 2. Default allow_partial_input_encoded=False with ba_shard_tokens=None (row-shard DMA fallback
+    # when att_mxfp8_ba_buffers is None): keeps in_proj_qkvz unencoded so BF16 fallback runs cleanly.
+    gdn_default_fallback = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=False
+    )
+    assert gdn_default_fallback.accepts_input_encoded is False
+    assert gdn_default_fallback.all_inputs_encoded is False
+    assert gdn_default_fallback._input_encoded_keys == frozenset()
+    assert gdn_default_fallback.projections["in_proj_qkvz"].encoded is None
+
+    # 3. Row-sharded without in_proj_ba_replicated (ba_shard_tokens=32): preserves all-or-nothing fallback.
+    gdn_sharded = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=32, allow_partial_input_encoded=True
+    )
     assert gdn_sharded.accepts_input_encoded is False
     assert gdn_sharded.all_inputs_encoded is False
     assert gdn_sharded._input_encoded_keys == frozenset()
 
-    # 3. Reversed partial mix (BF16 in_proj_qkvz + MXFP8 in_proj_ba): stays False.
+    # 4. Reversed partial mix (BF16 in_proj_qkvz + MXFP8 in_proj_ba): stays False even when allow_partial_input_encoded=True.
     reversed_weights = {
         **mixed_weights,
         "in_proj_qkvz": torch.empty((qkvz_dim, hidden), dtype=torch.bfloat16),
         "in_proj_ba": _FakeMXFP8Weight(),
     }
-    gdn_rev = _make_gdn(reversed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None)
+    gdn_rev = _make_gdn(
+        reversed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=True
+    )
     assert gdn_rev.accepts_input_encoded is False
     assert gdn_rev.all_inputs_encoded is False
