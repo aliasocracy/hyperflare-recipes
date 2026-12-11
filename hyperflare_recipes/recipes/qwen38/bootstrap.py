@@ -793,7 +793,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
 
         release_page_cache(manifest.shard_paths)
     if has_dflash:
-        from .draft_config import draft_spec, load as load_draft_config
+        from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 

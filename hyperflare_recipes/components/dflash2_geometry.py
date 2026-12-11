@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 
 
@@ -222,8 +223,9 @@ def resolve_draft_snapshot(
     *,
     repository: str,
     revision: str,
-    rank: int = 0,
+    rank: int,
     hosts: tuple[str, ...] | None = None,
+    cache_dir: Path | str | None = None,
 ) -> Path:
     """Return a readable local DFlash2 checkpoint directory on this rank.
 
@@ -236,14 +238,21 @@ def resolve_draft_snapshot(
     local = Path(draft_snapshot)
     if (local / "config.json").is_file() and (local / "model.safetensors").is_file():
         return local
-    if rank == 0 or hosts is None:
+    if (
+        rank == 0
+        or hosts is None
+        or len(set(hosts)) < 2
+        or (0 <= rank < len(hosts) and hosts[rank] == hosts[0])
+    ):
         return local
     from huggingface_hub import snapshot_download
 
+    resolved_cache = cache_dir if cache_dir is not None else os.environ.get("HF_HUB_CACHE")
     return Path(
         snapshot_download(
             repository,
             revision=revision,
+            cache_dir=resolved_cache,
             allow_patterns=("config.json", "model.safetensors"),
         )
     )

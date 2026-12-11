@@ -916,3 +916,105 @@ def test_parallel_draft_round_vocabulary_topk_wires_sharded_target_sparse_verify
     else:
         assert round_op.proposal_block is None
         assert proposals == ()
+
+
+@pytest.mark.parametrize("geometry_attr", ["QWEN38_GEOMETRY", "QWEN4_35B_GEOMETRY"])
+def test_qwen38_prepare_model_resolves_peer_dflash2_snapshot_and_wires_loaders(
+    tmp_path, monkeypatch, geometry_attr
+):
+    from dataclasses import replace as dc_replace
+    from pathlib import Path
+
+    from hyperflare_recipes.components import dflash2_weights
+    from hyperflare_recipes.recipes.qwen38 import bootstrap, draft_config as draft_config_mod
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+    from ignition.parameters import SpeculationParameters
+
+    geometry = getattr(bootstrap, geometry_attr)
+    expected_spec = draft_config_mod.draft_spec(geometry)
+    rank0_only = tmp_path / "rank0-only-usb-cache" / "draft"
+    peer_resolved = tmp_path / "peer-local-cache" / "draft"
+    peer_resolved.mkdir(parents=True)
+    peer_hub_cache = str(tmp_path / "peer-hf-hub")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    fake_manifest = SimpleNamespace(
+        geometry=geometry,
+        quantized_layers=(),
+        shard_paths=(),
+    )
+    fake_weights = SimpleNamespace(
+        tree=SimpleNamespace(
+            model=SimpleNamespace(
+                language_model=SimpleNamespace(
+                    embed_tokens=SimpleNamespace(weight=torch.zeros((8, 4), dtype=torch.bfloat16))
+                )
+            ),
+            lm_head=SimpleNamespace(weight=torch.zeros((8, 4), dtype=torch.bfloat16)),
+        ),
+        target_lm_head=torch.zeros((8, 4), dtype=torch.bfloat16),
+        steering=None,
+    )
+    observations = {}
+    stop = RuntimeError("stop after DraftWeights.load wiring check")
+
+    def fake_snapshot_download(repo, *, revision, cache_dir, allow_patterns):
+        observations["download"] = (repo, revision, cache_dir, allow_patterns)
+        return str(peer_resolved)
+
+    def fake_load_draft_config(path, *, geometry):
+        observations["load_draft_config_path"] = Path(path)
+        observations["load_draft_config_geometry"] = geometry
+        return SimpleNamespace(validate_context=lambda ctx: observations.setdefault("validated_ctx", ctx))
+
+    def fake_draft_weights_load(path, cfg, device, shard, **kwargs):
+        observations["draft_weights_load_path"] = Path(path)
+        observations["draft_weights_load_rank"] = shard.rank
+        raise stop
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+    monkeypatch.setattr(bootstrap, "inspect_qwen38_checkpoint", lambda snapshot: fake_manifest)
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", lambda *a, **kw: fake_weights)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe_offload.TieredMoeAttachment.configure",
+        classmethod(lambda cls, *a, **kw: SimpleNamespace(packer=None, bind_weights=lambda *ba, **bkw: None)),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=False),
+    )
+    monkeypatch.setattr(draft_config_mod, "load", fake_load_draft_config)
+    monkeypatch.setattr(dflash2_weights.DraftWeights, "load", fake_draft_weights_load)
+
+    params = dc_replace(
+        Qwen38Parameters(),
+        speculation=SpeculationParameters(draft_tokens=7, method="dflash2"),
+    )
+    config = bootstrap.PreparationConfig(
+        parameters=params,
+        devices=(0, 1),
+        hosts=("host0", "host1"),
+        draft_snapshot=rank0_only,
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        bootstrap._prepare_model(
+            tmp_path / "target",
+            config,
+            rank=1,
+            group=object(),
+        )
+
+    assert raised.value is stop
+    assert observations["download"] == (
+        expected_spec.repository,
+        expected_spec.revision,
+        peer_hub_cache,
+        ("config.json", "model.safetensors"),
+    )
+    assert observations["load_draft_config_path"] == peer_resolved
+    assert observations["load_draft_config_geometry"] is geometry
+    assert observations["draft_weights_load_path"] == peer_resolved
+    assert observations["draft_weights_load_rank"] == 1

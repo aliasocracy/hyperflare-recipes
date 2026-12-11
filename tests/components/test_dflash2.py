@@ -1674,6 +1674,7 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     ) is False
 
 
+
 def test_resolve_draft_snapshot_keeps_readable_local_directory(tmp_path, monkeypatch):
     from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
 
@@ -1696,10 +1697,15 @@ def test_resolve_draft_snapshot_keeps_readable_local_directory(tmp_path, monkeyp
 
 @pytest.mark.parametrize(
     ("rank", "hosts"),
-    [(0, ("host0", "host1")), (1, None)],
-    ids=["rank0-multihost", "peer-singlehost"],
+    [
+        (0, ("host0", "host1")),
+        (1, None),
+        (1, ("host0", "host0")),
+        (1, ("host0", "host0", "host1", "host1")),
+    ],
+    ids=["rank0-multihost", "peer-singlehost", "peer-same-host-tuple", "peer-shares-rank0-host"],
 )
-def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_single_host(
+def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_same_host(
     tmp_path, monkeypatch, rank, hosts
 ):
     from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
@@ -1707,7 +1713,7 @@ def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_single_host(
     missing = tmp_path / "absent-on-rank0"
 
     def fail_download(*args, **kwargs):
-        raise AssertionError("snapshot_download must not run on rank 0 or single-host TP")
+        raise AssertionError("snapshot_download must not run on rank 0 or same-host peers")
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", fail_download)
     resolved = resolve_draft_snapshot(
@@ -1720,33 +1726,62 @@ def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_single_host(
     assert resolved == missing
 
 
-def test_resolve_draft_snapshot_fetches_pinned_revision_on_multihost_peer(tmp_path, monkeypatch):
+def test_resolve_draft_snapshot_requires_rank_keyword(tmp_path):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    with pytest.raises(TypeError):
+        resolve_draft_snapshot(tmp_path, repository="org/draft", revision="deadbeef")
+
+
+def test_resolve_draft_snapshot_fetches_pinned_revision_and_forwards_peer_cache_dir(
+    tmp_path, monkeypatch
+):
     from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
 
     rank0_only = tmp_path / "mnt-usb-on-rank0"
     peer_local = tmp_path / "peer-hf-cache"
     peer_local.mkdir()
+    peer_hub_env = str(tmp_path / "peer-env-hub")
+    explicit_cache = tmp_path / "explicit-cache"
     calls = []
 
-    def fake_download(repo, *, revision, allow_patterns):
-        calls.append((repo, revision, allow_patterns))
+    def fake_download(repo, *, revision, cache_dir, allow_patterns):
+        calls.append((repo, revision, cache_dir, allow_patterns))
         return str(peer_local)
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
-    resolved = resolve_draft_snapshot(
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_env)
+
+    resolved_env = resolve_draft_snapshot(
         rank0_only,
         repository="incoai/Qwen3.8-Flash-Next-DFlash2",
         revision="a22a1744e85c17364dcc54a6a420af7135d4c7f6",
         rank=1,
         hosts=("boot-0", "boot-1"),
     )
-    assert resolved == peer_local
+    resolved_explicit = resolve_draft_snapshot(
+        rank0_only,
+        repository="incoai/Qwen3.8-Flash-Next-DFlash2",
+        revision="a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+        rank=2,
+        hosts=("boot-0", "boot-0", "boot-1", "boot-1"),
+        cache_dir=explicit_cache,
+    )
+    assert resolved_env == peer_local
+    assert resolved_explicit == peer_local
     assert calls == [
         (
             "incoai/Qwen3.8-Flash-Next-DFlash2",
             "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+            peer_hub_env,
             ("config.json", "model.safetensors"),
-        )
+        ),
+        (
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+            "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+            explicit_cache,
+            ("config.json", "model.safetensors"),
+        ),
     ]
 
 
