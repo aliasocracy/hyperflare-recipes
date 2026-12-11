@@ -10,16 +10,18 @@ from dataclasses import replace
 from functools import partial
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from b12x.gemm import bf16_gemv, blockscaled
 from b12x.preparation import PreparationSession, PreparedCall
 
-from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components import decode_gemv, sm103_projection
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
 from hyperflare_recipes.fixtures import blockscaled_gemm as gemm_fixtures
 from hyperflare_recipes.fixtures.projection import input_factory
 from ignition.preparation.scratch import ScratchArena, prime_owners, scratch_storage
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 
@@ -198,6 +200,11 @@ def _fake_bmm_out(source, weight, out):
 
 
 class UnquantizedProjection:
+    # Set by `__init__` when the bounded decode GEMV route applies; a false
+    # class default keeps hand-built projections (tests, partial preparation)
+    # on the b12x path.
+    fused = False
+
     def __init__(
         self,
         source: torch.Tensor,
@@ -232,6 +239,22 @@ class UnquantizedProjection:
                                          session=session), weight=weight,
                                        bias=None)),))
             return
+        # One launch for the bounded wide-output/short-inner route: the
+        # vocabulary correction of the proposal step streams the folded head
+        # once per launch, where b12x's one-column-per-CTA plan leaves each CTA
+        # nearly empty; see `decode_gemv` for the measured comparison. Every
+        # other projection stays on b12x's plan.
+        self.fused = decode_gemv.decode_gemv_supported(source, weight, output, bias)
+        if self.fused:
+            self.weight, self.bias, self.output, self.plan = weight, bias, output, None
+            self.grid = decode_gemv.decode_gemv_grid(output.shape[1])
+            self.options = decode_gemv.decode_gemv_options(source.shape[0], source.shape[1],
+                                                           output.shape[1], bias)
+            self._program = prepare_triton(
+                decode_gemv._decode_gemv,
+                (source, weight, output, output if bias is None else bias),
+                self.grid, **self.options).compiled
+            return
         query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias)
         self.plan = bf16_gemv.plan(query)
         self.weight = weight
@@ -254,6 +277,11 @@ class UnquantizedProjection:
             register_finalizer(session, lambda: setattr(self, "weight", None))
         return self
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_program", None)
+        return state
+
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
                  *, weight: torch.Tensor | None = None) -> torch.Tensor:
         output = _resolve_projection_output(
@@ -262,6 +290,35 @@ class UnquantizedProjection:
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
+            return output
+        if self.fused:
+            expected_source = (self.options["ROWS"], self.options["K"])
+            if (source.shape != expected_source or source.dtype is not torch.bfloat16
+                    or source.device != output.device or not source.is_contiguous()):
+                raise ValueError(
+                    f"decode_gemv expected contiguous bf16 source of shape {expected_source} "
+                    f"on {output.device}, got {tuple(source.shape)} {source.dtype} on {source.device}"
+                )
+            if weight is not None:
+                expected_weight = (self.options["N"], self.options["K"])
+                if (rhs.shape != expected_weight or rhs.dtype is not torch.bfloat16
+                        or rhs.device != output.device or not rhs.is_contiguous()):
+                    raise ValueError(
+                        f"decode_gemv expected contiguous bf16 weight of shape {expected_weight} "
+                        f"on {output.device}, got {tuple(rhs.shape)} {rhs.dtype} on {rhs.device}"
+                    )
+            args = (source, rhs, output, output if self.bias is None else self.bias)
+            # Compiled forwards trace the kernel, never the process-local handle.
+            if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+                launch_triton(decode_gemv._decode_gemv, None, args, self.grid, **self.options)
+            else:
+                program = getattr(self, "_program", None)
+                if program is None:
+                    program = prepare_triton(
+                        decode_gemv._decode_gemv, args, self.grid, **self.options
+                    ).compiled
+                    self._program = program
+                launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
             return output
         return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias)
 
