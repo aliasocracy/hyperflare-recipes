@@ -868,28 +868,24 @@ class PreparedDecoder:
         warmed_a4_route_pack = False
         self._tail_reductions = ()
         from .hyperconnection import supports_sm121_hc_mxfp8_layer01
+        from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
         from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
         from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
-            and state.mode == "prefill"
-            and not verification
             and not sharded_hc
             and not self.pipelined_prefill
             and not self.row_shard_dma
+            and runtime is None
             and self.tokens >= 4096
             and self.tokens % 128 == 0
             and g.hidden_size % 128 == 0
-            and g.hc_lowrank in (256, 320)
+            and g.hc_lowrank in SM121_NO_NORM_RANKS
             and _is_sm121(source.device)
         )
-        can_fuse_layer0_mxfp8 = (
-            can_fuse_hc_mxfp8
-            and runtime is None
-            and supports_sm121_hc_mxfp8_layer01(
-                self.tokens, g.hidden_size, g.hc_lowrank, source.device
-            )
+        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_sm121_hc_mxfp8_layer01(
+            self.tokens, g.hidden_size, g.hc_lowrank, source.device
         )
         can_fuse_layer1_mxfp8 = can_fuse_layer0_mxfp8 and _supports_fused_ple_triton(
             state.mode,
@@ -927,24 +923,36 @@ class PreparedDecoder:
                         isinstance(layer_weights.attention.get("qkv_proj"), MXFP8LinearWeight)
                         and isinstance(layer_weights.attention.get("indexer.index_qk_proj"), MXFP8LinearWeight)
                     )
-                    attn_any_mx = attn_all_mx
+                    attn_main_mx = attn_all_mx
                 else:
-                    input_weights = [
-                        val for key, val in layer_weights.attention.items() if key != "out_proj"
-                    ]
+                    input_weights = {
+                        key: val for key, val in layer_weights.attention.items() if key != "out_proj"
+                    }
                     attn_all_mx = bool(input_weights) and all(
-                        isinstance(val, MXFP8LinearWeight) for val in input_weights
+                        isinstance(val, MXFP8LinearWeight) for val in input_weights.values()
                     )
-                    attn_any_mx = any(isinstance(val, MXFP8LinearWeight) for val in input_weights)
+                    if attn_all_mx:
+                        attn_main_mx = True
+                    else:
+                        if "in_proj_qkvzba" in input_weights:
+                            main_keys = ("in_proj_qkvzba",)
+                        elif "in_proj_qkvz" in input_weights:
+                            main_keys = ("in_proj_qkvz",)
+                        else:
+                            main_keys = ("in_proj_qkv", "in_proj_z")
+                        attn_main_mx = all(
+                            isinstance(input_weights.get(key), MXFP8LinearWeight)
+                            for key in main_keys
+                        )
                 if attn_all_mx:
                     # Only the cache-only terminal layer joins pending tiered predictor work on the
                     # pre-attention mix; ordinary layers join on the post-attention (MLP) mix.
                     attn_mxfp8_mode = (
                         "bf16_and_mxfp8" if (is_cache_only and self._tiered_moe is not None) else "mxfp8_only"
                     )
-                elif attn_any_mx:
-                    # Mixed precision attention (e.g. TP=2 GDN where in_proj_qkvz is MXFP8 and
-                    # in_proj_ba stays BF16) consumes both fused MXFP8 and BF16 gate outputs.
+                elif attn_main_mx:
+                    # Mixed-precision GDN (MXFP8 in_proj_qkvz / in_proj_qkv+in_proj_z with BF16
+                    # in_proj_ba) consumes fused MXFP8 for main projections and BF16 for in_proj_ba.
                     attn_mxfp8_mode = "bf16_and_mxfp8"
             layer_input_encoded = (
                 att_input_encoded
@@ -993,9 +1001,7 @@ class PreparedDecoder:
                 raise RuntimeError(
                     f"{prefix}: attn_mxfp8_mode={attn_mxfp8_mode!r} requires attention.all_inputs_encoded=True"
                 )
-            if attn_mxfp8_mode == "bf16_and_mxfp8" and not getattr(
-                attention, "accepts_input_encoded", getattr(attention, "all_inputs_encoded", False)
-            ):
+            if attn_mxfp8_mode == "bf16_and_mxfp8" and not attention.accepts_input_encoded:
                 raise RuntimeError(
                     f"{prefix}: attn_mxfp8_mode={attn_mxfp8_mode!r} requires attention.accepts_input_encoded=True"
                 )

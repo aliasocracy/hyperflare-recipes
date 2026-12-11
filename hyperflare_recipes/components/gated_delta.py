@@ -433,7 +433,7 @@ class PreparedGDN:
                 )
                 self.accepts_input_encoded = True
                 self.all_inputs_encoded = True
-            elif can_ba_shard:
+            elif can_ba_shard or (can_encode_main and not ba_is_mxfp8 and ba_shard_tokens is None):
                 self._input_encoded_keys = frozenset(main_keys)
                 self.accepts_input_encoded = True
 

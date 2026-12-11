@@ -104,7 +104,7 @@ def test_hc_gate_from_combined_mxfp8_bh128_parity_and_compile(
 
     if rows >= 4096:
         assert gate._mxfp8_options["BH"] == 128
-        assert gate._mxfp8_options["BM"] == (64 if mode == "mxfp8_only" else 32)
+        assert gate._mxfp8_options["BM"] == 64
     else:
         assert gate._mxfp8_options["BH"] == 64
 
@@ -163,7 +163,7 @@ def test_enable_bf16_output_switches_tile_and_rewarms_broadcast_embed():
         gate.warmup_broadcast_embed_mxfp8()
         assert gate._mxfp8_options["BM"] == 64
         gate.enable_bf16_output()
-        assert gate._mxfp8_options["BM"] == 32
+        assert gate._mxfp8_options["BM"] == 64
         assert gate._mxfp8_options["WRITE_BF16"] is True
         session.prepare(())
         gate.functional(session=session)

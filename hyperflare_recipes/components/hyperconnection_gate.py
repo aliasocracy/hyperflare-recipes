@@ -14,6 +14,7 @@ from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparedCall
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
+from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGateInputs
@@ -24,6 +25,14 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
 _BPTR_4ACC_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
 _BPTR_4ACC_FROM_COMBINED_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
+
+
+def _from_combined_mxfp8_tile(
+    rows: int, hidden: int, fallback_bm: int, fallback_bh: int
+) -> tuple[int, int]:
+    if rows >= 4096 and hidden % 128 == 0:
+        return 64, 128
+    return fallback_bm, fallback_bh
 
 
 @triton.autotune(configs=[_BPTR_4ACC_CONFIG], key=[])
@@ -560,7 +569,7 @@ class PreparedHyperconnectionGate:
                 (rows >= 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
                 and rows >= 128
                 and hidden % 64 == 0
-                and rank in (256, 320)
+                and rank in SM121_NO_NORM_RANKS
                 and is_sm121
             ):
                 fc_bm = 64
@@ -606,11 +615,7 @@ class PreparedHyperconnectionGate:
                     dtypes = (torch.float8_e4m3fn, torch.uint8, torch.uint8)
                     self._mxfp8_layout = tuple(zip(shapes, dtypes, strict=True))
                     self._mxfp8_mode = mxfp8_output_mode
-                    if rows >= 4096 and hidden % 128 == 0:
-                        mx_bm = 64
-                        mx_bh = 128
-                    else:
-                        mx_bm, mx_bh = fc_bm, fc_bh
+                    mx_bm, mx_bh = _from_combined_mxfp8_tile(rows, hidden, fc_bm, fc_bh)
                     self._mxfp8_grid = (triton.cdiv(rows, mx_bm) * triton.cdiv(hidden, mx_bh), 1, 1)
                     self._mxfp8_options = {
                         **self._fc_options,
@@ -814,10 +819,9 @@ class PreparedHyperconnectionGate:
         if self._mxfp8_mode != "mxfp8_only":
             return
         self._mxfp8_mode = "bf16_and_mxfp8"
-        if self.rows >= 4096 and self.hidden % 128 == 0:
-            mx_bm, mx_bh = 32, 128
-        else:
-            mx_bm, mx_bh = self._mxfp8_options["BM"], self._mxfp8_options["BH"]
+        mx_bm, mx_bh = _from_combined_mxfp8_tile(
+            self.rows, self.hidden, self._mxfp8_options["BM"], self._mxfp8_options["BH"]
+        )
         self._mxfp8_grid = (triton.cdiv(self.rows, mx_bm) * triton.cdiv(self.hidden, mx_bh), 1, 1)
         self._mxfp8_options = {
             **self._mxfp8_options,

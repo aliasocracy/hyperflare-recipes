@@ -219,6 +219,9 @@ def _combine_norm_512(
             )
 
 
+SM121_NO_NORM_RANKS: tuple[int, ...] = (256, 320)
+
+
 def supports_triton_combine_norm(
     tokens: int,
     device: torch.device,
@@ -405,8 +408,9 @@ def launch_combine_norm(
     return combined, normalized
 
 
-@triton.jit
-def _combine_norm_down_tiled_split4_body(
+@triton.autotune(configs=[_TILED_DOWN_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+def _combine_norm_down_tiled_split4(
     STATE,
     BLOCK,
     PROJ_SHARED,
@@ -416,7 +420,6 @@ def _combine_norm_down_tiled_split4_body(
     DOWN_W,
     COMBINED,
     NORMALIZED,
-    INV_RMS,
     PARTIAL,
     ROWS,
     INJ_STRIDE,
@@ -432,9 +435,8 @@ def _combine_norm_down_tiled_split4_body(
     BK_P1: tl.constexpr,
     CHECK_M: tl.constexpr,
     BN0: tl.constexpr,
-    WRITE_NORMALIZED: tl.constexpr,
 ):
-    """Shared tiled combine-norm-down body parameterized by ``WRITE_NORMALIZED``."""
+    """Fused large-batch combine_norm + hyperconnection down projection over one stream per CTA."""
     pid = tl.program_id(0)
     num_m = tl.cdiv(ROWS, BM)
     pid_m = (num_m - 1) - (pid // S)
@@ -492,76 +494,44 @@ def _combine_norm_down_tiled_split4_body(
         if FUSE_MLP:
             sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
-    if not WRITE_NORMALIZED:
-        tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
 
     pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
 
-    # Pass 2: normalize from L2-hot COMBINED and compute columns 0..BN0 (plus optional small tail).
+    # Pass 2: normalize from L2-hot COMBINED, store NORMALIZED, and compute columns 0..BN0.
     c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    if WRITE_NORMALIZED:
-        n_store_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    n_store_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
     w0_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, BN0), (0, 1))
     acc0 = tl.zeros((BM, BN0), dtype=tl.float32)
-    FUSE_SMALL_TAIL: tl.constexpr = (not WRITE_NORMALIZED) and (OUT_ROWS > BN0) and (OUT_ROWS - BN0 <= 16)
-    if FUSE_SMALL_TAIL:
-        wt_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, BN0), (BK, 16), (0, 1))
-        acct = tl.zeros((BM, 16), dtype=tl.float32)
     k = tl.arange(0, BK)
     for k0 in range(0, H, BK):
-        if WRITE_NORMALIZED:
-            if CHECK_M:
-                c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
-            else:
-                c = tl.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
+        if CHECK_M:
+            c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
         else:
-            if CHECK_M:
-                c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-            else:
-                c = tl.load(c_ptr).to(tl.float32)
+            c = tl.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
         g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
         n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-        if WRITE_NORMALIZED:
-            if CHECK_M:
-                tl.store(n_store_ptr, n, boundary_check=(0,))
-            else:
-                tl.store(n_store_ptr, n)
-            n_store_ptr = tl.advance(n_store_ptr, (0, BK))
+        if CHECK_M:
+            tl.store(n_store_ptr, n, boundary_check=(0,))
+        else:
+            tl.store(n_store_ptr, n)
+        n_store_ptr = tl.advance(n_store_ptr, (0, BK))
         acc0 = tl.dot(n, tl.load(w0_ptr), acc0)
-        if FUSE_SMALL_TAIL:
-            acct = tl.dot(n, tl.load(wt_ptr, boundary_check=(1,), padding_option="zero"), acct)
-            wt_ptr = tl.advance(wt_ptr, (BK, 0))
         c_ptr = tl.advance(c_ptr, (0, BK))
         w0_ptr = tl.advance(w0_ptr, (BK, 0))
     tl.store(PARTIAL + pbase + tl.arange(0, BN0)[None, :], acc0, mask=mm[:, None])
 
-    if FUSE_SMALL_TAIL:
-        ct = tl.arange(0, 16)
-        tl.store(PARTIAL + pbase + (BN0 + ct)[None, :], acct, mask=mm[:, None] & (ct[None, :] < (OUT_ROWS - BN0)))
-    elif OUT_ROWS > BN0:
+    if OUT_ROWS > BN0:
         c1 = tl.arange(0, 128)
         for col0 in tl.static_range(BN0, OUT_ROWS, 128):
-            if WRITE_NORMALIZED:
-                n_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-            else:
-                c_ptr2 = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            n_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
             w1_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, 128), (0, 1))
             acc1 = tl.zeros((BM, 128), dtype=tl.float32)
             for k0 in range(0, H, BK):
-                if WRITE_NORMALIZED:
-                    if CHECK_M:
-                        n = tl.load(n_ptr, boundary_check=(0,), padding_option="zero")
-                    else:
-                        n = tl.load(n_ptr)
-                    n_ptr = tl.advance(n_ptr, (0, BK))
+                if CHECK_M:
+                    n = tl.load(n_ptr, boundary_check=(0,), padding_option="zero")
                 else:
-                    if CHECK_M:
-                        c = tl.load(c_ptr2, boundary_check=(0,), padding_option="zero").to(tl.float32)
-                    else:
-                        c = tl.load(c_ptr2).to(tl.float32)
-                    g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
-                    n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-                    c_ptr2 = tl.advance(c_ptr2, (0, BK))
+                    n = tl.load(n_ptr)
+                n_ptr = tl.advance(n_ptr, (0, BK))
                 acc1 = tl.dot(n, tl.load(w1_ptr, boundary_check=(1,), padding_option="zero"), acc1)
                 w1_ptr = tl.advance(w1_ptr, (BK, 0))
             tl.store(
@@ -569,45 +539,6 @@ def _combine_norm_down_tiled_split4_body(
                 acc1,
                 mask=mm[:, None] & (c1[None, :] < (OUT_ROWS - col0)),
             )
-
-
-@triton.autotune(configs=[_TILED_DOWN_CONFIG], key=[])
-@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
-def _combine_norm_down_tiled_split4(
-    STATE,
-    BLOCK,
-    PROJ_SHARED,
-    SHARED_GATE,
-    INJ,
-    GAIN,
-    DOWN_W,
-    COMBINED,
-    NORMALIZED,
-    PARTIAL,
-    ROWS,
-    INJ_STRIDE,
-    SHARED_GATE_STRIDE,
-    EPS: tl.constexpr,
-    H: tl.constexpr,
-    S: tl.constexpr,
-    DOWN_ROWS: tl.constexpr,
-    OUT_ROWS: tl.constexpr,
-    FUSE_MLP: tl.constexpr,
-    BM: tl.constexpr,
-    BK: tl.constexpr,
-    BK_P1: tl.constexpr,
-    CHECK_M: tl.constexpr,
-    BN0: tl.constexpr,
-):
-    """Fused large-batch combine_norm + hyperconnection down projection over one stream per CTA."""
-    _combine_norm_down_tiled_split4_body(
-        STATE, BLOCK, PROJ_SHARED, SHARED_GATE, INJ, GAIN, DOWN_W,
-        COMBINED, NORMALIZED, NORMALIZED, PARTIAL,
-        ROWS, INJ_STRIDE, SHARED_GATE_STRIDE,
-        EPS=EPS, H=H, S=S, DOWN_ROWS=DOWN_ROWS, OUT_ROWS=OUT_ROWS,
-        FUSE_MLP=FUSE_MLP, BM=BM, BK=BK, BK_P1=BK_P1, CHECK_M=CHECK_M, BN0=BN0,
-        WRITE_NORMALIZED=True,
-    )
 
 
 @triton.autotune(configs=[_TILED_REDUCE_CONFIG], key=[])
@@ -1040,7 +971,7 @@ def supports_tiled_combine_down(
         return False
     cap = torch.cuda.get_device_capability(device)
     if cap == (12, 1):
-        if following_lowrank not in (256, 320):
+        if following_lowrank not in SM121_NO_NORM_RANKS:
             return False
         min_tokens = 4096
     elif cap == (12, 0):

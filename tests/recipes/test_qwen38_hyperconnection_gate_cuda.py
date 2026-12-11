@@ -610,7 +610,7 @@ def test_prepared_moe_parts_runtime_with_concurrent_shared_cuda():
 
 
 def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
-    """Tiled combine_down rejects SM103, enforces SM121 rank-256, tokens <= 4096, and matching shapes."""
+    """Tiled combine_down rejects SM103, enforces SM121 rank-256/320 (tokens >= 4096), SM120 (> 4096), and matching shapes."""
     from hyperflare_recipes.components.hyperconnection_combine import supports_tiled_combine_down
 
     device = torch.device("cuda:0")
