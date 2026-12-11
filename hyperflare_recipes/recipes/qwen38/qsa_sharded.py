@@ -795,20 +795,21 @@ class PreparedShardedQSA:
             caps=caps,
             _prepared=support,
         )
-        prior_values, prior_ids = binding.topk_values_b, binding.topk_group_ids_b
-        final_values, final_ids = prior_values, prior_ids
+        # Match b12x QSA multi-chunk support preparation: chunk > 0 uses empty-merge fast-skip,
+        # writing radix top-k candidates into the scratch *_b buffers and updating topk_values /
+        # topk_group_ids in place so rows with eligible <= group_offset keep their prior winners.
+        final_values, final_ids = binding.topk_values, binding.topk_group_ids
         for score_chunk in range(num_score_chunks):
             group_offset = score_chunk * score_chunk_groups
             group_count = min(score_chunk_groups, int(caps.max_groups) - group_offset)
-            out_values = binding.topk_values if score_chunk % 2 == 0 else binding.topk_values_b
-            out_ids = binding.topk_group_ids if score_chunk % 2 == 0 else binding.topk_group_ids_b
             if group_offset:
                 launch_stage_topk_carry(
-                    prior_values=prior_values,
+                    prior_values=binding.topk_values,
                     eligible_counts=binding.eligible_group_counts,
                     scores=binding.scores,
                     group_offset=group_offset,
                     group_budget=group_budget,
+                    skip_empty_merge=True,
                     _prepared=support,
                 )
             launch_score_representatives_tiled(
@@ -824,23 +825,27 @@ class PreparedShardedQSA:
                 group_offset=group_offset,
                 group_count=group_count,
                 caps=caps,
+                reuse_eligible=bool(group_offset),
+                skip_empty_merge=bool(group_offset),
                 _prepared=support,
             )
             launch_topk_groups(
                 scores=binding.scores,
                 eligible_counts=binding.merge_lengths,
-                topk_values=out_values,
-                topk_group_ids=out_ids,
+                topk_values=binding.topk_values_b,
+                topk_group_ids=binding.topk_group_ids_b,
                 group_budget=group_budget,
+                skip_negative_lengths=bool(group_offset),
                 _prepared=support,
             )
             launch_stabilize_topk(
                 scores=binding.scores,
                 merge_lengths=binding.merge_lengths,
-                prior_ids=prior_ids,
+                prior_ids=binding.topk_group_ids,
                 eligible_counts=binding.eligible_group_counts,
-                topk_values=out_values,
-                topk_group_ids=out_ids,
+                topk_values=binding.topk_values,
+                topk_group_ids=binding.topk_group_ids,
+                radix_topk_values=binding.topk_values_b,
                 tie_counts=tie_counts,
                 greater_counts=greater_counts,
                 stable_values=stable_values,
@@ -851,8 +856,6 @@ class PreparedShardedQSA:
                 group_budget=group_budget,
                 _prepared=support,
             )
-            prior_values, prior_ids = out_values, out_ids
-            final_values, final_ids = out_values, out_ids
 
         if self.mode == "row":
             send.view(torch.int32).copy_(final_ids[:self.local_rows])

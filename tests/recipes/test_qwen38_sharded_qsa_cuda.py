@@ -506,3 +506,212 @@ def test_qwen38_sharded_qsa_group_exact_tie_breaking_positions(world):
         assert torch.equal(selected_cpu[row], expected), (
             f"world={world} row={row} selection mismatch"
         )
+
+
+
+def test_sharded_qsa_multichunk_prepared_selection_matches_qsa_reference(monkeypatch):
+    """Multi-chunk PreparedShardedQSA.run_select matches b12x QSA across empty and active later chunks."""
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    from b12x.attention import qsa
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38 import qsa_sharded
+    from hyperflare_recipes.recipes.qwen38.attention import (
+        PreparedAttention,
+        QSAMetadata,
+        QSAScratch,
+        QSAState,
+    )
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    # 8192 prefill tokens across TP2 (4096 local rows) with 262,144-token context (65,536 groups)
+    # splits QSA scoring into two 32,768-group chunks on SM120/SM121.
+    tokens = 8192
+    world = 2
+    local_rows = tokens // world
+    context = 262144
+    page_size = 64
+    batch = 2
+    pages_pool = 64  # Alias virtual pages over 63 background pages + 1 planted chunk-1 winner page.
+
+    state = QSAState.allocate(pages=pages_pool, slots=batch + 2, device=device, page_size=page_size, kv_heads=1)
+    meta = QSAMetadata.allocate(batch=batch, tokens=tokens, context=context, device=device, page_size=page_size)
+    scratch = QSAScratch.allocate(tokens, device, world_size=world)
+    rotary = _make_rotary(context, device)
+    weights = _make_weights(device, q_heads=12, kv_heads=1, seed=41, mxfp8=True)
+    module = _make_dummy_qsa_module(device)
+    source = torch.zeros((tokens, 2560), dtype=torch.bfloat16, device=device)
+
+    # PreparedAllGather runs after run_select; keep it inert so this single-GPU test exercises
+    # real PreparedShardedQSA planning, program preparation, binding, and multi-chunk run_select.
+    class _InertGather:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(qsa_sharded, "PreparedAllGather", _InertGather)
+
+    session = RecordedPreparationSession(
+        device=device,
+        checkpoint="test_sharded_qsa_multichunk",
+        workload_schema="test_sharded_qsa_multichunk",
+        numerical_policy="default",
+        autotune_effort="off",
+    )
+    try:
+        with session:
+            arena = ScratchArena(device, overlap=False)
+            session.register_scratch(arena)
+            attn = PreparedAttention(
+                module,
+                weights,
+                source,
+                scratch,
+                state,
+                meta,
+                rotary,
+                session=session,
+                name="multichunk_select",
+                workspace=arena,
+                projection_workspace=arena,
+                max_cache_pages=context // page_size,
+                shard=TensorParallelShard(0, world),
+                qsa_gather_runtime=object(),
+                qsa_shard_mode="row",
+                coordinator=None,
+            )
+            sharded = attn.sharded
+            assert sharded is not None
+            session.tune(show_progress=False)
+            assert sharded.select_binding.state.num_score_chunks >= 2, (
+                f"expected multi-chunk score plan, got {sharded.select_binding.state.num_score_chunks}"
+            )
+
+        assert sharded.select_binding.state.programs is not None
+        score_chunk_groups = int(sharded.select_binding.state.score_chunk_groups)
+        assert score_chunk_groups == 32768
+
+        gen = torch.Generator(device="cpu").manual_seed(1337)
+        comp_k = (torch.randn(state.compressed_k_cache.shape, generator=gen) * 0.25).bfloat16().to(device)
+        state.compressed_k_cache.copy_(comp_k)
+        state.raw_k_ring.zero_()
+        state.raw_logical_positions.fill_(-1)
+        state.raw_rope_positions.fill_(-1)
+        state.raw_interval_start_positions.fill_(-1)
+
+        short_len = 2048  # 512 groups <= 32768 (chunk 1 empty -> exercises skip_empty_merge)
+        long_len = 135168  # 33,792 groups > 32768 (chunk 1 active -> exercises carry + merge)
+        short_pages = short_len // page_size
+        long_pages = long_len // page_size
+        bg_pages = pages_pool - 1
+        chunk1_vpage = (score_chunk_groups // (page_size // 4)) + 10
+
+        meta.main_block_table.fill_(-1)
+        meta.main_block_table[0, :short_pages] = (
+            torch.arange(0, short_pages, dtype=torch.int32, device=device) % bg_pages
+        )
+        meta.main_block_table[1, :long_pages] = (
+            torch.arange(0, long_pages, dtype=torch.int32, device=device) % bg_pages
+        )
+        meta.main_block_table[1, chunk1_vpage] = bg_pages
+        meta.compressed_block_table.copy_(meta.main_block_table)
+        meta.sequence_lengths[0] = short_len
+        meta.sequence_lengths[1] = long_len
+
+        index_query = (torch.randn((local_rows, 4, 128), generator=gen) * 0.5).bfloat16().to(device)
+        request_ids = torch.full((local_rows,), -1, dtype=torch.int64, device=device)
+        query_positions = torch.full((local_rows,), -1, dtype=torch.int64, device=device)
+        rope_positions = torch.full((local_rows, 3), -1, dtype=torch.int64, device=device)
+
+        request_ids[:16] = 0
+        query_positions[:16] = torch.arange(short_len - 16, short_len, dtype=torch.int64, device=device)
+        rope_positions[:16] = query_positions[:16, None].expand(-1, 3)
+
+        request_ids[16:32] = 1
+        query_positions[16:32] = torch.arange(long_len - 16, long_len, dtype=torch.int64, device=device)
+        rope_positions[16:32] = query_positions[16:32, None].expand(-1, 3)
+
+        # Plant strong positive keys in chunk 1 of req 1 so chunk 1 must genuinely displace chunk 0 winners.
+        state.compressed_k_cache[bg_pages].fill_(2.0)
+
+        ref_selected = torch.full((local_rows, scratch.selected_positions.shape[1]), -1, dtype=torch.int32, device=device)
+        ref_ws = torch.empty(sharded.select_workspace.numel(), dtype=torch.uint8, device=device)
+        ref_binding = qsa.bind(
+            sharded.select_plan,
+            scratch=ref_ws,
+            main_k_cache=state.main_k_cache,
+            main_v_cache=state.main_v_cache,
+            compressed_k_cache=state.compressed_k_cache,
+            raw_k_ring=state.raw_k_ring,
+            raw_logical_positions=state.raw_logical_positions,
+            raw_rope_positions=state.raw_rope_positions,
+            raw_interval_start_positions=state.raw_interval_start_positions,
+            main_block_table=meta.main_block_table,
+            compressed_block_table=meta.compressed_block_table,
+            raw_state_slot_ids=sharded.inactive_raw_slots,
+            index_q_norm_weight=attn.binding_kwargs["index_q_norm_weight"],
+            index_k_norm_weight=attn.binding_kwargs["index_k_norm_weight"],
+            rope_cos=rotary.cos,
+            rope_sin=rotary.sin,
+            output=scratch.attended[:local_rows],
+            selected_positions=ref_selected,
+            k_descale=attn.binding_kwargs["k_descale"],
+            v_descale=attn.binding_kwargs["v_descale"],
+        )
+        qsa.run(
+            ref_binding,
+            query=scratch.query[:local_rows],
+            index_query=index_query,
+            raw_index_key=torch.zeros((local_rows, 128), dtype=torch.bfloat16, device=device),
+            request_ids=request_ids,
+            query_positions=query_positions,
+            rope_positions=rope_positions,
+            sequence_lengths=meta.sequence_lengths,
+            query_start_loc=meta.query_start_loc,
+            num_accepted_tokens=meta.num_accepted_tokens,
+            is_prefilling=meta.is_prefilling,
+            selection_only=True,
+            groups_only=True,
+        )
+        ref_group_ids = ref_binding.topk_group_ids.clone()
+
+        # Poison workspace before run_select so any uninitialized buffer or skipped-chunk clobber fails.
+        sharded_ws = torch.full((sharded.select_workspace.numel(),), 0xA5, dtype=torch.uint8, device=device)
+        send = torch.zeros(sharded.send_shape, dtype=torch.bfloat16, device=device)
+        reads = (
+            state.main_k_cache,
+            state.main_v_cache,
+            state.compressed_k_cache,
+            state.raw_k_ring,
+            state.raw_logical_positions,
+            state.raw_rope_positions,
+            state.raw_interval_start_positions,
+            attn.binding_kwargs["index_q_norm_weight"],
+            attn.binding_kwargs["index_k_norm_weight"],
+            rotary.cos,
+            rotary.sin,
+            attn.binding_kwargs["k_descale"],
+            attn.binding_kwargs["v_descale"],
+            meta.main_block_table,
+            meta.compressed_block_table,
+            scratch.attended[:local_rows],
+            scratch.selected_positions[:local_rows],
+            index_query,
+            request_ids,
+            query_positions,
+            rope_positions,
+            meta.sequence_lengths,
+        )
+        sharded.run_select(reads, send, sharded_ws)
+        torch.cuda.synchronize(device)
+
+        got_group_ids = send.view(torch.int32)
+        assert torch.equal(got_group_ids[:32], ref_group_ids[:32]), (
+            "multi-chunk PreparedShardedQSA.run_select diverged from b12x QSA reference"
+        )
+        # Confirm chunk-1 planted groups actually won in long-context rows (16..31).
+        assert int((got_group_ids[16:32] >= score_chunk_groups).sum().item()) > 0
+    finally:
+        session.close()
