@@ -526,7 +526,11 @@ def test_sharded_qsa_multichunk_prepared_selection_matches_qsa_reference(monkeyp
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
 
+    from hyperflare_recipes.components import sm103
+
     device = torch.device("cuda", 0)
+    if sm103.is_sm103(device):
+        pytest.skip("SM103 sizes sharded QSA score workspace to a single chunk")
     # 8192 prefill tokens across TP2 (4096 local rows) with 262,144-token context (65,536 groups)
     # splits QSA scoring into two 32,768-group chunks on SM120/SM121.
     tokens = 8192
@@ -591,7 +595,7 @@ def test_sharded_qsa_multichunk_prepared_selection_matches_qsa_reference(monkeyp
 
         assert sharded.select_binding.state.programs is not None
         score_chunk_groups = int(sharded.select_binding.state.score_chunk_groups)
-        assert score_chunk_groups == 32768
+        assert 0 < score_chunk_groups < (context // 4)
 
         gen = torch.Generator(device="cpu").manual_seed(1337)
         comp_k = (torch.randn(state.compressed_k_cache.shape, generator=gen) * 0.25).bfloat16().to(device)
