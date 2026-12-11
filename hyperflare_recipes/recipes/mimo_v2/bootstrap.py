@@ -37,7 +37,13 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    one_shot_all_reduce_tokens,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
@@ -162,6 +168,65 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1)
 
 
+def _collective_runtimes(config, group, device, *, coordinator, core_storage, hidden, draft_block_size):
+    """Allocate MiMo V2 reduction and gather channels from actual caller bounds.
+
+    Prefill chunks at or above ``DMA_PREFILL_TOKENS`` reduce over the separate
+    DMA channel, so the one-shot all-reduce channel only covers decode, draft,
+    and small-prefill callers. DFlash context gathers still span full prefill
+    chunks and keep their full-prefill row bound.
+    """
+    slots = config.request_capacity
+    draft_rows = slots * draft_block_size if config.dflash else 0
+    all_reduce_tokens = one_shot_all_reduce_tokens(
+        decode_tokens=config.decode_tokens,
+        prefill_capacities=config.prefill_capacities,
+        draft_tokens=draft_rows,
+        prompt_logprobs=config.prompt_logprobs,
+        extra_tokens=slots,
+    )
+    context_tokens = max(config.prefill_chunk_size, config.decode_tokens, draft_rows)
+    gather_rows = max(config.decode_samples, draft_rows)
+    # The image encoder reduces (patches, 1280) block outputs and (patches / 4, hidden) merged
+    # features; size its reductions in hidden-width rows covering the larger of the two.
+    vision_tokens = -(-max(PATCH_CAPACITIES[-1] * VISION_WIDTH, PATCH_CAPACITIES[-1] // 4 * hidden) // hidden)
+    if coordinator.spans_hosts:
+        # Ranks on separate Sparks reduce, gather and broadcast through one RoCEnante runtime in
+        # rank-serial order: decode rows reduce one-shot, prefill chunks and image features through
+        # the pipelined two-shot path. Gathers carry vocabulary partitions, DFlash context
+        # projections, and packed speculative acceptance results over the same channel.
+        world = len(config.devices)
+        gather_bytes = max(gather_rows * (152576 // world) * 2,
+                           context_tokens * (hidden // world) * 2)
+        if config.dflash:
+            from hyperflare_recipes.components.collectives import packed_broadcast_layout
+            from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+            acceptance = SpeculativeAcceptance.broadcast_layout(max(config.batch_capacities), max(config.speculative_widths))
+            gather_bytes = max(gather_bytes, (packed_broadcast_layout(acceptance.values())[1] + 15) // 16 * 16)
+        collective = create_roce_runtime(group, device, max_tokens=all_reduce_tokens,
+            pipe_tokens=max(context_tokens, vision_tokens),
+            hidden_size=hidden, gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain,
+            core_storage=core_storage)
+        return collective, collective, collective, collective if config.dflash else None, collective
+    ipc = core_storage.peer_storage
+    collective = create_all_reduce_runtime(group, device, max_tokens=all_reduce_tokens, hidden_size=hidden, ipc=ipc)
+    prefill_collective = (
+        create_dma_all_reduce_runtime(
+            group, device, max_tokens=config.prefill_chunk_size, hidden_size=hidden, ipc=ipc
+        )
+        if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
+    )
+    vocabulary_collective = create_all_gather_runtime(
+        group, device, max_rows=gather_rows, columns=152576, ipc=ipc
+    )
+    context_collective = (create_all_gather_runtime(group, device,
+        max_rows=context_tokens, columns=hidden, ipc=ipc) if config.dflash else None)
+    vision_collective = create_dma_all_reduce_runtime(group, device,
+        max_tokens=vision_tokens, hidden_size=hidden, ipc=ipc)
+    return collective, prefill_collective, vocabulary_collective, context_collective, vision_collective
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -208,44 +273,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         coordinator = CollectivePreparation(group)
-        ipc = core_storage.peer_storage
         hidden = weights.config.text["hidden_size"]
-        draft_rows = slots * weights.config.draft.block_size if config.dflash else 0
-        tokens = max(config.prefill_chunk_size, config.decode_tokens, draft_rows)
-        gather_rows = max(config.decode_samples, draft_rows)
-        # The image encoder reduces (patches, 1280) block outputs and (patches / 4, hidden) merged
-        # features; size its reductions in hidden-width rows covering the larger of the two.
-        vision_tokens = -(-max(PATCH_CAPACITIES[-1] * VISION_WIDTH, PATCH_CAPACITIES[-1] // 4 * hidden) // hidden)
-        if coordinator.spans_hosts:
-            # Ranks on separate Sparks reduce, gather and broadcast through one RoCEnante runtime in
-            # rank-serial order: decode rows reduce one-shot, prefill chunks and image features through
-            # the pipelined two-shot path. Gathers carry vocabulary partitions, DFlash context
-            # projections, and packed speculative acceptance results over the same channel.
-            gather_bytes = max(gather_rows * (152576 // shard.world_size) * 2,
-                               tokens * (hidden // shard.world_size) * 2)
-            if config.dflash:
-                from hyperflare_recipes.components.collectives import packed_broadcast_layout
-                from hyperflare_recipes.components.speculation import SpeculativeAcceptance
-
-                acceptance = SpeculativeAcceptance.broadcast_layout(max(config.batch_capacities), max(config.speculative_widths))
-                gather_bytes = max(gather_bytes, (packed_broadcast_layout(acceptance.values())[1] + 15) // 16 * 16)
-            collective = create_roce_runtime(group, device, max_tokens=tokens, pipe_tokens=max(tokens, vision_tokens),
-                hidden_size=hidden, gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain,
-                core_storage=core_storage)
-            prefill_collective = vocabulary_collective = vision_collective = collective
-            context_collective = collective if config.dflash else None
-        else:
-            collective = create_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=hidden, ipc=ipc)
-            prefill_collective = create_dma_all_reduce_runtime(
-                group, device, max_tokens=config.prefill_chunk_size, hidden_size=hidden, ipc=ipc
+        draft_block_size = weights.config.draft.block_size if config.dflash else 0
+        collective, prefill_collective, vocabulary_collective, context_collective, vision_collective = (
+            _collective_runtimes(
+                config,
+                group,
+                device,
+                coordinator=coordinator,
+                core_storage=core_storage,
+                hidden=hidden,
+                draft_block_size=draft_block_size,
             )
-            vocabulary_collective = create_all_gather_runtime(
-                group, device, max_rows=gather_rows, columns=152576, ipc=ipc
-            )
-            context_collective = (create_all_gather_runtime(group, device,
-                max_rows=tokens, columns=hidden, ipc=ipc) if config.dflash else None)
-            vision_collective = create_dma_all_reduce_runtime(group, device,
-                max_tokens=vision_tokens, hidden_size=hidden, ipc=ipc)
+        )
         identity = hashlib.sha256(
             json.dumps(
                 {
@@ -360,7 +400,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         metadata[name],
                         pool,
                         mode=mode, scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                        runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
                         session=session,

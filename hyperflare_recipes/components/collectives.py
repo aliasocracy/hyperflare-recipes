@@ -89,6 +89,45 @@ def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
 VARLEN_BANK_BYTES = 4 << 20
+DMA_PREFILL_TOKENS = 1024
+
+
+def one_shot_all_reduce_tokens(
+    *,
+    decode_tokens: int,
+    prefill_capacities,
+    dma_threshold: int = DMA_PREFILL_TOKENS,
+    draft_tokens: int = 0,
+    prompt_logprobs: bool = False,
+    extra_tokens: int = 0,
+) -> int:
+    """Return the largest token count routed over the one-shot all-reduce channel.
+
+    Prefill capacities at or above ``dma_threshold`` use the separate DMA
+    prefill channel, so the one-shot channel only needs to cover decode,
+    speculative drafting, explicit extra bounds, and prefill or scored-prefill
+    capacities strictly below ``dma_threshold``.
+    """
+    from hyperflare_recipes.components.prompt_logprobs import scored_prefill_capacities
+
+    if type(decode_tokens) is not int or decode_tokens <= 0:
+        raise ValueError("decode_tokens must be a positive integer")
+    if type(dma_threshold) is not int or dma_threshold <= 0:
+        raise ValueError("dma_threshold must be a positive integer")
+    if any(type(value) is not int or value < 0 for value in (draft_tokens, extra_tokens)):
+        raise ValueError("draft_tokens and extra_tokens must be nonnegative integers")
+    prefills = tuple(prefill_capacities)
+    if not prefills or any(type(capacity) is not int or capacity <= 0 for capacity in prefills):
+        raise ValueError("prefill_capacities must contain positive integers")
+    candidates = [decode_tokens, draft_tokens, extra_tokens]
+    candidates.extend(capacity for capacity in prefills if capacity < dma_threshold)
+    if prompt_logprobs:
+        candidates.extend(
+            capacity
+            for capacity in scored_prefill_capacities(max(prefills))
+            if capacity < dma_threshold
+        )
+    return max(candidates)
 
 
 def create_all_reduce_runtime(

@@ -125,9 +125,17 @@
     advanced FlashInfer pin and matched TP4 SM120 PCIe export and
     serving runs pass parity and performance validation.
 
-[ ] Size DeepSeek V4 and MiMo one-shot all-reduce channels from their actual
-    callers; prefills of at least 1024 rows use separate DMA channels. Preserve
-    MiMo's full-prefill context-gather capacity when separating those bounds.
+[ ] Size the single-host Gemma 4 and non-mixed Qwen3.8 one-shot reductions
+    from the graph capacities that use them instead of the full prefill chunk.
+    Check Gemma 4 mixed and packed graphs and Qwen3.8 draft rows before
+    narrowing either allocation; keep full-chunk DMA capacity for large prefills.
+
+[ ] Qualify DeepSeek V4, MiMo V2 and Nemotron-H collective sizing on live
+    hardware. Run the TP4 PCIe channel-sizing test; export signed cores at
+    supported TP widths and replay with `flare run` on PCIe and multi-host RoCE.
+    Compare per-rank channel bytes and outputs against full-size channels for
+    small and large prefills, prompt scoring and drafting, including MiMo vision
+    reductions and full-chunk DFlash context gathers.
 
 [ ] Scope TP4 Simple peer-push all-reduce in FlashInfer/b12x: four-rank payload
     ownership, publication ordering, scratch/epoch reuse, and preparation-time

@@ -118,14 +118,18 @@ def test_local_channels_are_unchanged(monkeypatch):
                         lambda group, device, **kwargs: gathers.append(kwargs) or object())
     monkeypatch.setattr(bootstrap, "create_all_reduce_runtime",
                         lambda group, device, **kwargs: reductions.append(kwargs) or object())
-    monkeypatch.setattr(bootstrap, "create_dma_all_reduce_runtime", lambda *args, **kwargs: object())
+    dma_reductions = []
+    monkeypatch.setattr(bootstrap, "create_dma_all_reduce_runtime",
+                        lambda group, device, **kwargs: dma_reductions.append(kwargs) or object())
     monkeypatch.setattr(bootstrap, "create_roce_runtime",
                         lambda *args, **kwargs: pytest.fail("local ranks share CUDA IPC"))
     ipc = object()
     collective, prefill, vocabulary, markov = bootstrap._collective_runtimes(config, None, None,
         coordinator=SimpleNamespace(spans_hosts=False), core_storage=SimpleNamespace(peer_storage=ipc))
     assert len({id(collective), id(prefill), id(vocabulary), id(markov)}) == 4
-    assert reductions[0]["ipc"] is ipc
+    assert reductions[0] == {"max_tokens": config.all_reduce_tokens, "hidden_size": 4096, "ipc": ipc}
+    assert config.all_reduce_tokens < 1024
+    assert dma_reductions[0] == {"max_tokens": config.prefill_chunk_size, "hidden_size": 4096, "ipc": ipc}
     assert gathers[0]["columns"] == 129280
     assert gathers[0]["max_rows"] == max(config.decode_samples, config.request_capacity * config.draft_tokens)
     assert gathers[1] == {"max_rows": config.request_capacity, "columns": 2 * 129280, "ipc": ipc}
