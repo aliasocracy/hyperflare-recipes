@@ -74,6 +74,44 @@ _COMPILED_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "decode", "r
 _KV_ALLOCATION_MARGIN = 64 << 20
 
 
+def _capture_trial_graphs(
+    forwards,
+    signatures,
+    *,
+    session,
+    device,
+    stream,
+    graph_pool,
+    collective,
+    coordinator,
+    progress,
+    core_storage,
+):
+    """Capture uncompiled trial graphs only when sizing KV pages from live device free memory.
+
+    Native exports use fixed preparation_pages and size serving KV capacity at load time.
+    Skipping the trial capture during export keeps core_storage.graph_pool empty until the
+    real capture_forwards() pass and avoids pinning several GiB across Compile model forwards.
+    """
+    if core_storage is not None:
+        return {}
+    trials, _ = capture_forwards(
+        forwards,
+        signatures,
+        session=session,
+        device=device,
+        stream=stream,
+        pool=graph_pool,
+        collective=collective,
+        coordinator=coordinator,
+        compile_decoder=False,
+        progress=progress,
+        label="Measure graph memory",
+        warmup_storage=None,
+    )
+    return trials
+
+
 def races_context_transport(config, world_size, device):
     """Whether single-host preparation races peer pull against the ring for prefill context.
 
@@ -712,9 +750,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     arena.release_preparation()
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
-    trials, _ = capture_forwards(forwards, signatures, session=session, device=device,
-        stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
-        compile_decoder=False, progress=progress, label="Measure graph memory", warmup_storage=core_storage)
+    trials = _capture_trial_graphs(
+        forwards, signatures, session=session, device=device, stream=stream,
+        graph_pool=graph_pool, collective=collective, coordinator=coordinator,
+        progress=progress, core_storage=core_storage,
+    )
     torch.cuda.empty_cache()
     from ignition.preparation.host_memory import COMPILED_FORWARD_BYTES, device_memory_info
 
@@ -724,7 +764,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     if core_storage is not None:
         # Native loading checks the minimum KV capacity against the serving host's memory.
         pages = config.preparation_pages
-        memory(f"after graph measurement (the core backs {pages} preparation KV pages)")
+        memory(f"after preparation release (the core backs {pages} preparation KV pages)")
     else:
         free = device_memory_info(device)[0]
         if integrated and config.compile_decoder:

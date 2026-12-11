@@ -91,3 +91,61 @@ def test_context_transport_race_runs_only_on_the_qualified_cell(monkeypatch, set
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     assert races_context_transport(_cfg(**settings), world, "cpu") is races
+
+
+def test_export_skips_trial_graph_memory_capture(monkeypatch):
+    import hyperflare_recipes.recipes.glm53.bootstrap as glm53_boot
+
+    calls = []
+
+    def fake_capture_forwards(forwards, signatures, **kwargs):
+        calls.append((forwards, signatures, kwargs))
+        return {"decode": "trial_graph"}, {}
+
+    monkeypatch.setattr(glm53_boot, "capture_forwards", fake_capture_forwards)
+
+    # Export mode (core_storage present): skips trial capture completely.
+    export_trials = glm53_boot._capture_trial_graphs(
+        {"decode": object()},
+        {"decode": object()},
+        session="sess",
+        device="cuda:0",
+        stream="stream",
+        graph_pool=(0, 1),
+        collective=None,
+        coordinator=None,
+        progress=None,
+        core_storage=object(),
+    )
+    assert export_trials == {}
+    assert calls == []
+
+    # Non-export mode (core_storage is None): captures uncompiled trial graphs for KV sizing.
+    direct_trials = glm53_boot._capture_trial_graphs(
+        {"decode": "fn"},
+        {"decode": "sig"},
+        session="sess",
+        device="cuda:0",
+        stream="stream",
+        graph_pool=(0, 2),
+        collective="coll",
+        coordinator="coord",
+        progress="prog",
+        core_storage=None,
+    )
+    assert direct_trials == {"decode": "trial_graph"}
+    assert len(calls) == 1
+    assert calls[0][0] == {"decode": "fn"}
+    assert calls[0][1] == {"decode": "sig"}
+    assert calls[0][2] == {
+        "session": "sess",
+        "device": "cuda:0",
+        "stream": "stream",
+        "pool": (0, 2),
+        "collective": "coll",
+        "coordinator": "coord",
+        "compile_decoder": False,
+        "progress": "prog",
+        "label": "Measure graph memory",
+        "warmup_storage": None,
+    }
