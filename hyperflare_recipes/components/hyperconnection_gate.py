@@ -557,13 +557,14 @@ class PreparedHyperconnectionGate:
             # or when MXFP8 output is explicitly requested, avoiding unused compilation on
             # smaller SM121 prefill buckets.
             if (
-                (rows > 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
+                (rows >= 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
                 and rows >= 128
                 and hidden % 64 == 0
-                and rank == 256
+                and rank in (256, 320)
                 and is_sm121
             ):
-                fc_bm, fc_bh = 64, 64
+                fc_bm = 64
+                fc_bh = 128 if (rows >= 4096 and hidden % 128 == 0) else 64
                 self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
                 self._fc_options = {
                     "H": hidden,
@@ -606,7 +607,7 @@ class PreparedHyperconnectionGate:
                     self._mxfp8_layout = tuple(zip(shapes, dtypes, strict=True))
                     self._mxfp8_mode = mxfp8_output_mode
                     if rows >= 4096 and hidden % 128 == 0:
-                        mx_bm = 64 if mxfp8_output_mode == "mxfp8_only" else 32
+                        mx_bm = 64
                         mx_bh = 128
                     else:
                         mx_bm, mx_bh = fc_bm, fc_bh

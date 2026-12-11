@@ -873,17 +873,23 @@ class PreparedDecoder:
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
+            and state.mode == "prefill"
+            and not verification
+            and not sharded_hc
             and not self.pipelined_prefill
             and not self.row_shard_dma
-            and runtime is None
-            and self.tokens > 4096
+            and self.tokens >= 4096
             and self.tokens % 128 == 0
             and g.hidden_size % 128 == 0
-            and g.hc_lowrank == 256
+            and g.hc_lowrank in (256, 320)
             and _is_sm121(source.device)
         )
-        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_sm121_hc_mxfp8_layer01(
-            self.tokens, g.hidden_size, g.hc_lowrank, source.device
+        can_fuse_layer0_mxfp8 = (
+            can_fuse_hc_mxfp8
+            and runtime is None
+            and supports_sm121_hc_mxfp8_layer01(
+                self.tokens, g.hidden_size, g.hc_lowrank, source.device
+            )
         )
         can_fuse_layer1_mxfp8 = can_fuse_layer0_mxfp8 and _supports_fused_ple_triton(
             state.mode,
@@ -921,18 +927,25 @@ class PreparedDecoder:
                         isinstance(layer_weights.attention.get("qkv_proj"), MXFP8LinearWeight)
                         and isinstance(layer_weights.attention.get("indexer.index_qk_proj"), MXFP8LinearWeight)
                     )
+                    attn_any_mx = attn_all_mx
                 else:
-                    attn_all_mx = bool(layer_weights.attention) and all(
-                        isinstance(val, MXFP8LinearWeight)
-                        for key, val in layer_weights.attention.items()
-                        if key != "out_proj"
+                    input_weights = [
+                        val for key, val in layer_weights.attention.items() if key != "out_proj"
+                    ]
+                    attn_all_mx = bool(input_weights) and all(
+                        isinstance(val, MXFP8LinearWeight) for val in input_weights
                     )
+                    attn_any_mx = any(isinstance(val, MXFP8LinearWeight) for val in input_weights)
                 if attn_all_mx:
                     # Only the cache-only terminal layer joins pending tiered predictor work on the
                     # pre-attention mix; ordinary layers join on the post-attention (MLP) mix.
                     attn_mxfp8_mode = (
                         "bf16_and_mxfp8" if (is_cache_only and self._tiered_moe is not None) else "mxfp8_only"
                     )
+                elif attn_any_mx:
+                    # Mixed precision attention (e.g. TP=2 GDN where in_proj_qkvz is MXFP8 and
+                    # in_proj_ba stays BF16) consumes both fused MXFP8 and BF16 gate outputs.
+                    attn_mxfp8_mode = "bf16_and_mxfp8"
             layer_input_encoded = (
                 att_input_encoded
                 if layer_sharded
@@ -976,9 +989,15 @@ class PreparedDecoder:
             else:
                 att_pack_mode = "bf16"
                 att_pack_cols = 0
-            if attn_mxfp8_mode is not None and not attention.all_inputs_encoded:
+            if attn_mxfp8_mode == "mxfp8_only" and not attention.all_inputs_encoded:
                 raise RuntimeError(
                     f"{prefix}: attn_mxfp8_mode={attn_mxfp8_mode!r} requires attention.all_inputs_encoded=True"
+                )
+            if attn_mxfp8_mode == "bf16_and_mxfp8" and not getattr(
+                attention, "accepts_input_encoded", getattr(attention, "all_inputs_encoded", False)
+            ):
+                raise RuntimeError(
+                    f"{prefix}: attn_mxfp8_mode={attn_mxfp8_mode!r} requires attention.accepts_input_encoded=True"
                 )
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, hc_scratch.hyperconnection,
                 priming_state=hc_scratch.residual, session=session, name=f"{prefix}.attn_hc",
