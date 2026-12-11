@@ -243,9 +243,12 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
         assert supports_triton_combine_norm(1024, cuda_dev, hidden=2048, fuse_mlp=False) is False
         assert supports_triton_combine_norm(2048, cuda_dev, hidden=2048, fuse_mlp=False) is (cap == (12, 1))
-        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2048, fuse_mlp=True) is (cap == (12, 1))
-        assert supports_triton_combine_norm(512, cuda_dev, hidden=2560, fuse_mlp=False) is False
-        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2560, fuse_mlp=False) is (cap == (12, 1))
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2048, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(2048, cuda_dev, hidden=2048, fuse_mlp=True) is (cap == (12, 1))
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2560, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(2048, cuda_dev, hidden=2560, fuse_mlp=False) is (cap == (12, 1))
+        assert supports_triton_combine_norm(512, cuda_dev, hidden=2560, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2560, fuse_mlp=True) is (cap == (12, 1))
         assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=True) is (cap == (12, 1))
         assert supports_tiled_combine_down(
             4095, 4095, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
@@ -1146,13 +1149,26 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
     monkeypatch.setattr(gate_mod, "warmup_triton", fake_warmup)
 
     class _FakeCudaTensor:
-        def __init__(self, shape):
+        def __init__(self, shape, dtype=torch.bfloat16):
             self.shape = tuple(shape)
-            self.dtype = torch.bfloat16
+            self.dtype = dtype
             self.device = torch.device("cuda:0")
 
         def is_contiguous(self):
             return True
+
+    orig_ones = torch.ones
+    orig_empty = torch.empty
+
+    def _fake_alloc(orig_fn):
+        def _wrapped(size, *args, dtype=None, device=None, **kwargs):
+            if device is not None and torch.device(device).type == "cuda":
+                return _FakeCudaTensor(size, dtype=dtype or torch.float32)
+            return orig_fn(size, *args, dtype=dtype, device=device, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(torch, "ones", _fake_alloc(orig_ones))
+    monkeypatch.setattr(torch, "empty", _fake_alloc(orig_empty))
 
     # SM121 rank<=320 uses BM=64 and EVICT_NORM=True while keeping emit_mxfp8 SM120-only.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))

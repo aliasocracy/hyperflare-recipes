@@ -277,12 +277,14 @@ def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
     assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
     assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
-    assert supports_triton_combine_norm(1023, device, hidden=2560, fuse_mlp=False) is False
-    assert supports_triton_combine_norm(1024, device, hidden=2560, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(1023, device, hidden=2560, fuse_mlp=True) is False
+    assert supports_triton_combine_norm(1024, device, hidden=2560, fuse_mlp=True) is True
+    assert supports_triton_combine_norm(2047, device, hidden=2560, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(2048, device, hidden=2560, fuse_mlp=False) is True
     assert supports_triton_combine_norm(2047, device, hidden=2048, fuse_mlp=False) is False
     assert supports_triton_combine_norm(2048, device, hidden=2048, fuse_mlp=False) is True
-    assert supports_triton_combine_norm(1023, device, hidden=2048, fuse_mlp=True) is False
-    assert supports_triton_combine_norm(1024, device, hidden=2048, fuse_mlp=True) is True
+    assert supports_triton_combine_norm(2047, device, hidden=2048, fuse_mlp=True) is False
+    assert supports_triton_combine_norm(2048, device, hidden=2048, fuse_mlp=True) is True
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     assert supports_triton_combine_norm(63, device, fuse_mlp=True) is False
     assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True

@@ -553,7 +553,7 @@ class PreparedHyperconnectionGate:
                 **self._options,
             )
             # Scoped to SM121 until physical SM120 parity and timing are qualified.
-            # Only warm up from-combined kernels when rows > 4096 (tiled combine-down regime)
+            # Only warm up from-combined kernels when rows >= 4096 (tiled combine-down regime)
             # or when MXFP8 output is explicitly requested, avoiding unused compilation on
             # smaller SM121 prefill buckets.
             if (

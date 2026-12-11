@@ -236,9 +236,10 @@ def supports_triton_combine_norm(
         # and without MLP fusion b12x remains competitive when L2-hot below 1024 tokens.
         min_tokens = 64 if fuse_mlp else 1024
     elif cap == (12, 1):
-        # On 48-SM GB10 (SM121), Triton combine_norm beats b12x _PackedCombineNorm by
-        # 13.6-21.6% from 1024 tokens at H=2560 and 17.1-18.0% from 2048 tokens at H=2048.
-        min_tokens = 1024 if (fuse_mlp or hidden >= 2560) else 2048
+        # On 48-SM GB10 (SM121), Triton combine_norm beats b12x _PackedCombineNorm from
+        # 1024 tokens when fuse_mlp=True at H>=2560 (-7.3% to -33.1%) and from 2048 tokens
+        # across H=2048..2560 with or without MLP fusion (-5.7% to -30.6%).
+        min_tokens = 1024 if (fuse_mlp and hidden >= 2560) else 2048
     else:
         return False
     return (
