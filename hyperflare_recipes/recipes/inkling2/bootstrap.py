@@ -374,13 +374,25 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
     if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
         raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
+    draft_snapshot = config.draft_snapshot
+    if config.drafting and config.speculative_method == "dflash2":
+        from .dflash import REPOSITORY as DFLASH_REPOSITORY, REVISION as DFLASH_REVISION
+        from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+        draft_snapshot = resolve_draft_snapshot(
+            config.draft_snapshot,
+            repository=DFLASH_REPOSITORY,
+            revision=DFLASH_REVISION,
+            rank=rank,
+            hosts=config.hosts,
+        )
     with phase(progress, "Load weights"):
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
-                                    draft_snapshot=config.draft_snapshot,
+                                    draft_snapshot=draft_snapshot,
                                     draft_body_quantization=config.draft_body_quantization,
                                     online_mxfp8=config.online_mxfp8,
                                     mxfp8_vocabulary_head=config.mxfp8_vocabulary_head,
@@ -434,7 +446,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             hidden=text.hidden, local_vocabulary=head_rows(weights.head),
             draft_block=model.draft.block_size)
         draft_headers = (
-            [e.header_sha256 for e in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+            [e.header_sha256 for e in inspect_indexed_checkpoint(draft_snapshot).shards]
             if config.drafting and config.speculative_method != "dspark"
             else None
         )

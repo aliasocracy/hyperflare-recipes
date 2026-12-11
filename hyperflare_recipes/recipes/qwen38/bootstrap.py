@@ -793,13 +793,22 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
 
         release_page_cache(manifest.shard_paths)
     if has_dflash:
-        from .draft_config import load as load_draft_config
+        from .draft_config import draft_spec, load as load_draft_config
+        from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
-        draft_config = load_draft_config(config.draft_snapshot, geometry=g)
+        spec = draft_spec(g)
+        draft_snapshot = resolve_draft_snapshot(
+            config.draft_snapshot,
+            repository=spec.repository,
+            revision=spec.revision,
+            rank=rank,
+            hosts=config.hosts,
+        )
+        draft_config = load_draft_config(draft_snapshot, geometry=g)
         draft_config.validate_context(config.context)
         with transient_storage_context(core_storage):
-            draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
+            draft_weights = DraftWeights.load(draft_snapshot, draft_config, device, shard,
                                               progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
 

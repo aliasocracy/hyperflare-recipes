@@ -215,3 +215,35 @@ def draft_context_specs(config, shard):
     for layer in range(config.layers):
         for name, width in (("key", geometry.key_dim), ("value", geometry.value_dim)):
             yield f"draft{layer}.{name}", (geometry.window, heads, width), torch.float8_e4m3fn
+
+
+def resolve_draft_snapshot(
+    draft_snapshot: Path | str,
+    *,
+    repository: str,
+    revision: str,
+    rank: int = 0,
+    hosts: tuple[str, ...] | None = None,
+) -> Path:
+    """Return a readable local DFlash2 checkpoint directory on this rank.
+
+    Rank zero downloads the pinned draft checkpoint into config.draft_snapshot
+    before dispatching multi-host preparation. When a peer rank runs on another
+    host whose filesystem does not contain rank zero's path (for example, when
+    rank zero caches checkpoints on a host-local mount), fetch the pinned
+    (repository, revision) into the peer's local Hugging Face cache.
+    """
+    local = Path(draft_snapshot)
+    if (local / "config.json").is_file() and (local / "model.safetensors").is_file():
+        return local
+    if rank == 0 or hosts is None:
+        return local
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            repository,
+            revision=revision,
+            allow_patterns=("config.json", "model.safetensors"),
+        )
+    )

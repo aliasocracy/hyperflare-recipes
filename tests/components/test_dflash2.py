@@ -1672,3 +1672,99 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     assert draft_sampling.can_fused_selector_draft_walk(
         *walk_args, post_softcap=None, valid_vocabulary=succ_vocab - 1
     ) is False
+
+
+def test_resolve_draft_snapshot_keeps_readable_local_directory(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("snapshot_download must not run when draft files exist locally")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_download)
+    resolved = resolve_draft_snapshot(
+        tmp_path,
+        repository="org/draft",
+        revision="deadbeef",
+        rank=1,
+        hosts=("host0", "host1"),
+    )
+    assert resolved == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("rank", "hosts"),
+    [(0, ("host0", "host1")), (1, None)],
+    ids=["rank0-multihost", "peer-singlehost"],
+)
+def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_single_host(
+    tmp_path, monkeypatch, rank, hosts
+):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    missing = tmp_path / "absent-on-rank0"
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("snapshot_download must not run on rank 0 or single-host TP")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_download)
+    resolved = resolve_draft_snapshot(
+        missing,
+        repository="org/draft",
+        revision="deadbeef",
+        rank=rank,
+        hosts=hosts,
+    )
+    assert resolved == missing
+
+
+def test_resolve_draft_snapshot_fetches_pinned_revision_on_multihost_peer(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    rank0_only = tmp_path / "mnt-usb-on-rank0"
+    peer_local = tmp_path / "peer-hf-cache"
+    peer_local.mkdir()
+    calls = []
+
+    def fake_download(repo, *, revision, allow_patterns):
+        calls.append((repo, revision, allow_patterns))
+        return str(peer_local)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
+    resolved = resolve_draft_snapshot(
+        rank0_only,
+        repository="incoai/Qwen3.8-Flash-Next-DFlash2",
+        revision="a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+        rank=1,
+        hosts=("boot-0", "boot-1"),
+    )
+    assert resolved == peer_local
+    assert calls == [
+        (
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+            "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+            ("config.json", "model.safetensors"),
+        )
+    ]
+
+
+def test_resolve_draft_snapshot_fetches_when_peer_directory_missing_weights(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "config.json").write_text("{}")
+    peer_local = tmp_path / "complete"
+    peer_local.mkdir()
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **kw: str(peer_local))
+    resolved = resolve_draft_snapshot(
+        partial,
+        repository="org/draft",
+        revision="abc123",
+        rank=2,
+        hosts=("boot-0", "boot-1", "boot-2"),
+    )
+    assert resolved == peer_local
