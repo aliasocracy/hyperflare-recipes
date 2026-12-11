@@ -461,6 +461,10 @@ class PreparedPagedAttention:
 class _FunctionalPagedAttention:
     def __init__(self, prepared):
         self.plan = prepared.plan
+        # Callers and tests inspect the prepared tuning scope through the
+        # functional wrapper the same way they inspect it from the prepared
+        # kernel.
+        self.tuning_page_count = prepared.tuning_page_count
         self.tma = prepared.tma is not None
         self.nvfp4 = getattr(prepared, "nvfp4", False)
         self.nvfp4_prefill = getattr(prepared, "nvfp4_prefill", False)

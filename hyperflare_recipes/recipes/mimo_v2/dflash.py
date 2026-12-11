@@ -10,6 +10,7 @@ from functools import partial
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm
 
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -31,52 +32,81 @@ class PreparedContext:
     """Project accepted target features once into all draft layers' context K/V."""
 
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace, runtime, coordinator):
-        self.metadata, self.pool = metadata, pool
+        self.pool = pool
         c, a = weights.config.draft, weights.config.draft.attention
         self.window = a.window
         self.value_scale = c.text["dflash_config"].get("attention_value_scale", 1.)
         tokens, device = auxiliary.shape[0], auxiliary.device
         heads, kv_heads = a.local(weights.shard)
         hidden = c.text["hidden_size"]
-        self.local = torch.zeros((tokens, hidden // weights.shard.world_size), dtype=auxiliary.dtype, device=device)
-        self.projected = torch.zeros((tokens, hidden), dtype=auxiliary.dtype, device=device)
-        self.project = UnquantizedProjection(auxiliary, weights.draft.projection, self.local,
-                                             session=session, name=name + ".project")
-        self.gather = PreparedAllGather(self.local, self.projected, runtime=runtime, coordinator=coordinator,
-                                       session=session, name=name + ".gather")
+        # Declaration examples: the projections and gather read their shapes from
+        # these tensors at preparation, and every invocation allocates its own
+        # rows. Functionalization unbinds the members' outputs, so the examples
+        # stay construction-only and are not retained on the context.
+        local = torch.zeros((tokens, hidden // weights.shard.world_size), dtype=auxiliary.dtype, device=device)
+        projected = torch.zeros((tokens, hidden), dtype=auxiliary.dtype, device=device)
+        self.project = UnquantizedProjection(auxiliary, weights.draft.projection, local,
+                                             session=session, name=name + ".project").functional(session=session)
+        self.gather = PreparedAllGather(local, projected, runtime=runtime, coordinator=coordinator,
+                                       session=session, name=name + ".gather").functional(session=session)
         self.norm = canonical_norm(Qwen3RMSNorm, weights.draft.hidden_norm, c.text["rms_norm_eps"])
-        self.kv = torch.zeros((tokens, weights.draft.context_kv.shape[0]), dtype=auxiliary.dtype, device=device)
-        self.project_kv = UnquantizedProjection(self.projected, weights.draft.context_kv, self.kv,
-                                               session=session, name=name + ".kv")
+        kv = torch.zeros((tokens, weights.draft.context_kv.shape[0]), dtype=auxiliary.dtype, device=device)
+        self.project_kv = UnquantizedProjection(projected, weights.draft.context_kv, kv,
+                                               session=session, name=name + ".kv").functional(session=session)
         self.key = torch.zeros((tokens, kv_heads, a.key_dim), dtype=auxiliary.dtype, device=device)
         self.value = torch.zeros((tokens, kv_heads, a.value_dim), dtype=auxiliary.dtype, device=device)
         self.slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
-        self.inverse = inverse_frequencies(a, device)
+        # The rotary table is static across every call; persistent backing keeps
+        # it out of the transient pool's retained segments.
+        self.inverse = persistent_copy(inverse_frequencies(a, device))
         self.stages = []
         for index, layer in enumerate(weights.draft.layers):
             norm = canonical_norm(Qwen3RMSNorm, layer.key_norm, c.text["rms_norm_eps"])
             writer = PreparedPagedKVWriter(self.key, self.value, pool.reserved_region(f"draft{index}.key"),
-                pool.reserved_region(f"draft{index}.value"), self.slots, session=session, name=f"{name}.{index}.write")
+                pool.reserved_region(f"draft{index}.value"), self.slots, session=session, name=f"{name}.{index}.write").functional()
             self.stages.append((norm, writer))
 
-    def __call__(self, auxiliary, counts):
-        m = self.metadata
+    def functional(self, *, session=None):
+        """Return a context whose projected rows are invocation-local values.
+
+        The cache-write slots stay explicit: they carry the draft window writes
+        into the pool's reserved rows for the same invocation. The generation
+        and speculative rounds functionalize the context without a session;
+        the members unbind their outputs without one.
+        """
+        self.project.functional(session=session)
+        self.gather.functional(session=session)
+        self.project_kv.functional(session=session)
+        return self
+
+    def release_outputs(self, *, session=None):
+        """Speculative rounds call this after preparing; functionalization is idempotent."""
+        return self.functional(session=session)
+
+    def __call__(self, auxiliary, counts, metadata):
+        m = metadata
         offset = m.positions - m.starts[m.requests]
         count = counts[m.requests]
         live = (m.positions >= 0) & (offset < count) & (offset >= (count - self.window).clamp_min(0))
         self.slots.copy_(torch.where(live, m.state_rows[m.requests] * self.window + m.positions % self.window, -1))
-        self.projected.copy_(self.norm(self.gather(self.project(auxiliary))))
-        self.project_kv(self.projected)
+        projected = self.norm(self.gather(self.project(auxiliary)))
+        # The functionalized projection returns an invocation-local result; the
+        # declaration example stays zeroed, so the chunk view must read the call's
+        # own value.
+        kv = self.project_kv(projected)
         width = self.key.shape[1] * self.key.shape[2]
-        chunks = self.kv.view(self.kv.shape[0], len(self.stages), -1)
+        chunks = kv.view(kv.shape[0], len(self.stages), -1)
         for index, (norm, writer) in enumerate(self.stages):
             key = norm(chunks[:, index, :width].view_as(self.key))
             self.key.copy_(partial_rotary(key, m.positions, self.inverse))
             self.value.copy_(chunks[:, index, width:].view_as(self.value) * self.value_scale)
-            writer()
+            writer(self.key, self.value, self.slots)
 
     def scratch_tensors(self):
-        return (self.local, self.projected, self.kv, self.key, self.value, self.slots)
+        # The projection examples are construction-only; the retained staging
+        # rows and slots are the per-call destinations the writers and the
+        # speculative round read.
+        return (self.key, self.value, self.slots)
 
 
 @dataclass(frozen=True)
@@ -102,8 +132,10 @@ class DraftScratch:
         heads, kv_heads = a.local(shard)
         rows = tokens // config.block_size
         pages = rows * ((a.window + config.block_size + 127) // 128)
+        # The draft scratch backs captured graphs, so its storage outlives the
+        # preparation transient pool and must be persistent-backed.
         def zeros(*shape, dtype=torch.bfloat16):
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return persistent_zeros(shape, dtype, device)
         hidden = c["hidden_size"]
         return cls(zeros(tokens, hidden), zeros(tokens, heads * a.key_dim + kv_heads * (a.key_dim + a.value_dim)),
             zeros(tokens, heads, a.key_dim), zeros(tokens, kv_heads, a.key_dim), zeros(tokens, kv_heads, a.value_dim),
@@ -124,39 +156,78 @@ class DraftScratch:
 class DraftAttention(torch.nn.Module):
     def __init__(self, index, weights, config, scratch, metadata, pool, *, runtime, coordinator, session, name, workspace):
         super().__init__()
-        self.scratch, self.metadata = scratch, metadata
+        self.scratch = scratch
         a = config.attention
+        # The draft scratch is rank-local: its query and KV head counts carry the
+        # shard partition.
+        self.heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
+        self.key_dim, self.value_dim = scratch.query.shape[2], scratch.value.shape[2]
         self.value_scale = config.text["dflash_config"].get("attention_value_scale", 1.)
-        self.qkv = UnquantizedProjection(scratch.embedding, weights.qkv, scratch.qkv, session=session, name=name + ".qkv")
+        self.qkv = UnquantizedProjection(scratch.embedding, weights.qkv, scratch.qkv, session=session, name=name + ".qkv").functional(session=session)
         self.q_norm = canonical_norm(Qwen3RMSNorm, weights.query_norm, config.text["rms_norm_eps"])
         self.k_norm = canonical_norm(Qwen3RMSNorm, weights.key_norm, config.text["rms_norm_eps"])
-        self.inverse = inverse_frequencies(a, scratch.embedding.device)
+        # The rotary table and page-table example are static across every call;
+        # persistent backing keeps them out of the transient pool's retained
+        # segments.
+        self.inverse = persistent_copy(inverse_frequencies(a, scratch.embedding.device))
         self.key_cache, self.value_cache = (pool.reserved_region(f"draft{index}.{kind}") for kind in ("key", "value"))
         rows = metadata.lengths.numel()
         count = (a.window + config.block_size + 127) // 128
-        self.key, self.value = scratch.window_key[:rows * count], scratch.window_value[:rows * count]
-        self.pages = torch.arange(rows * count, device=scratch.embedding.device, dtype=torch.int32).view(rows, count)
+        self.staged_key = scratch.window_key[:rows * count]
+        self.staged_value = scratch.window_value[:rows * count]
+        self.pages = persistent_copy(
+            torch.arange(rows * count, device=scratch.embedding.device, dtype=torch.int32).view(rows, count))
         self.lengths = torch.zeros_like(metadata.lengths)
         self.window = a.window
-        self.attention = PreparedPagedAttention(scratch.query, self.key, self.value, self.pages, self.lengths,
-            metadata.query_start_loc, scratch.attended, sink=weights.sink, mode="verify", width=config.block_size,
+        query = torch.empty((scratch.embedding.shape[0], self.heads, self.key_dim),
+                            dtype=torch.bfloat16, device=scratch.embedding.device)
+        attended = torch.empty((scratch.embedding.shape[0], self.heads, self.value_dim),
+                               dtype=torch.bfloat16, device=scratch.embedding.device)
+        self.attention = PreparedPagedAttention(query, self.staged_key, self.staged_value, self.pages, self.lengths,
+            metadata.query_start_loc, attended, sink=weights.sink, mode="verify", width=config.block_size,
             window=a.window - 1, causal=False, session=session, workspace=workspace, name=name + ".attention")
-        self.output = UnquantizedProjection(scratch.attended.flatten(1), weights.output, scratch.partial,
-                                            session=session, name=name + ".output")
-        self.reduce = PreparedAllReduce(scratch.partial, scratch.output, runtime=runtime, coordinator=coordinator,
-                                       session=session, name=name + ".reduce")
+        # Query offsets are per-call request metadata; the kernel keeps its
+        # declaration shape bindings.
+        self.attention = self.attention.functional(session=session, cu_seqlens_q=None)
+        # The o_proj weight spans hidden_size columns on every rank, so the
+        # projection example and the all-reduce width follow the scratch, whose
+        # width is hidden_size regardless of the rank's local head count.
+        partial = scratch.partial
+        self.output = UnquantizedProjection(attended.flatten(1), weights.output, partial,
+                                            session=session, name=name + ".output").functional(session=session)
+        reduced = torch.empty_like(partial)
+        self.reduce = PreparedAllReduce(partial, reduced, runtime=runtime, coordinator=coordinator,
+                                       session=session, name=name + ".reduce").functional(session=session)
 
-    def forward(self, hidden_states, **kwargs):
-        s, m = self.scratch, self.metadata
-        q, k, v = self.qkv(hidden_states).split((s.query[0].numel(), s.key[0].numel(), s.value[0].numel()), -1)
-        s.query.copy_(partial_rotary(self.q_norm(q.view_as(s.query)), m.positions, self.inverse))
-        s.key.copy_(partial_rotary(self.k_norm(k.view_as(s.key)), m.positions, self.inverse))
-        s.value.copy_(v.view_as(s.value) * self.value_scale)
-        stage_windows(self.key_cache, s.key, self.key, m)
-        stage_windows(self.value_cache, s.value, self.value, m)
+    def functional(self, *, session):
+        """Return attention whose temporaries are invocation-local values."""
+        self.qkv.functional(session=session)
+        self.output.functional(session=session)
+        self.reduce.functional(session=session)
+        self.scratch = None
+        return self
+
+    release_outputs = functional
+
+    def forward(self, hidden_states, metadata):
+        m = metadata
+        projected = self.qkv(hidden_states)
+        rows = hidden_states.shape[0]
+        query = torch.empty((rows, self.heads, self.key_dim), dtype=torch.bfloat16, device=hidden_states.device)
+        key = torch.empty((rows, self.kv_heads, self.key_dim), dtype=torch.bfloat16, device=hidden_states.device)
+        value = torch.empty((rows, self.kv_heads, self.value_dim), dtype=torch.bfloat16, device=hidden_states.device)
+        q_width = self.heads * self.key_dim
+        kv_width = self.kv_heads * self.key_dim
+        v_width = self.kv_heads * self.value_dim
+        q, k, v = projected.split((q_width, kv_width, v_width), -1)
+        query.copy_(partial_rotary(self.q_norm(q.view_as(query)), m.positions, self.inverse))
+        key.copy_(partial_rotary(self.k_norm(k.view_as(key)), m.positions, self.inverse))
+        value.copy_(v.view_as(value) * self.value_scale)
+        stage_windows(self.key_cache, key, self.staged_key, m)
+        stage_windows(self.value_cache, value, self.staged_value, m)
         self.lengths.copy_(m.starts.clamp(max=self.window).int() + m.lengths)
-        self.attention()
-        return self.reduce(self.output(s.attended.flatten(1))), None
+        attended = self.attention(query, cache_seqlens=self.lengths, cu_seqlens_q=m.query_start_loc)
+        return self.reduce(self.output(attended.flatten(1))), None
 
 
 class DraftMLP(torch.nn.Module):
@@ -168,6 +239,12 @@ class DraftMLP(torch.nn.Module):
         self.reduce = PreparedAllReduce(s.output, scratch.output, runtime=runtime, coordinator=coordinator,
                                        session=session, name=name + ".reduce")
 
+    def functional(self, *, session):
+        """Return a draft MLP whose temporaries are invocation-local values."""
+        self.mlp.functional(session=session)
+        self.reduce.functional(session=session)
+        return self
+
     def forward(self, hidden_states):
         return self.reduce(self.mlp(hidden_states))
 
@@ -175,8 +252,14 @@ class DraftMLP(torch.nn.Module):
 class PreparedDraft:
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, coordinator,
                  session, name, workspace):
-        self.weights, self.scratch, self.metadata = weights, scratch, metadata
+        self.weights, self.scratch = weights, scratch
         c = weights.config.draft
+        self.tokens = scratch.embedding.shape[0]
+        # The speculative round reads the draft logits' geometry at preparation and
+        # compiles its proposal kernels for the dtype the head actually emits, so
+        # both pairs must carry the scratch tensors' own shape and dtype.
+        self.logit_shape, self.logit_dtype = tuple(scratch.logits.shape), scratch.logits.dtype
+        self.local_logit_shape, self.local_logit_dtype = tuple(scratch.local_logits.shape), scratch.local_logits.dtype
         self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.embedding,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding")
         self.layers = []
@@ -196,13 +279,37 @@ class PreparedDraft:
         self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head")
 
-    def __call__(self):
-        hidden = torch.where((self.metadata.token_ids == self.weights.config.draft.noise_token)[:, None],
-                             self.weights.draft.mask_embedding, self.embedding())
+    def functional(self, *, session):
+        """Return a draft whose temporaries are invocation-local values."""
+        self.embedding.functional(session=session, dynamic_inputs=True)
         for layer in self.layers:
-            hidden = layer(hidden)
-        self.scratch.hidden.copy_(self.norm(hidden[self.metadata.sample_indices]))
-        self.head(self.scratch.hidden)
+            layer.self_attn.functional(session=session)
+            layer.mlp.functional(session=session)
+        self.head.functional(session=session)
+        self.scratch = None
+        return self
+
+    def release_outputs(self, *, session=None):
+        """Speculative rounds call this after preparing; functionalization is idempotent."""
+        return self.functional(session=session)
+
+    def __call__(self, metadata, *, records=None):
+        hidden = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
+        hidden = torch.where((metadata.token_ids == self.weights.config.draft.noise_token)[:, None],
+                             self.weights.draft.mask_embedding, hidden)
+        for layer in self.layers:
+            residual = hidden
+            hidden = layer.input_layernorm(hidden)
+            attended, _ = layer.self_attn(hidden, metadata)
+            hidden = residual + attended
+            residual = hidden
+            hidden = layer.post_attention_layernorm(hidden)
+            hidden = residual + layer.mlp(hidden)
+        # The speculative round unpacks the draft's call result as
+        # (proposal logits, selector features) and reads one logits column slice
+        # per draft position; the MiMo draft has no proposal selector.
+        logits = self.head(self.norm(hidden[metadata.sample_indices]))
+        return logits, None
 
 
 @dataclass(frozen=True)
@@ -227,8 +334,13 @@ class SpeculativePreparation:
         self.markov_runtime = None
         self.forwards = DraftForwards(PreparedDecoder,
             partial(PreparedContext, runtime=context_runtime, coordinator=coordinator))
-        self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
-        self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
+        # The speculative state backs captured graphs across the transient pool
+        # exit, so its device tensors are persistent-backed.
+        self.rng = SpeculativeRngState(
+            persistent_zeros((requests.capacity,), torch.int64, pool.backing.device),
+            persistent_zeros((requests.capacity,), torch.int64, pool.backing.device))
+        self.generation = persistent_zeros(requests.generation.shape, torch.int64, pool.backing.device)
+        self.offset = persistent_zeros(requests.generation.shape, torch.int64, pool.backing.device)
         self.block_size, self.logit_offset = weights.config.draft.block_size, 1
         self.draft_scratch = DraftScratch.allocate(weights.config.draft, weights.shard,
             requests.capacity * self.block_size, pool.backing.device)

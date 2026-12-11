@@ -35,11 +35,15 @@ class VisionInputs:
 
     @classmethod
     def allocate(cls, device):
+        # Graph inputs survive the preparation transient pool into capture and
+        # serving, so their storage is persistent-backed.
+        from ignition.preparation.persistent import persistent_zeros
+
         def zeros(shape, dtype=torch.int32):
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return persistent_zeros(shape, dtype, device)
         n = PATCH_CAPACITIES[-1]
         return cls(zeros((n, 1536), torch.float32), zeros((n, 2), torch.int64), zeros(n // 4), zeros(n // 4),
-                   zeros(2), zeros(1), zeros(1), zeros(1) - 1, zeros(1, torch.int64), zeros(1))
+                   zeros(2), zeros(1), zeros(1), zeros(1).fill_(-1), zeros(1, torch.int64), zeros(1))
 
     def buffers(self):
         return {name: getattr(self, name) for name in self.__dataclass_fields__}

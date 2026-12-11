@@ -77,6 +77,7 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
 @pytest.mark.parametrize("alias,world_size", [("qwen3.8-27b", 1), ("kimi-k3", 16),
     ("mimo-v2.6-pro-mopd", 2), ("mimo-v2.6-pro-mopd", 4), ("mimo-v2.6-pro-mopd", 8),
+    ("mimo-v2.6-flash-mopd", 2), ("mimo-v2.6-flash-mopd", 4),
     ("mimo-v2.6-flash-rl", 2), ("mimo-v2.6-flash-rl", 4), ("nemotron-bolt-24gb", 1)])
 @pytest.mark.parametrize("drafting", [False, True])
 def test_fp8_cache_views_and_planned_bytes(alias, world_size, drafting):
@@ -431,12 +432,13 @@ def test_recipes_declare_whether_they_overlap_branches():
         alias: getattr(resolve(alias).recipe.parameters, "stream_overlap", None) is not None
         for alias in (
             "qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "mimo-v2.6-pro-mopd",
-            "mimo-v2.6-flash-rl",
+            "mimo-v2.6-flash-mopd", "mimo-v2.6-flash-rl",
         )
     }
     # MiMo composes every branch on the main stream; the others overlap shared experts or projection chains.
     assert overlapping == {"qwen3.8-flash": True, "glm-5.3-flash": True, "deepseek-v4-flash": True,
-                           "deepseek-v4.1-flash": True, "mimo-v2.6-pro-mopd": False, "mimo-v2.6-flash-rl": False}
+                           "deepseek-v4.1-flash": True, "mimo-v2.6-pro-mopd": False,
+                           "mimo-v2.6-flash-mopd": False, "mimo-v2.6-flash-rl": False}
 
 
 @pytest.mark.parametrize("alias", ["qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash", "deepseek-v4.1-flash"])
@@ -527,6 +529,7 @@ def test_deepseek41_recipe_defaults_and_adapter_preserve_packed_gpu_planning(mon
 @pytest.mark.parametrize("alias,options", [
     ("deepseek-v4-flash", {}),
     ("mimo-v2.6-pro-mopd", {}),
+    ("mimo-v2.6-flash-mopd", {}),
     ("mimo-v2.6-flash-rl", {}),
     ("kimi-k3", {"draft_checkpoint": Path("dspark")}),
     ("nemotron-bolt-24gb", {"draft_checkpoint": Path("lilicorr")}),

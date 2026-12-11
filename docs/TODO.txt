@@ -423,8 +423,8 @@
 
 [ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
     `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
-    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, `mimo_v2`,
-    and `step5`, which pass `correction_bias` without `num_valid_tokens`; and
+    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, and `step5`,
+    which pass `correction_bias` without `num_valid_tokens`; and
     `qwen38`, which calls unbiased `PreparedRouter` without
     `num_valid_tokens`). Plain-scale DeepSeek V4.1 checkpoints require SM103
     MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4

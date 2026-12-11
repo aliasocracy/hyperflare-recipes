@@ -208,3 +208,143 @@ def test_compiled_window_replay_commits_only_accepted_tokens(window, dimension, 
             assert torch.cuda.memory_allocated(device) == allocated
             starts.add_(counts)
         graph.reset()
+
+
+def window_config(*, heads=4, kv_heads=2, key_dim=64, value_dim=64, hidden=512, window=1024, layers=1):
+    """A single-kind windowed attention config whose local width matches the geometry."""
+    from types import SimpleNamespace
+
+    geometry = SimpleNamespace(heads=heads, kv_heads=kv_heads, key_dim=key_dim, value_dim=value_dim,
+                               rotary_dim=32, theta=10000., window=window, sink=False,
+                               local=lambda shard: (heads, kv_heads))
+    chunk = SimpleNamespace(query_rows=heads * key_dim, key_rows=kv_heads * key_dim,
+                            value_rows=kv_heads * value_dim,
+                            padded_rows=heads * key_dim + kv_heads * (key_dim + value_dim))
+    return SimpleNamespace(layers=layers, attention=lambda layer: geometry,
+                           text={"hidden_size": hidden}, qkv_chunks=lambda layer, shard: (chunk,))
+
+
+def test_attention_scratch_sizes_slots_per_token_and_lengths_per_request():
+    """Slots carry one entry per token (absent rows marked -1) and lengths one per request.
+
+    The cache writer's priming run slices the slots example to the rows it writes,
+    so a slots example sized by request count truncated every writer's priming to
+    the first few tokens.
+    """
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.mimo_v2.attention import AttentionScratch
+
+    scratch = AttentionScratch.allocate(window_config(), SimpleNamespace(world_size=1), 24, "cpu", requests=4)
+    assert scratch.slots.shape == (24,) and torch.all(scratch.slots == -1)
+    assert scratch.lengths.shape == (4,)
+
+
+class ConstantProjection:
+    """QKV projection stub returning one fixed non-zero packed row."""
+
+    def __init__(self, source, weight, *, session, name):
+        pass
+
+    def functional(self, *, session):
+        return self
+
+    def __call__(self, source):
+        return torch.full((source.shape[0], 512), 0.25)
+
+
+class FakeOutputProjection:
+    def __init__(self, source, weight, output, *, session, name):
+        self.width = output.shape[-1]
+
+    def functional(self, *, session):
+        return self
+
+    def __call__(self, source):
+        return torch.zeros((source.shape[0], self.width))
+
+
+class FakeReduction:
+    def __init__(self, source, output, *, runtime, coordinator, session, name):
+        self.width = output.shape[-1]
+
+    def functional(self, *, session):
+        return self
+
+    def __call__(self, source):
+        return torch.zeros_like(source)
+
+
+class RecordingKernel:
+    def __init__(self, *args, **kwargs):
+        self.page_tables = []
+
+    def functional(self, *, session, **kwargs):
+        return self
+
+    def __call__(self, query, *, cache_seqlens, page_table, cu_seqlens_q):
+        self.page_tables.append(page_table)
+        return torch.zeros((query.shape[0], query.shape[1], 64))
+
+
+class FakeCacheWriter:
+    def __init__(self, key, value, key_cache, value_cache, slots, *, session, name):
+        self.slots = slots
+
+    def functional(self):
+        return self
+
+
+def verify_attention(*, rows=3, width=8, requests=4):
+    """Build a verify-mode PreparedAttention over a scratch wider than one graph's rows."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.mimo_v2.attention import AttentionScratch, PreparedAttention
+    from hyperflare_recipes.components.paged_batch import Metadata
+
+    tokens = rows * width
+    scratch = AttentionScratch.allocate(window_config(), SimpleNamespace(world_size=1), tokens, "cpu",
+                                        requests=requests)
+    metadata = Metadata.allocate(tokens, rows, 4, "cpu", max_query_tokens=width)
+    metadata.starts.copy_(torch.arange(rows) * width)
+    metadata.lengths.copy_(torch.full((rows,), width, dtype=torch.int32))
+    metadata.state_rows.copy_(torch.arange(rows))
+    metadata.requests.copy_(torch.repeat_interleave(torch.arange(rows), width))
+    metadata.positions.copy_(torch.arange(tokens))
+    metadata.query_start_loc.copy_(torch.arange(rows + 1) * width)
+    weights = SimpleNamespace(qkv=torch.zeros((512, 512)), output=torch.zeros((512, 256)), sink=None)
+    pool = SimpleNamespace(
+        cache=lambda layer, kind: torch.zeros((4, 1024, 2, 64), dtype=torch.float8_e4m3fn),
+        reserved_region=lambda name: torch.zeros((8, 128, 2, 64), dtype=torch.float8_e4m3fn))
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr("hyperflare_recipes.recipes.mimo_v2.attention.BlockFP8Projection", ConstantProjection)
+        patched.setattr("hyperflare_recipes.recipes.mimo_v2.attention.UnquantizedProjection", FakeOutputProjection)
+        patched.setattr("hyperflare_recipes.recipes.mimo_v2.attention.PreparedAllReduce", FakeReduction)
+        patched.setattr("hyperflare_recipes.recipes.mimo_v2.attention.PreparedPagedAttention", RecordingKernel)
+        patched.setattr("hyperflare_recipes.recipes.mimo_v2.attention.PreparedPagedKVWriter", FakeCacheWriter)
+        attention = PreparedAttention(0, weights, window_config(), SimpleNamespace(world_size=1),
+            torch.zeros((tokens, 512)), scratch, metadata, pool, mode="verify", runtime=object(),
+            coordinator=None, session=None, name="test", workspace=None)
+    return attention, scratch, metadata
+
+
+def test_verify_forward_stages_into_the_bound_staging_rows():
+    """Verify staging writes the sliced staging rows and a page table inside their bound.
+
+    The kernel binds the sliced staged_key/staged_value whose page count is one
+    staging page set per request; staging the unbounded scratch buffer would push
+    pages past that bound and stage many extra positions per layer per round.
+    """
+    attention, scratch, metadata = verify_attention(rows=3, width=8, requests=4)
+    reduced, record = attention(torch.zeros((24, 512)), metadata)
+    staging_pages = (1024 + 8 + 127) // 128
+    assert attention.staged_key.shape[0] == 3 * staging_pages
+    kernel_pages = attention.attention.page_tables[-1]
+    assert kernel_pages.shape == (3, staging_pages)
+    assert int(kernel_pages.max()) < attention.staged_key.shape[0]
+    # The staged rows carry the invocation's projected keys and values.
+    assert torch.any(attention.staged_key.float() != 0)
+    assert torch.any(attention.staged_value.float() != 0)
+    # Staging stayed inside the bound slice: the shared buffer's tail is untouched.
+    assert torch.all(scratch.window_key[3 * staging_pages:].float() == 0)
+    assert torch.all(scratch.window_value[3 * staging_pages:].float() == 0)

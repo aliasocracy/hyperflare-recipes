@@ -120,24 +120,25 @@ def test_attention_scratch_views_narrower_kv_layers_over_the_widest_allocation()
     shard = TensorParallelShard(0, 2)
     scratch = AttentionScratch.allocate(c, shard, 16, "cpu", requests=2)
     # The scratch holds the sliding layers' four local KV heads; the global layer views two of them.
-    assert scratch.key.shape == (16, 4, 192) and scratch.value.shape == (16, 4, 128)
     assert scratch.window_key.shape[2:] == (4, 192) and scratch.window_value.shape[2:] == (4, 128)
-    rows = scratch.rows(8)
-    narrow = rows.for_kv_heads(c.attention(0).local(shard)[1])
-    assert narrow.key.shape == (8, 2, 192) and narrow.value.shape == (8, 2, 128)
+    narrow = scratch.for_kv_heads(c.attention(0).local(shard)[1])
     assert narrow.window_key.shape == (*scratch.window_key.shape[:2], 2, 192)
     assert narrow.window_value.shape == (*scratch.window_value.shape[:2], 2, 128)
-    for name in ("key", "value", "window_key", "window_value"):
-        wide, view = getattr(rows, name), getattr(narrow, name)
+    for name in ("window_key", "window_value"):
+        wide, view = getattr(scratch, name), getattr(narrow, name)
         assert view.is_contiguous() and view.data_ptr() == wide.data_ptr()
-    assert narrow.query is rows.query and narrow.attended is rows.attended
-    assert rows.for_kv_heads(4).key.shape == (8, 4, 192)
+    assert scratch.for_kv_heads(4).window_key.shape[2:] == (4, 192)
     with pytest.raises(ValueError, match="must fit"):
-        rows.for_kv_heads(8)
+        scratch.for_kv_heads(8)
 
 
-def test_attention_scratch_requires_shared_query_geometry():
-    c = config(heads=128, kv_heads=(8, 8))
-    text = dict(c.text, swa_head_dim=128)
+def test_attention_scratch_requires_shared_kv_geometry():
+    c = flash_config()
+    text = dict(c.text, swa_v_head_dim=64)
     with pytest.raises(ValueError, match="matching query head counts and head dimensions"):
-        AttentionScratch.allocate(ModelConfig.from_dict(text, checkpoint_ranks=8), TensorParallelShard(0, 2), 4, "cpu")
+        AttentionScratch.allocate(ModelConfig.from_dict(text, checkpoint_ranks=4), TensorParallelShard(0, 2), 4, "cpu")
+    # A differing global/SWA query head count would silently truncate the shared
+    # query and kernel-output examples, so allocation rejects it too.
+    text = dict(c.text, swa_num_attention_heads=32)
+    with pytest.raises(ValueError, match="matching query head counts and head dimensions"):
+        AttentionScratch.allocate(ModelConfig.from_dict(text, checkpoint_ranks=4), TensorParallelShard(0, 2), 4, "cpu")

@@ -65,20 +65,28 @@ class BatchInputs:
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False):
-        def zeros(shape, dtype=torch.int32):
-            return torch.zeros(shape, dtype=dtype, device=device)
+    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False, persistent=False):
+        # Recipes whose graph inputs survive the preparation transient pool into
+        # capture and serving back their uploads with persistent storage.
+        if persistent:
+            from ignition.preparation.persistent import persistent_zeros
+
+            def zeros(shape, dtype=torch.int32):
+                return persistent_zeros(shape, dtype, device)
+        else:
+            def zeros(shape, dtype=torch.int32):
+                return torch.zeros(shape, dtype=dtype, device=device)
 
         return cls(
             zeros((capacity, 8), torch.int64),
-            zeros(capacity) - 1,
+            zeros(capacity).fill_(-1),
             zeros(capacity, torch.int64),
             zeros(1),
             zeros(capacity),
             zeros(tokens, torch.int64),
-            zeros((capacity, blocks)) - 1,
+            zeros((capacity, blocks)).fill_(-1),
             zeros(capacity),
-            prefill_row=zeros(1) - 1 if mixed else None,
+            prefill_row=zeros(1).fill_(-1) if mixed else None,
             steering_scales=zeros(capacity, torch.float32) if steering else None,
         )
 
@@ -96,10 +104,15 @@ class RotaryBatchInputs(BatchInputs):
     prefill_positions: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, mixed=False):
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity, mixed=mixed)
-        return cls(**inputs.buffers(),
-            prefill_positions=torch.zeros((tokens, 3), dtype=torch.int64, device=device))
+    def allocate(cls, tokens, blocks, device, *, capacity, mixed=False, persistent=False):
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity, mixed=mixed, persistent=persistent)
+        if persistent:
+            from ignition.preparation.persistent import persistent_zeros
+
+            positions = persistent_zeros((tokens, 3), torch.int64, device)
+        else:
+            positions = torch.zeros((tokens, 3), dtype=torch.int64, device=device)
+        return cls(**inputs.buffers(), prefill_positions=positions)
 
     def buffers(self):
         """Upload buffers in graph input order: prompt positions follow the token ids."""

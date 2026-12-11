@@ -23,8 +23,6 @@ from ignition.components.capacity import (
     prefill_capacities,
     request_capacity,
 )
-from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
-from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -51,6 +49,7 @@ from hyperflare_recipes.components.image_specs import MIMO_V2_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
@@ -58,6 +57,8 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .recipe import MiMoV2Parameters, RECIPE
+from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from .decoder import PreparedDecoder, Scratch
 from .dflash import SpeculativePreparation
 from .model import DecoderEnvironment
@@ -236,14 +237,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     shard = TensorParallelShard(rank, len(config.devices))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+
+            # Unified memory counts cached checkpoint pages against the GPU; drop them after
+            # loading so tuning's free-memory accounting sees the checkpoint's supply again.
+            paths = manifest.shard_paths
+            if config.dflash:
+                paths += inspect_indexed_checkpoint(manifest.snapshot / "dflash").shard_paths
+            release_page_cache(paths)
     release_unused()
-    sequence = torch.zeros(1, dtype=torch.int64, device=device)
+    sequence = persistent_zeros((1,), torch.int64, device)
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, shard, dflash=config.dflash)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -267,10 +278,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dflash=config.dflash,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=152576, capacity=slots)
-        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        # Graph inputs survive the preparation transient pool into capture and
+        # serving, so their storage is persistent-backed.
+        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots, persistent=True)
+        if config.dflash:
+            # The speculative round's capture example packs every request at its
+            # verification width: the round's post-verification view groups the
+            # hidden rows by request and width, so the example limits must cover
+            # the full width for every row. Serving overwrites these buffers
+            # per request.
+            inputs.query_lengths.fill_(max(config.speculative_widths, default=1))
         admission = AdmissionBuffers.allocate(device, vocab_size=152576, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
-        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        frame = persistent_zeros((1,), torch.int32, device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         coordinator = CollectivePreparation(group)
         hidden = weights.config.text["hidden_size"]
@@ -432,7 +452,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     add(
                         name,
                         forward,
-                        mode,
+                        kind,
                         rows,
                         capacity if mode == "prefill" else 1,
                         (
@@ -445,11 +465,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
-            speculation.sampling_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
-                forward = PreparedParallelDraftRound(speculation, batch, width, name,
-                                                     buffers=speculation.sampling_buffers.cursor(), target_token_capacity=packed)
+                forward = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True, packed_tokens=packed)
         for capacity in reversed(PATCH_CAPACITIES):
@@ -532,6 +550,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         (*fields, "page_tables", *commands.buffers()),
                         enabled=enabled,
                     )
+    # Construction-only references would keep their tensors active in the
+    # transient pool through tuning; clearing them lets the pool's exit after
+    # tuning reclaim the inactive segments. The capture reads forwards and
+    # signatures only.
+    scratch.clear()
+    metadata.clear()
     if progress is not None:
         progress(
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
@@ -540,6 +564,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    # Tuning finalized the arena's bindings; run the registered preparation
+    # releases (the staged-attention replay metadata) before capture. The arena
+    # stays retained as a resource: vision's varlen attention reads its serving
+    # scratch through capture, and the report cites its serving size.
+    arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages
 
@@ -639,7 +668,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     ]
     if speculation is not None:
         disposable.append(speculation.draft_scratch)
-        disposable.append(speculation.sampling_buffers.chunks)
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward

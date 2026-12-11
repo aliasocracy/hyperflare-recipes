@@ -77,6 +77,7 @@ def test_compact_attention_uses_runtime_selected_blocks_and_schedules(monkeypatc
     cu = torch.tensor([0, 1, 1, 2], dtype=torch.int32)
     schedules = torch.zeros(1, 32, dtype=torch.uint8)
     prepared = SimpleNamespace(plan=SimpleNamespace(handle=71), tma=None, decode=False, window=-1,
+        tuning_page_count=1,
         arguments=dict(q=query, output=torch.zeros_like(query), k_cache=torch.zeros(1), v_cache=torch.zeros(1),
             page_table=torch.zeros(3, 1, dtype=torch.int32), cache_seqlens=None, cu_seqlens_q=cu,
             attention_sink_bias=None, k_descale=None, v_descale=None),

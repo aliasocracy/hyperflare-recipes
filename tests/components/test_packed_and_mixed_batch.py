@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -139,6 +140,36 @@ def test_mixed_batch_helpers_and_batch_inputs_allocation():
     assert inputs["mixed"]["token_ids"]["indexing"] == p.PACKED_TOKEN
     assert inputs["mixed"]["prefill_row"]["source"] == p.PREFILL_ROW
     assert inputs["mixed"]["prefill_row"]["indexing"] == p.SCALAR
+
+
+def test_batch_inputs_persistent_backing_is_wired_through(monkeypatch):
+    """The persistent flag backs every upload with persistent storage; the default does not.
+
+    Recipes whose graph inputs survive the preparation transient pool into
+    capture and serving pass persistent=True; the recorder proves every buffer
+    allocates through the persistent path and the Rotary subclass forwards the
+    flag to its base allocation.
+    """
+    import ignition.preparation.persistent as persistent
+
+    allocated = []
+
+    def recording_zeros(shape, dtype=torch.int32, device=None, **kwargs):
+        allocated.append(((shape,) if type(shape) is int else tuple(shape), dtype))
+        return torch.zeros(shape, dtype=dtype, device=device or "cpu")
+
+    monkeypatch.setattr(persistent, "persistent_zeros", recording_zeros)
+    BatchInputs.allocate(64, 4, "cpu", capacity=4)
+    assert not allocated
+    BatchInputs.allocate(64, 4, "cpu", capacity=4, persistent=True)
+    expected = [((4, 8), torch.int64), ((4,), torch.int32), ((4,), torch.int64), ((1,), torch.int32),
+                ((4,), torch.int32), ((64,), torch.int64), ((4, 4), torch.int32), ((4,), torch.int32)]
+    assert Counter(allocated) == Counter(expected)
+    allocated.clear()
+    RotaryBatchInputs.allocate(64, 4, "cpu", capacity=4, persistent=True)
+    assert Counter(allocated) == Counter(expected + [((64, 3), torch.int64)])
+    monkeypatch.undo()
+    assert persistent.persistent_zeros is not recording_zeros
 
 
 def test_gemma4_packed_prefill_and_mixed_config_and_contract(tmp_path):

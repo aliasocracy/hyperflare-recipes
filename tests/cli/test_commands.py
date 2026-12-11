@@ -130,7 +130,7 @@ def test_stream_overlap_flag_is_a_preparation_flag_that_overlapping_recipes_acce
         assert not preparation.resolve_parameters(resolved, serial).stream_overlap.enabled
         assert preparation.resolve_parameters(resolved, parse(["export", model])).stream_overlap.enabled
     # MiMo composes no concurrent branches, so serializing them is rejected rather than ignored.
-    for alias in ("mimo-v2.6-pro-mopd", "mimo-v2.6-flash-rl"):
+    for alias in ("mimo-v2.6-pro-mopd", "mimo-v2.6-flash-mopd", "mimo-v2.6-flash-rl"):
         assert export(alias, "--no-stream-overlap") == 2
         assert f"--no-stream-overlap is not supported by {alias}" in failure(capsys)[0]
 
