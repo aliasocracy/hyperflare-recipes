@@ -98,7 +98,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   export/serving re-verification and remaining targets (`qwen4-35b-a3b`, classic
   MTP, `--prompt-logprobs`, SM120/SM103) are tracked in
   [docs/TODO.txt](../TODO.txt).
-- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
+- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2
+  (including SM121 GB10 `M=33..64` PDL decode hyperconnections —
+  `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
+  DFlash2 exported cores; discrete SM120/SM103 non-regression remains open in
+  [docs/TODO.txt](../TODO.txt));
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
   exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,

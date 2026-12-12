@@ -494,14 +494,14 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Qualify the SM121 `M=33..64` PDL decode hyperconnection path (`DownDsmem16Pdl`
-    and widened `GateNoSyncPdl` in `hyperconnection_decode_pdl.py`, wired in
-    `qwen38/decoder.py` and `qwen38/mtp.py`) via full `ignition export` and live
-    `flare run CORE` serving on GB10 for `qwen3.8-flash` or `qwen4-35b-a3b` at a
-    configuration exercising `M in 33..64` (such as concurrency >= 8 with DFlash2
-    or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
-    exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
-    hardware checks pass.
+[ ] Run a discrete SM120/SM103 non-regression check for the `M=33..64` PDL
+    decode hyperconnection wiring (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
+    in `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
+    `qwen38/mtp.py`, capped at `M <= 32` on SM120/SM103). SM121 GB10 exported-
+    core qualification (`qwen3.8-flash` TP2 with DFlash2 exercising `M=48` and
+    `M=64` via `ignition export` and live `flare run`, plus `M=1..64` CUDA
+    parity tests) is complete; see `docs/models/qwen38.md`. Close once
+    SM120/SM103 hardware non-regression checks pass.
 
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
