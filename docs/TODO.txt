@@ -54,18 +54,26 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Complete multi-GPU exported-core latency qualification for combined MXFP8
-    GDN QKV/Z/B/A projections in Qwen3.8 Flash Next (in_proj_qkvzba in
-    hyperflare_recipes/components/gated_delta.py). Shared loading and execution
-    with 32-row alignment padding across TP1/TP2/TP4 are wired; compare full
-    multi-GPU TP2/TP4 graph latency against separate QKV/Z and B/A projections
-    with stream overlap.
+[ ] Complete TP4 and SM120/SM103 exported-core latency qualification (and
+    resolve the SM121 `M=8192` prefill regression) for combined MXFP8 GDN
+    QKV/Z/B/A projections in Qwen3.8 Flash Next (`in_proj_qkvzba` in
+    `hyperflare_recipes/components/gated_delta.py`). On 2x GB10 (SM121) TP2
+    RoCE exported cores, 32-row-padded `in_proj_qkvzba` (`N=8256`) matches or
+    slightly beats separate `in_proj_qkvz` (`N=8192`) + `in_proj_ba` (`N=48`)
+    across decode (`M=8..64`, -36 launches/step), but regresses by +40.47 ms
+    (+48.2%, 124.40 vs 83.93 ms across 36 GDN layers; +39.0 ms end-to-end 8.6k
+    prefill wall time) at `M=8192` prefill because `N=8256` misses 128-column
+    dense GEMM alignment. Close once TP4/SM120/SM103 are measured and the
+    prefill regression is resolved or explicitly bounded.
 
-[ ] Complete multi-GPU exported-core replay and graph-latency qualification for
-    Qwen3.8 Flash Next QSA fused MRoPE + paged KV cache write
-    (hyperflare_recipes/components/head_norm_rope.py, alongside existing qsa_gate_mask). Single-GPU
-    SM120 parity and CUDA-graph microbenchmarks are verified; complete multi-GPU
-    TP/RoCE and SM103/SM121 exported-core validation remains.
+[ ] Complete remaining SM120 multi-GPU TP/RoCE, SM103, and TP4 exported-core
+    replay and graph-latency qualification for Qwen3.8 Flash Next QSA fused
+    MRoPE + paged KV cache write (`hyperflare_recipes/components/head_norm_rope.py`,
+    alongside existing `qsa_gate_mask`). Single-GPU SM120 parity/microbenchmarks
+    and 2x GB10 (SM121) TP2 RoCE exported-core validation (105/105 CUDA parity
+    tests; -11.0% to -44.2% QSA MRoPE+KV-write GPU time across `M=2..8192`,
+    eliminating 12 `PagedKVWriteKernel` launches/step and saving 0.719 ms/chunk
+    at `M=8192`) are verified.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
