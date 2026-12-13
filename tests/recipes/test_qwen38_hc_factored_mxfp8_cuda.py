@@ -89,6 +89,15 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
+    from b12x._lib.utils.device import get_active_sm_count
+
+    if rows >= 1024 and get_active_sm_count(device) >= 48:
+        assert "N_PROD" in nn_spec[1]
+        assert nn_spec[1].get("launch_cooperative_grid") is True
+        assert nn_spec[3]["BM"] == 1
+    elif rows < 1024:
+        assert "N_PROD" not in nn_spec[1]
+        assert nn_spec[3]["BM"] == 8
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
         state, block, inj, gain, down_w, spec=ref_spec,
@@ -259,6 +268,12 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     nn_spec = warmup_tiled_combine_down_no_norm(
         state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
     )
+    from b12x._lib.utils.device import get_active_sm_count
+
+    if get_active_sm_count(device) >= 48:
+        assert "N_PROD" in nn_spec[1]
+        assert nn_spec[1].get("launch_cooperative_grid") is True
+        assert nn_spec[3]["BM"] == 1
     _, _, ref_bot1, ref_inj1 = launch_tiled_combine_down(state1, block, inj, gain1, down_w1, spec=ref_spec)
     _, _, nn_bot1, nn_inj1 = launch_tiled_combine_down_no_norm(state1, block, inj, gain1, down_w1, spec=nn_spec)
     torch.testing.assert_close(nn_bot1, ref_bot1, atol=0.0, rtol=0.0)
@@ -1192,3 +1207,186 @@ def test_sm121_hc_gate_bf16_and_mxfp8_feeds_real_prepared_gdn_parity_and_graph()
         torch.testing.assert_close(out_ba_fused, ref_ba, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(out_qkvz_fused, ref_qkvz, rtol=5e-2, atol=5e-2)
         graph.reset()
+
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,rows,down_rows,has_next_injection,fuse_mlp",
+    [
+        (2560, 320, 4100, 336, True, True),
+        (2560, 320, 4096, 320, False, False),
+        (2560, 320, 16384, 336, True, False),
+        (2048, 256, 4100, 272, True, True),
+        (2048, 256, 4096, 256, False, False),
+        (2048, 256, 16384, 272, True, False),
+    ],
+)
+def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
+    hidden: int,
+    rank: int,
+    rows: int,
+    down_rows: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+):
+    from b12x._lib.utils.device import get_active_sm_count
+    from cuda.bindings import driver as cuda_drv
+    from ignition.preparation.compilation import compile_forward
+
+    device = _require_sm121(rank)
+    if get_active_sm_count(device) < 48:
+        pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
+
+    torch.manual_seed(101 + hidden + rows + int(has_next_injection) + int(fuse_mlp))
+    streams = 4
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+
+    if fuse_mlp:
+        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
+        shared_gate = packed_buf[:, 256:257]
+    else:
+        shared_proj = None
+        shared_gate = None
+
+    comb_d = torch.empty_like(state)
+    norm_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+
+    ref_spec = warmup_tiled_combine_down(
+        state, block, inj, gain, down_w, comb_d, norm_d, bot_d,
+        eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb_d, bot_d,
+        eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
+    )
+    assert "N_PROD" in nn_spec[1]
+    assert nn_spec[1].get("launch_cooperative_grid") is True
+    assert nn_spec[3]["BM"] == 1
+
+    out_comb = torch.full_like(state, float("nan"))
+    out_inv_rms = torch.full((rows, streams), float("nan"), dtype=torch.float32, device=device)
+    out_bot = torch.full((rows, rank), float("nan"), dtype=torch.bfloat16, device=device)
+    out_inj = (
+        torch.full((rows, streams), float("nan"), dtype=torch.bfloat16, device=device)
+        if has_next_injection
+        else None
+    )
+
+    def pc_step():
+        c, ir, b, ni = launch_tiled_combine_down_no_norm(
+            state,
+            block,
+            inj,
+            gain,
+            down_w,
+            spec=nn_spec,
+            shared_projected=shared_proj,
+            shared_gate=shared_gate,
+        )
+        out_comb.copy_(c)
+        out_inv_rms.copy_(ir)
+        out_bot.copy_(b)
+        if has_next_injection:
+            assert ni is not None
+            out_inj.copy_(ni)
+        else:
+            assert ni is None
+
+    compiled = compile_forward(pc_step)
+    compiled()
+    torch.cuda.synchronize(device)
+
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with track_capture_min_compute_sms() as sm_tracker:
+        with torch.cuda.graph(graph):
+            compiled()
+    torch.cuda.synchronize(device)
+    assert sm_tracker["min_compute_sms"] >= 48
+
+    # Verify the captured CUDA Graph preserves CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 1 on the PC kernel node
+    # and introduces no snapshot copy from Inductor mutation fallback.
+    raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
+    err, _empty, count = cuda_drv.cuGraphGetNodes(raw_graph)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS and count > 0
+    err, nodes, _ = cuda_drv.cuGraphGetNodes(raw_graph, count)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    coop_nodes = 0
+    kernel_names: list[bytes] = []
+    for node in nodes:
+        err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
+        if err_t == cuda_drv.CUresult.CUDA_SUCCESS and ntype == cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            err_p, params = cuda_drv.cuGraphKernelNodeGetParams(node)
+            assert err_p == cuda_drv.CUresult.CUDA_SUCCESS
+            err_n, name = cuda_drv.cuFuncGetName(params.func)
+            assert err_n == cuda_drv.CUresult.CUDA_SUCCESS
+            kernel_names.append(bytes(name))
+            err_a, attr = cuda_drv.cuGraphKernelNodeGetAttribute(
+                node, cuda_drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+            )
+            if err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1:
+                coop_nodes += 1
+    assert coop_nodes == 1, f"expected 1 cooperative kernel node, got {coop_nodes} ({kernel_names})"
+    assert not any(b"snapshot" in name for name in kernel_names), f"unexpected snapshot node: {kernel_names}"
+
+    ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        spec=ref_spec,
+        shared_projected=shared_proj,
+        shared_gate=shared_gate,
+    )
+
+    # Independent PyTorch FP32 reference.
+    if fuse_mlp:
+        sg_f = torch.sigmoid(shared_gate.float()).to(torch.bfloat16).float()
+        blk_eff = (block.float() + (shared_proj.float() * sg_f).to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    else:
+        blk_eff = block.float()
+    inj_s = 2.0 * torch.sigmoid(inj.float() * (1.0 / streams))
+    pt_comb = (state.float().view(rows, streams, hidden) + inj_s[:, :, None] * blk_eff[:, None, :]).to(torch.bfloat16)
+    pt_inv_rms = torch.rsqrt(pt_comb.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+    pt_norm = (pt_comb.float() * pt_inv_rms * gain.view(1, streams, hidden)).to(torch.bfloat16).view(rows, streams * hidden)
+    out_rows = rank + (streams if has_next_injection else 0)
+    pt_down = (pt_norm.float() @ down_w[:out_rows].float().t()).to(torch.bfloat16)
+    pt_scaled = (pt_down[:, :rank].float() * (1.0 / streams)).to(torch.bfloat16).float()
+    pt_bot = (pt_scaled * torch.sigmoid(pt_scaled)).to(torch.bfloat16)
+
+    # Replay twice from NaN-poisoned outputs to verify zero allocations and clean flag resets.
+    for _ in range(2):
+        out_comb.fill_(float("nan"))
+        out_inv_rms.fill_(float("nan"))
+        out_bot.fill_(float("nan"))
+        if out_inj is not None:
+            out_inj.fill_(float("nan"))
+        before_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_allocs
+
+        torch.testing.assert_close(out_comb, ref_comb, atol=0.0, rtol=0.0)
+        reconstructed_norm = (
+            out_comb.float().view(rows, streams, hidden)
+            * out_inv_rms[:, :, None]
+            * gain.view(1, streams, hidden)
+        ).to(torch.bfloat16).view_as(ref_norm)
+        torch.testing.assert_close(reconstructed_norm, ref_norm, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, ref_bot, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, pt_bot, atol=2e-2, rtol=2e-2)
+        if has_next_injection:
+            torch.testing.assert_close(out_inj, ref_inj, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(out_inj, pt_down[:, rank:].contiguous(), atol=2e-2, rtol=2e-2)
+
+    graph.reset()

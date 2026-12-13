@@ -690,3 +690,121 @@ def test_kimi3_cross_layer_register_parallel_enforces_reserve_sms(monkeypatch):
 
     arena_ok = _run_case(prev_moe_reserve=6, pipe_blocks=6)
     assert arena_ok.reserve_sms_floor == 6
+
+
+def test_sm121_pc_combine_down_config_bounds_active_sms_and_arch_isolation(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    cuda0 = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
+
+    for tokens in (1024, 4096, 8192, 16384):
+        cfg_320 = hc_comb._sm121_pc_combine_down_config(tokens, 2560, 320, cuda0)
+        cfg_256 = hc_comb._sm121_pc_combine_down_config(tokens, 2048, 256, cuda0)
+        assert cfg_320 == (18, 26, 3, 36, 48)
+        assert cfg_256 == (24, 36, 2, 48, 48)
+        assert cfg_320[0] + cfg_320[1] * cfg_320[2] <= 2 * cfg_320[4]
+        assert cfg_256[0] + cfg_256[1] * cfg_256[2] <= 2 * cfg_256[4]
+
+    for bad_tokens in (256, 512, 1023, 16385, 32768):
+        assert hc_comb._sm121_pc_combine_down_config(bad_tokens, 2560, 320, cuda0) is None
+        assert hc_comb._sm121_pc_combine_down_config(bad_tokens, 2048, 256, cuda0) is None
+    for bad_pair in ((2560, 256), (2048, 320), (3072, 384), (4096, 512)):
+        assert hc_comb._sm121_pc_combine_down_config(4096, bad_pair[0], bad_pair[1], cuda0) is None
+
+    # Active SM count < 48 (e.g., Green Context / MPS partition) must fall back cleanly.
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, torch.device("cpu")) is None
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) is None
+
+    # SM120 and SM103 must never select the SM121 producer-consumer path.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 128)
+    for cap in ((12, 0), (10, 3)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) is None
+
+
+def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupancy(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda:0")
+
+        def stride(self, dim):
+            s = 1
+            for d in self.shape[dim + 1 :]:
+                s *= d
+            return s
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(hc_comb.torch, "empty", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.bfloat16)))
+    monkeypatch.setattr(hc_comb.torch, "zeros", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.int32)))
+
+    tokens, hidden, lowrank = 4096, 2560, 320
+    state = _FakeCudaTensor((tokens, 4 * hidden))
+    block = _FakeCudaTensor((tokens, hidden))
+    inj = _FakeCudaTensor((tokens, 4))
+    gain = _FakeCudaTensor((4 * hidden,), torch.float32)
+    down_w = _FakeCudaTensor((lowrank + 4, 4 * hidden))
+    comb = _FakeCudaTensor((tokens, 4 * hidden))
+    bot = _FakeCudaTensor((tokens, lowrank))
+
+    warmed = []
+
+    def fake_warmup(fn, args, grid, **opts):
+        warmed.append((fn, grid, dict(opts)))
+        return SimpleNamespace(fn=fn)
+
+    monkeypatch.setattr(hc_comb, "warmup_triton", fake_warmup)
+
+    # Case 1: active_sms == 48, but compiled occupancy reports only 1 block/SM (48 < 96) -> fallback to lockstep.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 1)
+    warmed.clear()
+    spec_fallback = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "N_PROD" not in spec_fallback[1]
+    assert "launch_cooperative_grid" not in spec_fallback[1]
+    assert spec_fallback[0] == ((tokens // 32) * 4, 1, 1)
+    assert spec_fallback[3]["BM"] == 8
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]
+
+    # Case 2: active_sms == 48 and compiled occupancy reports 2 blocks/SM (96 >= 96) -> select cooperative PC.
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    warmed.clear()
+    spec_pc = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert spec_pc[0] == (96, 1, 1)
+    assert spec_pc[1]["N_PROD"] == 18
+    assert spec_pc[1]["launch_cooperative_grid"] is True
+    assert spec_pc[3]["BM"] == 1
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._reduce_down_partial_silu_row1.fn,
+    ]
+
+    # Case 3: active_sms == 40 (< 48, e.g., green context) -> skips PC compilation entirely and uses lockstep.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
+    warmed.clear()
+    spec_gc = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "N_PROD" not in spec_gc[1]
+    assert spec_gc[3]["BM"] == 8
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]

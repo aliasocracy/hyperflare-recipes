@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x._lib.utils.device import get_active_sm_count
 from ignition.preparation.triton import warmup_triton
 
 # Bind fixed SM120 launch configurations to each kernel via single-Config autotune decorators
@@ -709,6 +710,389 @@ def _combine_norm_down_tiled_split4_no_norm(
         tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
 
 
+# SM121 (GB10, 48 SMs, 2 CTAs/SM -> 96 concurrent CTAs) producer-consumer schedules for
+# no-norm combine-down, keyed by (hidden, lowrank) -> (n_prod, n_cons_groups, n_split, window).
+# Each entry launches cooperatively with N_PROD + N_CONS_GROUPS * N_SPLIT == 96 CTAs only when
+# active SM count >= 48 and cuOccupancyMaxActiveBlocksPerMultiprocessor confirms full residency.
+_SM121_PC_SCHEDULE: dict[tuple[int, int], tuple[int, int, int, int]] = {
+    (2560, 320): (18, 26, 3, 36),
+    (2048, 256): (24, 36, 2, 48),
+}
+_SM121_PC_MIN_TOKENS = 1024
+_SM121_PC_MAX_TOKENS = 16384
+_SM121_PC_MIN_SMS = 48
+_PC_SPIN_TIMEOUT_NS = tl.constexpr(5_000_000_000)
+
+
+def _sm121_pc_combine_down_config(
+    tokens: int,
+    hidden: int,
+    lowrank: int,
+    device: torch.device,
+) -> tuple[int, int, int, int, int] | None:
+    if device.type != "cuda":
+        return None
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        return None
+    if not (_SM121_PC_MIN_TOKENS <= tokens <= _SM121_PC_MAX_TOKENS):
+        return None
+    cfg = _SM121_PC_SCHEDULE.get((hidden, lowrank))
+    if cfg is None:
+        return None
+    active_sms = int(get_active_sm_count(device))
+    if active_sms < _SM121_PC_MIN_SMS:
+        return None
+    return (*cfg, active_sms)
+
+
+def _pc_compiled_blocks_per_sm(compiled: object) -> int:
+    """Query actual resident CTAs/SM for a compiled Triton kernel without launching it."""
+    from cuda.bindings import driver as cuda
+
+    init_handles = getattr(compiled, "_init_handles", None)
+    if callable(init_handles):
+        init_handles()
+    function = int(getattr(compiled, "function", 0) or 0)
+    if function <= 0:
+        return 0
+    metadata = compiled.metadata
+    err, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        cuda.CUfunction(function),
+        int(metadata.num_warps) * 32,
+        int(metadata.shared),
+    )
+    if err != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) <= 0:
+        return 0
+    return int(blocks_per_sm)
+
+
+def _record_pc_cooperative_capture(compiled: object, total_ctas: int) -> None:
+    """Record fixed cooperative grid policy and min_compute_sms during graph capture."""
+    from b12x._lib.utils import device as b12x_device
+
+    min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
+    min_sms_active = bool(getattr(min_sms_local, "stack", None))
+    record_policy = None
+    policy_active = False
+    try:
+        from ignition.runtime_patches import static_triton as _static_triton
+
+        policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
+        policy_active = bool(getattr(policy_local, "stack", None))
+        record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
+    except ImportError:
+        pass
+    if not min_sms_active and not (policy_active and callable(record_policy)):
+        return
+    init_handles = getattr(compiled, "_init_handles", None)
+    if callable(init_handles):
+        init_handles()
+    if min_sms_active:
+        blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
+        if blocks_per_sm <= 0:
+            raise RuntimeError(
+                f"cooperative combine-down kernel has invalid occupancy blocks_per_sm={blocks_per_sm}"
+            )
+        required_sms = (int(total_ctas) + blocks_per_sm - 1) // blocks_per_sm
+        b12x_device.record_min_compute_sms(required_sms)
+    if policy_active and callable(record_policy):
+        function = int(getattr(compiled, "function", 0) or 0)
+        if function <= 0:
+            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+        record_policy(function, "fixed")
+
+
+@triton.jit
+def _ld_acquire_i32(ptr):
+    return tl.inline_asm_elementwise(
+        asm="ld.acquire.gpu.global.u32 $0, [$1];",
+        constraints="=r,l",
+        args=[ptr],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _read_globaltimer_u64(dummy):
+    return tl.inline_asm_elementwise(
+        asm="mov.u64 $0, %globaltimer;",
+        constraints="=l,r",
+        args=[dummy],
+        dtype=tl.uint64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _ld_acquire_sleep_or_trap_i32(ptr, start_ns, timeout_ns):
+    return tl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .u64 %now, %dt; .reg .pred %to; "
+            "mov.u64 %now, %globaltimer; "
+            "sub.u64 %dt, %now, $2; "
+            "setp.gt.u64 %to, %dt, $3; "
+            "@%to trap; "
+            "nanosleep.u32 64; "
+            "ld.acquire.gpu.global.u32 $0, [$1]; }"
+        ),
+        constraints="=r,l,l,l",
+        args=[ptr, start_ns, timeout_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+def _combine_norm_down_pc_splitn_no_norm(
+    STATE,
+    BLOCK,
+    PROJ_SHARED,
+    SHARED_GATE,
+    INJ,
+    GAIN,
+    DOWN_W,
+    COMBINED,
+    INV_RMS,
+    PARTIAL,
+    FLAGS,
+    ROWS,
+    INJ_STRIDE,
+    SHARED_GATE_STRIDE,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    DOWN_ROWS: tl.constexpr,
+    OUT_ROWS: tl.constexpr,
+    FUSE_MLP: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    BK_P1: tl.constexpr,
+    CHECK_M: tl.constexpr,
+    BN0: tl.constexpr,
+    N_PROD: tl.constexpr,
+    N_CONS_GROUPS: tl.constexpr,
+    N_SPLIT: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    """Producer-consumer SM-partitioned no-norm combine_norm + down projection for SM121.
+
+    N_PROD producer CTAs run Pass 1 (residual combine + RMS) into L2-hot COMBINED while
+    N_CONS_GROUPS * N_SPLIT consumer CTAs run Pass 2 (down projection) concurrently across
+    disjoint BN0-column slices of each tile. A bounded WINDOW-slot monotonic counter ring
+    in FLAGS prevents producers from evicting unconsumed COMBINED tiles from L2 while
+    preserving bit-exact Pass 1/Pass 2 rounding and FP32 partial accumulation order.
+    """
+    raw_pid = tl.program_id(0)
+    num_m = tl.cdiv(ROWS, BM)
+    total_tiles = num_m * S
+    STRIDE_GEN: tl.constexpr = N_SPLIT + 1
+
+    if raw_pid < N_PROD:
+        for t in range(raw_pid, total_tiles, N_PROD):
+            slot = t % WINDOW
+            base = (t // WINDOW) * STRIDE_GEN
+            if t >= WINDOW:
+                v = _ld_acquire_i32(FLAGS + slot)
+                if v != base:
+                    t0 = _read_globaltimer_u64(raw_pid)
+                    timeout = tl.full((), _PC_SPIN_TIMEOUT_NS, dtype=tl.uint64)
+                    while v != base:
+                        v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout)
+            pid_m = (num_m - 1) - (t // S)
+            stream = t % S
+            m0 = pid_m * BM
+            ms = m0 + tl.arange(0, BM)
+            mm = (ms >= 0) & (ms < ROWS)
+            ms64 = ms.to(tl.int64)
+
+            logit = tl.load(INJ + ms64 * INJ_STRIDE + stream, mask=mm, other=0.0).to(tl.float32)
+            scale = 2.0 * tl.sigmoid(logit * (1.0 / S))
+            if FUSE_MLP:
+                sg = (
+                    tl.sigmoid(tl.load(SHARED_GATE + ms64 * SHARED_GATE_STRIDE, mask=mm, other=0.0).to(tl.float32))
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
+                )
+            else:
+                sg = tl.zeros((BM,), dtype=tl.float32)
+
+            st_ptr = tl.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            blk_ptr = tl.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            cb_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            if FUSE_MLP:
+                sh_ptr = tl.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            sq = tl.zeros((BM,), dtype=tl.float32)
+            for _ in range(0, H, BK_P1):
+                if CHECK_M:
+                    bl = tl.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                    st = tl.load(
+                        st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    if FUSE_MLP:
+                        sh = tl.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                        b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+                    else:
+                        b = bl
+                    c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
+                    tl.store(cb_ptr, c, boundary_check=(0,))
+                else:
+                    bl = tl.load(blk_ptr).to(tl.float32)
+                    st = tl.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
+                    if FUSE_MLP:
+                        sh = tl.load(sh_ptr).to(tl.float32)
+                        b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+                    else:
+                        b = bl
+                    c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
+                    tl.store(cb_ptr, c)
+                cf = c.to(tl.float32)
+                sq += tl.sum(cf * cf, axis=1)
+                st_ptr = tl.advance(st_ptr, (0, BK_P1))
+                blk_ptr = tl.advance(blk_ptr, (0, BK_P1))
+                cb_ptr = tl.advance(cb_ptr, (0, BK_P1))
+                if FUSE_MLP:
+                    sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
+            inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
+            tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
+            # Ensure all threads finish COMBINED and INV_RMS stores before thread 0 releases the slot.
+            tl.debug_barrier()
+            tl.atomic_add(FLAGS + slot, 1, sem="release")
+    else:
+        cid = raw_pid - N_PROD
+        group_id = cid // N_SPLIT
+        col_slice = cid % N_SPLIT
+        col0 = col_slice * BN0
+        k = tl.arange(0, BK)
+        cols = tl.arange(0, BN0)
+        for t in range(group_id, total_tiles, N_CONS_GROUPS):
+            slot = t % WINDOW
+            base = (t // WINDOW) * STRIDE_GEN
+            want_min = base + 1
+            v = _ld_acquire_i32(FLAGS + slot)
+            if v < want_min:
+                t0 = _read_globaltimer_u64(raw_pid)
+                timeout = tl.full((), _PC_SPIN_TIMEOUT_NS, dtype=tl.uint64)
+                while v < want_min:
+                    v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout)
+            pid_m = (num_m - 1) - (t // S)
+            stream = t % S
+            m0 = pid_m * BM
+            ms = m0 + tl.arange(0, BM)
+            mm = (ms >= 0) & (ms < ROWS)
+            ms64 = ms.to(tl.int64)
+            g_base = stream * H
+            inv_rms = tl.load(INV_RMS + ms64 * S + stream, mask=mm, other=0.0)
+            pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
+
+            c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
+            acc = tl.zeros((BM, BN0), dtype=tl.float32)
+            for k0 in range(0, H, BK):
+                if CHECK_M:
+                    c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                else:
+                    c = tl.load(c_ptr).to(tl.float32)
+                g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
+                n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
+                acc = tl.dot(
+                    n,
+                    tl.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
+                    acc,
+                )
+                c_ptr = tl.advance(c_ptr, (0, BK))
+                w_ptr = tl.advance(w_ptr, (BK, 0))
+            tl.store(
+                PARTIAL + pbase + (col0 + cols)[None, :],
+                acc,
+                mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS),
+            )
+            # When N_SPLIT == 2 and OUT_ROWS includes the 4 next-injection rows past 2 * BN0
+            # (R=256, OUT_ROWS=260), slice 1 folds that narrow tail with a 16-column dot tile.
+            if (N_SPLIT == 2) and (OUT_ROWS > 2 * BN0):
+                if col_slice == 1:
+                    c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+                    wt_ptr = tl.make_block_ptr(
+                        DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 2 * BN0), (BK, 16), (0, 1)
+                    )
+                    acct = tl.zeros((BM, 16), dtype=tl.float32)
+                    for k0 in range(0, H, BK):
+                        if CHECK_M:
+                            c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                        else:
+                            c = tl.load(c_ptr).to(tl.float32)
+                        g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
+                        n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
+                        acct = tl.dot(
+                            n,
+                            tl.load(wt_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
+                            acct,
+                        )
+                        c_ptr = tl.advance(c_ptr, (0, BK))
+                        wt_ptr = tl.advance(wt_ptr, (BK, 0))
+                    ct = tl.arange(0, 16)
+                    tl.store(
+                        PARTIAL + pbase + (2 * BN0 + ct)[None, :],
+                        acct,
+                        mask=mm[:, None] & ((2 * BN0 + ct)[None, :] < OUT_ROWS),
+                    )
+            tl.debug_barrier()
+            tl.atomic_add(FLAGS + slot, 1, sem="release")
+
+
+@triton.autotune(configs=[_TILED_REDUCE_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _reduce_down_partial_silu_row1(
+    PARTIAL,
+    BOTTLENECK,
+    INJ_OUT,
+    ROWS,
+    OUT_ROWS: tl.constexpr,
+    R: tl.constexpr,
+    S: tl.constexpr,
+    HAS_NEXT_INJ: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Single-pass row-wise cross-stream FP32 partial reduction + BF16-rounded ScaledSilu."""
+    tl.static_assert(OUT_ROWS <= 512)
+    pid = tl.program_id(0)
+    ms = pid * BM + tl.arange(0, BM)
+    mm = ms < ROWS
+    ms64 = ms.to(tl.int64)
+    r0 = (ms64 * S + 0)[:, None] * OUT_ROWS
+    r1 = (ms64 * S + 1)[:, None] * OUT_ROWS
+    r2 = (ms64 * S + 2)[:, None] * OUT_ROWS
+    r3 = (ms64 * S + 3)[:, None] * OUT_ROWS
+    BN: tl.constexpr = 512 if OUT_ROWS > 256 else 256
+    c = tl.arange(0, BN)
+    m2 = mm[:, None] & (c[None, :] < OUT_ROWS)
+    a = (
+        tl.load(PARTIAL + r0 + c[None, :], mask=m2, other=0.0, eviction_policy="evict_first")
+        + tl.load(PARTIAL + r1 + c[None, :], mask=m2, other=0.0, eviction_policy="evict_first")
+        + tl.load(PARTIAL + r2 + c[None, :], mask=m2, other=0.0, eviction_policy="evict_first")
+        + tl.load(PARTIAL + r3 + c[None, :], mask=m2, other=0.0, eviction_policy="evict_first")
+    )
+    s0 = (a.to(tl.bfloat16).to(tl.float32) * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
+    tl.store(
+        BOTTLENECK + ms64[:, None] * R + c[None, :],
+        (s0 * tl.sigmoid(s0)).to(tl.bfloat16),
+        mask=mm[:, None] & (c[None, :] < R),
+        eviction_policy="evict_first",
+    )
+    if HAS_NEXT_INJ:
+        j = c - R
+        mj = mm[:, None] & (c[None, :] >= R) & (c[None, :] < OUT_ROWS)
+        tl.store(
+            INJ_OUT + ms64[:, None] * 4 + j[None, :],
+            a.to(tl.bfloat16),
+            mask=mj,
+            eviction_policy="evict_first",
+        )
+
 def _validate_tiled_combine_down_warmup(
     state: torch.Tensor,
     block_output: torch.Tensor,
@@ -876,6 +1260,84 @@ def warmup_tiled_combine_down_no_norm(
     )
 
 
+
+@torch.library.custom_op(
+    "flare::hc_combine_down_pc_splitn",
+    mutates_args=("combined", "inv_rms", "partial", "flags"),
+)
+def _hc_combine_down_pc_splitn(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    combined: torch.Tensor,
+    inv_rms: torch.Tensor,
+    partial: torch.Tensor,
+    flags: torch.Tensor,
+    tokens: int,
+    inj_stride: int,
+    shared_gate_stride: int,
+    eps: float,
+    hidden: int,
+    streams: int,
+    down_rows: int,
+    out_rows: int,
+    bn0: int,
+    fuse_mlp: bool,
+    bm: int,
+    bk: int,
+    bk_p1: int,
+    check_m: bool,
+    n_prod: int,
+    n_cons_groups: int,
+    n_split: int,
+    window: int,
+) -> None:
+    total_ctas = n_prod + n_cons_groups * n_split
+    compiled = _combine_norm_down_pc_splitn_no_norm[(total_ctas,)](
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        inv_rms,
+        partial,
+        flags,
+        tokens,
+        inj_stride,
+        shared_gate_stride,
+        EPS=eps,
+        H=hidden,
+        S=streams,
+        DOWN_ROWS=down_rows,
+        OUT_ROWS=out_rows,
+        BN0=bn0,
+        FUSE_MLP=fuse_mlp,
+        BM=bm,
+        BK=bk,
+        BK_P1=bk_p1,
+        CHECK_M=check_m,
+        enable_fp_fusion=False,
+        N_PROD=n_prod,
+        N_CONS_GROUPS=n_cons_groups,
+        N_SPLIT=n_split,
+        WINDOW=window,
+        launch_cooperative_grid=True,
+    )
+    _record_pc_cooperative_capture(compiled, total_ctas)
+
+
+@_hc_combine_down_pc_splitn.register_fake
+def _fake_hc_combine_down_pc_splitn(*args, **kwargs) -> None:
+    return None
+
+
 def launch_tiled_combine_down_no_norm(
     state: torch.Tensor,
     block_output: torch.Tensor,
@@ -909,23 +1371,59 @@ def launch_tiled_combine_down_no_norm(
     next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
-    torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
-        state,
-        block_output,
-        proj,
-        gate,
-        injection_logits,
-        norm_gain,
-        down_weight,
-        combined,
-        inv_rms,
-        partial,
-        tokens,
-        injection_logits.stride(0),
-        gate.stride(0),
-        **cn_options,
-    )
-    torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
+    use_pc = "N_PROD" in cn_options
+    red_kernel = _reduce_down_partial_silu_row1 if use_pc else _reduce_down_partial_silu
+    if use_pc:
+        flags = torch.zeros((cn_options["WINDOW"],), dtype=torch.int32, device=device)
+        _hc_combine_down_pc_splitn(
+            state,
+            block_output,
+            proj,
+            gate,
+            injection_logits,
+            norm_gain,
+            down_weight,
+            combined,
+            inv_rms,
+            partial,
+            flags,
+            tokens,
+            injection_logits.stride(0),
+            gate.stride(0),
+            float(cn_options["EPS"]),
+            int(cn_options["H"]),
+            int(cn_options["S"]),
+            int(cn_options["DOWN_ROWS"]),
+            int(cn_options["OUT_ROWS"]),
+            int(cn_options["BN0"]),
+            bool(cn_options["FUSE_MLP"]),
+            int(cn_options["BM"]),
+            int(cn_options["BK"]),
+            int(cn_options["BK_P1"]),
+            bool(cn_options["CHECK_M"]),
+            int(cn_options["N_PROD"]),
+            int(cn_options["N_CONS_GROUPS"]),
+            int(cn_options["N_SPLIT"]),
+            int(cn_options["WINDOW"]),
+        )
+    else:
+        torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
+            state,
+            block_output,
+            proj,
+            gate,
+            injection_logits,
+            norm_gain,
+            down_weight,
+            combined,
+            inv_rms,
+            partial,
+            tokens,
+            injection_logits.stride(0),
+            gate.stride(0),
+            **cn_options,
+        )
+    torch.library.wrap_triton(red_kernel)[red_grid](
         partial,
         bottleneck,
         bottleneck if next_injection is None else next_injection,
@@ -1004,15 +1502,14 @@ def warmup_tiled_combine_down(
         has_next_injection=has_next_injection,
         normalized=normalized if write_normalized else None,
     )
+    pc_cfg = None if write_normalized else _sm121_pc_combine_down_config(tokens, hidden, lowrank, state.device)
     if not write_normalized and lowrank >= 128:
-        # BN0=128 eliminates the 58-spill register overflow of BN0=256+tail on SM121
-        # (146-148 regs, 45.6 KB SMEM -> 2 CTAs/SM, 0 spills across R=256 and R=320).
+        # BN0=128 keeps register usage within the 2-CTA/SM SM121 occupancy budget
+        # (<=45.6 KB SMEM -> 96 concurrent CTAs across 48 SMs for R=256 and R=320).
         bn0 = 128
     else:
         bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
     bm = 64 if write_normalized else 32
-    red_bm = 8
-    cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
     cn_options = {
         "EPS": float(eps),
         "H": hidden,
@@ -1027,7 +1524,6 @@ def warmup_tiled_combine_down(
         "CHECK_M": tokens % bm != 0,
         "enable_fp_fusion": False,
     }
-    cn_kernel = _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
     cn_cfg = _TILED_DOWN_CONFIG if write_normalized else _TILED_DOWN_NO_NORM_CONFIG
     aux_out = (
         normalized
@@ -1037,28 +1533,59 @@ def warmup_tiled_combine_down(
     partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
     inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
     shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
-    warmup_triton(
-        cn_kernel.fn,
-        (
-            state,
-            block_output,
-            block_output,
-            shared_gate,
-            injection_logits,
-            norm_gain,
-            down_weight,
-            combined,
-            aux_out,
-            partial,
-            tokens,
-            injection_logits.stride(0),
-            shared_gate.stride(0),
-        ),
-        cn_grid,
-        num_warps=cn_cfg.num_warps,
-        num_stages=cn_cfg.num_stages,
-        **cn_options,
+    cn_head_args = (
+        state,
+        block_output,
+        block_output,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        aux_out,
+        partial,
     )
+    cn_tail_args = (tokens, injection_logits.stride(0), shared_gate.stride(0))
+    use_pc = False
+    if pc_cfg is not None:
+        n_prod, n_cons_groups, n_split, window, active_sms = pc_cfg
+        pc_grid = (n_prod + n_cons_groups * n_split, 1, 1)
+        pc_options = {
+            **cn_options,
+            "N_PROD": n_prod,
+            "N_CONS_GROUPS": n_cons_groups,
+            "N_SPLIT": n_split,
+            "WINDOW": window,
+            "launch_cooperative_grid": True,
+        }
+        flags = torch.zeros((window,), dtype=torch.int32, device=state.device)
+        compiled_pc = warmup_triton(
+            _combine_norm_down_pc_splitn_no_norm.fn,
+            (*cn_head_args, flags, *cn_tail_args),
+            pc_grid,
+            num_warps=cn_cfg.num_warps,
+            num_stages=cn_cfg.num_stages,
+            **pc_options,
+        )
+        if _pc_compiled_blocks_per_sm(compiled_pc) * active_sms >= pc_grid[0]:
+            cn_grid = pc_grid
+            cn_options = pc_options
+            red_bm = 1
+            red_kernel = _reduce_down_partial_silu_row1
+            use_pc = True
+    if not use_pc:
+        cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
+        cn_kernel = _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
+        warmup_triton(
+            cn_kernel.fn,
+            (*cn_head_args, *cn_tail_args),
+            cn_grid,
+            num_warps=cn_cfg.num_warps,
+            num_stages=cn_cfg.num_stages,
+            **cn_options,
+        )
+        red_bm = 8
+        red_kernel = _reduce_down_partial_silu
     red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
     red_options = {
         "OUT_ROWS": out_rows,
@@ -1069,7 +1596,7 @@ def warmup_tiled_combine_down(
         "enable_fp_fusion": False,
     }
     warmup_triton(
-        _reduce_down_partial_silu.fn,
+        red_kernel.fn,
         (partial, bottleneck, inj_out, tokens),
         red_grid,
         num_warps=_TILED_REDUCE_CONFIG.num_warps,

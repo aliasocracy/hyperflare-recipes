@@ -616,3 +616,16 @@
     `flare run` Gate A parity/throughput qualification completed; close once
     multi-GPU `--enable-offload` coexistence smoke and remaining target
     topologies pass exported-core serving.
+
+[ ] Complete Layer-3 exported-core (`ignition export` and live `flare run CORE`)
+    prefill throughput qualification on GB10 (SM121) and hardware non-regression
+    checks on discrete SM120 and SM103 for the SM121 split-N producer-consumer
+    no-norm hyperconnection combine-down and single-pass row-1 partial reduction
+    kernels (`_combine_norm_down_pc_splitn_no_norm` and
+    `_reduce_down_partial_silu_row1` in
+    `hyperflare_recipes/components/hyperconnection_combine.py`). Isolated GB10
+    CUDA parity (`atol=0.0, rtol=0.0`), `compile_forward` + `CUDAGraph` replay,
+    and interleaved cold-L2 benchmarks across `M=1024..16384` for `(H=2560, R=320)`
+    and `(H=2048, R=256)` are verified. Close once full-model Qwen3.8 Flash Next
+    and Qwen4-35B exported-core prefill runs on GB10 and SM120/SM103 non-regression
+    checks pass.
