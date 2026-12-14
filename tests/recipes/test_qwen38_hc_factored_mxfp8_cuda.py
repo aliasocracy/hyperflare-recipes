@@ -1474,7 +1474,14 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     down_w = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
 
     if fuse_mlp:
-        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        if gate_col % 8 != 0:
+            shared_proj_backing = (
+                torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
+            )
+            shared_proj = shared_proj_backing[1:].view(rows, hidden)
+            assert shared_proj.data_ptr() % 16 != 0
+        else:
+            shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
         packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
         shared_gate = packed_buf[:, gate_col : gate_col + 1]
         if gate_col % 8 != 0:

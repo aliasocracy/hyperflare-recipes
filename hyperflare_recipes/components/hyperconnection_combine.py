@@ -599,7 +599,7 @@ def _reduce_down_partial_silu(
 
 
 @triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
-@triton.jit(do_not_specialize=["SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+@triton.jit(do_not_specialize=["PROJ_SHARED", "SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
 def _combine_norm_down_tiled_split4_no_norm(
     STATE,
     BLOCK,
@@ -863,7 +863,7 @@ def _ld_acquire_sleep_or_trap_i32(ptr, start_ns, timeout_ns, want_min):
 
 
 @triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
-@triton.jit(do_not_specialize=["SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+@triton.jit(do_not_specialize=["PROJ_SHARED", "SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
 def _combine_norm_down_pc_splitn_no_norm(
     STATE,
     BLOCK,
