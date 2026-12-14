@@ -262,18 +262,37 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return getattr(self.config, "is_exl3", False) and f"{prefix}.trellis" in self._sources
 
     def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
-        if getattr(self.config, "is_exl3", False) and f"{prefix}.weight" not in self._sources and self._has_exl3_linear(prefix):
-            from .exl3 import quantize_mul1_source_to_mxfp8_blocks
+        if getattr(self.config, "is_exl3", False):
+            weight_key = f"{prefix}.weight"
+            if weight_key not in self._sources and self._has_exl3_linear(prefix):
+                from .exl3 import quantize_mul1_source_to_mxfp8_blocks
 
-            return quantize_mul1_source_to_mxfp8_blocks(
-                self,
-                prefix,
-                rows=rows,
-                columns=columns,
-                pad=pad,
-                temporary=temporary,
-                k_alignment=k_alignment,
-            )
+                return quantize_mul1_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=columns,
+                    pad=pad,
+                    temporary=temporary,
+                    k_alignment=k_alignment,
+                )
+            if (
+                weight_key in self._sources
+                and f"{prefix}.scale" not in self._sources
+                and self._sources[weight_key].dtype
+                in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                from .exl3 import quantize_float_source_to_mxfp8_blocks
+
+                return quantize_float_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=columns,
+                    pad=pad,
+                    temporary=temporary,
+                    k_alignment=k_alignment,
+                )
         return super()._dense_blocks(
             prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
         )

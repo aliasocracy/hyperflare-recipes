@@ -36,6 +36,7 @@ from hyperflare_recipes.recipes.deepseek41.exl3 import (
     hadamard_128_matrix,
     load_exl3_mul1_experts,
     mul1_codebook_lut,
+    quantize_float_source_to_mxfp8_blocks,
     validate_exl3_quantization,
     validate_mul1_sentinel,
 )
@@ -438,7 +439,28 @@ def _mxfp8_to_fp32(proj) -> torch.Tensor:
 @pytest.mark.skipif(
     not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
 )
-@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8])
+def test_exl3_mul1_dequantizer_8bpw_finite_cuda() -> None:
+    """Dequantizer-only CUDA check for 8-bpw dense EXL3 MUL1 projections (b12x trellis_linear covers up to 6 bpw)."""
+    device = torch.device("cuda", 0)
+    gen = torch.Generator().manual_seed(116)
+    K, N = 512, 256
+    raw = _make_exl3_tensors(
+        "proj", in_features=K, out_features=N, bits=8, gen=gen, scale=0.1
+    )
+    w_nk = dequantize_mul1_linear(
+        raw["proj.trellis"].to(device),
+        raw["proj.suh"].to(device),
+        raw["proj.svh"].to(device),
+        mul1=raw["proj.mul1"].to(device),
+        out_dtype=torch.float32,
+    )
+    assert w_nk.shape == (N, K) and torch.isfinite(w_nk).all()
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
+)
+@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4, 5, 6])
 def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(
     bits: int | float,
 ) -> None:
@@ -458,9 +480,6 @@ def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(
 
     w_nk = dequantize_mul1_linear(trellis, suh, svh, out_dtype=torch.float32)
     assert w_nk.shape == (N, K) and torch.isfinite(w_nk).all()
-
-    if bits > 6:
-        return
 
     had = hadamard_128_matrix(device)
 
@@ -948,6 +967,82 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
         assert markov.dtype == torch.bfloat16 and markov.shape == (256, 256)
 
 
+def _read_indexed_tensor(
+    snap: Path, weight_map: dict[str, str], key: str, device: torch.device
+) -> torch.Tensor:
+    from safetensors import safe_open
+
+    with safe_open(snap / weight_map[key], framework="pt", device="cpu") as fh:
+        return fh.get_tensor(key).to(device)
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
+)
+def test_exl3_synthetic_fp16_dense_mxfp8_quantization_cuda(tmp_path: Path) -> None:
+    """Unquantized FP16/BF16 dense .weight projections without .scale quantize to MXFP8 via _dense_blocks."""
+    device = torch.device("cuda", 0)
+    gen = torch.Generator().manual_seed(4109)
+    cfg = _base_exl3_config(out_scales="auto")
+    H = int(cfg["text_config"]["hidden_size"])
+    q_lora = int(cfg["text_config"]["q_lora_rank"])
+
+    head_dim = int(cfg["text_config"]["head_dim"])
+    wq_a_fp16 = (torch.randn((q_lora, H), generator=gen, dtype=torch.float32) * 0.08).to(
+        torch.float16
+    )
+    wkv_fp16 = (torch.randn((head_dim, H), generator=gen, dtype=torch.float32) * 0.05).to(
+        torch.float16
+    )
+    tensors = {
+        "layers.0.attn.wq_a.weight": wq_a_fp16,
+        "layers.0.attn.wkv.weight": wkv_fp16,
+    }
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "fp16_dense_exl3", cfg, tensors)
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+
+    with DeepSeekWeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        prefixes=("layers.0.attn.",),
+    ) as loader:
+        wq_a = loader.load_linear("layers.0.attn.wq_a")
+        wq_a_got = _mxfp8_to_fp32(wq_a)
+        assert wq_a_got.shape == (q_lora, H) and torch.isfinite(wq_a_got).all()
+        wq_a_ref = wq_a_fp16.to(device=device, dtype=torch.float32)
+        assert F.cosine_similarity(wq_a_got.flatten(), wq_a_ref.flatten(), dim=0).item() > 0.999
+
+        # Column-gather (matching engram.wkv head packing) across non-contiguous 256-col ranges.
+        col_ranges = ((0, 256), (512, 768))
+        gathered = loader.load_linear_columns("layers.0.attn.wkv", col_ranges)
+        gathered_got = _mxfp8_to_fp32(gathered)
+        gathered_ref = torch.cat(
+            [wkv_fp16[:, c0:c1] for c0, c1 in col_ranges], dim=1
+        ).to(device=device, dtype=torch.float32)
+        assert gathered_got.shape == (head_dim, 512) and torch.isfinite(gathered_got).all()
+        assert (
+            F.cosine_similarity(gathered_got.flatten(), gathered_ref.flatten(), dim=0).item()
+            > 0.999
+        )
+
+        # Padded row/column slice zero-fills out-of-bounds entries and sets neutral UE8M0 scale 127.
+        vals, scales, rblk, cblk = quantize_float_source_to_mxfp8_blocks(
+            loader,
+            "layers.0.attn.wkv",
+            rows=(head_dim - 256, head_dim + 128),
+            columns=(H - 256, H + 128),
+            pad=True,
+            temporary=True,
+        )
+        assert (rblk, cblk) == (1, 32)
+        assert vals.shape == (384, 384) and scales.shape == (384, 12)
+        assert (vals[256:, :].float() == 0).all()
+        assert (vals[:, 256:].float() == 0).all()
+        assert (scales[256:, :] == 127).all()
+        assert (scales[:, 8:] == 127).all()
+
+
 @pytest.mark.skipif(
     not _RUN_CUDA or not os.environ.get(_EXL3_SNAPSHOT_ENV),
     reason=f"requires FLARE_RUN_CUDA_TESTS=1 and {_EXL3_SNAPSHOT_ENV}",
@@ -955,7 +1050,6 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
 def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
     from b12x.moe import fused_moe
     from b12x.preparation import PreparationSession, PreparedCall
-    from safetensors import safe_open
 
     snap = Path(os.environ[_EXL3_SNAPSHOT_ENV])
     idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
@@ -988,15 +1082,12 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
         mats = {}
         for proj in ("w1", "w3", "w2"):
             key = f"layers.0.ffn.experts.{e}.{proj}"
-            with safe_open(
-                snap / idx[f"{key}.trellis"], framework="pt", device="cpu"
-            ) as f:
-                mats[proj] = dequantize_mul1_linear(
-                    f.get_tensor(f"{key}.trellis").to(device),
-                    f.get_tensor(f"{key}.suh").to(device),
-                    f.get_tensor(f"{key}.svh").to(device),
-                    out_dtype=torch.float32,
-                )
+            mats[proj] = dequantize_mul1_linear(
+                _read_indexed_tensor(snap, idx, f"{key}.trellis", device),
+                _read_indexed_tensor(snap, idx, f"{key}.suh", device),
+                _read_indexed_tensor(snap, idx, f"{key}.svh", device),
+                out_dtype=torch.float32,
+            )
         for m in range(M):
             for k_idx in range(top_k):
                 if int(topk_ids[m, k_idx].item()) != e:
@@ -1067,7 +1158,18 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
             out.fill_(float("nan"))
             fused_moe.run(binding=binding)
             torch.cuda.synchronize(device)
-            partials.append(out.float().clone())
+            eager = out.clone()
+            out.fill_(float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_moe.run(binding=binding)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(
+                eager, out
+            ), f"real Layer0 r{rank}: CUDAGraph replay not bit-exact"
+            partials.append(eager.float())
         del experts
         torch.cuda.empty_cache()
 
@@ -1093,19 +1195,26 @@ def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
     from b12x.preparation import PreparationSession, PreparedCall
     from safetensors import safe_open
 
-    snap = Path(
-        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
-        or os.environ[_EXL3_SNAPSHOT_ENV]
-    )
+    explicit_half_bit = os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+    snap = Path(explicit_half_bit or os.environ[_EXL3_SNAPSHOT_ENV])
     idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
     probe_key = "layers.18.ffn.experts.0.w1.trellis"
     with safe_open(snap / idx[probe_key], framework="pt", device="cpu") as f:
         tile_i16 = int(f.get_slice(probe_key).get_shape()[2])
     if tile_i16 % 16 == 0:
-        pytest.skip(
-            f"snapshot {snap} Layer 18 has integer tile width {tile_i16}; half-bit checkpoint required"
+        msg = (
+            f"snapshot {snap} Layer 18 has integer tile width {tile_i16}; "
+            "half-bit checkpoint required"
         )
-    assert tile_i16 == 40, f"expected 2.5 bpw (tile_i16=40) on Layer 18, got {tile_i16}"
+        if explicit_half_bit:
+            pytest.fail(msg)
+        pytest.skip(msg)
+    expected_bits = _exl3_bits_from_tile_i16(
+        tile_i16, allowed=EXL3_EXPERT_BITS, name=probe_key
+    )
+    assert type(expected_bits) is float and tile_i16 in (24, 40, 56), (
+        f"expected half-bit tile width in (24, 40, 56) on Layer 18, got {tile_i16}"
+    )
 
     device = torch.device("cuda", 0)
     manifest = inspect_indexed_checkpoint(snap)
@@ -1136,15 +1245,12 @@ def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
         mats = {}
         for proj in ("w1", "w3", "w2"):
             key = f"layers.18.ffn.experts.{e}.{proj}"
-            with safe_open(
-                snap / idx[f"{key}.trellis"], framework="pt", device="cpu"
-            ) as f:
-                mats[proj] = dequantize_mul1_linear(
-                    f.get_tensor(f"{key}.trellis").to(device),
-                    f.get_tensor(f"{key}.suh").to(device),
-                    f.get_tensor(f"{key}.svh").to(device),
-                    out_dtype=torch.float32,
-                )
+            mats[proj] = dequantize_mul1_linear(
+                _read_indexed_tensor(snap, idx, f"{key}.trellis", device),
+                _read_indexed_tensor(snap, idx, f"{key}.suh", device),
+                _read_indexed_tensor(snap, idx, f"{key}.svh", device),
+                out_dtype=torch.float32,
+            )
         for m in range(M):
             for k_idx in range(top_k):
                 if int(topk_ids[m, k_idx].item()) != e:
@@ -1167,7 +1273,7 @@ def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
         ) as loader:
             experts = loader.load_experts(prefixes, interval, layer=18)
         trellis = experts.representation.value.trellis
-        assert trellis.bits == 2.5 and type(trellis.bits) is float
+        assert trellis.bits == expected_bits and type(trellis.bits) is float
         out = torch.full((M, H), float("nan"), device=device, dtype=torch.bfloat16)
         plan = fused_moe.plan_execution(
             experts=experts,
@@ -1235,8 +1341,60 @@ def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
     rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
     cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
     assert cos > 0.9995 and rel < 0.02, (
-        f"real Layer18 (2.5 bpw) TP=2: cos={cos}, rel={rel}, max_abs={max_abs}"
+        f"real Layer18 ({expected_bits} bpw) TP=2: cos={cos}, rel={rel}, max_abs={max_abs}"
     )
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA
+    or not (
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ.get(_EXL3_SNAPSHOT_ENV)
+    ),
+    reason=(
+        f"requires FLARE_RUN_CUDA_TESTS=1 and "
+        f"{_EXL3_HALF_BIT_SNAPSHOT_ENV} or {_EXL3_SNAPSHOT_ENV}"
+    ),
+)
+def test_exl3_real_checkpoint_engram_wkv_fp16_mxfp8_cuda() -> None:
+    """Real EXL3 checkpoint unquantized FP16 layers.1.engram.wkv loads via load_linear_columns into MXFP8."""
+    from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+
+    snap = Path(
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ[_EXL3_SNAPSHOT_ENV]
+    )
+    idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+    key = "layers.1.engram.wkv.weight"
+    if key not in idx:
+        pytest.skip(f"snapshot {snap} does not store unquantized {key}")
+
+    device = torch.device("cuda", 0)
+    manifest = inspect_indexed_checkpoint(snap)
+    engram_heads = tuple(EmbeddingHeadPartition.rank_heads(24, 0, 2))
+    col_ranges = tuple((head * 256, (head + 1) * 256) for head in engram_heads)
+
+    with DeepSeekWeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 2),
+        prefixes=("layers.1.engram.",),
+    ) as loader:
+        proj = loader.load_linear_columns("layers.1.engram.wkv", col_ranges)
+
+    got = _mxfp8_to_fp32(proj)
+    assert got.shape == (25600, len(engram_heads) * 256)
+    assert torch.isfinite(got).all()
+
+    src_fp16 = _read_indexed_tensor(snap, idx, key, device)
+    ref = torch.cat([src_fp16[:, c0:c1] for c0, c1 in col_ranges], dim=1).float()
+    rel_l2 = (got - ref).norm().item() / max(ref.norm().item(), 1e-12)
+    cos = F.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.999 and rel_l2 < 0.05, (
+        f"real Layer1 engram.wkv FP16->MXFP8: cos={cos}, rel_l2={rel_l2}"
+    )
+    del proj, got, src_fp16, ref
+    torch.cuda.empty_cache()
 
 
 def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
@@ -2514,11 +2672,12 @@ def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_si
 # ---------------------------------------------------------------------------
 
 
-def _scalar_half_bit_tile_reference(
-    tile_i16: torch.Tensor, half_bits: int, lut: torch.Tensor
+def _scalar_half_bit_state_reference(
+    tile_i16: torch.Tensor, half_bits: int
 ) -> torch.Tensor:
-    """Independent bit-by-bit ExLlamaV3 frac.cu (MASK=0xAAAA) reference for one [16, 16] tile."""
+    """Independent MASK=0xAAAA bit-cursor oracle returning raw 16-bit trellis states [16, 16]."""
     ka = half_bits // 2
+    mask = 0xAAAA
     width = 4 * half_bits
     ring_bits = 32 * width
     u16 = tile_i16.view(torch.uint16).to(torch.int64).reshape(width, 2)
@@ -2528,23 +2687,24 @@ def _scalar_half_bit_tile_reference(
         for b in range(31, -1, -1):
             bitstream.append((w >> b) & 1)
     out = torch.empty((16, 16), dtype=torch.float32)
+    bit_pos = 0
     for idx in range(256):
-        pair = idx >> 1
-        end_bit = pair * half_bits + ka if (idx & 1) == 0 else (pair + 1) * half_bits
+        step = ka + ((mask >> (idx & 15)) & 1)
+        bit_pos += step
         state = 0
         for offset in range(-16, 0):
-            state = (state << 1) | bitstream[(end_bit + offset) % ring_bits]
+            state = (state << 1) | bitstream[(bit_pos + offset) % ring_bits]
         lane = idx // 8
         j = idx % 8
         r = lane % 4
         n_local = 2 * (lane // 8) + ((lane >> 2) & 1) + (8 if j >= 4 else 0)
         k_local = (2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9)[j % 4]
-        out[k_local, n_local] = float(lut[state].item())
+        out[k_local, n_local] = float(state)
     return out
 
 
 def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
-    """Half-bit EXL3 bitrates normalize canonically, decode identically to scalar frac.cu, and do not collide in cache."""
+    """Half-bit EXL3 bitrates normalize canonically, decode identical 16-bit states to MASK=0xAAAA oracle, and keep distinct cache keys."""
     assert EXL3_EXPERT_BITS == (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
     assert EXL3_DENSE_BITS == (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 
@@ -2570,24 +2730,26 @@ def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
         with pytest.raises(ValueError):
             _exl3_bits_from_tile_i16(bad_width, allowed=EXL3_EXPERT_BITS)
 
+    # Compare exact 16-bit trellis state indices using an identity LUT (no MUL1 LUT collisions).
     cache = Exl3DequantCache()
-    lut = mul1_codebook_lut("cpu", cache=cache)
+    identity_lut = torch.arange(65536, dtype=torch.float32)
     gen = torch.Generator().manual_seed(4125)
     for bits in (1.5, 2, 2.5, 3, 3.5):
         half_bits = int(round(bits * 2))
         trellis = torch.randint(
             -32768, 32768, (2, 3, 8 * half_bits), generator=gen, dtype=torch.int16
         )
-        got = dequantize_mul1_tiles(trellis, lut=lut, cache=cache)
-        assert got.shape == (32, 48) and torch.isfinite(got).all()
+        got_states = dequantize_mul1_tiles(trellis, lut=identity_lut, cache=cache)
+        assert got_states.shape == (32, 48) and torch.isfinite(got_states).all()
         if half_bits % 2 == 1:
             for kt in range(2):
                 for nt in range(3):
-                    ref = _scalar_half_bit_tile_reference(
-                        trellis[kt, nt], half_bits, lut
+                    ref_states = _scalar_half_bit_state_reference(
+                        trellis[kt, nt], half_bits
                     )
                     assert torch.equal(
-                        got[kt * 16 : (kt + 1) * 16, nt * 16 : (nt + 1) * 16], ref
+                        got_states[kt * 16 : (kt + 1) * 16, nt * 16 : (nt + 1) * 16],
+                        ref_states,
                     )
 
     cpu_dev = torch.device("cpu")
@@ -2604,7 +2766,9 @@ def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
         for k in cache._tile_indices
     )
 
-    # Full linear dequantization with Hadamard + scales on CPU for 1.5, 2.5, 3.5 bpw.
+    # Full linear dequantization with MUL1 LUT + Hadamard + scales on CPU for 1.5, 2.5, 3.5 bpw.
+    lut = mul1_codebook_lut("cpu", cache=cache)
+    assert lut.shape == (65536,)
     for bits in (1.5, 2.5, 3.5):
         raw = _make_exl3_tensors(
             "dense", in_features=128, out_features=128, bits=bits, gen=gen
@@ -2621,7 +2785,7 @@ def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
 
 
 def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
-    """Local header inspection and byte estimation compute exact integer bytes for mixed 3 + 2.5 bpw checkpoints."""
+    """Local header inspection and byte estimation handle mixed 3 + 2.5 bpw, half-bit MTP, single-file safetensors, and fail closed on invalid headers/fallbacks."""
     cfg = _base_exl3_config(out_scales="auto")
     cfg["quantization_config"].update(
         {
@@ -2657,14 +2821,15 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
     loaded_cfg = ModelConfig.load(ckpt_dir)
     assert loaded_cfg.is_exl3
 
-    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(ckpt_dir, 40, 3)
+    backbone_bits, draft_bits, draft_err = _inspect_local_exl3_layer_bits(ckpt_dir, 40, 3)
     assert backbone_bits == [3] * 18 + [2.5] * 8 + [3] * 14
     assert draft_bits == [4, 4, 4]
+    assert draft_err is None
     assert all(type(b) is int for b in backbone_bits[:18] + backbone_bits[26:])
     assert all(type(b) is float for b in backbone_bits[18:26])
 
-    est = estimate_exl3_checkpoint_bytes(ckpt_dir, cfg)
-    H, inter, E = 5120, 2304, 384
+    est = estimate_exl3_checkpoint_bytes(ckpt_dir, cfg, include_draft=True)
+    H, inter, E, E_draft = 5120, 2304, 384, 128
     expected_routed_w = (
         32 * (3 * E * (H // 16) * (inter // 16) * 48 * 2)
         + 8 * (3 * E * (H // 16) * (inter // 16) * 40 * 2)
@@ -2681,7 +2846,16 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
     est_fallback = estimate_exl3_checkpoint_bytes(meta_only, cfg)
     assert est.backbone_routed_sharded_bytes < est_fallback.backbone_routed_sharded_bytes
 
-    # Half-bit rates 1.5 and 3.5 also estimate exact integer bytes; invalid widths (4.5 bpw / tile_i16=72) fall back.
+    # Single-file model.safetensors (without model.safetensors.index.json) inspects identically.
+    single_dir = tmp_path / "single_file_mia1214"
+    single_dir.mkdir()
+    (single_dir / "config.json").write_text(json.dumps(cfg))
+    save_file(tensors, str(single_dir / "model.safetensors"))
+    s_bb, s_dr, s_err = _inspect_local_exl3_layer_bits(single_dir, 40, 3)
+    assert s_bb == backbone_bits and s_dr == draft_bits and s_err is None
+    assert estimate_exl3_checkpoint_bytes(single_dir, cfg) == est
+
+    # Half-bit backbone (1.5 / 3.5 bpw) AND half-bit MTP draft (2.5 bpw) exact byte accounting.
     half_tensors = {
         f"layers.{layer}.ffn.experts.0.w1.trellis": torch.zeros(
             (1, 1, 24 if layer < 20 else 56), dtype=torch.int16
@@ -2693,22 +2867,98 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
             (1, 1, 40), dtype=torch.int16
         )
     half_dir = _write_indexed_checkpoint(tmp_path / "half_15_35", cfg, half_tensors)
-    bb_half, dr_half = _inspect_local_exl3_layer_bits(half_dir, 40, 3)
+    bb_half, dr_half, err_half = _inspect_local_exl3_layer_bits(half_dir, 40, 3)
     assert bb_half == [1.5] * 20 + [3.5] * 20
     assert dr_half == [2.5, 2.5, 2.5]
-    est_half = estimate_exl3_checkpoint_bytes(half_dir, cfg)
+    assert err_half is None
+    est_half = estimate_exl3_checkpoint_bytes(half_dir, cfg, include_draft=True)
     expected_half_w = (
         20 * (3 * E * (H // 16) * (inter // 16) * 24 * 2)
         + 20 * (3 * E * (H // 16) * (inter // 16) * 56 * 2)
     )
     assert est_half.backbone_routed_sharded_bytes == expected_half_w + expected_routed_inter
+    # Compare 2.5-bpw MTP draft against 4-bpw MTP draft on the same backbone: delta must equal exact TP2 draft savings.
+    half_4bpw_draft = dict(half_tensors)
+    for layer in range(3):
+        half_4bpw_draft[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (1, 1, 64), dtype=torch.int16
+        )
+    half_4bpw_dir = _write_indexed_checkpoint(
+        tmp_path / "half_15_35_draft4", cfg, half_4bpw_draft
+    )
+    est_half_draft4 = estimate_exl3_checkpoint_bytes(
+        half_4bpw_dir, cfg, include_draft=True
+    )
+    draft_25_delta = est_half.rank_weights_bytes(
+        2, include_dspark=True
+    ) - est_half.rank_weights_bytes(2, include_dspark=False)
+    draft_40_delta = est_half_draft4.rank_weights_bytes(
+        2, include_dspark=True
+    ) - est_half_draft4.rank_weights_bytes(2, include_dspark=False)
+    expected_tp2_draft_diff = (
+        3 * (3 * E_draft * (H // 16) * (inter // 16) * (64 - 40) * 2) // 2
+    )
+    assert draft_40_delta - draft_25_delta == expected_tp2_draft_diff
 
-    bad_tensors = dict(tensors)
-    bad_tensors["layers.18.ffn.experts.0.w1.trellis"] = torch.zeros(
+    # Invalid backbone bitrate (4.5 bpw / tile_i16=72) must fail closed (never silently fall back).
+    bad_bb_tensors = dict(tensors)
+    bad_bb_tensors["layers.18.ffn.experts.0.w1.trellis"] = torch.zeros(
         (1, 1, 72), dtype=torch.int16
     )
-    bad_dir = _write_indexed_checkpoint(tmp_path / "bad_45", cfg, bad_tensors)
-    assert _inspect_local_exl3_layer_bits(bad_dir, 40, 3) == (None, None)
+    bad_bb_dir = _write_indexed_checkpoint(tmp_path / "bad_bb_45", cfg, bad_bb_tensors)
+    with pytest.raises(ValueError, match="unsupported EXL3 MUL1 bitrate"):
+        estimate_exl3_checkpoint_bytes(bad_bb_dir, cfg)
+
+    # Mixed-rate backbone layer (expert 0 w1 at 2.5 bpw, expert 1 w1 at 3 bpw) must fail closed at estimation time.
+    mixed_bb_tensors = dict(tensors)
+    mixed_bb_tensors["layers.18.ffn.experts.1.w1.trellis"] = torch.zeros(
+        (1, 1, 48), dtype=torch.int16
+    )
+    mixed_bb_dir = _write_indexed_checkpoint(
+        tmp_path / "mixed_bb_l18", cfg, mixed_bb_tensors
+    )
+    with pytest.raises(ValueError, match="mixed-bitrate EXL3 routed expert layer"):
+        estimate_exl3_checkpoint_bytes(mixed_bb_dir, cfg)
+
+    # Invalid draft header (mtp.0 at 7 bpw / tile_i16=112) must NOT corrupt backbone estimate when draft is disabled,
+    # and MUST fail closed when draft is requested.
+    bad_draft_tensors = dict(tensors)
+    bad_draft_tensors["mtp.0.ffn.experts.0.w1.trellis"] = torch.zeros(
+        (1, 1, 112), dtype=torch.int16
+    )
+    bad_draft_dir = _write_indexed_checkpoint(
+        tmp_path / "bad_draft_7bpw", cfg, bad_draft_tensors
+    )
+    est_bad_draft = estimate_exl3_checkpoint_bytes(
+        bad_draft_dir, cfg, include_draft=False
+    )
+    assert (
+        est_bad_draft.backbone_routed_sharded_bytes
+        == est.backbone_routed_sharded_bytes
+    )
+    assert est_bad_draft.rank_weights_bytes(
+        2, include_dspark=False
+    ) == est.rank_weights_bytes(2, include_dspark=False)
+    with pytest.raises(ValueError, match="unsupported EXL3 MUL1 bitrate"):
+        est_bad_draft.rank_weights_bytes(2, include_dspark=True)
+    with pytest.raises(ValueError, match="unsupported EXL3 MUL1 bitrate"):
+        estimate_exl3_checkpoint_bytes(bad_draft_dir, cfg, include_draft=True)
+
+    # Invalid fallback avg_bits / mtp_bits metadata must fail closed.
+    for bad_avg in (False, True, -1.0, 0.0, float("nan"), float("inf"), 20.0, "3.0"):
+        bad_cfg = _base_exl3_config()
+        bad_cfg["quantization_config"]["avg_bits"] = bad_avg
+        with pytest.raises(ValueError, match="avg_bits"):
+            validate_exl3_quantization(bad_cfg["quantization_config"])
+        with pytest.raises(ValueError, match="avg_bits"):
+            estimate_exl3_checkpoint_bytes(meta_only, bad_cfg)
+    for bad_mtp in (False, True, 4.5, -1, 0, float("nan"), float("inf"), 7, "4"):
+        bad_cfg = _base_exl3_config()
+        bad_cfg["quantization_config"]["mtp_bits"] = bad_mtp
+        with pytest.raises(ValueError, match="mtp_bits"):
+            validate_exl3_quantization(bad_cfg["quantization_config"])
+        with pytest.raises(ValueError, match="mtp_bits"):
+            estimate_exl3_checkpoint_bytes(meta_only, bad_cfg)
 
     # GB10 TP2 planning succeeds with exact mixed 3 + 2.5 bpw checkpoint estimate.
     ckpt = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
@@ -2787,3 +3037,57 @@ def test_exl3_half_bit_expert_validation_rejected_fail_closed() -> None:
                 swiglu_limit=10.0,
                 layer=18,
             )
+
+
+def test_exl3_float_dense_blocks_dispatch_and_validation_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXL3 _dense_blocks dispatches unquantized FP16/BF16/FP32 .weight without .scale to quantize_float_source_to_mxfp8_blocks and rejects non-float/non-2D sources."""
+    from hyperflare_recipes.recipes.deepseek41 import exl3 as exl3_mod
+
+    class _FakeSource:
+        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype) -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+    class _CpuDispatchLoader(DeepSeekWeightLoader):
+        def __init__(self, sources: dict[str, _FakeSource]) -> None:
+            self.config = SimpleNamespace(is_exl3=True, text={})
+            self._sources = sources
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+    calls: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None, bool]] = []
+
+    def _fake_quant_float(
+        loader, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128
+    ):
+        del loader, temporary, k_alignment
+        calls.append((prefix, rows, columns, pad))
+        return ("sentinel_values", "sentinel_scales", 1, 32)
+
+    monkeypatch.setattr(exl3_mod, "quantize_float_source_to_mxfp8_blocks", _fake_quant_float)
+
+    loader = _CpuDispatchLoader(
+        {
+            "layers.1.engram.wkv.weight": _FakeSource((25600, 6144), torch.float16),
+            "bad_1d.weight": _FakeSource((64,), torch.float16),
+            "bad_int.weight": _FakeSource((64, 64), torch.int16),
+        }
+    )
+    out = loader._dense_blocks("layers.1.engram.wkv", columns=(0, 256))
+    assert out == ("sentinel_values", "sentinel_scales", 1, 32)
+    assert calls == [("layers.1.engram.wkv", None, (0, 256), False)]
+
+    # Direct fail-closed validation on invalid shapes / dtypes / missing weight.
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match="expected 2D float16/bfloat16/float32 weight"):
+        quantize_float_source_to_mxfp8_blocks(loader, "bad_1d")
+    with pytest.raises(ValueError, match="expected 2D float16/bfloat16/float32 weight"):
+        quantize_float_source_to_mxfp8_blocks(loader, "bad_int")
+    with pytest.raises(ValueError, match="missing floating-point weight"):
+        quantize_float_source_to_mxfp8_blocks(loader, "missing_proj")

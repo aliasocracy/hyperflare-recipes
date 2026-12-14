@@ -20,19 +20,24 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   exports share canonical TrellisMX atoms across resident and offloaded topologies.
   Uniform-per-layer EXL3 `mul1` checkpoints (`quant_method == "exl3"`,
   `codebook == "mul1"`, sentinel `0x83DCD12D`, routed expert bitrates `1.5`,
-  `2`, `2.5`, `3`, `3.5`, `4`, `5`, and `6`) are also supported on SM120 and
-  SM121 at resident TP1, TP2, TP3, and TP6 (TP4 is excluded because
+  `2`, `2.5`, `3`, `3.5`, `4`, `5`, and `6`) are implemented on SM120 and
+  SM121 for resident TP1, TP2, TP3, and TP6 (TP4 is excluded because
   128-channel EXL3 Hadamard blocks require `2304 % (TP * 128) == 0`). EXL3
   checkpoints take precedence over co-located TrellisMX sidecars, clear the
   implicit `csf` expert scale-compression default, and reject SM103,
   `--enable-offload` / `--offload-extents-dir`, and TrellisMX sidecars
-  fail-closed. Present EXL3 qualification covers integer-bitrate two-host TP2
-  exported-core serving on SM121 (NVIDIA GB10); half-bit (`1.5`, `2.5`, `3.5`)
-  loading and execution are implemented and verified at layer parity on SM121
-  (including `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` Layer 18 at
-  `2.5` bpw and Layer 0 at `3` bpw) without full exported-core serving
-  qualification yet, and discrete SM120 EXL3 execution is not yet qualified on
-  SM120 hardware.
+  fail-closed. Unquantized floating-point dense projections without `.scale`
+  (such as FP16 `layers.{1,14}.engram.wkv.weight`) are quantized to MXFP8 at
+  load time; full export requires the external FP8 Engram tables
+  (`layers.{1,14}.engram.embed.weight` and `.scale`, e.g. `model-00047` and
+  `model-00048` from the matching base checkpoint) to be present and indexed
+  in the checkpoint snapshot. Present EXL3 qualification covers
+  integer-bitrate two-host TP2 exported-core serving on SM121 (NVIDIA GB10);
+  half-bit (`1.5`, `2.5`, `3.5`) loading and execution are verified at layer
+  parity on SM121 (including `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`
+  Layer 18 at `2.5` bpw, Layer 0 at `3` bpw, and Layer 1 `engram.wkv` MXFP8
+  loading) without full exported-core serving qualification yet, and discrete
+  SM120 EXL3 execution is not yet qualified on SM120 hardware.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before
