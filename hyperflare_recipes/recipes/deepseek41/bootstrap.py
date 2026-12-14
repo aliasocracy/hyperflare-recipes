@@ -1674,6 +1674,53 @@ def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
     return contextlib.nullcontext()
 
 
+def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
+    """Verify external FP8 Engram tables are indexed and present before loading 40 EXL3 backbone layers."""
+    cfg_file = metadata_path / "config.json"
+    if not cfg_file.is_file():
+        return
+    raw = json.loads(cfg_file.read_text())
+    text = raw.get("text_config")
+    if not isinstance(text, dict):
+        return
+    engram_layers = text.get("engram_layer_ids") or ()
+    engram_counts = text.get("engram_num_embeddings") or ()
+    if not engram_layers:
+        return
+    tensors = getattr(manifest, "tensors", None)
+    snapshot = getattr(manifest, "snapshot", None)
+    if not isinstance(tensors, Mapping):
+        return
+    missing: list[str] = []
+    for index, layer in enumerate(engram_layers):
+        expected_rows = (
+            int(engram_counts[index]) if index < len(engram_counts) else None
+        )
+        for suffix, columns, expected_dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+            name = f"layers.{layer}.engram.embed.{suffix}"
+            entry = tensors.get(name)
+            if entry is None:
+                missing.append(name)
+                continue
+            if expected_rows is not None and (
+                tuple(entry.shape) != (expected_rows, columns) or entry.dtype != expected_dtype
+            ):
+                raise ValueError(
+                    f"{name}: invalid Engram table geometry or dtype "
+                    f"(expected {expected_dtype} {(expected_rows, columns)}, "
+                    f"got {entry.dtype} {tuple(entry.shape)})"
+                )
+            if isinstance(snapshot, Path) and not (snapshot / entry.shard).is_file():
+                missing.append(f"{name} (shard {entry.shard})")
+    if missing:
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 checkpoint is missing required Engram table tensor(s): "
+            f"{", ".join(missing)}; merge and index the external FP8 Engram shards "
+            "(for example model-00047-of-00048.safetensors and model-00048-of-00048.safetensors "
+            "from the matching DeepSeek-V4.1-Flash base checkpoint) into the snapshot before exporting"
+        )
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -1724,6 +1771,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
             )
+        _preflight_exl3_engram_tables(metadata_path, manifest)
     tmx_source = (
         None
         if is_exl3

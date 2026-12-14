@@ -258,13 +258,70 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             return 32
         return super().block_size
 
+    def _exl3_companion_keys(self, prefix: str) -> tuple[str, ...]:
+        if not getattr(self.config, "is_exl3", False):
+            return ()
+        return tuple(
+            f"{prefix}.{suffix}"
+            for suffix in ("trellis", "suh", "svh", "mul1")
+            if f"{prefix}.{suffix}" in self._sources
+        )
+
     def _has_exl3_linear(self, prefix: str) -> bool:
         return getattr(self.config, "is_exl3", False) and f"{prefix}.trellis" in self._sources
 
+    def _reject_conflicting_exl3_weight(self, prefix: str) -> None:
+        weight_key = f"{prefix}.weight"
+        exl3_keys = self._exl3_companion_keys(prefix)
+        if weight_key in self._sources and exl3_keys:
+            raise ValueError(
+                f"{prefix}: conflicting dense {weight_key} and EXL3 tensor(s) "
+                f"({", ".join(exl3_keys)}) on the same projection"
+            )
+
+    def _is_exl3_unquantized_float_linear(self, prefix: str) -> bool:
+        if not getattr(self.config, "is_exl3", False):
+            return False
+        weight_key = f"{prefix}.weight"
+        return (
+            weight_key in self._sources
+            and f"{prefix}.scale" not in self._sources
+            and self._sources[weight_key].dtype
+            in (torch.float16, torch.bfloat16, torch.float32)
+        )
+
+    def load_linear_columns(self, prefix, column_ranges, *, rows=None, contiguous_pair: bool = False):
+        if getattr(self.config, "is_exl3", False):
+            self._reject_conflicting_exl3_weight(prefix)
+            if self._is_exl3_unquantized_float_linear(prefix):
+                from dataclasses import replace as _replace
+                from hyperflare_recipes.components.block_fp8_weights import _pack_mxfp8_pair_persistent
+                from .exl3 import quantize_float_source_to_mxfp8_blocks
+
+                column_ranges = tuple(column_ranges)
+                if not column_ranges:
+                    raise ValueError("a projection requires at least one input-column range")
+                part = quantize_float_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=column_ranges,
+                    temporary=contiguous_pair,
+                )
+                packed = self._pack_blocks([part], dim=1, temporary=contiguous_pair)
+                if contiguous_pair:
+                    return _replace(packed, weight=_pack_mxfp8_pair_persistent(packed.weight))
+                return packed
+        return super().load_linear_columns(
+            prefix, column_ranges, rows=rows, contiguous_pair=contiguous_pair
+        )
+
     def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
         if getattr(self.config, "is_exl3", False):
+            self._reject_conflicting_exl3_weight(prefix)
             weight_key = f"{prefix}.weight"
-            if weight_key not in self._sources and self._has_exl3_linear(prefix):
+            exl3_keys = self._exl3_companion_keys(prefix)
+            if weight_key not in self._sources and exl3_keys:
                 from .exl3 import quantize_mul1_source_to_mxfp8_blocks
 
                 return quantize_mul1_source_to_mxfp8_blocks(
@@ -276,12 +333,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     temporary=temporary,
                     k_alignment=k_alignment,
                 )
-            if (
-                weight_key in self._sources
-                and f"{prefix}.scale" not in self._sources
-                and self._sources[weight_key].dtype
-                in (torch.float16, torch.bfloat16, torch.float32)
-            ):
+            if self._is_exl3_unquantized_float_linear(prefix):
                 from .exl3 import quantize_float_source_to_mxfp8_blocks
 
                 return quantize_float_source_to_mxfp8_blocks(
@@ -305,6 +357,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return super().load_attention_output(prefix, groups, pad=pad)
 
     def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
         if (
             getattr(self.config, "is_exl3", False)
             and name.endswith(".weight")
@@ -365,6 +419,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 )
 
     def load_padded_tensor(self, name: str, *, rows: tuple[int, int], temporary=False) -> torch.Tensor:
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
         if (
             getattr(self.config, "is_exl3", False)
             and name.endswith(".weight")

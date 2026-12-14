@@ -537,22 +537,25 @@ class DeepSeek41Parameters(RecipeParameters):
                 and self.prefill_chunk >= 512
                 and (not self.multi_host or self.row_shard_prefill)
             )
-            weights_bytes = exl3_estimate.rank_weights_bytes(
-                context.world_size,
-                include_dspark=include_dspark,
-                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling and context.world_size > 1,
-                include_engram_full=include_engram_full,
-                draft_head_quantization=(
-                    None if not include_dspark else self.draft_quantization.draft_head_quantization
-                ),
-                markov_head_quantization=(
-                    None if not include_dspark else self.draft_quantization.markov_head_quantization
-                ),
-                include_confidence_head=bool(
-                    include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
-                ),
-                include_vision=True,
-            )
+            try:
+                weights_bytes = exl3_estimate.rank_weights_bytes(
+                    context.world_size,
+                    include_dspark=include_dspark,
+                    vocabulary_parallel_sampling=self.vocabulary_parallel_sampling and context.world_size > 1,
+                    include_engram_full=include_engram_full,
+                    draft_head_quantization=(
+                        None if not include_dspark else self.draft_quantization.draft_head_quantization
+                    ),
+                    markov_head_quantization=(
+                        None if not include_dspark else self.draft_quantization.markov_head_quantization
+                    ),
+                    include_confidence_head=bool(
+                        include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
+                    ),
+                    include_vision=True,
+                )
+            except ValueError as exc:
+                raise UsageError(str(exc)) from exc
             if is_dfly2:
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
