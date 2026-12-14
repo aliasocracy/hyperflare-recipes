@@ -689,10 +689,16 @@ def _validate_expected_exl3_shape(
         )
 
 
+def _loader_manifest_names(loader):
+    fn = getattr(loader, "_manifest_names", None)
+    return fn() if callable(fn) else loader._sources
+
+
 def _inspect_exl3_linear_sources(loader, prefix: str):
+    names = _loader_manifest_names(loader)
     keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
-    present_exl3 = [k for k in keys if k in loader._sources]
-    if f"{prefix}.weight" in loader._sources and present_exl3:
+    present_exl3 = [k for k in keys if k in names]
+    if f"{prefix}.weight" in names and present_exl3:
         raise ValueError(
             f"{prefix}: conflicting dense {prefix}.weight and EXL3 tensor(s) "
             f"({", ".join(present_exl3)}) on the same projection"
@@ -1097,10 +1103,11 @@ def load_exl3_attention_output(
     o_groups = int(text["o_groups"])
     o_rank = int(text["o_lora_rank"])
     group_width = int(text["num_attention_heads"]) * int(text["head_dim"]) // o_groups
+    names = _loader_manifest_names(loader)
     unsliced_wo_a = [
         f"{prefix}.wo_a.{suffix}"
         for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
-        if f"{prefix}.wo_a.{suffix}" in loader._sources
+        if f"{prefix}.wo_a.{suffix}" in names
     ]
     if unsliced_wo_a:
         raise ValueError(
@@ -1112,9 +1119,9 @@ def load_exl3_attention_output(
         slice_exl3 = [
             f"{slice_prefix}.{suffix}"
             for suffix in ("trellis", "suh", "svh", "mul1")
-            if f"{slice_prefix}.{suffix}" in loader._sources
+            if f"{slice_prefix}.{suffix}" in names
         ]
-        if f"{slice_prefix}.weight" in loader._sources and slice_exl3:
+        if f"{slice_prefix}.weight" in names and slice_exl3:
             raise ValueError(
                 f"{slice_prefix}: conflicting dense {slice_prefix}.weight and EXL3 tensor(s) "
                 f"({", ".join(slice_exl3)}) on the same projection"
@@ -1238,11 +1245,12 @@ def load_exl3_mul1_experts(
     )
 
     # Fail-closed validation of presence, shapes, dtypes, and uniform bitrate across every expert/projection.
+    names = _loader_manifest_names(loader)
     layer_bits: int | float | None = None
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
-            if f"{base}.weight" in loader._sources:
+            if f"{base}.weight" in names:
                 raise ValueError(
                     f"{base}: conflicting dense {base}.weight and EXL3 expert tensors on the same projection"
                 )
@@ -1822,8 +1830,22 @@ def estimate_exl3_checkpoint_bytes(
         raise ValueError(draft_error)
     raw_avg = quant.get("avg_bits")
     avg_bits = 3.0 if raw_avg is None else _validate_exl3_avg_bits(raw_avg)
-    if backbone_bits is not None and any(b is not None for b in backbone_bits):
+    full_avg_routed_w_bytes = int(
+        round(num_layers * 3 * num_experts * hidden * inter * avg_bits / 8.0)
+    )
+    if backbone_bits is not None and all(b is not None for b in backbone_bits):
         routed_w_bytes = sum(
+            3
+            * num_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in backbone_bits
+            if b is not None
+        )
+    elif backbone_bits is not None and any(b is not None for b in backbone_bits):
+        partial_routed_w_bytes = sum(
             (
                 3
                 * num_experts
@@ -1836,10 +1858,10 @@ def estimate_exl3_checkpoint_bytes(
             else int(round(3 * num_experts * hidden * inter * avg_bits / 8.0))
             for b in backbone_bits
         )
+        # Never understate below checkpoint-wide avg_bits when some layers are uncached.
+        routed_w_bytes = max(partial_routed_w_bytes, full_avg_routed_w_bytes)
     else:
-        routed_w_bytes = int(
-            round(num_layers * 3 * num_experts * hidden * inter * avg_bits / 8.0)
-        )
+        routed_w_bytes = full_avg_routed_w_bytes
 
     # intermediate_rotations: [E, 3*I] fp16 (sharded across TP ranks).
     routed_inter_bytes = num_layers * num_experts * 3 * inter * 2
@@ -1868,8 +1890,22 @@ def estimate_exl3_checkpoint_bytes(
     raw_mtp = quant.get("mtp_bits")
     mtp_bits = 4 if raw_mtp is None else _validate_exl3_mtp_bits(raw_mtp)
     mtp_half_bits = _exl3_half_bits(mtp_bits, allowed=EXL3_EXPERT_BITS)
-    if draft_bits is not None and any(b is not None for b in draft_bits):
+    full_avg_draft_w_bytes = (
+        draft_layers * 3 * draft_experts * hidden * inter * mtp_half_bits // 16
+    )
+    if draft_bits is not None and all(b is not None for b in draft_bits):
         draft_w_bytes = sum(
+            3
+            * draft_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in draft_bits
+            if b is not None
+        )
+    elif draft_bits is not None and any(b is not None for b in draft_bits):
+        partial_draft_w_bytes = sum(
             (
                 3
                 * draft_experts
@@ -1882,10 +1918,9 @@ def estimate_exl3_checkpoint_bytes(
             else (3 * draft_experts * hidden * inter * mtp_half_bits // 16)
             for b in draft_bits
         )
+        draft_w_bytes = max(partial_draft_w_bytes, full_avg_draft_w_bytes)
     else:
-        draft_w_bytes = (
-            draft_layers * 3 * draft_experts * hidden * inter * mtp_half_bits // 16
-        )
+        draft_w_bytes = full_avg_draft_w_bytes
     draft_inter_bytes = draft_layers * draft_experts * 3 * inter * 2
     draft_routed_replicated_bytes = draft_layers * (
         draft_experts * 3 * hidden * 2 + draft_experts * 4 + 8

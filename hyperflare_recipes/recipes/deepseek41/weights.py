@@ -237,6 +237,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             else bool(engram_full_projection) and shard.world_size > 1
         )
         self.shard = shard
+        tensors = getattr(manifest, "tensors", None)
+        self._all_names: frozenset[str] = (
+            frozenset(tensors.keys()) if tensors is not None else frozenset()
+        )
         self._expert_scale_scratch = {}
         self._exl3_cache = Exl3DequantCache()
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
@@ -258,26 +262,55 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             return 32
         return super().block_size
 
+    def _manifest_names(self) -> frozenset[str]:
+        all_names = getattr(self, "_all_names", None)
+        if all_names:
+            return all_names | frozenset(self._sources)
+        return frozenset(self._sources)
+
     def _exl3_companion_keys(self, prefix: str) -> tuple[str, ...]:
         if not getattr(self.config, "is_exl3", False):
             return ()
+        names = self._manifest_names()
         return tuple(
             f"{prefix}.{suffix}"
             for suffix in ("trellis", "suh", "svh", "mul1")
-            if f"{prefix}.{suffix}" in self._sources
+            if f"{prefix}.{suffix}" in names
         )
 
     def _has_exl3_linear(self, prefix: str) -> bool:
         return getattr(self.config, "is_exl3", False) and f"{prefix}.trellis" in self._sources
 
     def _reject_conflicting_exl3_weight(self, prefix: str) -> None:
+        if not getattr(self.config, "is_exl3", False):
+            return
+        names = self._manifest_names()
         weight_key = f"{prefix}.weight"
         exl3_keys = self._exl3_companion_keys(prefix)
-        if weight_key in self._sources and exl3_keys:
+        if weight_key in names and exl3_keys:
             raise ValueError(
                 f"{prefix}: conflicting dense {weight_key} and EXL3 tensor(s) "
                 f"({", ".join(exl3_keys)}) on the same projection"
             )
+        if prefix.endswith(".attn.wo_a"):
+            slice_prefix = f"{prefix}.slice."
+            if any(k.startswith(slice_prefix) for k in names):
+                raise ValueError(
+                    f"{prefix}: conflicting unsliced {prefix}.* and sliced "
+                    f"({slice_prefix}*) representations on the same attention layer"
+                )
+        elif ".attn.wo_a.slice." in prefix:
+            wo_a_prefix = prefix.split(".slice.", 1)[0]
+            unsliced = tuple(
+                f"{wo_a_prefix}.{suffix}"
+                for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+                if f"{wo_a_prefix}.{suffix}" in names
+            )
+            if unsliced:
+                raise ValueError(
+                    f"{wo_a_prefix}: conflicting sliced ({wo_a_prefix}.slice.*) and unsliced "
+                    f"({", ".join(unsliced)}) representations on the same attention layer"
+                )
 
     def _is_exl3_unquantized_float_linear(self, prefix: str) -> bool:
         if not getattr(self.config, "is_exl3", False):
@@ -362,12 +395,13 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
     def load_attention_output(self, prefix, groups, *, pad=False):
         if getattr(self.config, "is_exl3", False):
+            names = self._manifest_names()
             slice_prefix = f"{prefix}.wo_a.slice."
-            has_sliced_wo_a = any(k.startswith(slice_prefix) for k in self._sources)
+            has_sliced_wo_a = any(k.startswith(slice_prefix) for k in names)
             unsliced_wo_a = [
                 f"{prefix}.wo_a.{suffix}"
                 for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
-                if f"{prefix}.wo_a.{suffix}" in self._sources
+                if f"{prefix}.wo_a.{suffix}" in names
             ]
             if has_sliced_wo_a and unsliced_wo_a:
                 raise ValueError(

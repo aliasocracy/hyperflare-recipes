@@ -1687,13 +1687,13 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
         return
     engram_layers = text.get("engram_layer_ids") or ()
     engram_counts = text.get("engram_num_embeddings") or ()
-    if not engram_layers:
-        return
     if len(engram_counts) != len(engram_layers):
         raise ValueError(
             "DeepSeek V4.1 EXL3 config has mismatched engram_layer_ids "
             f"({len(engram_layers)}) and engram_num_embeddings ({len(engram_counts)})"
         )
+    if not engram_layers:
+        return
     tensors = getattr(manifest, "tensors", None)
     snapshot = getattr(manifest, "snapshot", None)
     if not isinstance(tensors, Mapping):

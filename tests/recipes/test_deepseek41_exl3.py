@@ -55,6 +55,7 @@ from ignition.errors import UsageError
 _RUN_CUDA = os.environ.get("FLARE_RUN_CUDA_TESTS") == "1" and torch.cuda.is_available()
 _EXL3_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_SNAPSHOT"
 _EXL3_HALF_BIT_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_HALF_BIT_SNAPSHOT"
+_EXL3_MIA1214_FP16_ENGRAM_ENV = "FLARE_DEEPSEEK41_MIA1214_FP16_ENGRAM"
 
 
 def _base_exl3_config(
@@ -1416,10 +1417,10 @@ def test_exl3_real_checkpoint_engram_wkv_fp16_mxfp8_cuda() -> None:
     weight_key = f"{prefix}.weight"
     scale_key = f"{prefix}.scale"
     trellis_key = f"{prefix}.trellis"
-    is_mia_1214 = "1214" in snap.name.lower()
+    require_fp16_engram = os.environ.get(_EXL3_MIA1214_FP16_ENGRAM_ENV) == "1"
 
-    if is_mia_1214:
-        assert weight_key in idx, f"Mia-1214 snapshot {snap} must contain {weight_key}"
+    if require_fp16_engram:
+        assert weight_key in idx, f"snapshot {snap} must contain unquantized {weight_key}"
         assert scale_key not in idx and trellis_key not in idx
         with safe_open(snap / idx[weight_key], framework="pt", device="cpu") as fh:
             assert fh.get_slice(weight_key).get_dtype() == "F16"
@@ -2871,7 +2872,9 @@ def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
         assert w.shape == (128, 128) and torch.isfinite(w).all()
 
 
-def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
+def test_exl3_half_bit_estimate_and_mia1214_config_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Local header inspection validates I16 dtype & 3D tile grid, handles partial caches and single-file safetensors, isolates draft errors, and validates fallback bounds."""
     # Full DeepSeek V4.1 geometry Mia-1214 config check + partial-cache planning (layers 0..1 at 3 bpw, 18 at 2.5 bpw).
     full_cfg = _base_exl3_config(out_scales="auto")
@@ -2950,8 +2953,8 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
     save_file(tensors, str(single_dir / "model.safetensors"))
     assert estimate_exl3_checkpoint_bytes(single_dir, cfg, include_draft=True) == est
 
-    # Partial local cache: shard 1 (layers 0, 2) present, shard 2 (layers 1, 3) missing.
-    # Known layers preserve exact bitrates; only missing layers fall back to avg_bits.
+    # Partial local cache: shard 1 (layers 0=3 bpw, 2=2.5 bpw) present, shard 2 (layers 1, 3) missing.
+    # Lighter-than-avg_bits cached layers must NEVER understate below checkpoint-wide avg_bits.
     partial_dir = tmp_path / "partial_cache"
     partial_dir.mkdir()
     (partial_dir / "config.json").write_text(json.dumps(cfg))
@@ -2977,12 +2980,55 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
     )
     assert p_bb == [3, None, 2.5, None] and p_dr is None and p_err is None
     est_partial = estimate_exl3_checkpoint_bytes(partial_dir, cfg)
-    expected_partial_w = (
-        (3 * E * ht * it * 48 * 2)
-        + (3 * E * ht * it * 40 * 2)
-        + 2 * int(round(3 * E * H * inter * 2.92 / 8.0))
+    full_avg_w = int(round(4 * 3 * E * H * inter * 2.92 / 8.0))
+    assert est_partial.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
+    # Heavier-than-avg_bits partial cache (layers 0, 2 at 3.5 bpw, layers 1, 3 missing) charges the heavier known layers.
+    heavy_partial_dir = tmp_path / "partial_cache_heavy"
+    heavy_partial_dir.mkdir()
+    (heavy_partial_dir / "config.json").write_text(json.dumps(cfg))
+    heavy_present = {
+        "layers.0.ffn.experts.0.w1.trellis": torch.zeros((ht, it, 56), dtype=torch.int16),
+        "layers.2.ffn.experts.0.w1.trellis": torch.zeros((ht, it, 56), dtype=torch.int16),
+    }
+    save_file(heavy_present, str(heavy_partial_dir / "model-00001-of-00002.safetensors"))
+    (heavy_partial_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.ffn.experts.0.w1.trellis": "model-00001-of-00002.safetensors",
+                    "layers.1.ffn.experts.0.w1.trellis": "model-00002-of-00002.safetensors",
+                    "layers.2.ffn.experts.0.w1.trellis": "model-00001-of-00002.safetensors",
+                    "layers.3.ffn.experts.0.w1.trellis": "model-00002-of-00002.safetensors",
+                },
+            }
+        )
     )
-    assert est_partial.backbone_routed_sharded_bytes == expected_partial_w + expected_routed_inter
+    est_heavy_partial = estimate_exl3_checkpoint_bytes(heavy_partial_dir, cfg)
+    expected_heavy_w = 2 * (3 * E * ht * it * 56 * 2) + 2 * int(
+        round(3 * E * H * inter * 2.92 / 8.0)
+    )
+    assert est_heavy_partial.backbone_routed_sharded_bytes == expected_heavy_w + expected_routed_inter
+    assert est_heavy_partial.backbone_routed_sharded_bytes > full_avg_w + expected_routed_inter
+
+    # Full 40-layer DeepSeek V4.1 TP2 regression: 20 cached 2.5-bpw layers + 20 uncached layers with avg_bits=3.0
+    # must stay conservative (>= full avg_bits=3.0 estimate, never understating by 7.91 GiB/rank).
+    from hyperflare_recipes.recipes.deepseek41 import exl3 as exl3_mod
+
+    full_avg3_cfg = _base_exl3_config(out_scales="auto")
+    full_avg3_cfg["quantization_config"]["avg_bits"] = 3.0
+    est_full_avg3 = estimate_exl3_checkpoint_bytes(full_meta, full_avg3_cfg)
+    monkeypatch.setattr(
+        exl3_mod,
+        "_inspect_local_exl3_layer_bits",
+        lambda *_a, **_kw: ([2.5] * 20 + [None] * 20, None, None),
+    )
+    est_partial_20x25 = estimate_exl3_checkpoint_bytes(full_meta, full_avg3_cfg)
+    monkeypatch.undo()
+    assert est_partial_20x25.rank_weights_bytes(
+        2, include_dspark=False
+    ) == est_full_avg3.rank_weights_bytes(2, include_dspark=False)
 
     # Half-bit backbone (1.5 / 3.5 bpw) AND half-bit MTP draft (2.5 bpw) exact byte accounting.
     half_tensors: dict[str, torch.Tensor] = {}
@@ -3428,17 +3474,100 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     with pytest.raises(ValueError, match="missing floating-point weight"):
         quantize_float_source_to_mxfp8_blocks(bad_loader, "missing_proj")
 
-    # P1 #1 + P2 #5: Engram preflight checks mismatched config lengths, local files, AND RemoteSource non-local ranks.
-    bad_len_cfg = _base_exl3_config(out_scales="auto")
-    bad_len_cfg["text_config"]["engram_layer_ids"] = [1, 14]
-    bad_len_cfg["text_config"]["engram_num_embeddings"] = [100]
-    bad_len_dir = tmp_path / "engram_len_mismatch"
-    bad_len_dir.mkdir()
-    (bad_len_dir / "config.json").write_text(json.dumps(bad_len_cfg))
-    with pytest.raises(ValueError, match="mismatched engram_layer_ids"):
-        bootstrap._preflight_exl3_engram_tables(
-            bad_len_dir, SimpleNamespace(snapshot=bad_len_dir, tensors={})
-        )
+    # P1 #2: Conflict validation MUST consult the complete unfiltered manifest before _selected_names() / prefixes filter _sources.
+    # Reproduce all four previously bypassed triggers with zero-allocation meta tensors:
+    #   (1) embed.weight + embed.suh, (2) norm.weight + norm.svh,
+    #   (3) prefixes=("head.weight",) + head.mul1,
+    #   (4) batched load_tensors(("layers.0.attn.wo_a.weight",)) + layers.0.attn.wo_a.slice.0.suh.
+    class _UnfilteredManifestLoader(DeepSeekWeightLoader):
+        def __init__(self, all_tensors: dict[str, torch.Tensor], *, prefixes=None) -> None:
+            self.config = model_cfg
+            self.dspark = False
+            self.trellismx_source = None
+            self._all_names = frozenset(all_tensors.keys())
+            self._unfiltered_sources = {k: _FakeSource(v) for k, v in all_tensors.items()}
+            # Apply the exact same _selected_names() + prefix filtering that DirectWeightLoader performs.
+            selected = set(all_tensors.keys())
+            if prefixes is not None:
+                selected = {k for k in selected if any(k.startswith(p) for p in prefixes)}
+            # Simulate DeepSeekWeightLoader._selected_names() dropping embed.suh / norm.svh.
+            allowed_root = {
+                "embed.weight", "norm.weight", "head.weight",
+                "head.trellis", "head.suh", "head.svh", "head.mul1",
+            }
+            selected = {
+                k for k in selected
+                if k.startswith(("layers.", "vision.", "aligner.", "image_")) or k in allowed_root
+            }
+            self._sources = {k: self._unfiltered_sources[k] for k in selected}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            del dst, src
+
+    embed_norm_conflict = _UnfilteredManifestLoader(
+        {
+            "embed.weight": torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta"),
+            "embed.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            "norm.weight": torch.empty((5120,), dtype=torch.bfloat16, device="meta"),
+            "norm.svh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+        }
+    )
+    assert "embed.suh" not in embed_norm_conflict._sources
+    assert "norm.svh" not in embed_norm_conflict._sources
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensor("embed.weight", temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensors(("embed.weight",), temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensor("norm.weight", temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensors(("norm.weight",), temporary=True)
+
+    head_prefix_conflict = _UnfilteredManifestLoader(
+        {
+            "head.weight": torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta"),
+            "head.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        },
+        prefixes=("head.weight",),
+    )
+    assert "head.mul1" not in head_prefix_conflict._sources
+    with pytest.raises(ValueError, match="conflicting dense"):
+        head_prefix_conflict.load_padded_tensor("head.weight", rows=(0, 64), temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        head_prefix_conflict.load_tensor("head.weight", temporary=True)
+
+    batched_wo_a_conflict = _UnfilteredManifestLoader(
+        {
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+        },
+        prefixes=("layers.0.attn.wo_a.weight",),
+    )
+    assert "layers.0.attn.wo_a.slice.0.suh" not in batched_wo_a_conflict._sources
+    with pytest.raises(ValueError, match="conflicting unsliced"):
+        batched_wo_a_conflict.load_tensors(("layers.0.attn.wo_a.weight",), temporary=True)
+
+    # P1 #1 + P2 #3 + P2 #5: Engram preflight checks mismatched config lengths (including empty layer_ids), local files, AND RemoteSource non-local ranks.
+    for bad_ids, bad_counts, tag in (
+        ([1, 14], [100], "engram_len_mismatch"),
+        ([], [100], "engram_empty_ids_nonempty_counts"),
+    ):
+        bad_len_cfg = _base_exl3_config(out_scales="auto")
+        bad_len_cfg["text_config"]["engram_layer_ids"] = bad_ids
+        bad_len_cfg["text_config"]["engram_num_embeddings"] = bad_counts
+        bad_len_dir = tmp_path / tag
+        bad_len_dir.mkdir()
+        (bad_len_dir / "config.json").write_text(json.dumps(bad_len_cfg))
+        with pytest.raises(ValueError, match="mismatched engram_layer_ids"):
+            bootstrap._preflight_exl3_engram_tables(
+                bad_len_dir, SimpleNamespace(snapshot=bad_len_dir, tensors={})
+            )
 
     engram_cfg = _base_exl3_config(out_scales="auto")
     engram_cfg["text_config"]["engram_layer_ids"] = [1, 14]
