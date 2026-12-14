@@ -23,10 +23,19 @@ from hyperflare_recipes.recipes.deepseek41.config import (
     ModelConfig,
 )
 from hyperflare_recipes.recipes.deepseek41.exl3 import (
+    EXL3_DENSE_BITS,
+    EXL3_EXPERT_BITS,
     EXL3_MUL1_SENTINEL,
+    Exl3DequantCache,
+    _exl3_bits_from_tile_i16,
+    _inspect_local_exl3_layer_bits,
+    _normalize_exl3_bits,
     dequantize_mul1_linear,
+    dequantize_mul1_tiles,
+    estimate_exl3_checkpoint_bytes,
     hadamard_128_matrix,
     load_exl3_mul1_experts,
+    mul1_codebook_lut,
     validate_exl3_quantization,
     validate_mul1_sentinel,
 )
@@ -43,6 +52,7 @@ from ignition.errors import UsageError
 
 _RUN_CUDA = os.environ.get("FLARE_RUN_CUDA_TESTS") == "1" and torch.cuda.is_available()
 _EXL3_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_SNAPSHOT"
+_EXL3_HALF_BIT_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_HALF_BIT_SNAPSHOT"
 
 
 def _base_exl3_config(
@@ -94,15 +104,17 @@ def _make_exl3_tensors(
     *,
     in_features: int,
     out_features: int,
-    bits: int,
+    bits: int | float,
     gen: torch.Generator,
     scale: float = 0.08,
     mul1_value: int = (-2082680531),
 ) -> dict[str, torch.Tensor]:
+    half_bits = int(round(float(bits) * 2))
+    assert half_bits * 0.5 == float(bits)
     trellis = torch.randint(
         -32768,
         32768,
-        (in_features // 16, out_features // 16, 16 * bits),
+        (in_features // 16, out_features // 16, 8 * half_bits),
         generator=gen,
         dtype=torch.int16,
     )
@@ -426,13 +438,15 @@ def _mxfp8_to_fp32(proj) -> torch.Tensor:
 @pytest.mark.skipif(
     not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
 )
-@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
-def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(bits: int) -> None:
+@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8])
+def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(
+    bits: int | float,
+) -> None:
     from b12x.gemm import trellis_linear
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", 0)
-    gen = torch.Generator().manual_seed(100 + bits)
+    gen = torch.Generator().manual_seed(100 + int(round(float(bits) * 2)))
     K, N, M = 512, 256, 8
     raw = _make_exl3_tensors(
         "proj", in_features=K, out_features=N, bits=bits, gen=gen, scale=0.1
@@ -506,15 +520,15 @@ def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(bits: int) -> No
 @pytest.mark.skipif(
     not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
 )
-@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4])
 def test_exl3_synthetic_moe_tp1_tp2_swiglu_limit_and_cudagraph_cuda(
-    tmp_path: Path, bits: int
+    tmp_path: Path, bits: int | float
 ) -> None:
     from b12x.moe import fused_moe
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", 0)
-    gen = torch.Generator().manual_seed(200 + bits)
+    gen = torch.Generator().manual_seed(200 + int(round(float(bits) * 2)))
     H, inter, E, top_k, M = 512, 512, 8, 2, 4
     limit = 10.0
 
@@ -730,7 +744,7 @@ def test_exl3_synthetic_moe_tp1_tp2_swiglu_limit_and_cudagraph_cuda(
     assert F.cosine_similarity(y_tp2.flatten(), y_tp1.flatten(), dim=0).item() > 0.9999
 
     # Verify annotate_deepseek41_weights marks MUL1 suh/svh tensors Replicated.
-    if bits == 3:
+    if bits in (2.5, 3):
         from b12x.gemm import blockscaled, wo_projection
 
         rep_val = w_r0._impl.representation.value
@@ -1061,6 +1075,168 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
     rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
     cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
     assert cos > 0.9995 and rel < 0.02, f"real Layer0 TP=2: cos={cos}, rel={rel}"
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA
+    or not (
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ.get(_EXL3_SNAPSHOT_ENV)
+    ),
+    reason=(
+        f"requires FLARE_RUN_CUDA_TESTS=1 and "
+        f"{_EXL3_HALF_BIT_SNAPSHOT_ENV} or {_EXL3_SNAPSHOT_ENV}"
+    ),
+)
+def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
+    from b12x.moe import fused_moe
+    from b12x.preparation import PreparationSession, PreparedCall
+    from safetensors import safe_open
+
+    snap = Path(
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ[_EXL3_SNAPSHOT_ENV]
+    )
+    idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+    probe_key = "layers.18.ffn.experts.0.w1.trellis"
+    with safe_open(snap / idx[probe_key], framework="pt", device="cpu") as f:
+        tile_i16 = int(f.get_slice(probe_key).get_shape()[2])
+    if tile_i16 % 16 == 0:
+        pytest.skip(
+            f"snapshot {snap} Layer 18 has integer tile width {tile_i16}; half-bit checkpoint required"
+        )
+    assert tile_i16 == 40, f"expected 2.5 bpw (tile_i16=40) on Layer 18, got {tile_i16}"
+
+    device = torch.device("cuda", 0)
+    manifest = inspect_indexed_checkpoint(snap)
+    cfg = ModelConfig.load(snap)
+    assert cfg.is_exl3
+    text = cfg.text
+    E, H, inter, top_k = (
+        int(text["n_routed_experts"]),
+        int(text["hidden_size"]),
+        int(text["moe_intermediate_size"]),
+        int(text["num_experts_per_tok"]),
+    )
+    limit = float(text["swiglu_limit"])
+    gen = torch.Generator().manual_seed(18)
+    M = 4
+    x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 2.5).to(
+        device=device, dtype=torch.bfloat16
+    )
+    topk_ids = torch.stack(
+        [torch.randperm(E, generator=gen)[:top_k].to(torch.int32) for _ in range(M)]
+    ).to(device)
+    topk_weights = torch.softmax(
+        torch.randn((M, top_k), generator=gen, dtype=torch.float32), dim=-1
+    ).to(device)
+
+    y_ref = torch.zeros((M, H), device=device, dtype=torch.float32)
+    for e in sorted(set(topk_ids.flatten().tolist())):
+        mats = {}
+        for proj in ("w1", "w3", "w2"):
+            key = f"layers.18.ffn.experts.{e}.{proj}"
+            with safe_open(
+                snap / idx[f"{key}.trellis"], framework="pt", device="cpu"
+            ) as f:
+                mats[proj] = dequantize_mul1_linear(
+                    f.get_tensor(f"{key}.trellis").to(device),
+                    f.get_tensor(f"{key}.suh").to(device),
+                    f.get_tensor(f"{key}.svh").to(device),
+                    out_dtype=torch.float32,
+                )
+        for m in range(M):
+            for k_idx in range(top_k):
+                if int(topk_ids[m, k_idx].item()) != e:
+                    continue
+                xm = x[m : m + 1].float()
+                gate = (xm @ mats["w1"].T).clamp(max=limit)
+                up = (xm @ mats["w3"].T).clamp(min=-limit, max=limit)
+                y_ref[m : m + 1] += float(topk_weights[m, k_idx].item()) * (
+                    (F.silu(gate) * up) @ mats["w2"].T
+                )
+
+    prefixes = [f"layers.18.ffn.experts.{i}" for i in range(E)]
+    partials = []
+    for rank, interval in ((0, (0, inter // 2)), (1, (inter // 2, inter))):
+        with DeepSeekWeightLoader(
+            manifest,
+            device,
+            shard=TensorParallelShard(rank, 2),
+            prefixes=("layers.18.ffn.experts.",),
+        ) as loader:
+            experts = loader.load_experts(prefixes, interval, layer=18)
+        trellis = experts.representation.value.trellis
+        assert trellis.bits == 2.5 and type(trellis.bits) is float
+        out = torch.full((M, H), float("nan"), device=device, dtype=torch.bfloat16)
+        plan = fused_moe.plan_execution(
+            experts=experts,
+            capacity=fused_moe.ExecutionCapacity(
+                max_tokens=M,
+                top_k=top_k,
+                route_num_experts=0,
+                output_layout="token",
+                input_format="bf16",
+            ),
+        )
+        scratch = {
+            s.name: torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan.scratch_specs()
+        }
+        req = plan.request(
+            name=f"real_l18_r{rank}",
+            prepare_call=lambda state: PreparedCall(
+                run=lambda: state.run(
+                    state.bind(
+                        a=x,
+                        topk_ids=topk_ids,
+                        topk_weights=topk_weights,
+                        output=out,
+                        scratch={
+                            s.name: torch.empty(s.shape, dtype=s.dtype, device=device)
+                            for s in state.scratch.scratch_specs()
+                        },
+                        input_scales_static=True,
+                    )
+                )
+            ),
+        )
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as sess:
+            sess.prepare((req,))
+            binding = fused_moe.bind(
+                plan,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=out,
+                scratch=scratch,
+                input_scales_static=True,
+            )
+            out.fill_(float("nan"))
+            fused_moe.run(binding=binding)
+            torch.cuda.synchronize(device)
+            eager = out.clone()
+            out.fill_(float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_moe.run(binding=binding)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(eager, out), f"real Layer18 r{rank}: CUDAGraph replay not bit-exact"
+            partials.append(eager.float())
+        del experts
+        torch.cuda.empty_cache()
+
+    y_tp2 = partials[0] + partials[1]
+    max_abs = (y_tp2 - y_ref).abs().max().item()
+    rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
+    cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
+    assert cos > 0.9995 and rel < 0.02, (
+        f"real Layer18 (2.5 bpw) TP=2: cos={cos}, rel={rel}, max_abs={max_abs}"
+    )
 
 
 def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
@@ -1783,7 +1959,9 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
             return hidden, 3 * hidden
         raise AssertionError(f"unexpected linear prefix: {prefix}")
 
-    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"):
+    def _fake_init_direct(
+        self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"
+    ):
         del manifest, progress, prefixes, progress_label
         self.device = device
         self._sources = {
@@ -2329,3 +2507,283 @@ def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_si
     sink = loader.load_padded_tensor("layers.0.attn.attn_sink", rows=(0, 32), temporary=True)
     assert sink.dtype == torch.float32
     assert sink.shape == (32,)
+
+
+# ---------------------------------------------------------------------------
+# Half-bit EXL3 (1.5, 2.5, 3.5 bpw) CPU contract & estimation tests
+# ---------------------------------------------------------------------------
+
+
+def _scalar_half_bit_tile_reference(
+    tile_i16: torch.Tensor, half_bits: int, lut: torch.Tensor
+) -> torch.Tensor:
+    """Independent bit-by-bit ExLlamaV3 frac.cu (MASK=0xAAAA) reference for one [16, 16] tile."""
+    ka = half_bits // 2
+    width = 4 * half_bits
+    ring_bits = 32 * width
+    u16 = tile_i16.view(torch.uint16).to(torch.int64).reshape(width, 2)
+    words = (u16[:, 0] | (u16[:, 1] << 16)).tolist()
+    bitstream = []
+    for w in words:
+        for b in range(31, -1, -1):
+            bitstream.append((w >> b) & 1)
+    out = torch.empty((16, 16), dtype=torch.float32)
+    for idx in range(256):
+        pair = idx >> 1
+        end_bit = pair * half_bits + ka if (idx & 1) == 0 else (pair + 1) * half_bits
+        state = 0
+        for offset in range(-16, 0):
+            state = (state << 1) | bitstream[(end_bit + offset) % ring_bits]
+        lane = idx // 8
+        j = idx % 8
+        r = lane % 4
+        n_local = 2 * (lane // 8) + ((lane >> 2) & 1) + (8 if j >= 4 else 0)
+        k_local = (2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9)[j % 4]
+        out[k_local, n_local] = float(lut[state].item())
+    return out
+
+
+def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
+    """Half-bit EXL3 bitrates normalize canonically, decode identically to scalar frac.cu, and do not collide in cache."""
+    assert EXL3_EXPERT_BITS == (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+    assert EXL3_DENSE_BITS == (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
+
+    for b in (1.5, 2.5, 3.5):
+        norm = _normalize_exl3_bits(b, allowed=EXL3_EXPERT_BITS)
+        assert type(norm) is float and norm == b
+        decoded = _exl3_bits_from_tile_i16(int(round(b * 16)), allowed=EXL3_EXPERT_BITS)
+        assert type(decoded) is float and decoded == b
+
+    for b in (2, 3, 4, 5, 6):
+        norm_int = _normalize_exl3_bits(b, allowed=EXL3_EXPERT_BITS)
+        norm_flt = _normalize_exl3_bits(float(b), allowed=EXL3_EXPERT_BITS)
+        assert type(norm_int) is int and norm_int == b
+        assert type(norm_flt) is int and norm_flt == b
+        decoded = _exl3_bits_from_tile_i16(16 * b, allowed=EXL3_EXPERT_BITS)
+        assert type(decoded) is int and decoded == b
+
+    for bad in (True, False, 0.5, 1.25, 4.5, 5.5, float("nan"), float("inf"), "2.5"):
+        with pytest.raises(ValueError):
+            _normalize_exl3_bits(bad, allowed=EXL3_EXPERT_BITS)
+
+    for bad_width in (0, -8, 12, 20, 16, 72, 112, 128):
+        with pytest.raises(ValueError):
+            _exl3_bits_from_tile_i16(bad_width, allowed=EXL3_EXPERT_BITS)
+
+    cache = Exl3DequantCache()
+    lut = mul1_codebook_lut("cpu", cache=cache)
+    gen = torch.Generator().manual_seed(4125)
+    for bits in (1.5, 2, 2.5, 3, 3.5):
+        half_bits = int(round(bits * 2))
+        trellis = torch.randint(
+            -32768, 32768, (2, 3, 8 * half_bits), generator=gen, dtype=torch.int16
+        )
+        got = dequantize_mul1_tiles(trellis, lut=lut, cache=cache)
+        assert got.shape == (32, 48) and torch.isfinite(got).all()
+        if half_bits % 2 == 1:
+            for kt in range(2):
+                for nt in range(3):
+                    ref = _scalar_half_bit_tile_reference(
+                        trellis[kt, nt], half_bits, lut
+                    )
+                    assert torch.equal(
+                        got[kt * 16 : (kt + 1) * 16, nt * 16 : (nt + 1) * 16], ref
+                    )
+
+    cpu_dev = torch.device("cpu")
+    expected_keys = {
+        (cpu_dev, 1.5),
+        (cpu_dev, 2),
+        (cpu_dev, 2.5),
+        (cpu_dev, 3),
+        (cpu_dev, 3.5),
+    }
+    assert set(cache._tile_indices.keys()) == expected_keys
+    assert all(
+        type(k[1]) is (float if k[1] in (1.5, 2.5, 3.5) else int)
+        for k in cache._tile_indices
+    )
+
+    # Full linear dequantization with Hadamard + scales on CPU for 1.5, 2.5, 3.5 bpw.
+    for bits in (1.5, 2.5, 3.5):
+        raw = _make_exl3_tensors(
+            "dense", in_features=128, out_features=128, bits=bits, gen=gen
+        )
+        w = dequantize_mul1_linear(
+            raw["dense.trellis"],
+            raw["dense.suh"],
+            raw["dense.svh"],
+            mul1=raw["dense.mul1"],
+            out_dtype=torch.float32,
+            cache=cache,
+        )
+        assert w.shape == (128, 128) and torch.isfinite(w).all()
+
+
+def test_exl3_half_bit_estimate_and_mia1214_config_cpu(tmp_path: Path) -> None:
+    """Local header inspection and byte estimation compute exact integer bytes for mixed 3 + 2.5 bpw checkpoints."""
+    cfg = _base_exl3_config(out_scales="auto")
+    cfg["quantization_config"].update(
+        {
+            "version": "1.7.1",
+            "avg_bits": 2.92,
+            "mtp_bits": 4,
+            "head_bits": 6,
+            "original_quantization_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4",
+            },
+        }
+    )
+
+    # Build a synthetic indexed checkpoint with Mia-1214 per-layer expert tile widths:
+    # layers 0..17 and 26..39 at 3 bpw (tile_i16=48), layers 18..25 at 2.5 bpw (tile_i16=40),
+    # and DSpark MTP layers 0..2 at 4 bpw (tile_i16=64).
+    tensors: dict[str, torch.Tensor] = {}
+    for layer in range(40):
+        tile_i16 = 40 if 18 <= layer <= 25 else 48
+        tensors[f"layers.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (1, 1, tile_i16), dtype=torch.int16
+        )
+    for layer in range(3):
+        tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (1, 1, 64), dtype=torch.int16
+        )
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "mia1214_mixed", cfg, tensors)
+
+    loaded_cfg = ModelConfig.load(ckpt_dir)
+    assert loaded_cfg.is_exl3
+
+    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(ckpt_dir, 40, 3)
+    assert backbone_bits == [3] * 18 + [2.5] * 8 + [3] * 14
+    assert draft_bits == [4, 4, 4]
+    assert all(type(b) is int for b in backbone_bits[:18] + backbone_bits[26:])
+    assert all(type(b) is float for b in backbone_bits[18:26])
+
+    est = estimate_exl3_checkpoint_bytes(ckpt_dir, cfg)
+    H, inter, E = 5120, 2304, 384
+    expected_routed_w = (
+        32 * (3 * E * (H // 16) * (inter // 16) * 48 * 2)
+        + 8 * (3 * E * (H // 16) * (inter // 16) * 40 * 2)
+    )
+    expected_routed_inter = 40 * E * 3 * inter * 2
+    assert type(est.backbone_routed_sharded_bytes) is int
+    assert est.backbone_routed_sharded_bytes == expected_routed_w + expected_routed_inter
+    assert type(est.draft_sharded_inter_bytes) is int
+
+    # Exact local headers produce a strictly smaller routed weight budget than the 2.92 avg_bits fallback.
+    meta_only = tmp_path / "mia1214_meta_only"
+    meta_only.mkdir()
+    (meta_only / "config.json").write_text(json.dumps(cfg))
+    est_fallback = estimate_exl3_checkpoint_bytes(meta_only, cfg)
+    assert est.backbone_routed_sharded_bytes < est_fallback.backbone_routed_sharded_bytes
+
+    # Half-bit rates 1.5 and 3.5 also estimate exact integer bytes; invalid widths (4.5 bpw / tile_i16=72) fall back.
+    half_tensors = {
+        f"layers.{layer}.ffn.experts.0.w1.trellis": torch.zeros(
+            (1, 1, 24 if layer < 20 else 56), dtype=torch.int16
+        )
+        for layer in range(40)
+    }
+    for layer in range(3):
+        half_tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (1, 1, 40), dtype=torch.int16
+        )
+    half_dir = _write_indexed_checkpoint(tmp_path / "half_15_35", cfg, half_tensors)
+    bb_half, dr_half = _inspect_local_exl3_layer_bits(half_dir, 40, 3)
+    assert bb_half == [1.5] * 20 + [3.5] * 20
+    assert dr_half == [2.5, 2.5, 2.5]
+    est_half = estimate_exl3_checkpoint_bytes(half_dir, cfg)
+    expected_half_w = (
+        20 * (3 * E * (H // 16) * (inter // 16) * 24 * 2)
+        + 20 * (3 * E * (H // 16) * (inter // 16) * 56 * 2)
+    )
+    assert est_half.backbone_routed_sharded_bytes == expected_half_w + expected_routed_inter
+
+    bad_tensors = dict(tensors)
+    bad_tensors["layers.18.ffn.experts.0.w1.trellis"] = torch.zeros(
+        (1, 1, 72), dtype=torch.int16
+    )
+    bad_dir = _write_indexed_checkpoint(tmp_path / "bad_45", cfg, bad_tensors)
+    assert _inspect_local_exl3_layer_bits(bad_dir, 40, 3) == (None, None)
+
+    # GB10 TP2 planning succeeds with exact mixed 3 + 2.5 bpw checkpoint estimate.
+    ckpt = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None and ckpt.exl3_estimate == est
+    gpus_2 = tuple(
+        planning.Gpu(i, "GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1))
+        for i in range(2)
+    )
+    plan_plain = planning.fit(
+        recipe.RECIPE,
+        ckpt,
+        gpus_2,
+        parameters=replace(recipe.RECIPE.parameters, max_concurrency=4, speculation=None),
+        reserve_bytes=6 << 30,
+    )
+    assert len(plan_plain.gpus) == 2 and plan_plain.pages > 0
+
+
+def test_exl3_half_bit_expert_validation_rejected_fail_closed() -> None:
+    """Half-bit mixed-rate layers (e.g. 2.5 + 3) and unsupported widths (4.5 bpw, non-multiple of 8) fail closed."""
+    gen = torch.Generator().manual_seed(91)
+    H, inter = 256, 256
+
+    class _CpuStubLoader:
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self._sources = tensors
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src: torch.Tensor, **_kwargs) -> None:
+            dst.copy_(src)
+
+    prefixes = [f"layers.18.ffn.experts.{e}" for e in range(2)]
+
+    # Mixed 2.5 + 3 within one layer must fail closed.
+    mixed_tensors: dict[str, torch.Tensor] = {}
+    for e, bits in ((0, 2.5), (1, 3)):
+        for proj, (inf, outf) in (("w1", (H, inter)), ("w3", (H, inter)), ("w2", (inter, H))):
+            mixed_tensors.update(
+                _make_exl3_tensors(
+                    f"layers.18.ffn.experts.{e}.{proj}",
+                    in_features=inf,
+                    out_features=outf,
+                    bits=bits,
+                    gen=gen,
+                )
+            )
+    with pytest.raises(ValueError, match="uniform"):
+        load_exl3_mul1_experts(
+            _CpuStubLoader(mixed_tensors),
+            prefixes,
+            hidden_size=H,
+            intermediate_size=inter,
+            intermediate_range=(0, inter),
+            swiglu_limit=10.0,
+            layer=18,
+        )
+
+    # Unsupported tile widths (4.5 bpw / tile_i16=72 and non-multiple-of-8 tile_i16=20) must fail closed.
+    for bad_width, match in ((72, "unsupported EXL3 MUL1 bitrate"), (20, "invalid tile width")):
+        bad_tensors = dict(mixed_tensors)
+        bad_tensors["layers.18.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (H // 16, inter // 16, bad_width), dtype=torch.int16
+        )
+        with pytest.raises(ValueError, match=match):
+            load_exl3_mul1_experts(
+                _CpuStubLoader(bad_tensors),
+                prefixes,
+                hidden_size=H,
+                intermediate_size=inter,
+                intermediate_range=(0, inter),
+                swiglu_limit=10.0,
+                layer=18,
+            )

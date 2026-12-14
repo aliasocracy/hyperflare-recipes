@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
+import numbers
 from pathlib import Path
 import re
 
@@ -47,10 +49,78 @@ __all__ = [
 EXL3_MUL1_SENTINEL = 0x83DCD12D
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
-EXL3_EXPERT_BITS = (2, 3, 4, 5, 6)
-EXL3_DENSE_BITS = (1, 2, 3, 4, 5, 6, 7, 8)
+EXL3_EXPERT_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
+
+
+def _normalize_exl3_bits(
+    bits: object, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
+) -> int | float:
+    """Validate and canonicalize an EXL3 bitrate (integer rates as ``int``, half-bit rates as ``float``)."""
+    if isinstance(bits, bool):
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    if isinstance(bits, numbers.Integral):
+        canonical: int | float = int(bits)
+    elif isinstance(bits, numbers.Real):
+        value = float(bits)
+        if not math.isfinite(value):
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        doubled = value * 2.0
+        if not doubled.is_integer():
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        half = int(doubled)
+        if value != half / 2.0:
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        canonical = half // 2 if half % 2 == 0 else half / 2.0
+    else:
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    return canonical
+
+
+def _exl3_half_bits(
+    bits: int | float, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
+) -> int:
+    """Return ``2 * bits`` as an exact integer (e.g. ``2.5 -> 5``, ``3 -> 6``)."""
+    canonical = _normalize_exl3_bits(bits, allowed=allowed)
+    return canonical * 2 if type(canonical) is int else int(canonical * 2)
+
+
+def _exl3_bits_from_tile_i16(
+    tile_i16: int,
+    *,
+    allowed: tuple[int | float, ...],
+    name: str = "EXL3 trellis",
+) -> int | float:
+    """Decode and validate canonical EXL3 bitrate from a tile's int16 width (``8 * half_bits``)."""
+    if isinstance(tile_i16, bool) or tile_i16 <= 0 or tile_i16 % 8 != 0:
+        raise ValueError(
+            f"{name}: invalid tile width {tile_i16}; expected a positive multiple of 8"
+        )
+    half_bits = tile_i16 // 8
+    canonical: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
+    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
+        raise ValueError(
+            f"{name}: unsupported EXL3 MUL1 bitrate K{canonical} (tile width {tile_i16}); "
+            f"expected one of {allowed}"
+        )
+    return canonical
+
 
 class Exl3DequantCache:
     """Loader-scoped cache for EXL3 MUL1 dequantization helper tables.
@@ -62,7 +132,9 @@ class Exl3DequantCache:
     def __init__(self) -> None:
         self._lut: dict[torch.device, torch.Tensor] = {}
         self._had128: dict[torch.device, torch.Tensor] = {}
-        self._tile_indices: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+        self._tile_indices: dict[
+            tuple[torch.device, int | float], tuple[torch.Tensor, ...]
+        ] = {}
 
     def clear(self) -> None:
         self._lut.clear()
@@ -341,18 +413,29 @@ def hadamard_128_matrix(
 
 def _tile_index_tables(
     device: torch.device,
-    bits: int,
+    bits: int | float,
     *,
     cache: Exl3DequantCache | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    key = (device, bits)
+    canonical = _normalize_exl3_bits(bits, allowed=EXL3_DENSE_BITS)
+    key = (device, canonical)
     if cache is not None:
         cached = cache._tile_indices.get(key)
         if cached is not None:
             return cached
-    width = 8 * bits
+    half_bits = _exl3_half_bits(canonical, allowed=EXL3_DENSE_BITS)
+    width = 4 * half_bits
     idx = torch.arange(256, device=device, dtype=torch.int64)
-    end_bit = (idx + 257) * bits
+    if half_bits % 2 == 1:
+        # ExLlamaV3 half-bit tiles alternate KA bits on even indices and KA+1 bits on odd indices.
+        ka = half_bits // 2
+        pair = idx >> 1
+        end_bit = (
+            torch.where((idx & 1) == 0, pair * half_bits + ka, (pair + 1) * half_bits)
+            + 128 * half_bits
+        )
+    else:
+        end_bit = (idx + 257) * int(canonical)
     start_bit = end_bit - 16
     first_word = (start_bit // 32) % width
     last_word = ((end_bit - 1) // 32) % width
@@ -376,25 +459,22 @@ def dequantize_mul1_tiles(
     lut: torch.Tensor | None = None,
     cache: Exl3DequantCache | None = None,
 ) -> torch.Tensor:
-    """Decode ``[K/16, N/16, 16*bits]`` int16 EXL3 MUL1 tiles to FP32 ``[K, N]``."""
+    """Decode ``[K/16, N/16, 8*half_bits]`` int16 EXL3 MUL1 tiles to FP32 ``[K, N]``."""
     if trellis.ndim != 3 or trellis.dtype != torch.int16:
         raise ValueError(
-            f"EXL3 trellis must be 3D int16 [K/16, N/16, 16*bits], got {trellis.dtype} {tuple(trellis.shape)}"
+            f"EXL3 trellis must be 3D int16 [K/16, N/16, 8*half_bits], got {trellis.dtype} {tuple(trellis.shape)}"
         )
     k_tiles, n_tiles, tile_i16 = trellis.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0:
-        raise ValueError(
-            f"EXL3 trellis tile width must be a positive multiple of 16, got {tile_i16}"
-        )
-    bits = tile_i16 // 16
-    if bits not in EXL3_DENSE_BITS:
-        raise ValueError(f"unsupported EXL3 MUL1 bitrate {bits}; expected 1..8")
+    bits = _exl3_bits_from_tile_i16(
+        int(tile_i16), allowed=EXL3_DENSE_BITS, name="EXL3 trellis"
+    )
+    half_bits = _exl3_half_bits(bits, allowed=EXL3_DENSE_BITS)
     device = trellis.device
     table = mul1_codebook_lut(device, cache=cache) if lut is None else lut
     first_word, last_word, shift, k_local, n_local = _tile_index_tables(
         device, bits, cache=cache
     )
-    width = 8 * bits
+    width = 4 * half_bits
     words = (
         trellis.contiguous()
         .view(torch.uint16)
@@ -448,7 +528,7 @@ def dequantize_mul1_linear(
     if mul1 is not None:
         validate_mul1_sentinel(mul1, name=name or "exl3.linear")
     if trellis.ndim != 3 or trellis.dtype != torch.int16:
-        raise ValueError(f"{name}: expected int16 [K/16, N/16, 16*bits] trellis")
+        raise ValueError(f"{name}: expected int16 [K/16, N/16, 8*half_bits] trellis")
     k_tiles, n_tiles, _ = trellis.shape
     k_dim, n_dim = k_tiles * 16, n_tiles * 16
     if k_dim % EXL3_HADAMARD_BLOCK_SIZE != 0 or n_dim % EXL3_HADAMARD_BLOCK_SIZE != 0:
@@ -571,8 +651,9 @@ def _inspect_exl3_linear_sources(loader, prefix: str):
             f"{prefix}.trellis: expected 3D int16, got {trellis_src.dtype} {tuple(trellis_src.shape)}"
         )
     k_tiles, n_tiles, tile_i16 = trellis_src.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0 or (tile_i16 // 16) not in EXL3_DENSE_BITS:
-        raise ValueError(f"{prefix}.trellis: invalid tile width {tile_i16}")
+    _exl3_bits_from_tile_i16(
+        int(tile_i16), allowed=EXL3_DENSE_BITS, name=f"{prefix}.trellis"
+    )
     k_dim, n_dim = k_tiles * 16, n_tiles * 16
     if k_dim % EXL3_HADAMARD_BLOCK_SIZE != 0 or n_dim % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
@@ -880,6 +961,7 @@ def load_exl3_mul1_experts(
 ):
     """Load uniform per-layer EXL3 MUL1 routed experts directly into ``b12x.moe.fused_moe`` without requantization."""
     from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.trellis_codebooks import trellis_uniform_rate_byte
 
     loader._require_open()
     prefixes = tuple(prefixes)
@@ -921,7 +1003,7 @@ def load_exl3_mul1_experts(
     )
 
     # Fail-closed validation of presence, shapes, dtypes, and uniform bitrate across every expert/projection.
-    layer_bits: int | None = None
+    layer_bits: int | float | None = None
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
@@ -938,13 +1020,9 @@ def load_exl3_mul1_experts(
                     f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
                 )
             tile_i16 = int(t_src.shape[2])
-            if tile_i16 <= 0 or tile_i16 % 16 != 0:
-                raise ValueError(f"{base}.trellis: invalid tile width {tile_i16}")
-            bits = tile_i16 // 16
-            if bits not in EXL3_EXPERT_BITS:
-                raise ValueError(
-                    f"{base}.trellis: unsupported EXL3 expert bitrate K{bits}; expected 2..6"
-                )
+            bits = _exl3_bits_from_tile_i16(
+                tile_i16, allowed=EXL3_EXPERT_BITS, name=f"{base}.trellis"
+            )
             if layer_bits is None:
                 layer_bits = bits
             elif bits != layer_bits:
@@ -976,7 +1054,8 @@ def load_exl3_mul1_experts(
                 )
 
     assert layer_bits is not None
-    tile_i16 = 16 * layer_bits
+    half_bits = _exl3_half_bits(layer_bits, allowed=EXL3_EXPERT_BITS)
+    tile_i16 = 8 * half_bits
 
     with phase(
         loader.progress, f"Load EXL3 MUL1 K{layer_bits} experts ({layer_label})"
@@ -1116,9 +1195,11 @@ def load_exl3_mul1_experts(
             del g_buf, u_buf, d_buf, sent_buf, slot_chunk
 
         codes = codes_i16.view(torch.uint8).reshape(
-            slots, num_experts * 3 * hidden_tiles * 64 * layer_bits
+            slots, num_experts * 3 * hidden_tiles * 32 * half_bits
         )
-        rate = torch.tensor([(layer_bits << 4) | layer_bits], dtype=torch.uint8)
+        rate = torch.tensor(
+            [trellis_uniform_rate_byte(layer_bits)], dtype=torch.uint8
+        )
 
         trellis_cfg = moe.TrellisConfig.from_dict(
             {
@@ -1194,7 +1275,7 @@ def load_exl3_mul1_experts(
 
 def _inspect_local_exl3_layer_bits(
     metadata: Path, num_layers: int, draft_layers: int
-) -> tuple[list[int] | None, list[int] | None]:
+) -> tuple[list[int | float] | None, list[int | float] | None]:
     """Read exact per-layer EXL3 expert bitrates from local safetensors headers when available."""
     index_path = metadata / "model.safetensors.index.json"
     if not index_path.is_file():
@@ -1229,8 +1310,8 @@ def _inspect_local_exl3_layer_bits(
             break
         shard_keys.setdefault(str(metadata / shard), []).append((True, layer, key))
 
-    backbone_bits = [0] * num_layers
-    draft_bits: list[int] | None = [0] * draft_layers if mtp_complete else None
+    backbone_bits: list[int | float] = [0] * num_layers
+    draft_bits: list[int | float] | None = [0] * draft_layers if mtp_complete else None
     try:
         for shard_path, entries in shard_keys.items():
             with safe_open(shard_path, framework="pt", device="cpu") as fh:
@@ -1238,9 +1319,11 @@ def _inspect_local_exl3_layer_bits(
                     if is_draft and draft_bits is None:
                         continue
                     shape = fh.get_slice(key).get_shape()
-                    if len(shape) != 3 or shape[2] % 16 != 0:
+                    if len(shape) != 3:
                         return None, None
-                    bits = int(shape[2]) // 16
+                    bits = _exl3_bits_from_tile_i16(
+                        int(shape[2]), allowed=EXL3_EXPERT_BITS, name=key
+                    )
                     if is_draft:
                         assert draft_bits is not None
                         draft_bits[layer] = bits
@@ -1367,7 +1450,13 @@ def estimate_exl3_checkpoint_bytes(
     )
     if backbone_bits is not None:
         routed_w_bytes = sum(
-            3 * num_experts * hidden * inter * b // 8 for b in backbone_bits
+            3
+            * num_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in backbone_bits
         )
     else:
         avg_bits = float(quant.get("avg_bits", 3.0))
@@ -1401,7 +1490,13 @@ def estimate_exl3_checkpoint_bytes(
 
     if draft_bits is not None:
         draft_w_bytes = sum(
-            3 * draft_experts * hidden * inter * b // 8 for b in draft_bits
+            3
+            * draft_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in draft_bits
         )
     else:
         mtp_bits = float(quant.get("mtp_bits", 4.0))
