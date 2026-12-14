@@ -1474,14 +1474,7 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     down_w = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
 
     if fuse_mlp:
-        if gate_col % 8 != 0:
-            shared_proj_backing = (
-                torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
-            )
-            shared_proj = shared_proj_backing[1:].view(rows, hidden)
-            assert shared_proj.data_ptr() % 16 != 0
-        else:
-            shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
         packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
         shared_gate = packed_buf[:, gate_col : gate_col + 1]
         if gate_col % 8 != 0:
@@ -1685,3 +1678,82 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
             torch.testing.assert_close(out_inj, pt_down[:, rank:].contiguous(), atol=2e-2, rtol=2e-2)
 
     graph.reset()
+
+
+def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
+    from ignition.preparation.compilation import compile_forward
+
+    rows, hidden, rank, streams = 4096, 2560, 320, 4
+    device = _require_sm121(rank)
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((rank + streams, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+    shared_gate = torch.randn((rows, 1), dtype=torch.bfloat16, device=device) * 0.5
+    shared_proj_backing = torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
+    unaligned_proj = shared_proj_backing[1:].view(rows, hidden)
+    assert unaligned_proj.data_ptr() % 16 != 0
+
+    comb_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+    )
+
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        launch_tiled_combine_down_no_norm(
+            state,
+            block,
+            inj,
+            gain,
+            down_w,
+            spec=nn_spec,
+            shared_projected=unaligned_proj,
+            shared_gate=shared_gate,
+        )
+
+    if "N_PROD" in nn_spec[1]:
+        # Intermediate aligned FakeTensor under compile_forward traces and runs cleanly.
+        aligned_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        compiled_aligned = compile_forward(
+            lambda: launch_tiled_combine_down_no_norm(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=nn_spec,
+                shared_projected=aligned_proj + 0.0,
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_aligned()
+
+        # Intermediate unaligned view traces without FakeTensor data_ptr() failure,
+        # then fails cleanly with ValueError inside _hc_combine_down_pc_splitn on concrete execution.
+        with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+            compiled_unaligned = compile_forward(
+                lambda: launch_tiled_combine_down_no_norm(
+                    state,
+                    block,
+                    inj,
+                    gain,
+                    down_w,
+                    spec=nn_spec,
+                    shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                    shared_gate=shared_gate,
+                )
+            )
+            compiled_unaligned()

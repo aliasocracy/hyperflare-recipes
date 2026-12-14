@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
@@ -599,7 +600,7 @@ def _reduce_down_partial_silu(
 
 
 @triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
-@triton.jit(do_not_specialize=["PROJ_SHARED", "SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+@triton.jit(do_not_specialize=["SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
 def _combine_norm_down_tiled_split4_no_norm(
     STATE,
     BLOCK,
@@ -718,6 +719,15 @@ _SM121_PC_SCHEDULE: dict[tuple[int, int], tuple[int, int, int, int]] = {
     (2560, 320): (18, 26, 3, 36),
     (2048, 256): (24, 36, 2, 48),
 }
+for (_sched_hidden, _sched_lowrank), (_n_prod, _n_cons_groups, _n_split, _window) in _SM121_PC_SCHEDULE.items():
+    if _sched_lowrank + 4 > 512:
+        raise ValueError(
+            f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) exceeds _reduce_down_partial_silu_row1 BN=512 limit"
+        )
+    if _sched_lowrank + 4 > _n_split * 128 + (16 if _n_split == 2 else 0):
+        raise ValueError(
+            f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) leaves PARTIAL tail columns unwritten"
+        )
 _SM121_PC_MIN_TOKENS = 1024
 _SM121_PC_MAX_TOKENS = 16384
 _SM121_PC_MIN_SMS = 48
@@ -863,7 +873,7 @@ def _ld_acquire_sleep_or_trap_i32(ptr, start_ns, timeout_ns, want_min):
 
 
 @triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
-@triton.jit(do_not_specialize=["PROJ_SHARED", "SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+@triton.jit(do_not_specialize=["SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
 def _combine_norm_down_pc_splitn_no_norm(
     STATE,
     BLOCK,
@@ -1238,6 +1248,13 @@ def _validate_tiled_combine_down_launch(
                 f"fused MLP tiled combine_down requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
         if (
+            not torch.compiler.is_compiling()
+            and get_proxy_mode() is None
+            and shared_projected.numel() > 0
+            and shared_projected.data_ptr() % 16 != 0
+        ):
+            raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
+        if (
             shared_gate.ndim != 2
             or shared_gate.shape != (tokens, 1)
             or shared_gate.dtype != torch.bfloat16
@@ -1312,6 +1329,14 @@ def _hc_combine_down_pc_splitn(
     n_split: int,
     window: int,
 ) -> None:
+    if (
+        fuse_mlp
+        and not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and shared_projected.numel() > 0
+        and shared_projected.data_ptr() % 16 != 0
+    ):
+        raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
     total_ctas = n_prod + n_cons_groups * n_split
     active_sms = int(get_active_sm_count(state.device))
     pc_args = (
@@ -1359,7 +1384,7 @@ def _hc_combine_down_pc_splitn(
                 launch_cooperative_grid=True,
             )
             blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
-        except (_TritonOutOfResources, RuntimeError):
+        except (_TritonOutOfResources, RuntimeError, TypeError):
             compiled = None
             blocks_per_sm = 0
     if compiled is not None and blocks_per_sm * active_sms >= total_ctas:
@@ -1438,23 +1463,25 @@ def launch_tiled_combine_down_no_norm(
     gate = injection_logits if shared_gate is None else shared_gate
     use_pc = "N_PROD" in cn_options
     red_kernel = _reduce_down_partial_silu_row1 if use_pc else _reduce_down_partial_silu
+    cn_head_args = (
+        state,
+        block_output,
+        proj,
+        gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        inv_rms,
+        partial,
+    )
+    cn_tail_args = (tokens, injection_logits.stride(0), gate.stride(0))
     if use_pc:
         flags = torch.zeros((cn_options["WINDOW"],), dtype=torch.int32, device=device)
         _hc_combine_down_pc_splitn(
-            state,
-            block_output,
-            proj,
-            gate,
-            injection_logits,
-            norm_gain,
-            down_weight,
-            combined,
-            inv_rms,
-            partial,
+            *cn_head_args,
             flags,
-            tokens,
-            injection_logits.stride(0),
-            gate.stride(0),
+            *cn_tail_args,
             float(cn_options["EPS"]),
             int(cn_options["H"]),
             int(cn_options["S"]),
@@ -1473,19 +1500,8 @@ def launch_tiled_combine_down_no_norm(
         )
     else:
         torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
-            state,
-            block_output,
-            proj,
-            gate,
-            injection_logits,
-            norm_gain,
-            down_weight,
-            combined,
-            inv_rms,
-            partial,
-            tokens,
-            injection_logits.stride(0),
-            gate.stride(0),
+            *cn_head_args,
+            *cn_tail_args,
             **cn_options,
         )
     torch.library.wrap_triton(red_kernel)[red_grid](
@@ -1639,7 +1655,7 @@ def warmup_tiled_combine_down(
                 **pc_options,
             )
             pc_bps = _pc_compiled_blocks_per_sm(compiled_pc)
-        except (_TritonOutOfResources, RuntimeError):
+        except (_TritonOutOfResources, RuntimeError, TypeError):
             pc_bps = 0
         if pc_bps * active_sms >= pc_grid[0]:
             cn_grid = pc_grid

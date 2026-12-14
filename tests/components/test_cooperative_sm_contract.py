@@ -726,6 +726,17 @@ def test_sm121_pc_combine_down_config_bounds_active_sms_and_arch_isolation(monke
         assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
         assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) is None
 
+    # Both no-norm kernels keep scalar/strided pointers unspecialized while preserving
+    # 16-byte vector-load specialization on the contiguous 2D [ROWS, H] PROJ_SHARED matrix.
+    expected_unspecialized = {"SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"}
+    for kernel in (
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+    ):
+        dns = set(kernel.do_not_specialize)
+        assert expected_unspecialized.issubset(dns)
+        assert "PROJ_SHARED" not in dns
+
 
 def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupancy(monkeypatch):
     import hyperflare_recipes.components.hyperconnection_combine as hc_comb
