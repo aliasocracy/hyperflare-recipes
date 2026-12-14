@@ -1435,10 +1435,11 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
 
 
 @pytest.mark.parametrize(
-    "hidden,rank,rows,down_rows,has_next_injection,fuse_mlp",
+    "hidden,rank,rows,down_rows,has_next_injection,fuse_mlp,gate_col",
     [
-        (2560, 320, 4096, 324, True, False),
-        (2048, 256, 4100, 272, True, True),
+        (2560, 320, 4096, 324, True, False, 0),
+        (2048, 256, 4100, 272, True, True, 256),
+        (2048, 256, 4100, 272, True, True, 257),
     ],
 )
 def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile_in_capture(
@@ -1448,6 +1449,7 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     down_rows: int,
     has_next_injection: bool,
     fuse_mlp: bool,
+    gate_col: int,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
@@ -1461,7 +1463,7 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     if get_active_sm_count(device) < 48:
         pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
 
-    torch.manual_seed(303 + hidden + rows + int(has_next_injection) + int(fuse_mlp))
+    torch.manual_seed(303 + hidden + rows + int(has_next_injection) + int(fuse_mlp) + gate_col)
     streams = 4
     eps = 1e-6
 
@@ -1474,7 +1476,9 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     if fuse_mlp:
         shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
         packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
-        shared_gate = packed_buf[:, 256:257]
+        shared_gate = packed_buf[:, gate_col : gate_col + 1]
+        if gate_col % 8 != 0:
+            assert shared_gate.data_ptr() % 16 != 0
     else:
         shared_proj = None
         shared_gate = None
@@ -1579,6 +1583,10 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
 
     assert min_sms_tracker["min_compute_sms"] == 0, (
         f"expected lockstep fallback capture with min_compute_sms == 0, got {min_sms_tracker!r}"
+    )
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1, (
+        f"expected 1 cached lockstep specialization across aligned warmup and gate_col={gate_col}, "
+        f"got {len(lockstep_jit.device_caches[dev_idx][0])}"
     )
 
     raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
