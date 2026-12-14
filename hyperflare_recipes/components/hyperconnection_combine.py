@@ -1611,6 +1611,11 @@ def warmup_tiled_combine_down(
         partial,
     )
     cn_tail_args = (tokens, injection_logits.stride(0), gate_arg.stride(0))
+    lockstep_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
+    lockstep_kernel = (
+        _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
+    )
+    lockstep_options = cn_options
     use_pc = False
     if pc_cfg is not None:
         n_prod, n_cons_groups, n_split, window, active_sms = pc_cfg
@@ -1642,17 +1647,22 @@ def warmup_tiled_combine_down(
             red_bm = 1
             red_kernel = _reduce_down_partial_silu_row1
             use_pc = True
+    # Prewarm and load handles for the lockstep kernel unconditionally (including when
+    # cooperative PC is selected) so a late capture-time residency drop in
+    # _hc_combine_down_pc_splitn never first-compiles or loads a module during capture.
+    compiled_lockstep = warmup_triton(
+        lockstep_kernel.fn,
+        (*cn_head_args, *cn_tail_args),
+        lockstep_grid,
+        num_warps=cn_cfg.num_warps,
+        num_stages=cn_cfg.num_stages,
+        **lockstep_options,
+    )
+    init_lockstep_handles = getattr(compiled_lockstep, "_init_handles", None)
+    if callable(init_lockstep_handles):
+        init_lockstep_handles()
     if not use_pc:
-        cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
-        cn_kernel = _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
-        warmup_triton(
-            cn_kernel.fn,
-            (*cn_head_args, *cn_tail_args),
-            cn_grid,
-            num_warps=cn_cfg.num_warps,
-            num_stages=cn_cfg.num_stages,
-            **cn_options,
-        )
+        cn_grid = lockstep_grid
         red_bm = 8
         red_kernel = _reduce_down_partial_silu
     red_grid = (triton.cdiv(tokens, red_bm), 1, 1)

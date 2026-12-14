@@ -757,10 +757,11 @@ def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupa
     bot = _FakeCudaTensor((tokens, lowrank))
 
     warmed = []
+    handles_inited = []
 
     def fake_warmup(fn, args, grid, **opts):
         warmed.append((fn, grid, dict(opts)))
-        return SimpleNamespace(fn=fn)
+        return SimpleNamespace(fn=fn, _init_handles=lambda f=fn: handles_inited.append(f))
 
     monkeypatch.setattr(hc_comb, "warmup_triton", fake_warmup)
 
@@ -768,6 +769,7 @@ def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupa
     monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
     monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 1)
     warmed.clear()
+    handles_inited.clear()
     spec_fallback = hc_comb.warmup_tiled_combine_down_no_norm(
         state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
     )
@@ -780,10 +782,13 @@ def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupa
         hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
         hc_comb._reduce_down_partial_silu.fn,
     ]
+    assert handles_inited == [hc_comb._combine_norm_down_tiled_split4_no_norm.fn]
 
-    # Case 2: active_sms == 48 and compiled occupancy reports 2 blocks/SM (96 >= 96) -> select cooperative PC.
+    # Case 2: active_sms == 48 and compiled occupancy reports 2 blocks/SM (96 >= 96) -> select cooperative PC,
+    # while also prewarming and loading handles for the lockstep fallback specialization.
     monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
     warmed.clear()
+    handles_inited.clear()
     spec_pc = hc_comb.warmup_tiled_combine_down_no_norm(
         state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
     )
@@ -793,8 +798,13 @@ def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupa
     assert spec_pc[3]["BM"] == 1
     assert [w[0] for w in warmed] == [
         hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
         hc_comb._reduce_down_partial_silu_row1.fn,
     ]
+    assert warmed[1][1] == ((tokens // 32) * 4, 1, 1)
+    assert "N_PROD" not in warmed[1][2]
+    assert "launch_cooperative_grid" not in warmed[1][2]
+    assert handles_inited == [hc_comb._combine_norm_down_tiled_split4_no_norm.fn]
 
     # Case 3: active_sms == 40 (< 48, e.g., green context) -> skips PC compilation entirely and uses lockstep.
     monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
