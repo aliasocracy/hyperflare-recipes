@@ -1741,7 +1741,7 @@ def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
         )
         compiled_aligned()
 
-        # Intermediate unaligned view traces without FakeTensor data_ptr() failure,
+        # Persistent unaligned view traces without FakeTensor data_ptr() failure,
         # then fails cleanly with ValueError inside _hc_combine_down_pc_splitn on concrete execution.
         with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
             compiled_unaligned = compile_forward(
@@ -1757,3 +1757,159 @@ def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
                 )
             )
             compiled_unaligned()
+
+    import triton
+    # Also exercise compiled lockstep path unconditionally (strip PC keys when present).
+    cn_grid, cn_opts, red_grid, red_opts, out_rows, expected_tokens = nn_spec
+    if "N_PROD" in cn_opts:
+        lockstep_opts = {
+            k: v
+            for k, v in cn_opts.items()
+            if k not in ("N_PROD", "N_CONS_GROUPS", "N_SPLIT", "WINDOW", "launch_cooperative_grid")
+        }
+        lockstep_grid = (triton.cdiv(rows, lockstep_opts["BM"]) * 4, 1, 1)
+        lockstep_red_opts = {**red_opts, "BM": 8}
+        lockstep_red_grid = (triton.cdiv(rows, 8), 1, 1)
+        lockstep_spec = (lockstep_grid, lockstep_opts, lockstep_red_grid, lockstep_red_opts, out_rows, expected_tokens)
+    else:
+        lockstep_spec = nn_spec
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        compiled_lockstep_unaligned = compile_forward(
+            lambda: launch_tiled_combine_down_no_norm(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=lockstep_spec,
+                shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_lockstep_unaligned()
+
+    # Also exercise compiled normalized path (launch_tiled_combine_down) with persistent unaligned view.
+    norm_d = torch.empty_like(state)
+    norm_spec = warmup_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        norm_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+        write_normalized=True,
+    )
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        compiled_norm_unaligned = compile_forward(
+            lambda: launch_tiled_combine_down(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=norm_spec,
+                shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_norm_unaligned()
+
+    # Standalone FakeTensorMode (without proxy tracing) must not touch data_ptr().
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.hyperconnection_combine import _validate_tiled_combine_down_launch
+    with FakeTensorMode():
+        f_state = torch.empty((rows, 4 * hidden), dtype=torch.bfloat16, device=device)
+        f_block = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        f_inj = torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
+        f_gain = torch.empty((4 * hidden,), dtype=torch.float32, device=device)
+        f_down = torch.empty((rank + 4, 4 * hidden), dtype=torch.bfloat16, device=device)
+        f_proj = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        f_gate = torch.empty((rows, 1), dtype=torch.bfloat16, device=device)
+        _validate_tiled_combine_down_launch(
+            f_state,
+            f_block,
+            f_inj,
+            f_gain,
+            f_down,
+            cn_options=lockstep_spec[1],
+            red_options=lockstep_spec[3],
+            out_rows=lockstep_spec[4],
+            expected_tokens=lockstep_spec[5],
+            shared_projected=f_proj,
+            shared_gate=f_gate,
+        )
+
+
+def test_qwen38_tiled_combine_down_offset1_block_warmup_matches_aligned_proj_shared(monkeypatch) -> None:
+    """Fused warmup with offset-1 block_output must still prewarm aligned PROJ_SHARED fallback."""
+    import triton.compiler.compiler as triton_compiler
+    from hyperflare_recipes.components import hyperconnection_combine as hc
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_tiled_combine_down_no_norm,
+        warmup_tiled_combine_down_no_norm,
+    )
+
+    rows, hidden, rank, eps = 4096, 2560, 320, 1e-6
+    device = _require_sm121(rank)
+    torch.manual_seed(4172)
+    state = torch.randn((rows, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block_backing = torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
+    offset1_block = block_backing[1:].view(rows, hidden)
+    assert offset1_block.data_ptr() % 16 != 0
+    aligned_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    assert aligned_proj.data_ptr() % 16 == 0
+    inj = torch.randn((rows, 4), dtype=torch.bfloat16, device=device) * 0.5
+    gain = torch.ones((4 * hidden,), dtype=torch.float32, device=device)
+    down_w = torch.randn((rank + 4, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.1
+    shared_gate = torch.randn((rows, 1), dtype=torch.bfloat16, device=device) * 0.5
+
+    lockstep_jit = hc._combine_norm_down_tiled_split4_no_norm.fn
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx in lockstep_jit.device_caches:
+        lockstep_jit.device_caches[dev_idx][0].clear()
+
+    comb_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    spec = warmup_tiled_combine_down_no_norm(
+        state,
+        offset1_block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+    )
+    assert "N_PROD" in spec[1]
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
+
+    # Force late residency drop so _hc_combine_down_pc_splitn falls back to lockstep,
+    # and fail immediately if lockstep JIT recompiles or lazily loads a module.
+    monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev: 32)
+    def _forbid_compile(*_args, **_kwargs):
+        raise AssertionError("late lockstep fallback triggered an unprepared Triton compile")
+    def _forbid_init_handles(self):
+        if self.module is None:
+            raise AssertionError(f"uninitialized Triton kernel {self.name!r} loaded module on fallback")
+    monkeypatch.setattr(lockstep_jit, "_do_compile", _forbid_compile)
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", _forbid_init_handles)
+    comb, inv_rms, bot, next_inj = launch_tiled_combine_down_no_norm(
+        state,
+        offset1_block,
+        inj,
+        gain,
+        down_w,
+        spec=spec,
+        shared_projected=aligned_proj,
+        shared_gate=shared_gate,
+    )
+    torch.cuda.synchronize(device)
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
+    assert torch.isfinite(comb).all() and torch.isfinite(bot).all()

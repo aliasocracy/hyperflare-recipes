@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
@@ -1247,13 +1248,7 @@ def _validate_tiled_combine_down_launch(
             raise ValueError(
                 f"fused MLP tiled combine_down requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
-        if (
-            not torch.compiler.is_compiling()
-            and get_proxy_mode() is None
-            and shared_projected.numel() > 0
-            and shared_projected.data_ptr() % 16 != 0
-        ):
-            raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
+        _check_shared_projected_alignment(shared_projected)
         if (
             shared_gate.ndim != 2
             or shared_gate.shape != (tokens, 1)
@@ -1294,6 +1289,31 @@ def warmup_tiled_combine_down_no_norm(
 
 
 
+
+
+def _check_shared_projected_alignment(shared_projected: torch.Tensor) -> None:
+    if (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not isinstance(shared_projected, FakeTensor)
+        and shared_projected.numel() > 0
+        and shared_projected.data_ptr() % 16 != 0
+    ):
+        raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
+
+
+@torch.library.custom_op("flare::hc_assert_shared_projected_aligned", mutates_args=("combined",))
+def _hc_assert_shared_projected_aligned(shared_projected: torch.Tensor, combined: torch.Tensor) -> None:
+    del combined
+    _check_shared_projected_alignment(shared_projected)
+
+
+@_hc_assert_shared_projected_aligned.register_fake
+def _fake_hc_assert_shared_projected_aligned(shared_projected: torch.Tensor, combined: torch.Tensor) -> None:
+    del shared_projected, combined
+    return None
+
+
 @torch.library.custom_op(
     "flare::hc_combine_down_pc_splitn",
     mutates_args=("combined", "inv_rms", "partial", "flags"),
@@ -1329,14 +1349,8 @@ def _hc_combine_down_pc_splitn(
     n_split: int,
     window: int,
 ) -> None:
-    if (
-        fuse_mlp
-        and not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and shared_projected.numel() > 0
-        and shared_projected.data_ptr() % 16 != 0
-    ):
-        raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
+    if fuse_mlp:
+        _check_shared_projected_alignment(shared_projected)
     total_ctas = n_prod + n_cons_groups * n_split
     active_sms = int(get_active_sm_count(state.device))
     pc_args = (
@@ -1384,7 +1398,7 @@ def _hc_combine_down_pc_splitn(
                 launch_cooperative_grid=True,
             )
             blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
-        except (_TritonOutOfResources, RuntimeError, TypeError):
+        except (_TritonOutOfResources, RuntimeError, KeyError):
             compiled = None
             blocks_per_sm = 0
     if compiled is not None and blocks_per_sm * active_sms >= total_ctas:
@@ -1499,6 +1513,8 @@ def launch_tiled_combine_down_no_norm(
             int(cn_options["WINDOW"]),
         )
     else:
+        if cn_options["FUSE_MLP"]:
+            _hc_assert_shared_projected_aligned(proj, combined)
         torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
             *cn_head_args,
             *cn_tail_args,
@@ -1613,11 +1629,12 @@ def warmup_tiled_combine_down(
     )
     partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
     inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
+    proj_shared_arg = torch.empty_like(block_output) if fuse_mlp else block_output
     gate_arg = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device) if fuse_mlp else injection_logits
     cn_head_args = (
         state,
         block_output,
-        block_output,
+        proj_shared_arg,
         gate_arg,
         injection_logits,
         norm_gain,
@@ -1655,7 +1672,7 @@ def warmup_tiled_combine_down(
                 **pc_options,
             )
             pc_bps = _pc_compiled_blocks_per_sm(compiled_pc)
-        except (_TritonOutOfResources, RuntimeError, TypeError):
+        except (_TritonOutOfResources, RuntimeError, KeyError):
             pc_bps = 0
         if pc_bps * active_sms >= pc_grid[0]:
             cn_grid = pc_grid
@@ -1734,6 +1751,8 @@ def launch_tiled_combine_down(
     next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
+    if cn_options["FUSE_MLP"]:
+        _hc_assert_shared_projected_aligned(proj, combined)
     torch.library.wrap_triton(_combine_norm_down_tiled_split4)[cn_grid](
         state,
         block_output,
