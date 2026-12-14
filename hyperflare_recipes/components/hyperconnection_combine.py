@@ -745,28 +745,42 @@ def _sm121_pc_combine_down_config(
     return (*cfg, active_sms)
 
 
+try:
+    from triton.runtime.errors import OutOfResources as _TritonOutOfResources
+except ImportError:
+    _TritonOutOfResources = RuntimeError
+
+
 def _pc_compiled_blocks_per_sm(compiled: object) -> int:
     """Query actual resident CTAs/SM for a compiled Triton kernel without launching it."""
     from cuda.bindings import driver as cuda
 
-    init_handles = getattr(compiled, "_init_handles", None)
-    if callable(init_handles):
-        init_handles()
-    function = int(getattr(compiled, "function", 0) or 0)
-    if function <= 0:
+    try:
+        init_handles = getattr(compiled, "_init_handles", None)
+        if callable(init_handles):
+            init_handles()
+        function = int(getattr(compiled, "function", 0) or 0)
+        if function <= 0:
+            return 0
+        metadata = compiled.metadata
+        err, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            cuda.CUfunction(function),
+            int(metadata.num_warps) * 32,
+            int(metadata.shared),
+        )
+    except (_TritonOutOfResources, RuntimeError, AttributeError):
         return 0
-    metadata = compiled.metadata
-    err, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-        cuda.CUfunction(function),
-        int(metadata.num_warps) * 32,
-        int(metadata.shared),
-    )
     if err != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) <= 0:
         return 0
     return int(blocks_per_sm)
 
 
-def _record_pc_cooperative_capture(compiled: object, total_ctas: int) -> None:
+def _record_pc_cooperative_capture(
+    compiled: object,
+    total_ctas: int,
+    *,
+    blocks_per_sm: int | None = None,
+) -> None:
     """Record fixed cooperative grid policy and min_compute_sms during graph capture."""
     from b12x._lib.utils import device as b12x_device
 
@@ -788,7 +802,8 @@ def _record_pc_cooperative_capture(compiled: object, total_ctas: int) -> None:
     if callable(init_handles):
         init_handles()
     if min_sms_active:
-        blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
+        if blocks_per_sm is None:
+            blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
         if blocks_per_sm <= 0:
             raise RuntimeError(
                 f"cooperative combine-down kernel has invalid occupancy blocks_per_sm={blocks_per_sm}"
@@ -827,19 +842,20 @@ def _read_globaltimer_u64(dummy):
 
 
 @triton.jit
-def _ld_acquire_sleep_or_trap_i32(ptr, start_ns, timeout_ns):
+def _ld_acquire_sleep_or_trap_i32(ptr, start_ns, timeout_ns, want_min):
     return tl.inline_asm_elementwise(
         asm=(
-            "{ .reg .u64 %now, %dt; .reg .pred %to; "
+            "{ .reg .u64 %now, %dt; .reg .pred %to, %do_trap; "
             "mov.u64 %now, %globaltimer; "
             "sub.u64 %dt, %now, $2; "
             "setp.gt.u64 %to, %dt, $3; "
-            "@%to trap; "
-            "nanosleep.u32 64; "
-            "ld.acquire.gpu.global.u32 $0, [$1]; }"
+            "@!%to nanosleep.u32 64; "
+            "ld.acquire.gpu.global.u32 $0, [$1]; "
+            "setp.lt.and.s32 %do_trap, $0, $4, %to; "
+            "@%do_trap trap; }"
         ),
-        constraints="=r,l,l,l",
-        args=[ptr, start_ns, timeout_ns],
+        constraints="=r,l,l,l,r",
+        args=[ptr, start_ns, timeout_ns, want_min],
         dtype=tl.int32,
         is_pure=False,
         pack=1,
@@ -898,11 +914,11 @@ def _combine_norm_down_pc_splitn_no_norm(
             base = (t // WINDOW) * STRIDE_GEN
             if t >= WINDOW:
                 v = _ld_acquire_i32(FLAGS + slot)
-                if v != base:
+                if v < base:
                     t0 = _read_globaltimer_u64(raw_pid)
                     timeout = tl.full((), _PC_SPIN_TIMEOUT_NS, dtype=tl.uint64)
-                    while v != base:
-                        v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout)
+                    while v < base:
+                        v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout, base)
             pid_m = (num_m - 1) - (t // S)
             stream = t % S
             m0 = pid_m * BM
@@ -978,7 +994,7 @@ def _combine_norm_down_pc_splitn_no_norm(
                 t0 = _read_globaltimer_u64(raw_pid)
                 timeout = tl.full((), _PC_SPIN_TIMEOUT_NS, dtype=tl.uint64)
                 while v < want_min:
-                    v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout)
+                    v = _ld_acquire_sleep_or_trap_i32(FLAGS + slot, t0, timeout, want_min)
             pid_m = (num_m - 1) - (t // S)
             stream = t % S
             m0 = pid_m * BM
@@ -1297,7 +1313,8 @@ def _hc_combine_down_pc_splitn(
     window: int,
 ) -> None:
     total_ctas = n_prod + n_cons_groups * n_split
-    compiled = _combine_norm_down_pc_splitn_no_norm[(total_ctas,)](
+    active_sms = int(get_active_sm_count(state.device))
+    pc_args = (
         state,
         block_output,
         shared_projected,
@@ -1309,6 +1326,60 @@ def _hc_combine_down_pc_splitn(
         inv_rms,
         partial,
         flags,
+        tokens,
+        inj_stride,
+        shared_gate_stride,
+    )
+    compiled = None
+    blocks_per_sm = 0
+    if active_sms >= _SM121_PC_MIN_SMS:
+        try:
+            compiled = warmup_triton(
+                _combine_norm_down_pc_splitn_no_norm.fn,
+                pc_args,
+                (total_ctas, 1, 1),
+                num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+                num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
+                EPS=eps,
+                H=hidden,
+                S=streams,
+                DOWN_ROWS=down_rows,
+                OUT_ROWS=out_rows,
+                BN0=bn0,
+                FUSE_MLP=fuse_mlp,
+                BM=bm,
+                BK=bk,
+                BK_P1=bk_p1,
+                CHECK_M=check_m,
+                enable_fp_fusion=False,
+                N_PROD=n_prod,
+                N_CONS_GROUPS=n_cons_groups,
+                N_SPLIT=n_split,
+                WINDOW=window,
+                launch_cooperative_grid=True,
+            )
+            blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
+        except (_TritonOutOfResources, RuntimeError):
+            compiled = None
+            blocks_per_sm = 0
+    if compiled is not None and blocks_per_sm * active_sms >= total_ctas:
+        compiled[(total_ctas, 1, 1)](*pc_args)
+        _record_pc_cooperative_capture(compiled, total_ctas, blocks_per_sm=blocks_per_sm)
+        return
+    # Active SM count on the current stream/context or compiled occupancy of this
+    # specialization cannot hold all cooperative CTAs concurrently; fall back to
+    # the non-cooperative lockstep kernel (same combined/inv_rms/partial layout).
+    _combine_norm_down_tiled_split4_no_norm[(triton.cdiv(tokens, bm) * streams,)](
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        inv_rms,
+        partial,
         tokens,
         inj_stride,
         shared_gate_stride,
@@ -1324,13 +1395,7 @@ def _hc_combine_down_pc_splitn(
         BK_P1=bk_p1,
         CHECK_M=check_m,
         enable_fp_fusion=False,
-        N_PROD=n_prod,
-        N_CONS_GROUPS=n_cons_groups,
-        N_SPLIT=n_split,
-        WINDOW=window,
-        launch_cooperative_grid=True,
     )
-    _record_pc_cooperative_capture(compiled, total_ctas)
 
 
 @_hc_combine_down_pc_splitn.register_fake
@@ -1532,12 +1597,12 @@ def warmup_tiled_combine_down(
     )
     partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
     inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
-    shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
+    gate_arg = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device) if fuse_mlp else injection_logits
     cn_head_args = (
         state,
         block_output,
         block_output,
-        shared_gate,
+        gate_arg,
         injection_logits,
         norm_gain,
         down_weight,
@@ -1545,7 +1610,7 @@ def warmup_tiled_combine_down(
         aux_out,
         partial,
     )
-    cn_tail_args = (tokens, injection_logits.stride(0), shared_gate.stride(0))
+    cn_tail_args = (tokens, injection_logits.stride(0), gate_arg.stride(0))
     use_pc = False
     if pc_cfg is not None:
         n_prod, n_cons_groups, n_split, window, active_sms = pc_cfg
@@ -1559,15 +1624,19 @@ def warmup_tiled_combine_down(
             "launch_cooperative_grid": True,
         }
         flags = torch.zeros((window,), dtype=torch.int32, device=state.device)
-        compiled_pc = warmup_triton(
-            _combine_norm_down_pc_splitn_no_norm.fn,
-            (*cn_head_args, flags, *cn_tail_args),
-            pc_grid,
-            num_warps=cn_cfg.num_warps,
-            num_stages=cn_cfg.num_stages,
-            **pc_options,
-        )
-        if _pc_compiled_blocks_per_sm(compiled_pc) * active_sms >= pc_grid[0]:
+        try:
+            compiled_pc = warmup_triton(
+                _combine_norm_down_pc_splitn_no_norm.fn,
+                (*cn_head_args, flags, *cn_tail_args),
+                pc_grid,
+                num_warps=cn_cfg.num_warps,
+                num_stages=cn_cfg.num_stages,
+                **pc_options,
+            )
+            pc_bps = _pc_compiled_blocks_per_sm(compiled_pc)
+        except (_TritonOutOfResources, RuntimeError):
+            pc_bps = 0
+        if pc_bps * active_sms >= pc_grid[0]:
             cn_grid = pc_grid
             cn_options = pc_options
             red_bm = 1

@@ -91,12 +91,14 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
     from b12x._lib.utils.device import get_active_sm_count
 
-    if rows >= 1024 and get_active_sm_count(device) >= 48:
-        assert "N_PROD" in nn_spec[1]
+    if rows < 1024 or get_active_sm_count(device) < 48:
+        assert "N_PROD" not in nn_spec[1]
+        assert nn_spec[3]["BM"] == 8
+    elif "N_PROD" in nn_spec[1]:
         assert nn_spec[1].get("launch_cooperative_grid") is True
         assert nn_spec[3]["BM"] == 1
-    elif rows < 1024:
-        assert "N_PROD" not in nn_spec[1]
+    else:
+        # Clean occupancy-based fallback to lockstep kernel when resident CTAs < grid.
         assert nn_spec[3]["BM"] == 8
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
@@ -270,10 +272,14 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     )
     from b12x._lib.utils.device import get_active_sm_count
 
-    if get_active_sm_count(device) >= 48:
-        assert "N_PROD" in nn_spec[1]
+    if get_active_sm_count(device) < 48:
+        assert "N_PROD" not in nn_spec[1]
+        assert nn_spec[3]["BM"] == 8
+    elif "N_PROD" in nn_spec[1]:
         assert nn_spec[1].get("launch_cooperative_grid") is True
         assert nn_spec[3]["BM"] == 1
+    else:
+        assert nn_spec[3]["BM"] == 8
     _, _, ref_bot1, ref_inj1 = launch_tiled_combine_down(state1, block, inj, gain1, down_w1, spec=ref_spec)
     _, _, nn_bot1, nn_inj1 = launch_tiled_combine_down_no_norm(state1, block, inj, gain1, down_w1, spec=nn_spec)
     torch.testing.assert_close(nn_bot1, ref_bot1, atol=0.0, rtol=0.0)
@@ -1228,6 +1234,7 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
     down_rows: int,
     has_next_injection: bool,
     fuse_mlp: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from b12x._lib.utils.device import get_active_sm_count
     from cuda.bindings import driver as cuda_drv
@@ -1267,7 +1274,10 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
         state, block, inj, gain, down_w, comb_d, bot_d,
         eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
     )
-    assert "N_PROD" in nn_spec[1]
+    assert "N_PROD" in nn_spec[1], (
+        f"expected cooperative PC path on SM121 with active_sms={get_active_sm_count(device)} "
+        f"(rows={rows}, hidden={hidden}, rank={rank})"
+    )
     assert nn_spec[1].get("launch_cooperative_grid") is True
     assert nn_spec[3]["BM"] == 1
 
@@ -1304,23 +1314,52 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
     compiled()
     torch.cuda.synchronize(device)
 
+    from contextlib import contextmanager
+    import threading
+
     from b12x._lib.utils.device import track_capture_min_compute_sms
+    from ignition.runtime_patches import static_triton as _static_triton
+
+    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
+    if track_policies is None:
+        # Mirror ignition.runtime_patches.static_triton's cooperative-policy tracker
+        # when running against an older ignition install without that export.
+        policy_local = threading.local()
+
+        def _fallback_record_policy(function: int, policy: str) -> None:
+            stack = getattr(policy_local, "stack", None)
+            if stack:
+                stack[-1][int(function)] = policy
+
+        @contextmanager
+        def _fallback_track_policies():
+            entry: dict[int, str] = {}
+            policy_local.stack = [entry]
+            try:
+                yield entry
+            finally:
+                policy_local.stack.pop()
+
+        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
+        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
+        track_policies = _fallback_track_policies
 
     graph = torch.cuda.CUDAGraph(keep_graph=True)
-    with track_capture_min_compute_sms() as sm_tracker:
+    with track_capture_min_compute_sms() as sm_tracker, track_policies() as policy_tracker:
         with torch.cuda.graph(graph):
             compiled()
     torch.cuda.synchronize(device)
     assert sm_tracker["min_compute_sms"] >= 48
 
-    # Verify the captured CUDA Graph preserves CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 1 on the PC kernel node
-    # and introduces no snapshot copy from Inductor mutation fallback.
+    # Verify the captured CUDA Graph preserves CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 1 on the PC kernel node,
+    # registers cooperative_grid_policy == "fixed" on that exact CUfunction handle, and introduces no
+    # snapshot copy from Inductor mutation fallback.
     raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
     err, _empty, count = cuda_drv.cuGraphGetNodes(raw_graph)
     assert err == cuda_drv.CUresult.CUDA_SUCCESS and count > 0
     err, nodes, _ = cuda_drv.cuGraphGetNodes(raw_graph, count)
     assert err == cuda_drv.CUresult.CUDA_SUCCESS
-    coop_nodes = 0
+    coop_funcs: list[int] = []
     kernel_names: list[bytes] = []
     for node in nodes:
         err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
@@ -1334,8 +1373,11 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
                 node, cuda_drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
             )
             if err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1:
-                coop_nodes += 1
-    assert coop_nodes == 1, f"expected 1 cooperative kernel node, got {coop_nodes} ({kernel_names})"
+                coop_funcs.append(int(params.func))
+    assert len(coop_funcs) == 1, f"expected 1 cooperative kernel node, got {len(coop_funcs)} ({kernel_names})"
+    assert policy_tracker.get(coop_funcs[0]) == "fixed", (
+        f"expected cooperative_grid_policy 'fixed' for handle {coop_funcs[0]:#x}, got {policy_tracker!r}"
+    )
     assert not any(b"snapshot" in name for name in kernel_names), f"unexpected snapshot node: {kernel_names}"
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(

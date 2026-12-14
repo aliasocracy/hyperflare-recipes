@@ -808,3 +808,114 @@ def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupa
         hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
         hc_comb._reduce_down_partial_silu.fn,
     ]
+
+
+def test_pc_combine_down_out_of_resources_and_prelaunch_fallback(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda:0")
+
+        def stride(self, dim):
+            s = 1
+            for d in self.shape[dim + 1 :]:
+                s *= d
+            return s
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(hc_comb.torch, "empty", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.bfloat16)))
+    monkeypatch.setattr(hc_comb.torch, "zeros", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.int32)))
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
+
+    tokens, hidden, lowrank = 4096, 2560, 320
+    state = _FakeCudaTensor((tokens, 4 * hidden))
+    block = _FakeCudaTensor((tokens, hidden))
+    inj = _FakeCudaTensor((tokens, 4))
+    gain = _FakeCudaTensor((4 * hidden,), torch.float32)
+    down_w = _FakeCudaTensor((lowrank + 4, 4 * hidden))
+    comb = _FakeCudaTensor((tokens, 4 * hidden))
+    bot = _FakeCudaTensor((tokens, lowrank))
+
+    # 1. _pc_compiled_blocks_per_sm catches OutOfResources / RuntimeError and returns 0.
+    class _FailingCompiled:
+        def _init_handles(self):
+            raise hc_comb._TritonOutOfResources(100, 50, "shared memory")
+
+    assert hc_comb._pc_compiled_blocks_per_sm(_FailingCompiled()) == 0
+
+    # 2. warmup_tiled_combine_down_no_norm falls back cleanly when PC warmup raises OutOfResources.
+    warmed = []
+
+    def fake_warmup_oor(fn, args, grid, **opts):
+        warmed.append(fn)
+        if fn is hc_comb._combine_norm_down_pc_splitn_no_norm.fn:
+            raise hc_comb._TritonOutOfResources(100, 50, "shared memory")
+        return SimpleNamespace(fn=fn)
+
+    monkeypatch.setattr(hc_comb, "warmup_triton", fake_warmup_oor)
+    spec_oor = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "N_PROD" not in spec_oor[1]
+    assert spec_oor[3]["BM"] == 8
+    assert warmed == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]
+
+    # 3. Prelaunch check inside _hc_combine_down_pc_splitn falls back to lockstep when
+    #    stream active_sms drops below 48 or compiled occupancy < 2 blocks/SM.
+    inv_rms = _FakeCudaTensor((tokens, 4), torch.float32)
+    partial = _FakeCudaTensor((tokens, 4, lowrank + 4), torch.float32)
+    flags = _FakeCudaTensor((36,), torch.int32)
+    fallback_calls = []
+
+    class _FakeLockstep:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                fallback_calls.append((grid, kwargs))
+            return _launch
+
+    monkeypatch.setattr(hc_comb, "_combine_norm_down_tiled_split4_no_norm", _FakeLockstep())
+    pc_launches = []
+
+    class _FakeCompiledPC:
+        def __getitem__(self, grid):
+            def _launch(*args):
+                pc_launches.append(grid)
+            return _launch
+
+    monkeypatch.setattr(hc_comb, "warmup_triton", lambda *a, **kw: _FakeCompiledPC())
+    monkeypatch.setattr(hc_comb, "_record_pc_cooperative_capture", lambda *a, **kw: None)
+
+    call_args = (
+        state, block, block, inj, inj, gain, down_w, comb, inv_rms, partial, flags,
+        tokens, 4, 4, 1e-6, hidden, 4, lowrank + 4, lowrank + 4, 128, False, 32, 64, 128, False,
+        18, 26, 3, 36,
+    )
+
+    # 3a. Active SM count drops to 40 on current stream -> lockstep fallback, no PC launch.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert len(pc_launches) == 0
+    assert len(fallback_calls) == 1
+    assert fallback_calls[-1][0] == ((tokens // 32) * 4,)
+
+    # 3b. Active SM count is 48 but launch specialization only achieves 1 block/SM -> lockstep fallback.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 1)
+    hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert len(pc_launches) == 0
+    assert len(fallback_calls) == 2
+
+    # 3c. Active SM count is 48 and specialization achieves 2 blocks/SM -> cooperative PC launches.
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert pc_launches == [(96, 1, 1)]
+    assert len(fallback_calls) == 2
