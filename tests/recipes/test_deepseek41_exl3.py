@@ -1403,23 +1403,28 @@ def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
     ),
 )
 def test_exl3_real_checkpoint_engram_wkv_fp16_mxfp8_cuda() -> None:
-    """Real EXL3 checkpoint unquantized FP16 layers.1.engram.wkv loads via load_linear_columns into MXFP8."""
+    """Real EXL3 checkpoint layers.1.engram.wkv loads via load_linear_columns into MXFP8 across EXL3, float, or native FP8 encodings."""
     from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+    from safetensors import safe_open
 
     snap = Path(
         os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
         or os.environ[_EXL3_SNAPSHOT_ENV]
     )
     idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
-    from safetensors import safe_open
+    prefix = "layers.1.engram.wkv"
+    weight_key = f"{prefix}.weight"
+    scale_key = f"{prefix}.scale"
+    trellis_key = f"{prefix}.trellis"
+    is_mia_1214 = "1214" in snap.name.lower()
 
-    key = "layers.1.engram.wkv.weight"
-    if key not in idx:
-        pytest.skip(f"snapshot {snap} does not store unquantized {key}")
-    assert "layers.1.engram.wkv.scale" not in idx
-    assert "layers.1.engram.wkv.trellis" not in idx
-    with safe_open(snap / idx[key], framework="pt", device="cpu") as fh:
-        assert fh.get_slice(key).get_dtype() == "F16"
+    if is_mia_1214:
+        assert weight_key in idx, f"Mia-1214 snapshot {snap} must contain {weight_key}"
+        assert scale_key not in idx and trellis_key not in idx
+        with safe_open(snap / idx[weight_key], framework="pt", device="cpu") as fh:
+            assert fh.get_slice(weight_key).get_dtype() == "F16"
+    elif weight_key not in idx and trellis_key not in idx:
+        pytest.skip(f"snapshot {snap} does not store {prefix}")
 
     device = torch.device("cuda", 0)
     manifest = inspect_indexed_checkpoint(snap)
@@ -1432,20 +1437,46 @@ def test_exl3_real_checkpoint_engram_wkv_fp16_mxfp8_cuda() -> None:
         shard=TensorParallelShard(0, 2),
         prefixes=("layers.1.engram.",),
     ) as loader:
-        proj = loader.load_linear_columns("layers.1.engram.wkv", col_ranges)
+        proj = loader.load_linear_columns(prefix, col_ranges)
 
     got = _mxfp8_to_fp32(proj)
     assert got.shape == (25600, len(engram_heads) * 256)
     assert torch.isfinite(got).all()
 
-    src_fp16 = _read_indexed_tensor(snap, idx, key, device)
-    ref = torch.cat([src_fp16[:, c0:c1] for c0, c1 in col_ranges], dim=1).float()
+    if trellis_key in idx:
+        full_ref = dequantize_mul1_linear(
+            _read_indexed_tensor(snap, idx, trellis_key, device),
+            _read_indexed_tensor(snap, idx, f"{prefix}.suh", device),
+            _read_indexed_tensor(snap, idx, f"{prefix}.svh", device),
+            out_dtype=torch.float32,
+        )
+        ref = torch.cat([full_ref[:, c0:c1] for c0, c1 in col_ranges], dim=1)
+        del full_ref
+    elif scale_key in idx:
+        w_fp8 = _read_indexed_tensor(snap, idx, weight_key, device)
+        sc_u8 = _read_indexed_tensor(snap, idx, scale_key, device).view(torch.uint8)
+        sc_f32 = torch.pow(2.0, (sc_u8.to(torch.int32) - 127).to(torch.float32))
+        if sc_f32.shape == (w_fp8.shape[0] // 32, w_fp8.shape[1] // 32):
+            sc_f32 = sc_f32.repeat_interleave(32, dim=0)
+        full_ref = (
+            w_fp8.float().view(w_fp8.shape[0], w_fp8.shape[1] // 32, 32)
+            * sc_f32.unsqueeze(-1)
+        ).reshape(w_fp8.shape)
+        ref = torch.cat([full_ref[:, c0:c1] for c0, c1 in col_ranges], dim=1)
+        del w_fp8, sc_u8, sc_f32, full_ref
+    else:
+        with safe_open(snap / idx[weight_key], framework="pt", device="cpu") as fh:
+            assert fh.get_slice(weight_key).get_dtype() in ("F16", "BF16", "F32")
+        src_float = _read_indexed_tensor(snap, idx, weight_key, device)
+        ref = torch.cat([src_float[:, c0:c1] for c0, c1 in col_ranges], dim=1).float()
+        del src_float
+
     rel_l2 = (got - ref).norm().item() / max(ref.norm().item(), 1e-12)
     cos = F.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item()
     assert cos > 0.999 and rel_l2 < 0.05, (
-        f"real Layer1 engram.wkv FP16->MXFP8: cos={cos}, rel_l2={rel_l2}"
+        f"real Layer1 engram.wkv -> MXFP8: cos={cos}, rel_l2={rel_l2}"
     )
-    del proj, got, src_fp16, ref
+    del proj, got, ref
     torch.cuda.empty_cache()
 
 
@@ -3206,9 +3237,13 @@ def test_exl3_half_bit_expert_validation_rejected_fail_closed() -> None:
 
 
 def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflight_cpu(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify unsliced wo_a truncation rejection (TP2/TP3), conflicting .weight+EXL3 rejection, FP16 single-rounding MXFP8, and Engram table preflight."""
+    """Verify unsliced wo_a and native FP8 wo_b truncation rejection, all conflict paths with meta tensors, FP16 single-rounding MXFP8, corrupt backbone UsageError mapping, and local/remote Engram preflight."""
+    from hyperflare_recipes.recipes.deepseek41.exl3 import load_exl3_attention_output
+    from ignition import registry
+    from ignition.preparation import checkpoint_source
+
     cfg = _base_exl3_config(out_scales="auto")
     cfg_dir = tmp_path / "cfg_only"
     cfg_dir.mkdir()
@@ -3241,9 +3276,9 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
             raw = src._t if isinstance(src, _FakeSource) else src
             dst.copy_(raw.to(dst.dtype))
 
-    # P1 #1: Truncated unsliced FP16 attn.wo_a (4096x4096 instead of 8192x4096) fails closed on TP2 and TP3.
+    # P1 #1: Truncated unsliced FP16 attn.wo_a (4096x4096 instead of 8192x4096) fails closed on TP2 and TP3 (meta tensors -> 0 RAM).
     trunc_loader = _CpuExl3Loader(
-        {"layers.0.attn.wo_a.weight": torch.zeros((4096, 4096), dtype=torch.float16)}
+        {"layers.0.attn.wo_a.weight": torch.empty((4096, 4096), dtype=torch.float16, device="meta")}
     )
     for rows in ((4096, 8192), (6144, 9216)):
         with pytest.raises(ValueError, match="expected global EXL3 source shape"):
@@ -3251,14 +3286,30 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
                 trunc_loader, "layers.0.attn.wo_a", rows=rows, pad=True, temporary=True
             )
 
-    # P1 #2: Conflicting stray FP16/BF16/FP32 .weight alongside EXL3 companion fails closed.
+    # P1 #3: Truncated native scaled FP8 wo_b ([5120, 7168] E4M3 + E8M0 scale) on TP2 rank 1 fails closed instead of zero-padding.
+    trunc_fp8_wo_b = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_b.weight": torch.empty(
+                (5120, 7168), dtype=torch.float8_e4m3fn, device="meta"
+            ),
+            "layers.0.attn.wo_b.scale": torch.empty(
+                (5120 // 32, 7168 // 32), dtype=torch.float8_e8m0fnu, device="meta"
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="expected global EXL3 source shape"):
+        trunc_fp8_wo_b._dense_blocks(
+            "layers.0.attn.wo_b", columns=(4096, 8192), pad=True, temporary=False
+        )
+
+    # P1 #2 + P2 #7: All conflict paths tested with meta tensors (0 bytes host RAM).
     for stray_dtype in (torch.float16, torch.bfloat16, torch.float32):
         conflict_loader = _CpuExl3Loader(
             {
-                "layers.0.attn.wq_a.weight": torch.zeros((1280, 5120), dtype=stray_dtype),
-                "layers.0.attn.wq_a.trellis": torch.zeros((320, 80, 80), dtype=torch.int16),
-                "head.weight": torch.zeros((129280, 5120), dtype=stray_dtype),
-                "head.trellis": torch.zeros((320, 8080, 96), dtype=torch.int16),
+                "layers.0.attn.wq_a.weight": torch.empty((1280, 5120), dtype=stray_dtype, device="meta"),
+                "layers.0.attn.wq_a.trellis": torch.empty((320, 80, 80), dtype=torch.int16, device="meta"),
+                "head.weight": torch.empty((129280, 5120), dtype=stray_dtype, device="meta"),
+                "head.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
             }
         )
         with pytest.raises(ValueError, match="conflicting dense"):
@@ -3269,6 +3320,82 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
             conflict_loader.load_tensor("head.weight", temporary=True)
         with pytest.raises(ValueError, match="conflicting dense"):
             conflict_loader.load_padded_tensor("head.weight", rows=(0, 64), temporary=True)
+        # P1 #2c: batched load_tensors(("head.weight",)) with head.suh must also fail closed.
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader.load_tensors(("head.weight",), temporary=True)
+
+    # P1 #2a: wo_a.slice.0.weight alongside EXL3 companions, and sliced + unsliced wo_a coexistence.
+    slice_conflict_loader = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.slice.0.weight": torch.empty((1024, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.svh": torch.empty((1024,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        load_exl3_attention_output(slice_conflict_loader, "layers.0.attn", (0, 1024))
+
+    coexist_wo_a_loader = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        coexist_wo_a_loader.load_attention_output("layers.0.attn", (0, 1024))
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        load_exl3_attention_output(coexist_wo_a_loader, "layers.0.attn", (0, 1024))
+
+    # P1 #2b: routed expert w1.weight alongside EXL3 expert companions must fail closed.
+    expert_conflict_loader = _CpuExl3Loader(
+        {
+            "layers.0.ffn.experts.0.w1.weight": torch.empty((256, 256), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.trellis": torch.empty((16, 16, 48), dtype=torch.int16, device="meta"),
+            "layers.0.ffn.experts.0.w1.suh": torch.empty((256,), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.svh": torch.empty((256,), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        load_exl3_mul1_experts(
+            expert_conflict_loader,
+            ("layers.0.ffn.experts.0",),
+            hidden_size=256,
+            intermediate_size=256,
+            intermediate_range=(0, 256),
+            swiglu_limit=10.0,
+            layer=0,
+        )
+
+    # P2 #4: Corrupt backbone shard raises ValueError (NOT raw SafetensorError) and maps to UsageError via registry.
+    corrupt_bb_dir = tmp_path / "corrupt_backbone_shard"
+    corrupt_bb_dir.mkdir()
+    (corrupt_bb_dir / "config.json").write_text(json.dumps(cfg))
+    (corrupt_bb_dir / "model-00001-of-00001.safetensors").write_bytes(b"corrupt-backbone-bytes")
+    (corrupt_bb_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.ffn.experts.0.w1.trellis": "model-00001-of-00001.safetensors"
+                },
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="failed to open EXL3 safetensors shard"):
+        estimate_exl3_checkpoint_bytes(corrupt_bb_dir, cfg)
+    with pytest.raises(UsageError, match="unreadable checkpoint metadata"):
+        registry._resolve_replacement(
+            recipe.RECIPE,
+            recipe.RECIPE.checkpoints[0],
+            corrupt_bb_dir,
+            "local/corrupt-exl3",
+            "main",
+            1 << 30,
+            "local/corrupt-exl3",
+        )
 
     # P2 #6: Direct FP32 single-rounding (no BF16 double rounding) on FP16 0.06646728515625 -> 0.0703125,
     # plus disjoint 32-col + 96-col gather directly via quantize_float_source_to_mxfp8_blocks.
@@ -3290,8 +3417,8 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     # Invalid dtype/shape/missing sources fail closed.
     bad_loader = _CpuExl3Loader(
         {
-            "bad_1d.weight": torch.zeros((64,), dtype=torch.float16),
-            "bad_int.weight": torch.zeros((64, 64), dtype=torch.int16),
+            "bad_1d.weight": torch.empty((64,), dtype=torch.float16, device="meta"),
+            "bad_int.weight": torch.empty((64, 64), dtype=torch.int16, device="meta"),
         }
     )
     with pytest.raises(ValueError, match="expected 2D float16/bfloat16/float32 weight"):
@@ -3301,7 +3428,18 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     with pytest.raises(ValueError, match="missing floating-point weight"):
         quantize_float_source_to_mxfp8_blocks(bad_loader, "missing_proj")
 
-    # P2 #7: Early Engram table preflight catches missing external FP8 shards before loading 40 layers.
+    # P1 #1 + P2 #5: Engram preflight checks mismatched config lengths, local files, AND RemoteSource non-local ranks.
+    bad_len_cfg = _base_exl3_config(out_scales="auto")
+    bad_len_cfg["text_config"]["engram_layer_ids"] = [1, 14]
+    bad_len_cfg["text_config"]["engram_num_embeddings"] = [100]
+    bad_len_dir = tmp_path / "engram_len_mismatch"
+    bad_len_dir.mkdir()
+    (bad_len_dir / "config.json").write_text(json.dumps(bad_len_cfg))
+    with pytest.raises(ValueError, match="mismatched engram_layer_ids"):
+        bootstrap._preflight_exl3_engram_tables(
+            bad_len_dir, SimpleNamespace(snapshot=bad_len_dir, tensors={})
+        )
+
     engram_cfg = _base_exl3_config(out_scales="auto")
     engram_cfg["text_config"]["engram_layer_ids"] = [1, 14]
     engram_cfg["text_config"]["engram_num_embeddings"] = [100, 200]
@@ -3312,23 +3450,51 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     with pytest.raises(ValueError, match="model-00047-of-00048"):
         bootstrap._preflight_exl3_engram_tables(engram_dir, missing_manifest)
 
-    (engram_dir / "model-00047-of-00048.safetensors").write_bytes(b"stub")
-    (engram_dir / "model-00048-of-00048.safetensors").write_bytes(b"stub")
-    ok_manifest = SimpleNamespace(
-        snapshot=engram_dir,
+    # RemoteSource-like non-root rank: local shard files do NOT exist on disk (Path.is_file() is False),
+    # yet checkpoint_source.source_size resolves shard sizes cleanly via RemoteSource catalog.
+    remote_dir = tmp_path / "engram_remote_rank"
+    remote_dir.mkdir()
+    (remote_dir / "config.json").write_text(json.dumps(engram_cfg))
+    remote_manifest = SimpleNamespace(
+        snapshot=remote_dir,
         tensors={
             "layers.1.engram.embed.weight": SimpleNamespace(
-                shape=(100, 256), dtype="F8_E4M3", shard="model-00047-of-00048.safetensors"
+                shape=(100, 256), dtype="F8_E4M3", shard="model-00047-of-00048.safetensors", offset=0
             ),
             "layers.1.engram.embed.scale": SimpleNamespace(
-                shape=(100, 8), dtype="F8_E8M0", shard="model-00047-of-00048.safetensors"
+                shape=(100, 8), dtype="F8_E8M0", shard="model-00047-of-00048.safetensors", offset=100 * 256
             ),
             "layers.14.engram.embed.weight": SimpleNamespace(
-                shape=(200, 256), dtype="F8_E4M3", shard="model-00048-of-00048.safetensors"
+                shape=(200, 256), dtype="F8_E4M3", shard="model-00048-of-00048.safetensors", offset=0
             ),
             "layers.14.engram.embed.scale": SimpleNamespace(
-                shape=(200, 8), dtype="F8_E8M0", shard="model-00048-of-00048.safetensors"
+                shape=(200, 8), dtype="F8_E8M0", shard="model-00048-of-00048.safetensors", offset=200 * 256
             ),
         },
+    )
+    assert not (remote_dir / "model-00047-of-00048.safetensors").is_file()
+    remote_sizes = {
+        (remote_dir / "model-00047-of-00048.safetensors").resolve(): 100 * 256 + 100 * 8,
+        (remote_dir / "model-00048-of-00048.safetensors").resolve(): 200 * 256 + 200 * 8,
+    }
+    monkeypatch.setattr(
+        checkpoint_source,
+        "source_size",
+        lambda p: remote_sizes[Path(p).resolve()],
+    )
+    bootstrap._preflight_exl3_engram_tables(remote_dir, remote_manifest)
+
+    # Truncated remote shard payload fails closed.
+    remote_sizes[(remote_dir / "model-00048-of-00048.safetensors").resolve()] = 1024
+    with pytest.raises(ValueError, match="exceeds shard"):
+        bootstrap._preflight_exl3_engram_tables(remote_dir, remote_manifest)
+    monkeypatch.undo()
+
+    # Local rank with real shard files on disk passes cleanly.
+    (engram_dir / "model-00047-of-00048.safetensors").write_bytes(b"\0" * (100 * 256 + 100 * 8))
+    (engram_dir / "model-00048-of-00048.safetensors").write_bytes(b"\0" * (200 * 256 + 200 * 8))
+    ok_manifest = SimpleNamespace(
+        snapshot=engram_dir,
+        tensors=remote_manifest.tensors,
     )
     bootstrap._preflight_exl3_engram_tables(engram_dir, ok_manifest)

@@ -345,15 +345,39 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     temporary=temporary,
                     k_alignment=k_alignment,
                 )
+            weight_src = self._sources.get(weight_key)
+            if weight_src is not None and len(weight_src.shape) == 2:
+                from .exl3 import _validate_expected_exl3_shape
+
+                _validate_expected_exl3_shape(
+                    self,
+                    prefix,
+                    int(weight_src.shape[0]),
+                    int(weight_src.shape[1]),
+                    None,
+                )
         return super()._dense_blocks(
             prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
         )
 
     def load_attention_output(self, prefix, groups, *, pad=False):
-        if getattr(self.config, "is_exl3", False) and f"{prefix}.wo_a.slice.0.trellis" in self._sources:
-            from .exl3 import load_exl3_attention_output
+        if getattr(self.config, "is_exl3", False):
+            slice_prefix = f"{prefix}.wo_a.slice."
+            has_sliced_wo_a = any(k.startswith(slice_prefix) for k in self._sources)
+            unsliced_wo_a = [
+                f"{prefix}.wo_a.{suffix}"
+                for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+                if f"{prefix}.wo_a.{suffix}" in self._sources
+            ]
+            if has_sliced_wo_a and unsliced_wo_a:
+                raise ValueError(
+                    f"{prefix}.wo_a: conflicting sliced ({slice_prefix}*) and unsliced "
+                    f"({", ".join(unsliced_wo_a)}) representations on the same attention layer"
+                )
+            if has_sliced_wo_a:
+                from .exl3 import load_exl3_attention_output
 
-            return load_exl3_attention_output(self, prefix, groups, pad=pad)
+                return load_exl3_attention_output(self, prefix, groups, pad=pad)
         return super().load_attention_output(prefix, groups, pad=pad)
 
     def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
@@ -388,6 +412,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return torch.bfloat16
 
     def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
         if dtype is None:
             dtype = self._exl3_fp16_promoted_dtype(name)
         return super()._queue_tensor(name, dtype=dtype, extent=extent, temporary=temporary)

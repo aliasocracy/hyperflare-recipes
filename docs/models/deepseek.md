@@ -32,12 +32,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   (`layers.{1,14}.engram.embed.weight` and `.scale`, e.g. `model-00047` and
   `model-00048` from the matching base checkpoint) to be present and indexed
   in the checkpoint snapshot. Present EXL3 qualification covers
-  integer-bitrate two-host TP2 exported-core serving on SM121 (NVIDIA GB10);
-  half-bit (`1.5`, `2.5`, `3.5`) loading and execution are verified at layer
-  parity on SM121 (including `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`
-  Layer 18 at `2.5` bpw, Layer 0 at `3` bpw, and Layer 1 `engram.wkv` MXFP8
-  loading) without full exported-core serving qualification yet, and discrete
-  SM120 EXL3 execution is not yet qualified on SM120 hardware.
+  integer-bitrate two-host TP2 exported-core serving on SM121 (NVIDIA GB10).
+  Half-bit SM121 verification covers synthetic dense and routed-expert parity
+  at `1.5`, `2.5`, and `3.5` bpw, plus
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` routed-expert parity at
+  Layers 0 (`3` bpw) and 18 (`2.5` bpw) and FP16-to-MXFP8 Engram projection
+  loading at Layer 1. Half-bit exported-core serving (single-host or two-host)
+  and discrete SM120 EXL3 execution remain unqualified.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before

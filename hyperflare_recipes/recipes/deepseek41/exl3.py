@@ -691,6 +691,12 @@ def _validate_expected_exl3_shape(
 
 def _inspect_exl3_linear_sources(loader, prefix: str):
     keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
+    present_exl3 = [k for k in keys if k in loader._sources]
+    if f"{prefix}.weight" in loader._sources and present_exl3:
+        raise ValueError(
+            f"{prefix}: conflicting dense {prefix}.weight and EXL3 tensor(s) "
+            f"({", ".join(present_exl3)}) on the same projection"
+        )
     missing = [k for k in keys if k not in loader._sources]
     if missing:
         raise ValueError(f"{prefix}: missing EXL3 tensor(s): {', '.join(missing)}")
@@ -1091,6 +1097,28 @@ def load_exl3_attention_output(
     o_groups = int(text["o_groups"])
     o_rank = int(text["o_lora_rank"])
     group_width = int(text["num_attention_heads"]) * int(text["head_dim"]) // o_groups
+    unsliced_wo_a = [
+        f"{prefix}.wo_a.{suffix}"
+        for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+        if f"{prefix}.wo_a.{suffix}" in loader._sources
+    ]
+    if unsliced_wo_a:
+        raise ValueError(
+            f"{prefix}.wo_a: conflicting sliced ({prefix}.wo_a.slice.*) and unsliced "
+            f"({", ".join(unsliced_wo_a)}) representations on the same attention layer"
+        )
+    for grp in range(o_groups):
+        slice_prefix = f"{prefix}.wo_a.slice.{grp}"
+        slice_exl3 = [
+            f"{slice_prefix}.{suffix}"
+            for suffix in ("trellis", "suh", "svh", "mul1")
+            if f"{slice_prefix}.{suffix}" in loader._sources
+        ]
+        if f"{slice_prefix}.weight" in loader._sources and slice_exl3:
+            raise ValueError(
+                f"{slice_prefix}: conflicting dense {slice_prefix}.weight and EXL3 tensor(s) "
+                f"({", ".join(slice_exl3)}) on the same projection"
+            )
     g0, g1 = groups
     if g0 < 0 or g1 <= g0 or g0 % o_rank != 0 or g1 % o_rank != 0:
         raise ValueError(
@@ -1214,6 +1242,10 @@ def load_exl3_mul1_experts(
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
+            if f"{base}.weight" in loader._sources:
+                raise ValueError(
+                    f"{base}: conflicting dense {base}.weight and EXL3 expert tensors on the same projection"
+                )
             for suffix in ("trellis", "suh", "svh", "mul1"):
                 key = f"{base}.{suffix}"
                 if key not in loader._sources:
@@ -1514,16 +1546,27 @@ def _inspect_component_exl3_layer_bits(
     if not shard_entries:
         return None
 
-    from safetensors import safe_open
+    from safetensors import SafetensorError, safe_open
 
     hidden_tiles = None if hidden_size is None else hidden_size // 16
     inter_tiles = None if intermediate_size is None else intermediate_size // 16
 
     layer_bits: list[int | float | None] = [None] * expected_layers
     for shard_path, items in shard_entries.items():
-        with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
+        try:
+            fh_ctx = safe_open(str(shard_path), framework="pt", device="cpu")
+        except (SafetensorError, OSError) as exc:
+            raise ValueError(
+                f"{label}: failed to open EXL3 safetensors shard {shard_path.name}: {exc}"
+            ) from exc
+        with fh_ctx as fh:
             for layer, proj, key in items:
-                sl = fh.get_slice(key)
+                try:
+                    sl = fh.get_slice(key)
+                except (SafetensorError, KeyError, IndexError) as exc:
+                    raise ValueError(
+                        f"{key}: failed to read EXL3 header from {shard_path.name}: {exc}"
+                    ) from exc
                 dtype = sl.get_dtype()
                 if dtype != "I16":
                     raise ValueError(
@@ -1607,9 +1650,15 @@ def _inspect_local_exl3_layer_bits(
                         (metadata / shard, m.group(3), key)
                     )
     elif single_path.is_file():
-        from safetensors import safe_open
+        from safetensors import SafetensorError, safe_open
 
-        with safe_open(str(single_path), framework="pt", device="cpu") as fh:
+        try:
+            fh_ctx = safe_open(str(single_path), framework="pt", device="cpu")
+        except (SafetensorError, OSError) as exc:
+            raise ValueError(
+                f"failed to open EXL3 safetensors file {single_path.name}: {exc}"
+            ) from exc
+        with fh_ctx as fh:
             for key in fh.keys():
                 m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.match(key)
                 if m is not None:

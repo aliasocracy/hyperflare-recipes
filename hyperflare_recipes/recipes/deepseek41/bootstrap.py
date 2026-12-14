@@ -1675,7 +1675,9 @@ def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
 
 
 def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
-    """Verify external FP8 Engram tables are indexed and present before loading 40 EXL3 backbone layers."""
+    """Verify external FP8 Engram tables are indexed and readable before loading 40 EXL3 backbone layers."""
+    from ignition.preparation.checkpoint_source import source_size
+
     cfg_file = metadata_path / "config.json"
     if not cfg_file.is_file():
         return
@@ -1687,31 +1689,47 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
     engram_counts = text.get("engram_num_embeddings") or ()
     if not engram_layers:
         return
+    if len(engram_counts) != len(engram_layers):
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 config has mismatched engram_layer_ids "
+            f"({len(engram_layers)}) and engram_num_embeddings ({len(engram_counts)})"
+        )
     tensors = getattr(manifest, "tensors", None)
     snapshot = getattr(manifest, "snapshot", None)
     if not isinstance(tensors, Mapping):
         return
     missing: list[str] = []
-    for index, layer in enumerate(engram_layers):
-        expected_rows = (
-            int(engram_counts[index]) if index < len(engram_counts) else None
-        )
+    for layer, raw_rows in zip(engram_layers, engram_counts, strict=True):
+        expected_rows = int(raw_rows)
         for suffix, columns, expected_dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
             name = f"layers.{layer}.engram.embed.{suffix}"
             entry = tensors.get(name)
             if entry is None:
                 missing.append(name)
                 continue
-            if expected_rows is not None and (
-                tuple(entry.shape) != (expected_rows, columns) or entry.dtype != expected_dtype
+            if (
+                tuple(entry.shape) != (expected_rows, columns)
+                or entry.dtype != expected_dtype
             ):
                 raise ValueError(
                     f"{name}: invalid Engram table geometry or dtype "
                     f"(expected {expected_dtype} {(expected_rows, columns)}, "
                     f"got {entry.dtype} {tuple(entry.shape)})"
                 )
-            if isinstance(snapshot, Path) and not (snapshot / entry.shard).is_file():
-                missing.append(f"{name} (shard {entry.shard})")
+            if snapshot is not None:
+                shard_path = Path(snapshot) / entry.shard
+                try:
+                    shard_bytes = int(source_size(shard_path))
+                except (OSError, KeyError):
+                    missing.append(f"{name} (shard {entry.shard})")
+                    continue
+                offset = getattr(entry, "offset", None)
+                needed = expected_rows * columns
+                if offset is not None and int(offset) + needed > shard_bytes:
+                    raise ValueError(
+                        f"{name}: Engram table payload exceeds shard {entry.shard} size "
+                        f"({int(offset) + needed} > {shard_bytes})"
+                    )
     if missing:
         raise ValueError(
             "DeepSeek V4.1 EXL3 checkpoint is missing required Engram table tensor(s): "
