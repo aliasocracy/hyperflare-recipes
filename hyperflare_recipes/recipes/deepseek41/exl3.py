@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence, Set as AbstractSet
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -705,11 +705,9 @@ def _has_sliced_wo_a(loader, attn_prefix: str, names) -> bool:
 def _validate_exl3_representation_exclusivity(
     loader,
     prefix: str,
-    *,
-    manifest_names: AbstractSet[str] | None = None,
 ) -> None:
     """Reject conflicting dense ``.weight`` + EXL3 companions or competing sliced/unsliced ``wo_a`` tensors."""
-    names = manifest_names if manifest_names is not None else _loader_manifest_names(loader)
+    names = _loader_manifest_names(loader)
     exl3_keys = tuple(
         f"{prefix}.{suffix}"
         for suffix in ("trellis", "suh", "svh", "mul1")
@@ -741,12 +739,8 @@ def _validate_exl3_representation_exclusivity(
             )
 
 
-def _inspect_exl3_linear_sources(
-    loader, prefix: str, *, manifest_names: AbstractSet[str] | None = None
-):
-    _validate_exl3_representation_exclusivity(
-        loader, prefix, manifest_names=manifest_names
-    )
+def _inspect_exl3_linear_sources(loader, prefix: str):
+    _validate_exl3_representation_exclusivity(loader, prefix)
     keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
     missing = [k for k in keys if k not in loader._sources]
     if missing:
@@ -799,7 +793,6 @@ def dequantize_mul1_source_slice(
     temporary: bool = False,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
-    manifest_names: AbstractSet[str] | None = None,
 ) -> torch.Tensor:
     """Dequantize a requested ``(rows, columns)`` slice of an EXL3 MUL1 linear layer into dense storage.
 
@@ -808,7 +801,7 @@ def dequantize_mul1_source_slice(
     """
     loader._require_open()
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
-        _inspect_exl3_linear_sources(loader, prefix, manifest_names=manifest_names)
+        _inspect_exl3_linear_sources(loader, prefix)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
@@ -886,7 +879,6 @@ def quantize_mul1_source_to_mxfp8_blocks(
     k_alignment: int = 128,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
-    manifest_names: AbstractSet[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Dequantize an EXL3 MUL1 dense projection slice and quantize it to native ``(1, 32)`` MXFP8 blocks.
 
@@ -897,7 +889,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
 
     loader._require_open()
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
-        _inspect_exl3_linear_sources(loader, prefix, manifest_names=manifest_names)
+        _inspect_exl3_linear_sources(loader, prefix)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
@@ -985,7 +977,7 @@ _FP8_E4M3_MAX = 448.0
 
 
 def _quantize_fp32_to_mxfp8_blocks(
-    chunk_f32: torch.Tensor,
+    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight"
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D FP32 ``[rows, cols]`` chunk (``cols % 32 == 0``) directly to ``(1, 32)`` MXFP8.
 
@@ -993,6 +985,10 @@ def _quantize_fp32_to_mxfp8_blocks(
     while avoiding intermediate BF16 double-rounding for FP16/FP32 inputs and supporting any
     32-column-aligned width.
     """
+    if not bool(torch.isfinite(chunk_f32).all()):
+        raise ValueError(
+            f"{name}: floating-point weight contains non-finite (NaN or Inf) values"
+        )
     rows, cols = chunk_f32.shape
     chunks = cols // 32
     blocked = chunk_f32.reshape(rows, chunks, 32)
@@ -1022,7 +1018,6 @@ def quantize_float_source_to_mxfp8_blocks(
     k_alignment: int = 128,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
-    manifest_names: AbstractSet[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Quantize an unquantized floating-point ``.weight`` slice (or sequence of column slices) to ``(1, 32)`` MXFP8.
 
@@ -1031,10 +1026,8 @@ def quantize_float_source_to_mxfp8_blocks(
     consume it without downstream changes. Quantizes directly through FP32 without BF16 double-rounding.
     """
     loader._require_open()
-    _validate_exl3_representation_exclusivity(
-        loader, prefix, manifest_names=manifest_names
-    )
-    names = manifest_names if manifest_names is not None else _loader_manifest_names(loader)
+    _validate_exl3_representation_exclusivity(loader, prefix)
+    names = _loader_manifest_names(loader)
     if f"{prefix}.scale" in names:
         raise ValueError(
             f"{prefix}: conflicting floating-point {prefix}.weight and {prefix}.scale on the same projection"
@@ -1138,7 +1131,7 @@ def quantize_float_source_to_mxfp8_blocks(
             else raw_chunk.to(torch.float32)
         )
         del raw_chunk
-        q_vals, q_scales = _quantize_fp32_to_mxfp8_blocks(chunk_f32)
+        q_vals, q_scales = _quantize_fp32_to_mxfp8_blocks(chunk_f32, name=weight_key)
         del chunk_f32
         values[cn0 - r0 : cn1 - r0, :valid_cols].copy_(q_vals)
         scales[cn0 - r0 : cn1 - r0, : valid_cols // 32].copy_(q_scales)
@@ -1626,10 +1619,10 @@ def load_exl3_mul1_experts(
 
 
 _EXL3_BACKBONE_EXPERT_TRELLIS_RE = re.compile(
-    r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis$"
+    r"\Alayers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis\Z"
 )
 _EXL3_DRAFT_EXPERT_TRELLIS_RE = re.compile(
-    r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis$"
+    r"\Amtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis\Z"
 )
 
 
@@ -1747,7 +1740,7 @@ def _inspect_local_exl3_layer_bits(
         if not isinstance(weight_map, dict):
             return None, None, None
         def _record_key(shard_path: Path, key: str) -> None:
-            m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.match(key)
+            m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch(key)
             if m is not None:
                 layer = int(m.group(1))
                 expert_idx = int(m.group(2))
@@ -1761,7 +1754,7 @@ def _inspect_local_exl3_layer_bits(
                         (shard_path, m.group(3), key)
                     )
                 return
-            m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.match(key)
+            m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch(key)
             if m is not None:
                 layer = int(m.group(1))
                 expert_idx = int(m.group(2))
@@ -1790,7 +1783,7 @@ def _inspect_local_exl3_layer_bits(
             ) from exc
         with fh_ctx as fh:
             for key in fh.keys():
-                m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.match(key)
+                m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch(key)
                 if m is not None:
                     layer = int(m.group(1))
                     expert_idx = int(m.group(2))
@@ -1804,7 +1797,7 @@ def _inspect_local_exl3_layer_bits(
                             (single_path, m.group(3), key)
                         )
                     continue
-                m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.match(key)
+                m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch(key)
                 if m is not None:
                     layer = int(m.group(1))
                     expert_idx = int(m.group(2))

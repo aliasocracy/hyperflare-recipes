@@ -3060,6 +3060,36 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(
     est_oor = estimate_exl3_checkpoint_bytes(oor_dir, cfg)
     assert est_oor.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
 
+    # P2 #1: Trailing-newline key names must not match trellis regexes or bypass conservative avg_bits floor.
+    assert exl3_mod._EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch("layers.0.ffn.experts.0.w1.trellis\n") is None
+    assert exl3_mod._EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch("mtp.0.ffn.experts.0.w1.trellis\n") is None
+    nl_dir = tmp_path / "trailing_newline_keys"
+    nl_dir.mkdir()
+    (nl_dir / "config.json").write_text(json.dumps(cfg))
+    nl_tensors = {
+        f"layers.{layer}.ffn.experts.0.w1.trellis\n": torch.zeros(
+            (ht, it, 40), dtype=torch.int16
+        )
+        for layer in range(4)
+    }
+    save_file(nl_tensors, str(nl_dir / "model-00001-of-00001.safetensors"))
+    (nl_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    k: "model-00001-of-00001.safetensors" for k in sorted(nl_tensors)
+                },
+            }
+        )
+    )
+    nl_bb, nl_dr, nl_err = _inspect_local_exl3_layer_bits(
+        nl_dir, 4, 3, hidden_size=H, intermediate_size=inter, num_experts=E, draft_experts=E_draft
+    )
+    assert nl_bb is None and nl_dr is None and nl_err is None
+    est_nl = estimate_exl3_checkpoint_bytes(nl_dir, cfg)
+    assert est_nl.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
     # Half-bit backbone (1.5 / 3.5 bpw) AND half-bit MTP draft (2.5 bpw) exact byte accounting.
     half_tensors: dict[str, torch.Tensor] = {}
     for layer in range(4):
@@ -3608,12 +3638,25 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     )
     with pytest.raises(ValueError, match="conflicting dense"):
         quantize_float_source_to_mxfp8_blocks(direct_float_conflict, "layers.0.attn.wkv")
+    scale_conflict_loader = _CpuExl3Loader(
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")}
+    )
+    scale_conflict_loader._all_names = frozenset(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"}
+    )
     with pytest.raises(ValueError, match="conflicting floating-point"):
-        quantize_float_source_to_mxfp8_blocks(
-            _CpuExl3Loader({"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")}),
-            "layers.0.attn.wkv",
-            manifest_names=frozenset({"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"}),
-        )
+        quantize_float_source_to_mxfp8_blocks(scale_conflict_loader, "layers.0.attn.wkv")
+
+    # P2 #3: Non-finite (NaN / +Inf / -Inf) weights in FP16, BF16, and FP32 must fail closed.
+    for dt in (torch.float16, torch.bfloat16, torch.float32):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            bad_w = torch.zeros((1, 64), dtype=dt)
+            bad_w[0, 7] = bad_val
+            nf_loader = _CpuExl3Loader({"custom.nonfinite.weight": bad_w})
+            with pytest.raises(ValueError, match="non-finite"):
+                quantize_float_source_to_mxfp8_blocks(
+                    nf_loader, "custom.nonfinite", temporary=True
+                )
 
     direct_mul1_wo_conflict = _CpuExl3Loader(
         {
