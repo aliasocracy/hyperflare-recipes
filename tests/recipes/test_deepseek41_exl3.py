@@ -31,6 +31,7 @@ from hyperflare_recipes.recipes.deepseek41.exl3 import (
     _inspect_local_exl3_layer_bits,
     _normalize_exl3_bits,
     dequantize_mul1_linear,
+    dequantize_mul1_source_slice,
     dequantize_mul1_tiles,
     estimate_exl3_checkpoint_bytes,
     expected_exl3_linear_shape,
@@ -3030,6 +3031,35 @@ def test_exl3_half_bit_estimate_and_mia1214_config_cpu(
         2, include_dspark=False
     ) == est_full_avg3.rank_weights_bytes(2, include_dspark=False)
 
+    # P1 #1: Out-of-range expert index (>= num_experts, e.g. experts.8 when E=8 or experts.384 when E=384)
+    # must NOT populate layer_bits or bypass the conservative avg_bits floor.
+    oor_dir = tmp_path / "out_of_range_expert_idx"
+    oor_dir.mkdir()
+    (oor_dir / "config.json").write_text(json.dumps(cfg))
+    oor_tensors = {
+        f"layers.{layer}.ffn.experts.{E}.w1.trellis": torch.zeros(
+            (ht, it, 40), dtype=torch.int16
+        )
+        for layer in range(4)
+    }
+    save_file(oor_tensors, str(oor_dir / "model-00001-of-00001.safetensors"))
+    (oor_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    k: "model-00001-of-00001.safetensors" for k in sorted(oor_tensors)
+                },
+            }
+        )
+    )
+    oor_bb, oor_dr, oor_err = _inspect_local_exl3_layer_bits(
+        oor_dir, 4, 3, hidden_size=H, intermediate_size=inter, num_experts=E, draft_experts=E_draft
+    )
+    assert oor_bb is None and oor_dr is None and oor_err is None
+    est_oor = estimate_exl3_checkpoint_bytes(oor_dir, cfg)
+    assert est_oor.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
     # Half-bit backbone (1.5 / 3.5 bpw) AND half-bit MTP draft (2.5 bpw) exact byte accounting.
     half_tensors: dict[str, torch.Tensor] = {}
     for layer in range(4):
@@ -3550,8 +3580,106 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
         prefixes=("layers.0.attn.wo_a.weight",),
     )
     assert "layers.0.attn.wo_a.slice.0.suh" not in batched_wo_a_conflict._sources
+    # P2 #5: _manifest_names() returns cached _all_names in O(1) without rebuilding.
+    assert batched_wo_a_conflict._manifest_names() is batched_wo_a_conflict._all_names
     with pytest.raises(ValueError, match="conflicting unsliced"):
         batched_wo_a_conflict.load_tensors(("layers.0.attn.wo_a.weight",), temporary=True)
+
+    # P2 #2: FP16 weight + .scale filtered out of _sources by prefixes must still be rejected via _manifest_names().
+    fp16_with_scale = _UnfilteredManifestLoader(
+        {
+            "layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.scale": torch.empty((16, 160), dtype=torch.float8_e8m0fnu, device="meta"),
+        },
+        prefixes=("layers.0.attn.wkv.weight",),
+    )
+    assert "layers.0.attn.wkv.scale" not in fp16_with_scale._sources
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        fp16_with_scale._dense_blocks("layers.0.attn.wkv")
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        fp16_with_scale.load_linear_columns("layers.0.attn.wkv", ((0, 128),))
+
+    # P2 #3: Direct public helper calls enforce exclusivity (quantize_float_source_to_mxfp8_blocks and dequantize_mul1_source_slice).
+    direct_float_conflict = _CpuExl3Loader(
+        {
+            "layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_float_source_to_mxfp8_blocks(direct_float_conflict, "layers.0.attn.wkv")
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        quantize_float_source_to_mxfp8_blocks(
+            _CpuExl3Loader({"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")}),
+            "layers.0.attn.wkv",
+            manifest_names=frozenset({"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"}),
+        )
+
+    direct_mul1_wo_conflict = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.svh": torch.empty((1024,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        dequantize_mul1_source_slice(direct_mul1_wo_conflict, "layers.0.attn.wo_a.slice.0")
+
+    # P2 #4: Floating-point sliced wo_a.slice.{0..7}.weight (no scales) + FP16 wo_b.weight loads via load_attention_output.
+    from b12x.gemm import wo_projection
+
+    small_cfg = SimpleNamespace(
+        is_exl3=True,
+        text={
+            "hidden_size": 128,
+            "num_attention_heads": 8,
+            "head_dim": 64,
+            "o_groups": 8,
+            "o_lora_rank": 32,
+            "q_lora_rank": 64,
+            "moe_intermediate_size": 128,
+        },
+    )
+    gen_wo = torch.Generator().manual_seed(512)
+    fp16_sliced_sources: dict[str, torch.Tensor] = {
+        f"layers.0.attn.wo_a.slice.{g}.weight": (
+            torch.randn((32, 64), generator=gen_wo, dtype=torch.float32) * 0.05
+        ).to(torch.float16)
+        for g in range(8)
+    }
+    fp16_sliced_sources["layers.0.attn.wo_b.weight"] = (
+        torch.randn((128, 8 * 32), generator=gen_wo, dtype=torch.float32) * 0.05
+    ).to(torch.float16)
+
+    class _CpuSmallWoLoader(_CpuExl3Loader):
+        def __init__(self, sources: dict[str, torch.Tensor]) -> None:
+            super().__init__(sources)
+            self.config = small_cfg
+            self._all_names = frozenset(sources.keys())
+            self._wo_a_sliced_prefixes = frozenset({"layers.0.attn"})
+
+    captured_pack: dict[str, object] = {}
+
+    def _fake_pack_weights(a, sa, b, sb, **kwargs):
+        captured_pack["a_shape"] = tuple(a.shape)
+        captured_pack["sa_shape"] = tuple(sa.shape)
+        captured_pack["b_shape"] = tuple(b.shape)
+        captured_pack["sb_shape"] = tuple(sb.shape)
+        captured_pack["kwargs"] = kwargs
+        return SimpleNamespace(a=a, sa=sa, b=b, sb=sb)
+
+    monkeypatch.setattr(wo_projection, "pack_weights", _fake_pack_weights)
+    small_loader = _CpuSmallWoLoader(fp16_sliced_sources)
+    packed_wo = small_loader.load_attention_output("layers.0.attn", (0, 8 * 32))
+    monkeypatch.undo()
+    assert packed_wo.a.dtype == torch.float8_e4m3fn
+    assert captured_pack["a_shape"] == (8 * 32, 64)
+    assert captured_pack["sa_shape"] == (8 * 32, 2)
+    assert captured_pack["b_shape"] == (128, 8 * 32)
+    assert captured_pack["sb_shape"] == (128, 8)
+    assert captured_pack["kwargs"]["groups"] == 8
 
     # P1 #1 + P2 #3 + P2 #5: Engram preflight checks mismatched config lengths (including empty layer_ids), local files, AND RemoteSource non-local ranks.
     for bad_ids, bad_counts, tag in (

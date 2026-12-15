@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import json
 import math
@@ -694,15 +694,60 @@ def _loader_manifest_names(loader):
     return fn() if callable(fn) else loader._sources
 
 
-def _inspect_exl3_linear_sources(loader, prefix: str):
-    names = _loader_manifest_names(loader)
-    keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
-    present_exl3 = [k for k in keys if k in names]
-    if f"{prefix}.weight" in names and present_exl3:
+def _has_sliced_wo_a(loader, attn_prefix: str, names) -> bool:
+    cached = getattr(loader, "_wo_a_sliced_prefixes", None)
+    if cached is not None and names is getattr(loader, "_all_names", None):
+        return attn_prefix in cached
+    slice_prefix = f"{attn_prefix}.wo_a.slice."
+    return any(k.startswith(slice_prefix) for k in names)
+
+
+def _validate_exl3_representation_exclusivity(
+    loader,
+    prefix: str,
+    *,
+    manifest_names: AbstractSet[str] | None = None,
+) -> None:
+    """Reject conflicting dense ``.weight`` + EXL3 companions or competing sliced/unsliced ``wo_a`` tensors."""
+    names = manifest_names if manifest_names is not None else _loader_manifest_names(loader)
+    exl3_keys = tuple(
+        f"{prefix}.{suffix}"
+        for suffix in ("trellis", "suh", "svh", "mul1")
+        if f"{prefix}.{suffix}" in names
+    )
+    if f"{prefix}.weight" in names and exl3_keys:
         raise ValueError(
             f"{prefix}: conflicting dense {prefix}.weight and EXL3 tensor(s) "
-            f"({", ".join(present_exl3)}) on the same projection"
+            f"({", ".join(exl3_keys)}) on the same projection"
         )
+    if prefix.endswith(".attn.wo_a"):
+        attn_prefix = prefix[: -len(".wo_a")]
+        if _has_sliced_wo_a(loader, attn_prefix, names):
+            raise ValueError(
+                f"{prefix}: conflicting unsliced {prefix}.* and sliced "
+                f"({prefix}.slice.*) representations on the same attention layer"
+            )
+    elif ".attn.wo_a.slice." in prefix:
+        wo_a_prefix = prefix.split(".slice.", 1)[0]
+        unsliced = tuple(
+            f"{wo_a_prefix}.{suffix}"
+            for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+            if f"{wo_a_prefix}.{suffix}" in names
+        )
+        if unsliced:
+            raise ValueError(
+                f"{wo_a_prefix}: conflicting sliced ({wo_a_prefix}.slice.*) and unsliced "
+                f"({", ".join(unsliced)}) representations on the same attention layer"
+            )
+
+
+def _inspect_exl3_linear_sources(
+    loader, prefix: str, *, manifest_names: AbstractSet[str] | None = None
+):
+    _validate_exl3_representation_exclusivity(
+        loader, prefix, manifest_names=manifest_names
+    )
+    keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
     missing = [k for k in keys if k not in loader._sources]
     if missing:
         raise ValueError(f"{prefix}: missing EXL3 tensor(s): {', '.join(missing)}")
@@ -754,6 +799,7 @@ def dequantize_mul1_source_slice(
     temporary: bool = False,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
+    manifest_names: AbstractSet[str] | None = None,
 ) -> torch.Tensor:
     """Dequantize a requested ``(rows, columns)`` slice of an EXL3 MUL1 linear layer into dense storage.
 
@@ -762,7 +808,7 @@ def dequantize_mul1_source_slice(
     """
     loader._require_open()
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
-        _inspect_exl3_linear_sources(loader, prefix)
+        _inspect_exl3_linear_sources(loader, prefix, manifest_names=manifest_names)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
@@ -840,6 +886,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
     k_alignment: int = 128,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
+    manifest_names: AbstractSet[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Dequantize an EXL3 MUL1 dense projection slice and quantize it to native ``(1, 32)`` MXFP8 blocks.
 
@@ -850,7 +897,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
 
     loader._require_open()
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
-        _inspect_exl3_linear_sources(loader, prefix)
+        _inspect_exl3_linear_sources(loader, prefix, manifest_names=manifest_names)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
@@ -975,6 +1022,7 @@ def quantize_float_source_to_mxfp8_blocks(
     k_alignment: int = 128,
     chunk_n: int = _DEFAULT_CHUNK_N,
     expected_shape: tuple[int, int] | None = None,
+    manifest_names: AbstractSet[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Quantize an unquantized floating-point ``.weight`` slice (or sequence of column slices) to ``(1, 32)`` MXFP8.
 
@@ -983,6 +1031,14 @@ def quantize_float_source_to_mxfp8_blocks(
     consume it without downstream changes. Quantizes directly through FP32 without BF16 double-rounding.
     """
     loader._require_open()
+    _validate_exl3_representation_exclusivity(
+        loader, prefix, manifest_names=manifest_names
+    )
+    names = manifest_names if manifest_names is not None else _loader_manifest_names(loader)
+    if f"{prefix}.scale" in names:
+        raise ValueError(
+            f"{prefix}: conflicting floating-point {prefix}.weight and {prefix}.scale on the same projection"
+        )
     weight_key = f"{prefix}.weight"
     if weight_key not in loader._sources:
         raise ValueError(f"{prefix}: missing floating-point weight tensor {weight_key}")
@@ -1153,12 +1209,36 @@ def load_exl3_attention_output(
         r_start = idx * o_rank
         r_stop = r_start + o_rank
         if grp < o_groups:
-            vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-                loader,
-                f"{prefix}.wo_a.slice.{grp}",
-                temporary=True,
-                expected_shape=(o_rank, group_width),
-            )
+            slice_prefix = f"{prefix}.wo_a.slice.{grp}"
+            if hasattr(loader, "_dense_blocks"):
+                vals, sc, ra, ca = loader._dense_blocks(slice_prefix, temporary=True)
+                loader._session.flush()
+                if (ra, ca) != (1, 32):
+                    sc = sc.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+            elif (
+                f"{slice_prefix}.weight" in loader._sources
+                and f"{slice_prefix}.scale" not in names
+                and loader._sources[f"{slice_prefix}.weight"].dtype
+                in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                vals, sc, _, _ = quantize_float_source_to_mxfp8_blocks(
+                    loader,
+                    slice_prefix,
+                    temporary=True,
+                    expected_shape=(o_rank, group_width),
+                )
+            else:
+                vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+                    loader,
+                    slice_prefix,
+                    temporary=True,
+                    expected_shape=(o_rank, group_width),
+                )
+            if tuple(vals.shape) != (o_rank, group_width):
+                raise ValueError(
+                    f"{slice_prefix}: expected slice shape {(o_rank, group_width)}, "
+                    f"got {tuple(vals.shape)}"
+                )
             a[r_start:r_stop].copy_(vals)
             sa[r_start:r_stop].copy_(sc)
             del vals, sc
@@ -1166,15 +1246,40 @@ def load_exl3_attention_output(
             a[r_start:r_stop].zero_()
             sa[r_start:r_stop].fill_(127)
 
-    b, sb, rb, cb = loader._dense_blocks(
-        f"{prefix}.wo_b",
-        columns=groups,
-        pad=pad,
-        temporary=False,
-    )
-    loader._session.flush()
-    if (rb, cb) != (1, 32):
-        sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+    wo_b_prefix = f"{prefix}.wo_b"
+    if hasattr(loader, "_dense_blocks"):
+        b, sb, rb, cb = loader._dense_blocks(
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+        )
+        loader._session.flush()
+        if (rb, cb) != (1, 32):
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+    elif (
+        f"{wo_b_prefix}.weight" in loader._sources
+        and f"{wo_b_prefix}.scale" not in names
+        and loader._sources[f"{wo_b_prefix}.weight"].dtype
+        in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        b, sb, _, _ = quantize_float_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
+        )
+    else:
+        b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
+        )
     return wo_projection.pack_weights(
         a,
         sa.view(torch.float8_e8m0fnu),
@@ -1617,6 +1722,8 @@ def _inspect_local_exl3_layer_bits(
     *,
     hidden_size: int | None = None,
     intermediate_size: int | None = None,
+    num_experts: int | None = None,
+    draft_experts: int | None = None,
 ) -> tuple[list[int | float | None] | None, list[int | float | None] | None, str | None]:
     """Read and validate exact per-layer EXL3 expert bitrates from local safetensors headers.
 
@@ -1639,24 +1746,39 @@ def _inspect_local_exl3_layer_bits(
         weight_map = index.get("weight_map")
         if not isinstance(weight_map, dict):
             return None, None, None
-        for key, shard in weight_map.items():
-            if not isinstance(key, str) or not isinstance(shard, str):
-                continue
+        def _record_key(shard_path: Path, key: str) -> None:
             m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.match(key)
             if m is not None:
                 layer = int(m.group(1))
-                if 0 <= layer < num_layers:
+                expert_idx = int(m.group(2))
+                if (
+                    m.group(1) == str(layer)
+                    and m.group(2) == str(expert_idx)
+                    and 0 <= layer < num_layers
+                    and (num_experts is None or 0 <= expert_idx < num_experts)
+                ):
                     backbone_entries.setdefault(layer, []).append(
-                        (metadata / shard, m.group(3), key)
+                        (shard_path, m.group(3), key)
                     )
-                continue
+                return
             m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.match(key)
             if m is not None:
                 layer = int(m.group(1))
-                if 0 <= layer < draft_layers:
+                expert_idx = int(m.group(2))
+                if (
+                    m.group(1) == str(layer)
+                    and m.group(2) == str(expert_idx)
+                    and 0 <= layer < draft_layers
+                    and (draft_experts is None or 0 <= expert_idx < draft_experts)
+                ):
                     draft_entries.setdefault(layer, []).append(
-                        (metadata / shard, m.group(3), key)
+                        (shard_path, m.group(3), key)
                     )
+
+        for key, shard in weight_map.items():
+            if not isinstance(key, str) or not isinstance(shard, str):
+                continue
+            _record_key(metadata / shard, key)
     elif single_path.is_file():
         from safetensors import SafetensorError, safe_open
 
@@ -1671,7 +1793,13 @@ def _inspect_local_exl3_layer_bits(
                 m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.match(key)
                 if m is not None:
                     layer = int(m.group(1))
-                    if 0 <= layer < num_layers:
+                    expert_idx = int(m.group(2))
+                    if (
+                        m.group(1) == str(layer)
+                        and m.group(2) == str(expert_idx)
+                        and 0 <= layer < num_layers
+                        and (num_experts is None or 0 <= expert_idx < num_experts)
+                    ):
                         backbone_entries.setdefault(layer, []).append(
                             (single_path, m.group(3), key)
                         )
@@ -1679,7 +1807,13 @@ def _inspect_local_exl3_layer_bits(
                 m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.match(key)
                 if m is not None:
                     layer = int(m.group(1))
-                    if 0 <= layer < draft_layers:
+                    expert_idx = int(m.group(2))
+                    if (
+                        m.group(1) == str(layer)
+                        and m.group(2) == str(expert_idx)
+                        and 0 <= layer < draft_layers
+                        and (draft_experts is None or 0 <= expert_idx < draft_experts)
+                    ):
                         draft_entries.setdefault(layer, []).append(
                             (single_path, m.group(3), key)
                         )
@@ -1825,6 +1959,8 @@ def estimate_exl3_checkpoint_bytes(
         draft_layers,
         hidden_size=hidden,
         intermediate_size=inter,
+        num_experts=num_experts,
+        draft_experts=draft_experts,
     )
     if include_draft and draft_error is not None:
         raise ValueError(draft_error)
