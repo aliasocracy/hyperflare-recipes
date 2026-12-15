@@ -33,6 +33,7 @@ from hyperflare_recipes.recipes.deepseek41.exl3 import (
     dequantize_mul1_linear,
     dequantize_mul1_source_slice,
     dequantize_mul1_tiles,
+    quantize_mul1_source_to_mxfp8_blocks,
     estimate_exl3_checkpoint_bytes,
     expected_exl3_linear_shape,
     hadamard_128_matrix,
@@ -3646,6 +3647,55 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
     )
     with pytest.raises(ValueError, match="conflicting floating-point"):
         quantize_float_source_to_mxfp8_blocks(scale_conflict_loader, "layers.0.attn.wkv")
+
+    # DirectWeightLoader-shaped loader (has manifest.tensors + prefix-filtered _sources, no _manifest_names()):
+    # must still detect unfiltered .scale / .suh / .weight conflicts in public conversion helpers.
+    class _DirectLikeLoader:
+        def __init__(self, all_keys: set[str], sources: dict[str, torch.Tensor]) -> None:
+            self.config = model_cfg
+            self.manifest = SimpleNamespace(tensors={k: object() for k in all_keys})
+            self._sources = {k: _FakeSource(v) for k, v in sources.items()}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+    direct_fp16_with_scale = _DirectLikeLoader(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"},
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")},
+    )
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        quantize_float_source_to_mxfp8_blocks(direct_fp16_with_scale, "layers.0.attn.wkv")
+
+    direct_fp16_with_suh = _DirectLikeLoader(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.suh"},
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")},
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_float_source_to_mxfp8_blocks(direct_fp16_with_suh, "layers.0.attn.wkv")
+
+    # 2.5-bpw EXL3 projection filtered to its 4 EXL3 companions with stray .weight in manifest.tensors.
+    direct_exl3_with_weight = _DirectLikeLoader(
+        {
+            "layers.0.attn.wkv.trellis",
+            "layers.0.attn.wkv.suh",
+            "layers.0.attn.wkv.svh",
+            "layers.0.attn.wkv.mul1",
+            "layers.0.attn.wkv.weight",
+        },
+        {
+            "layers.0.attn.wkv.trellis": torch.empty((5120 // 16, 512 // 16, 40), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wkv.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.svh": torch.empty((512,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        },
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        dequantize_mul1_source_slice(direct_exl3_with_weight, "layers.0.attn.wkv")
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_mul1_source_to_mxfp8_blocks(direct_exl3_with_weight, "layers.0.attn.wkv")
 
     # P2 #3: Non-finite (NaN / +Inf / -Inf) weights in FP16, BF16, and FP32 must fail closed.
     for dt in (torch.float16, torch.bfloat16, torch.float32):

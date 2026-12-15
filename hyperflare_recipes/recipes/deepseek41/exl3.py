@@ -691,7 +691,13 @@ def _validate_expected_exl3_shape(
 
 def _loader_manifest_names(loader):
     fn = getattr(loader, "_manifest_names", None)
-    return fn() if callable(fn) else loader._sources
+    if callable(fn):
+        return fn()
+    manifest = getattr(loader, "manifest", None)
+    tensors = None if manifest is None else getattr(manifest, "tensors", None)
+    if tensors is not None:
+        return tensors
+    return loader._sources
 
 
 def _has_sliced_wo_a(loader, attn_prefix: str, names) -> bool:
