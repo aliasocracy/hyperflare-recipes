@@ -86,6 +86,7 @@ class PreparedTieredRoutedExperts:
         activation_mode: Any = None,
         a_scales: Any = None,
         reserve_sms: int = 0,
+        exact_reserve_sms: bool = False,
         spec_width: int | None = None,
         prequant_mxfp8: bool = False,
     ) -> PreparedTieredRoutedExperts:
@@ -118,6 +119,7 @@ class PreparedTieredRoutedExperts:
             a4_prefill=a4_prefill,
             a4_prefill_terms=a4_prefill_terms,
             reserve_sms=reserve_sms,
+            exact_reserve_sms=exact_reserve_sms,
             spec_width=effective_width,
             prequant_mxfp8=prequant_mxfp8,
         )
@@ -138,16 +140,19 @@ class PreparedTieredRoutedExperts:
         a4_prefill: bool = False,
         a4_prefill_terms: int | None = None,
         reserve_sms: int = 0,
+        exact_reserve_sms: bool = False,
         spec_width: int = 1,
         prequant_mxfp8: bool = False,
     ) -> None:
-        from hyperflare_recipes.components.moe import validate_a4_prefill_terms
+        from hyperflare_recipes.components.moe import (
+            resolve_moe_reserve_sms,
+            validate_a4_prefill_terms,
+        )
 
-        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
-            raise ValueError("reserve_sms must be a non-negative integer")
+        reserve_sms = resolve_moe_reserve_sms(
+            workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms)
+        )
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(a4_prefill))
-        if isinstance(workspace, ScratchArena):
-            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
         self.preparation_arena = workspace
         self.scratch: torch.Tensor | None = None
         self.workspace_nbytes: int | None = None
@@ -567,6 +572,7 @@ class PreparedTieredRoutedExperts:
                 a4_prefill=False if self._is_trellis_p8 else a4_prefill,
                 a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
                 reserve_sms=reserve_sms,
+                exact_reserve_sms=exact_reserve_sms,
                 prequant_mxfp8=False if self._is_trellis_p8 else prequant_mxfp8,
             )
             self.plan = self.staged.plan

@@ -3221,6 +3221,72 @@ def _roce_split_mhc_max_tokens(compile_fn=None) -> int:
 # ---------------------------------------------------------------------------
 
 
+
+def _select_ffn_engram_overlap_slots(
+    ffn_targets: list[int],
+    parts_count: int,
+    *,
+    use_prev_layer_engram_dma: bool = False,
+) -> list[tuple[int]] | None:
+    """Assign ``parts_count`` Engram gather chunks across eligible preceding FFN layers."""
+    if use_prev_layer_engram_dma:
+        return [(ffn_targets[-1],)] * parts_count if ffn_targets else None
+    if parts_count <= len(ffn_targets):
+        return [(t,) for t in ffn_targets[-parts_count:]]
+    if parts_count <= 2 * len(ffn_targets):
+        needed_layers = (parts_count + 1) // 2
+        chosen_layers = ffn_targets[-needed_layers:]
+        flat_slots = [t for t in chosen_layers for _ in range(2)][:parts_count]
+        return [(t,) for t in flat_slots]
+    return None
+
+
+def _row_shard_roce_engram_overlap_targets(
+    active_layers,
+    *,
+    decoder_start: int,
+    encoder_tokens: int,
+    world: int,
+    can_overlap: bool,
+    layer_runtime_fn,
+) -> set[int]:
+    """Return layer indices whose row-sharded RoCE FFN will overlap an Engram gather."""
+    if not can_overlap or world <= 1 or encoder_tokens < 512:
+        return set()
+    targets: set[int] = set()
+    local_cols = 6144 // world
+    row_bytes = world * local_cols * 2
+    for index, layer in enumerate(active_layers):
+        if index < 1 or index >= decoder_start or layer.engram is None:
+            continue
+        if "projection_full" not in layer.engram:
+            continue
+        layer_runtime = layer_runtime_fn(index)
+        if _is_dma_runtime(layer_runtime) or not row_shard_surfaces(layer_runtime):
+            continue
+        prev_engram_idx = max(
+            (i for i in range(index) if active_layers[i].engram is not None),
+            default=-1,
+        )
+        ffn_targets = [
+            t for t in range(max(0, prev_engram_idx + 1), index)
+            if t not in targets
+        ]
+        pipe_bytes = getattr(layer_runtime, "pipe_bytes", None)
+        if not isinstance(pipe_bytes, int) or pipe_bytes <= 0:
+            # Conservative fallback when a runtime stub omits pipe_bytes.
+            targets.update(ffn_targets)
+            continue
+        max_rows = pipe_bytes // row_bytes
+        if max_rows < 1:
+            continue
+        parts_count = max(1, (encoder_tokens + max_rows - 1) // max_rows)
+        chosen_slots = _select_ffn_engram_overlap_slots(ffn_targets, parts_count)
+        if chosen_slots is not None:
+            targets.update(target for (target,) in chosen_slots)
+    return targets
+
+
 class PreparedLayer:
     hot_map = None
     cute_megakernel = None
@@ -3340,6 +3406,7 @@ class PreparedLayer:
         push_v2_peer_ptrs=None,
         prev_full_layer_mega=False,
         next_is_engram=False,
+        ffn_overlaps_roce: bool | None = None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -5070,7 +5137,12 @@ class PreparedLayer:
                     session=session,
                     name=name + ".ffn_meta",
                 )
-            roce_reserve_sms = _roce_reserve_sms(runtime) if workspace.overlap else 0
+            overlaps_roce = (
+                bool(workspace.overlap)
+                if ffn_overlaps_roce is None
+                else bool(ffn_overlaps_roce)
+            )
+            roce_reserve_sms = _roce_reserve_sms(runtime) if (workspace.overlap and overlaps_roce) else 0
             self.experts = PreparedRoutedExperts(
                 ffn_experts_source,
                 weights.experts.experts,
@@ -5083,6 +5155,7 @@ class PreparedLayer:
                 router_plan=self.router.plan,
                 a_scales=ffn_experts_scales,
                 reserve_sms=roce_reserve_sms,
+                exact_reserve_sms=not overlaps_roce,
             )
             self.shared = PreparedMLP(
                 s.ffn_hc.normalized,
@@ -11129,6 +11202,18 @@ class PreparedDecoder:
             and not self.row_shard_dma
             and not self.row_shard_roce
         )
+        roce_ffn_engram_targets = (
+            _row_shard_roce_engram_overlap_targets(
+                active_layers,
+                decoder_start=decoder_start,
+                encoder_tokens=encoder_tokens,
+                world=world,
+                can_overlap=can_overlap,
+                layer_runtime_fn=_layer_runtime,
+            )
+            if self.row_shard_roce
+            else set()
+        )
         for index, layer in enumerate(active_layers):
             boundary = replay_start = None
             layer_scratch, layer_metadata = scratch, metadata
@@ -11405,6 +11490,7 @@ class PreparedDecoder:
                     index > 0 and getattr(self.layers[index - 1], "cute_megakernel_full_layer", False)
                 ),
                 next_is_engram=next_is_engram,
+                ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -11500,17 +11586,11 @@ class PreparedDecoder:
                             and t not in self.ffn_engram_overlaps
                             and t not in self.engram_overlaps
                         ]
-                        if use_prev_layer_engram_dma:
-                            chosen_slots = [(ffn_targets[-1],)] * len(parts) if ffn_targets else None
-                        elif len(parts) <= len(ffn_targets):
-                            chosen_slots = [(t,) for t in ffn_targets[-len(parts) :]]
-                        elif len(parts) <= 2 * len(ffn_targets):
-                            needed_layers = (len(parts) + 1) // 2
-                            chosen_layers = ffn_targets[-needed_layers:]
-                            flat_slots = [t for t in chosen_layers for _ in range(2)][: len(parts)]
-                            chosen_slots = [(t,) for t in flat_slots]
-                        else:
-                            chosen_slots = None
+                        chosen_slots = _select_ffn_engram_overlap_slots(
+                            ffn_targets,
+                            len(parts),
+                            use_prev_layer_engram_dma=use_prev_layer_engram_dma,
+                        )
                         if chosen_slots is not None:
                             split_eng_parts = len(parts) // 2 if len(parts) > 1 else len(parts)
                             use_decollided_kv_a2a = bool(
@@ -11552,6 +11632,11 @@ class PreparedDecoder:
                                 cr_part._separate_from_mlp_rt = bool(
                                     mlp_rt is not None and e_rt is not None and e_rt is not mlp_rt
                                 )
+                                if layer_row_shard_roce and target not in roce_ffn_engram_targets:
+                                    raise RuntimeError(
+                                        f"row_shard_roce Engram overlap placed on unpredicted layer {target} "
+                                        f"(predicted {sorted(roce_ffn_engram_targets)})"
+                                    )
                                 self.ffn_engram_overlaps.setdefault(target, []).append(
                                     (index, engram if ordinal == 0 else None, cr_part, bound, True)
                                 )

@@ -432,6 +432,42 @@ def _supports_prequant_mxfp8_tuning(
     return mode == "a8"
 
 
+
+def resolve_moe_reserve_sms(
+    workspace: ScratchArena | torch.Tensor | None,
+    reserve_sms: int | None,
+    *,
+    exact_reserve_sms: bool = False,
+    allow_none: bool = False,
+) -> int:
+    """Resolve cooperative SM reservation for a routed-experts builder.
+
+    By default, inherits ``workspace.reserve_sms_floor`` (both arena-wide
+    ``min_reserve_sms`` and prior parallel overlaps). When
+    ``exact_reserve_sms=True``, callers with per-layer overlap schedules keep
+    their declared reservation above the arena-wide ``min_reserve_sms`` floor
+    (probing public ``min_reserve_sms`` before ``_min_reserve_sms``) without
+    inheriting unrelated layers' parallel overlaps; ``ScratchArena`` still
+    enforces bidirectional per-plan safety on ``register_cooperative_plan`` and
+    ``register_parallel``.
+    """
+    if reserve_sms is None and allow_none:
+        reserve_sms = 0
+    if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+        raise ValueError("reserve_sms must be a non-negative integer")
+    if isinstance(workspace, ScratchArena):
+        if exact_reserve_sms and workspace.overlap:
+            for attr in ("min_reserve_sms", "_min_reserve_sms"):
+                if hasattr(workspace, attr):
+                    return max(reserve_sms, int(getattr(workspace, attr)))
+            raise AttributeError(
+                "ScratchArena exposes neither min_reserve_sms nor _min_reserve_sms; "
+                "cannot resolve exact_reserve_sms safely"
+            )
+        return workspace.resolve_reserve_sms(reserve_sms)
+    return reserve_sms
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -465,6 +501,7 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
+                 exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
                  moe_asym_csf: bool = False, prequant_mxfp8: bool = False):
         from b12x.moe.fused_moe import (
@@ -474,15 +511,12 @@ class PreparedRoutedExperts:
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
 
-        if reserve_sms is None:
-            reserve_sms = 0
-        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
-            raise ValueError("reserve_sms must be a non-negative integer")
+        reserve_sms = resolve_moe_reserve_sms(
+            workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms), allow_none=True
+        )
         # A16 experts prepared with A4 capability run large prefill calls with quantized activations.
         precision = {} if experts.plan.activation.outer_scale == "token" else {"a4_prefill": a4_prefill}
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(precision.get("a4_prefill")))
-        if isinstance(workspace, ScratchArena):
-            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
         self.reserve_sms = reserve_sms
         ec_params = inspect.signature(fused_moe.ExecutionCapacity).parameters
         self._op_accepts_preinit_kwargs = bool(
