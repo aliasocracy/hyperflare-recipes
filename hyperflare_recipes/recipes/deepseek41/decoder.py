@@ -11592,6 +11592,15 @@ class PreparedDecoder:
                             use_prev_layer_engram_dma=use_prev_layer_engram_dma,
                         )
                         if chosen_slots is not None:
+                            if layer_row_shard_roce:
+                                unpredicted = [
+                                    target for (target,) in chosen_slots if target not in roce_ffn_engram_targets
+                                ]
+                                if unpredicted:
+                                    raise RuntimeError(
+                                        f"row_shard_roce Engram overlap placed on unpredicted layer {unpredicted[0]} "
+                                        f"(predicted {sorted(roce_ffn_engram_targets)})"
+                                    )
                             split_eng_parts = len(parts) // 2 if len(parts) > 1 else len(parts)
                             use_decollided_kv_a2a = bool(
                                 prefill_pol.decollide_engram1_mlp0
@@ -11600,11 +11609,6 @@ class PreparedDecoder:
                                 and kv_is_separate_dma
                             )
                             for ordinal, ((target,), part, bound) in enumerate(zip(chosen_slots, parts, bounds, strict=True)):
-                                if layer_row_shard_roce and target not in roce_ffn_engram_targets:
-                                    raise RuntimeError(
-                                        f"row_shard_roce Engram overlap placed on unpredicted layer {target} "
-                                        f"(predicted {sorted(roce_ffn_engram_targets)})"
-                                    )
                                 use_part = part
                                 if use_decollided_kv_a2a and ordinal >= split_eng_parts and part.output is not None:
                                     kv_src_ex = declaration_tensor(

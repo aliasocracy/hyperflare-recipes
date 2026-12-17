@@ -537,7 +537,7 @@ def test_prepared_decoder_row_shard_roce_engram_overlap_parity(monkeypatch):
         )
         return dec, recorded_flags, recorded_reserve, concurrent_targets
 
-    # Happy path: real PreparedDecoder places overlaps on layers 10..13 and reserves 0 SMs on all other encoder layers.
+    # Happy path: real PreparedDecoder places overlaps on layers {0, 12, 13} and reserves 0 SMs on all other encoder layers.
     dec, flags, reserves, targets = _run_prepared_decoder()
     assert dec.row_shard_roce is True
     assert set(dec.ffn_engram_overlaps) == {0, 12, 13}
@@ -547,21 +547,17 @@ def test_prepared_decoder_row_shard_roce_engram_overlap_parity(monkeypatch):
         assert flags[i] is expected
         assert reserves[i] == (4 if expected else 0)
 
-    # Guard path: if an Engram layer unexpectedly emits 5 chunks (targeting unpredicted layer 11),
-    # PreparedDecoder raises RuntimeError BEFORE _make_concurrent mutates workspace/session for layer 9.
+    # Guard path: if Engram layer 14 unexpectedly emits 3 chunks (targeting unpredicted layer 11 alongside 12 and 13),
+    # PreparedDecoder raises RuntimeError BEFORE _make_concurrent mutates workspace/session for any chunk of layer 14.
     guard_targets = []
-    orig_make = None
     def _run_guard():
         nonlocal guard_targets
-        # Capture every _make_concurrent call on the guard path.
         calls = []
-        def _capture_targets(*, engram_chunks_override=None):
-            return _run_prepared_decoder(engram_chunks_override=engram_chunks_override, target_log=calls)
         guard_targets = calls
-        _capture_targets(engram_chunks_override=lambda idx: 3 if idx == 14 else 2)
+        _run_prepared_decoder(engram_chunks_override=lambda idx: 3 if idx == 14 else 2, target_log=calls)
     with pytest.raises(RuntimeError, match="row_shard_roce Engram overlap placed on unpredicted layer 11"):
         _run_guard()
-    assert 11 not in guard_targets
+    assert guard_targets == [0, 0]
 
 
 @pytest.mark.skipif(
