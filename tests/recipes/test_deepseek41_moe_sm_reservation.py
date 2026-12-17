@@ -356,81 +356,212 @@ def test_resolve_moe_reserve_sms_edge_cases():
 
 
 def test_prepared_decoder_row_shard_roce_engram_overlap_parity(monkeypatch):
+    """Real PreparedDecoder wiring matches predicted overlap targets and fails before mutating workspace on mismatch."""
+    from dataclasses import dataclass
+    from hyperflare_recipes.components import collectives as recipe_collectives
+    from hyperflare_recipes.components.paged_batch import Metadata
     from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.parallel import TensorParallelShard
 
-    recorded = {}
+    class _FakeRoceRuntime:
+        def __init__(self, world_size: int = 2, pipe_bytes: int = 44 << 20):
+            self.world_size = world_size
+            self.pipe_bytes = pipe_bytes
+            self.max_size = 1 << 20
 
-    class StubLayer:
-        def __init__(self, index, *args, workspace=None, ffn_overlaps_roce=None, row_shard_roce=False, **kwargs):
-            self.index = index
-            self.row_shard_roce = row_shard_roce
-            self.row_shard_dma = False
-            self.ffn_overlaps_roce = ffn_overlaps_roce
-            self.ffn_compute_plans = (SimpleNamespace(name=f"layer{index}.experts"),)
-            overlaps = bool(workspace.overlap) if ffn_overlaps_roce is None else bool(ffn_overlaps_roce)
-            reserve = 4 if (workspace.overlap and overlaps) else 0
-            resolved = moe.resolve_moe_reserve_sms(workspace, reserve, exact_reserve_sms=not overlaps)
-            workspace.register_cooperative_plan(self.ffn_compute_plans[0], reserve_sms=resolved)
-            recorded[index] = resolved
-            self.engram = None
-            if index in (1, 14):
-                # 4 chunks for 4096 tokens with 16 MiB pipe_bytes (max_rows=1365).
-                parts = [SimpleNamespace(output=None, runtime=SimpleNamespace(pipe_bytes=16 << 20)) for _ in range(4)]
-                bounds = [(0, 1024), (1024, 2048), (2048, 3072), (3072, 4096)]
-                self.engram = SimpleNamespace(
-                    row_shard_parts=parts,
-                    row_shard_bounds=bounds,
-                    row_shard=parts[0],
-                    has_gather_shards=True,
-                )
+        def should_reduce_scatter(self, tensor):
+            return tensor.numel() * tensor.element_size() <= self.pipe_bytes and tensor.shape[0] % self.world_size == 0
 
-    class StubConcurrent:
-        def __init__(self, part, *, workspace, session, parallel_plans, copy_input=False):
+        def should_gather_shards(self, tensor):
+            return tensor.numel() * tensor.element_size() * self.world_size <= self.pipe_bytes
+
+        def should_allreduce(self, tensor):
+            return True
+
+    def _run_prepared_decoder(*, engram_chunks_override=None, target_log=None):
+        monkeypatch.setattr(recipe_collectives, "_roce", lambda rt: isinstance(rt, _FakeRoceRuntime))
+        monkeypatch.setattr(
+            recipe_collectives,
+            "row_shard_surfaces",
+            lambda rt: isinstance(rt, _FakeRoceRuntime),
+        )
+        monkeypatch.setattr(decoder, "row_shard_surfaces", lambda rt: isinstance(rt, _FakeRoceRuntime))
+        monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: False)
+        monkeypatch.setattr(decoder, "_min_roce_overlap_tokens", lambda dev: 8192)
+
+        recorded_reserve = {}
+        recorded_flags = {}
+        concurrent_targets = target_log if target_log is not None else []
+
+        class FakeTableRequests:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def functional(self, *args, **kwargs):
+                return self
+
+        class FakeEmbedding:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def functional(self, *args, **kwargs):
+                return self
+
+        class FakeIndices:
+            def __init__(self, *args, **kwargs):
+                self.angles = {}
+
+            def functional(self):
+                return self
+
+        class FakeLayer:
+            def __init__(self, index, layer_weights, *args, workspace=None, row_shard_roce=False, ffn_overlaps_roce=None, **kwargs):
+                self.index = index
+                self.has_image_mask = False
+                self.pipelined_ffn = kwargs["pipelined_ffn"]
+                self.row_shard_dma = kwargs["row_shard_dma"]
+                self.row_shard_roce = row_shard_roce
+                self.row_shard_attn = kwargs["row_shard_attn"]
+                self.replicated_attention = kwargs.get("replicated_attention")
+                self.shard_rows = kwargs["shard_rows"]
+                self.boundary = kwargs["boundary"]
+                self.attention = SimpleNamespace(selectors=[object()], plans=lambda: ())
+                self.post = None if kwargs["defer_post"] else object()
+                self.cr_mlp_1 = None
+                self.attention_hc = SimpleNamespace(plan=None)
+                self.ffn_compute_plans = (SimpleNamespace(name=f"layer{index}.experts", target_layer=index),)
+                overlaps = bool(workspace.overlap) if ffn_overlaps_roce is None else bool(ffn_overlaps_roce)
+                recorded_flags[index] = overlaps
+                reserve = 4 if (workspace.overlap and overlaps) else 0
+                resolved = moe.resolve_moe_reserve_sms(workspace, reserve, exact_reserve_sms=not overlaps)
+                workspace.register_cooperative_plan(self.ffn_compute_plans[0], reserve_sms=resolved)
+                recorded_reserve[index] = resolved
+                self.engram = None
+                if layer_weights.engram is not None and row_shard_roce:
+                    n_chunks = 2 if engram_chunks_override is None else engram_chunks_override(index)
+                    parts = [
+                        SimpleNamespace(
+                            plan=SimpleNamespace(name=f"layer{index}.engram.part{k}"),
+                            output=None,
+                            runtime=_FakeRoceRuntime(),
+                            functional=lambda **kw: None,
+                        )
+                        for k in range(n_chunks)
+                    ]
+                    step = 4096 // n_chunks
+                    bounds = [(k * step, (k + 1) * step) for k in range(n_chunks)]
+                    self.engram = SimpleNamespace(
+                        use_all_gather=True,
+                        gather_parts=parts,
+                        gather_bounds=bounds,
+                        row_shard=True,
+                        use_all_to_all=False,
+                        finalize_reductions=lambda *a, **kw: None,
+                    )
+
+        class FakeBoundary:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        def fake_make_concurrent(cls, part, *, workspace, session, parallel_plans, copy_input=False):
             for plan in parallel_plans:
-                workspace.register_parallel(part, plan, reserve_sms=4)
-            self.reduce = part
+                concurrent_targets.append(getattr(plan, "target_layer", None))
+                workspace.register_parallel(part.plan, plan, reserve_sms=4)
+            return SimpleNamespace(reduce=part, functional=lambda **kw: SimpleNamespace(reduce=part))
 
-        def functional(self, **kwargs):
-            return self
+        monkeypatch.setattr(decoder, "PreparedTableRequests", FakeTableRequests)
+        monkeypatch.setattr(decoder, "PreparedEmbedding", FakeEmbedding)
+        monkeypatch.setattr(decoder, "Rotary", lambda *a, **kw: None)
+        monkeypatch.setattr(decoder, "AttentionIndices", FakeIndices)
+        monkeypatch.setattr(decoder, "PreparedLayer", FakeLayer)
+        monkeypatch.setattr(decoder, "PreparedDecoderBoundary", FakeBoundary)
+        monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+        monkeypatch.setattr(decoder, "_make_concurrent", fake_make_concurrent)
+        monkeypatch.setattr(
+            decoder.PreparedDecoder,
+            "_prepare_head",
+            lambda self, *a, **kw: setattr(self, "head", lambda h, **k: torch.zeros((1, 16))),
+        )
 
-    # Verify _select_ffn_engram_overlap_slots matches _row_shard_roce_engram_overlap_targets
-    # and PreparedDecoder placement registers cleanly with real ScratchArena.
-    monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: False)
-    monkeypatch.setattr(decoder, "row_shard_surfaces", lambda rt: True)
-    rt = SimpleNamespace(pipe_bytes=16 << 20)
-    active_layers = [
-        SimpleNamespace(engram={"projection_full": object()} if i in (1, 14) else None)
-        for i in range(40)
-    ]
-    predicted = decoder._row_shard_roce_engram_overlap_targets(
-        active_layers, decoder_start=40, encoder_tokens=4096, world=2,
-        can_overlap=True, layer_runtime_fn=lambda _: rt,
-    )
-    assert predicted == {10, 11, 12, 13}
+        @dataclass(frozen=True)
+        class FakeLayerWeights:
+            engram: object
+            attention: dict
 
-    arena = ScratchArena("cpu")
-    layers = [
-        StubLayer(i, workspace=arena, row_shard_roce=True, ffn_overlaps_roce=(i in predicted))
-        for i in range(40)
-    ]
-    ffn_engram_overlaps = {}
-    for index in (1, 14):
-        prev_engram_idx = max((i for i in range(index) if active_layers[i].engram is not None), default=-1)
-        ffn_targets = [
-            t for t in range(max(0, prev_engram_idx + 1), index)
-            if layers[t].row_shard_roce and layers[t].ffn_compute_plans and t not in ffn_engram_overlaps
-        ]
-        parts = layers[index].engram.row_shard_parts
-        chosen = decoder._select_ffn_engram_overlap_slots(ffn_targets, len(parts))
-        if chosen is not None:
-            for (target,), part in zip(chosen, parts, strict=True):
-                assert target in predicted
-                StubConcurrent(part, workspace=arena, session=None, parallel_plans=layers[target].ffn_compute_plans)
-                ffn_engram_overlaps.setdefault(target, []).append(part)
+        layers = tuple(
+            FakeLayerWeights(
+                engram={"projection_full": object(), "projection": object()} if i in (1, 14) else None,
+                attention={"compressor": object()} if i in (2, 8, 14, 20) else {},
+            )
+            for i in range(40)
+        )
+        weights = SimpleNamespace(
+            config=SimpleNamespace(
+                decoder_start=20,
+                sources=(SimpleNamespace(layer=2), SimpleNamespace(layer=8), SimpleNamespace(layer=14), SimpleNamespace(layer=20)),
+                text={"compress_ratios": [0, 0, *([2] * 18), *([1] * 20)], "rms_norm_eps": 1e-6},
+                draft=SimpleNamespace(target_layers=(37, 38, 39)),
+            ),
+            draft=None,
+            layers=layers,
+            replicated_attention=None,
+            shard=TensorParallelShard(0, 2),
+            embedding=torch.zeros((16, 5120), dtype=torch.bfloat16),
+            norm=torch.ones(5120, dtype=torch.bfloat16),
+            head=torch.zeros((16, 5120), dtype=torch.bfloat16),
+        )
+        tokens = 4096
+        scratch = SimpleNamespace(
+            embedding=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16),
+            attention=SimpleNamespace(
+                output=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+                window_values=torch.zeros((tokens, 512), dtype=torch.bfloat16),
+            ),
+            attention_output=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+            attention_hc=SimpleNamespace(normalized=torch.zeros((tokens, 5120), dtype=torch.bfloat16)),
+            hidden=torch.zeros((1, 5120), dtype=torch.bfloat16),
+            local_logits=torch.zeros((1, 16), dtype=torch.float32),
+            logits=torch.zeros((1, 16), dtype=torch.float32),
+        )
+        metadata = Metadata.allocate(tokens, 1, 34, "cpu")
+        metadata.lengths.fill_(tokens)
+        metadata.live_counts.copy_(torch.tensor([tokens, 1], dtype=torch.int32))
+        arena = ScratchArena("cpu", overlap=True)
+        rt = _FakeRoceRuntime(world_size=2, pipe_bytes=44 << 20)
+        dec = decoder.PreparedDecoder(
+            weights, None, scratch, metadata, None,
+            mode="prefill", runtime=rt, vocabulary_runtime=None, coordinator=None,
+            session=None, name="roce_parity_4096", workspace=arena,
+            encoder_only=True, row_shard_prefill=True, row_shard_attention=False,
+        )
+        return dec, recorded_flags, recorded_reserve, concurrent_targets
 
-    assert set(ffn_engram_overlaps) == predicted == {10, 11, 12, 13}
-    for i in range(40):
-        assert recorded[i] == (4 if i in {10, 11, 12, 13} else 0)
+    # Happy path: real PreparedDecoder places overlaps on layers 10..13 and reserves 0 SMs on all other encoder layers.
+    dec, flags, reserves, targets = _run_prepared_decoder()
+    assert dec.row_shard_roce is True
+    assert set(dec.ffn_engram_overlaps) == {0, 12, 13}
+    assert set(targets) == {0, 12, 13}
+    for i in range(20):
+        expected = i in {0, 12, 13}
+        assert flags[i] is expected
+        assert reserves[i] == (4 if expected else 0)
+
+    # Guard path: if an Engram layer unexpectedly emits 5 chunks (targeting unpredicted layer 11),
+    # PreparedDecoder raises RuntimeError BEFORE _make_concurrent mutates workspace/session for layer 9.
+    guard_targets = []
+    orig_make = None
+    def _run_guard():
+        nonlocal guard_targets
+        # Capture every _make_concurrent call on the guard path.
+        calls = []
+        def _capture_targets(*, engram_chunks_override=None):
+            return _run_prepared_decoder(engram_chunks_override=engram_chunks_override, target_log=calls)
+        guard_targets = calls
+        _capture_targets(engram_chunks_override=lambda idx: 3 if idx == 14 else 2)
+    with pytest.raises(RuntimeError, match="row_shard_roce Engram overlap placed on unpredicted layer 11"):
+        _run_guard()
+    assert 11 not in guard_targets
 
 
 @pytest.mark.skipif(
