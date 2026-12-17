@@ -164,12 +164,26 @@ def record_routed_expert_tensors(experts) -> None:
                 lut_e4m3_value_table_resident,
             )
 
-            for lut in (
-                lut_e4m3_direct_table_resident(impl.device),
-                lut_e4m3_value_table_resident(impl.device),
-            ):
-                if lut is not None and not lut.is_meta:
-                    record_numeric_tensor(lut)
+            device = getattr(experts, "device", None)
+            if device is None:
+                device = getattr(impl, "device", None)
+            if device is None:
+                for tensor in (
+                    getattr(impl, "w1_fp4", None),
+                    getattr(impl, "w2_fp4", None),
+                    getattr(representation.value, "w13_scale", None),
+                    getattr(representation.value, "w2_scale", None),
+                ):
+                    if tensor is not None:
+                        device = tensor.device
+                        break
+            if device is not None and torch.device(device).type != "meta":
+                for lut in (
+                    lut_e4m3_direct_table_resident(device),
+                    lut_e4m3_value_table_resident(device),
+                ):
+                    if lut is not None and not lut.is_meta:
+                        record_numeric_tensor(lut)
     decoder = getattr(impl, "nvfp4_csf", None)
     if decoder is not None:
         for plane in (decoder.first, decoder.second):
