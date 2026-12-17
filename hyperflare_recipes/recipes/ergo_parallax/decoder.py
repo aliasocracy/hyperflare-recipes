@@ -245,6 +245,7 @@ class PreparedErgoDecoder:
                 session=session,
                 coordinator=coordinator,
                 name=f"{name}.prompt",
+                workspace=workspace,
             )
         )
         self.head = PreparedVocabularyProjection(

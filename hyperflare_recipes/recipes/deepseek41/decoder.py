@@ -11850,6 +11850,7 @@ class PreparedDecoder:
                     coordinator=coordinator,
                     name=name + ".prompt",
                     logits_dtype=torch.float32,
+                    workspace=workspace,
                 )
             )
             self._prepare_head(
