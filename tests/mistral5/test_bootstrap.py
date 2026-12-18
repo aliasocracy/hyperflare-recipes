@@ -883,9 +883,9 @@ def test_fp8_block128_kv_write_compile_job_declares_program_cpu(monkeypatch) -> 
     assert live_calls[1][6].tolist() == [-1]
 
 
-@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3])
+@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3, 7])
 def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draft_tokens: int) -> None:
-    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for all supported draft depths (1, 2, 3)."""
+    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for supported draft depths up to 7."""
     from hyperflare_recipes.recipes.mistral5 import speculative_state as m5_spec
     from hyperflare_recipes.recipes.mistral5.bootstrap import _SpeculativeContext
     from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
@@ -2345,3 +2345,77 @@ def test_mxfp8_auto_gating_and_mtp_default_mode(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
     assert _should_emit_fused_mxfp8(4096, activation_mode="auto", session=native_session, device="cuda:0") is False
     assert _should_emit_fused_mxfp8(4096, activation_mode="quantized", session=auto_session, device="cuda:0") is False
+
+def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
+    """Mistral 5 accepts draft depths up to 7 (width 8), rejects width > 8, and plans with verification_rows=0."""
+    from ignition.components.capacity import request_capacity
+    from ignition.parameters import SpeculationParameters
+
+    assert RECIPE.verification_rows == 0
+    assert RECIPE.parameters.speculation is not None
+    assert RECIPE.parameters.speculation.draft_tokens == 3
+    assert RECIPE.parameters.speculation.max_draft_tokens == 7
+
+    params_7 = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(RECIPE.parameters.speculation, draft_tokens=7),
+    )
+    cfg_7 = PreparationConfig(parameters=params_7, devices=(0,))
+    assert cfg_7.mtp is True
+    assert cfg_7.max_draft_tokens == 7
+    assert cfg_7.speculative_widths == (1, 2, 4, 8)
+    assert (8, 8) in cfg_7.speculative_shapes
+    assert cfg_7.completion_token_capacity == 8
+
+    # At max_concurrency=16, token_capacity=64 keeps (8, 8) and (16, 4) without exceeding 64 tokens.
+    params_7_c16 = replace(params_7, max_concurrency=16)
+    cfg_7_c16 = PreparationConfig(parameters=params_7_c16, devices=(0,))
+    assert (8, 8) in cfg_7_c16.speculative_shapes
+    assert (16, 4) in cfg_7_c16.speculative_shapes
+    assert (16, 8) not in cfg_7_c16.speculative_shapes
+
+    # Bypass SpeculationParameters.max_draft_tokens to verify PreparationConfig's own width <= 8 guard.
+    params_8 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=8, max_draft_tokens=8, token_capacity=64),
+    )
+    with pytest.raises(ValueError, match="at most seven draft tokens"):
+        PreparationConfig(parameters=params_8, devices=(0,))
+
+    resolved = recipes.resolve("nemochonk-nano")
+    for world_size in (1, 2, 4):
+        gpus = tuple(
+            planning.Gpu(
+                index=i,
+                name="NVIDIA DGX Spark",
+                capability=(12, 1),
+                total_bytes=120 << 30,
+                free_bytes=118 << 30,
+                uuid=f"GPU-00000000-0000-0000-0000-00000000000{i}",
+            )
+            for i in range(world_size)
+        )
+        plan = planning.plan(
+            resolved.recipe,
+            resolved.checkpoint,
+            gpus,
+            selected=tuple(range(world_size)),
+            parameters=params_7,
+        )
+        assert plan.world_size == world_size
+        assert plan.live_rows == 1 + request_capacity(params_7.max_concurrency)
+        assert plan.costs.state_row_bytes == RECIPE.ranks[world_size].state_row_bytes
+
+    snap = _SNAPSHOT_CANDIDATE
+    if (snap / "params.json").is_file():
+        model_cfg = Mistral5Config.load(snap)
+        for world_size in (1, 2, 4):
+            layout_7 = continuation_layout(
+                model_cfg,
+                TensorParallelShard(0, world_size),
+                speculative_tokens=7,
+                include_mtp=True,
+                mtp_trailing_pages=True,
+            )
+            assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
