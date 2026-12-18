@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the shared export-disposable zeroing replay check."""
+"""Tests for differential-sentinel export-disposable scratch read detection."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
@@ -16,11 +17,13 @@ import pytest
 import torch
 
 from qualify.disposable_replay import (
+    DEFAULT_SENTINELS,
     DisposableReplayError,
-    check_disposable_zeroing_replay,
+    check_disposable_sentinel_replay,
     collect_disposable_ranges,
+    fill_disposable_ranges,
+    main as cli_main,
     split_ranges_at_allocation_boundaries,
-    zero_disposable_ranges,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +49,14 @@ class _PoolStub:
         self.id = pool_id
 
 
+class _NumericStorageStub:
+    def __init__(self, spans=()):
+        self._spans = tuple(spans)
+
+    def ranges(self):
+        return list(self._spans)
+
+
 class _StorageStub:
     def __init__(
         self,
@@ -56,6 +67,7 @@ class _StorageStub:
         cublas_pool_id=(0, 11),
         warmup_pool_id=(0, 12),
         unused=(),
+        numeric_spans=(),
     ):
         self.device = device
         self.dynamic_regions = tuple(dynamic_regions)
@@ -67,6 +79,7 @@ class _StorageStub:
             None if warmup_pool_id is None else _PoolStub(warmup_pool_id)
         )
         self._unused = tuple(unused)
+        self.numeric_storage = _NumericStorageStub(numeric_spans)
 
     def unused_ranges(self, *, snapshot=None):
         return self._unused
@@ -186,56 +199,55 @@ def test_split_ranges_at_allocation_boundaries_never_merges_across_allocations()
         )
 
 
-def test_check_disposable_zeroing_replay_order_and_step_input_restore():
-    events: list[tuple[str, object]] = []
+def test_differential_sentinels_catch_zero_init_scratch_read_and_second_graph_in_catalog():
+    # Pin the distinction between zero-filling and differential sentinel poisoning:
+    # scratch starts all-zero, so a single 0x00 fill cannot distinguish an uninitialized
+    # read from a valid zero; default (0xA5, 0x5A) must catch it even when the buggy
+    # graph runs second behind a clean graph, and allocation queries must happen once.
     step_input = torch.tensor([7, 11], dtype=torch.int32)
-    scratch = torch.full((4,), 99, dtype=torch.int32)
-    output = torch.full((2,), 55, dtype=torch.int32)
-    state_pool = torch.tensor([[1, 2], [3, 4], [999, 999]], dtype=torch.int32)
-    memory_capacity = torch.tensor([2, 1], dtype=torch.int32)
+    scratch = torch.zeros((4,), dtype=torch.uint8)
+    output = torch.zeros((2,), dtype=torch.int32)
 
-    backing_by_addr = {
+    backing = {
         step_input.data_ptr(): step_input,
         scratch.data_ptr(): scratch,
         output.data_ptr(): output,
     }
+    query_calls = 0
+    fill_patterns: list[int] = []
 
     def query(addr: int) -> tuple[int, int]:
-        t = backing_by_addr[addr]
+        nonlocal query_calls
+        query_calls += 1
+        t = backing[addr]
         return t.data_ptr(), t.nbytes
 
     def fake_memset(addr: int, fill_byte: int, size: int) -> None:
-        t = backing_by_addr[addr]
+        t = backing[addr]
         assert size == t.nbytes
         t.view(torch.uint8).fill_(fill_byte)
-        events.append(("memset", addr))
+        fill_patterns.append(fill_byte)
 
     class _CleanGraph:
-        def __init__(self, name: str, scale: int):
-            self.name = name
-            self.scale = scale
-
         def replay(self):
-            events.append(("replay", self.name))
-            scratch[:2].copy_(step_input * self.scale)
-            output.copy_(scratch[:2] + state_pool[0])
-            state_pool[0].add_(10)
+            output.copy_(step_input * 2)
+
+    class _ZeroInitBuggyGraph:
+        def replay(self):
+            # Bug: reads 1 byte of disposable scratch without writing it first.
+            output[0] = step_input[0] + int(scratch[0].item())
+            output[1] = step_input[1]
 
     prepared = SimpleNamespace(
         serving_graphs={
-            "prefill64": _CleanGraph("prefill64", 2),
-            "decode1": _CleanGraph("decode1", 3),
+            "first_clean": _CleanGraph(),
+            "second_buggy": _ZeroInitBuggyGraph(),
         },
         signatures={
-            "prefill64": SimpleNamespace(kind="prefill", inputs=("token_ids",)),
-            "decode1": SimpleNamespace(kind="decode", inputs=("token_ids",)),
+            "first_clean": SimpleNamespace(kind="prefill", inputs=("token_ids",)),
+            "second_buggy": SimpleNamespace(kind="decode", inputs=("token_ids",)),
         },
-        buffers={
-            "token_ids": step_input,
-            "completion_records": output,
-            "state_pool": state_pool,
-            "memory_capacity": memory_capacity,
-        },
+        buffers={"token_ids": step_input, "logits": output},
         export_zero_ranges=(
             (step_input.data_ptr(), step_input.nbytes),
             (scratch.data_ptr(), scratch.nbytes),
@@ -244,148 +256,431 @@ def test_check_disposable_zeroing_replay_order_and_step_input_restore():
         device=None,
     )
 
-    report = check_disposable_zeroing_replay(
-        prepared,
+    # Under zero-only fill, the buggy read of scratch[0]==0 goes silently undetected.
+    fill_disposable_ranges(
+        prepared.export_zero_ranges,
+        fill_byte=0x00,
         query_allocation=query,
         memset_fn=fake_memset,
     )
-    assert [g.name for g in report.graphs] == ["prefill64", "decode1"]
-    assert all(
-        g.checked_outputs == ("completion_records", "memory_capacity", "state_pool")
-        for g in report.graphs
-    )
-    assert report.disposable_ranges == 3
-    assert report.cleared_ranges_per_graph == 3
-    assert (
-        report.cleared_bytes_per_graph
-        == step_input.nbytes + scratch.nbytes + output.nbytes
-    )
-    replay_indices = [i for i, ev in enumerate(events) if ev[0] == "replay"]
-    memset_indices = [i for i, ev in enumerate(events) if ev[0] == "memset"]
-    assert len(replay_indices) == 4
-    assert len(memset_indices) == 6
-    assert replay_indices[0] < memset_indices[0] < replay_indices[1]
-    assert replay_indices[2] < memset_indices[3] < replay_indices[3]
-    assert state_pool[2].tolist() == [999, 999]
+    step_input.copy_(torch.tensor([7, 11], dtype=torch.int32))
+    prepared.serving_graphs["second_buggy"].replay()
+    assert output.tolist() == [7, 11]
+
+    # Single-pattern sentinels must be rejected by check_disposable_sentinel_replay.
+    with pytest.raises(ValueError, match="at least two distinct"):
+        check_disposable_sentinel_replay(
+            prepared, sentinels=(0x00,), query_allocation=query, memset_fn=fake_memset
+        )
+
+    # Default differential sentinels (0xA5, 0x5A) catch second_buggy after first_clean passes.
+    query_calls = 0
+    fill_patterns.clear()
+    with pytest.raises(DisposableReplayError, match="second_buggy.*logits.*0xa5.*0x5a"):
+        check_disposable_sentinel_replay(
+            prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=fake_memset,
+        )
+    # Ranges were pre-split once (3 ranges -> 3 queries), not re-queried per graph/pass.
+    assert query_calls == 3
+    assert set(fill_patterns) == set(DEFAULT_SENTINELS)
 
 
-def test_check_disposable_zeroing_replay_catches_stale_scratch_dependency():
-    step_input = torch.tensor([5, 6], dtype=torch.int32)
-    scratch = torch.tensor([42, 43], dtype=torch.int32)
-    output = torch.zeros((2,), dtype=torch.int32)
+def test_partially_written_disposable_outputs_and_readiness_timestamps():
+    # Multi-frame completion_records and prompt_logprobs only write active frame/rows;
+    # readiness_timestamps advances monotonically on every launch. Clean graphs must
+    # pass without false positives while active-slot scratch reads still fail loudly.
+    step_input = torch.tensor([3, 5], dtype=torch.int32)
+    scratch = torch.zeros((4,), dtype=torch.int32)
+    completion_records = torch.full((2, 4), -777, dtype=torch.int32)
+    prompt_logprobs = torch.full((2, 4), float("nan"), dtype=torch.float32)
+    readiness_timestamps = torch.zeros((2,), dtype=torch.int64)
+    clock = [1_000_000]
 
-    backing_by_addr = {
+    backing = {
         scratch.data_ptr(): scratch,
-        output.data_ptr(): output,
+        completion_records.data_ptr(): completion_records,
+        prompt_logprobs.data_ptr(): prompt_logprobs,
     }
 
     def query(addr: int) -> tuple[int, int]:
-        t = backing_by_addr[addr]
+        t = backing[addr]
         return t.data_ptr(), t.nbytes
 
     def fake_memset(addr: int, fill_byte: int, size: int) -> None:
-        backing_by_addr[addr].view(torch.uint8).fill_(fill_byte)
+        backing[addr].view(torch.uint8).fill_(fill_byte)
 
-    class _BuggyGraph:
+    class _PartialCleanGraph:
         def replay(self):
-            output.copy_(step_input + scratch)
+            # Only writes frame 0, slot 0 and advances wall-clock timestamp.
+            scratch[:2].copy_(step_input * 4)
+            completion_records[0, 0] = scratch[0]
+            prompt_logprobs[0, :2] = scratch[:2].float()
+            clock[0] += 5_100_000_000
+            readiness_timestamps[0] = clock[0]
 
     prepared = SimpleNamespace(
-        serving_graphs={"decode1": _BuggyGraph()},
-        signatures={"decode1": SimpleNamespace(kind="decode", inputs=("token_ids",))},
-        buffers={"token_ids": step_input, "logits": output},
+        serving_graphs={"scored_prefill64": _PartialCleanGraph()},
+        signatures={
+            "scored_prefill64": SimpleNamespace(
+                kind="scored_prefill", inputs=("token_ids",)
+            )
+        },
+        buffers={
+            "token_ids": step_input,
+            "completion_records": completion_records,
+            "prompt_logprobs": prompt_logprobs,
+            "readiness_timestamps": readiness_timestamps,
+        },
         export_zero_ranges=(
             (scratch.data_ptr(), scratch.nbytes),
-            (output.data_ptr(), output.nbytes),
+            (completion_records.data_ptr(), completion_records.nbytes),
+            (prompt_logprobs.data_ptr(), prompt_logprobs.nbytes),
         ),
         device=None,
     )
 
-    with pytest.raises(DisposableReplayError, match="decode1.*logits.*diverged"):
-        check_disposable_zeroing_replay(
-            prepared,
-            query_allocation=query,
-            memset_fn=fake_memset,
+    report = check_disposable_sentinel_replay(
+        prepared, stage_active=False, query_allocation=query, memset_fn=fake_memset
+    )
+    assert len(report.graphs) == 1
+    assert report.graphs[0].checked_buffers == ("completion_records", "prompt_logprobs")
+    assert set(report.graphs[0].mutated_buffers) == {
+        "completion_records",
+        "prompt_logprobs",
+    }
+
+
+def test_device_private_mutable_state_in_resources_restores_and_skips_weights():
+    @dataclass
+    class _RequestState:
+        consumed_tokens: torch.Tensor
+        rng_counter: torch.Tensor
+
+    step_input = torch.tensor([4, 9], dtype=torch.int32)
+    scratch = torch.zeros((4,), dtype=torch.int32)
+    logits = torch.zeros((2,), dtype=torch.int32)
+    req_state = _RequestState(
+        consumed_tokens=torch.tensor([10], dtype=torch.int64),
+        rng_counter=torch.tensor([0], dtype=torch.int64),
+    )
+    immutable_weight = torch.tensor([100, 200], dtype=torch.int32)
+    storage = _StorageStub(
+        numeric_spans=(
+            (
+                immutable_weight.data_ptr(),
+                immutable_weight.data_ptr() + immutable_weight.nbytes,
+            ),
         )
+    )
 
-
-def test_default_output_reader_catches_persistent_state_divergence_and_clamps_device_region():
-    step_input = torch.tensor([2, 3], dtype=torch.int32)
-    scratch = torch.tensor([10, 20], dtype=torch.int32)
-    # 4 rows virtual extent (32 bytes), only first 2 rows (16 bytes) physically mapped.
-    kv_state = torch.tensor([[1, 2], [3, 4], [900, 901], [902, 903]], dtype=torch.int32)
-    region = SimpleNamespace(address=kv_state.data_ptr(), nbytes=16, extent=32)
-    storage = _StorageStub(device=0, dynamic_regions=(region,))
-
-    backing_by_addr = {scratch.data_ptr(): scratch}
+    backing = {scratch.data_ptr(): scratch, logits.data_ptr(): logits}
 
     def query(addr: int) -> tuple[int, int]:
-        t = backing_by_addr[addr]
+        t = backing[addr]
         return t.data_ptr(), t.nbytes
 
     def fake_memset(addr: int, fill_byte: int, size: int) -> None:
-        backing_by_addr[addr].view(torch.uint8).fill_(fill_byte)
+        backing[addr].view(torch.uint8).fill_(fill_byte)
 
-    class _StateBugGraph:
+    class _StatefulCleanGraph:
         def replay(self):
-            # Bug: writes stale disposable scratch into persistent kv_state row 0 (mapped prefix).
-            kv_state[0].copy_(step_input + scratch)
+            # Depends on private request state and mutates it on every replay.
+            req_state.consumed_tokens.add_(1)
+            req_state.rng_counter.add_(1)
+            logits[0] = step_input[0] + int(req_state.consumed_tokens[0].item())
+            logits[1] = step_input[1] + int(immutable_weight[0].item())
 
     prepared = SimpleNamespace(
-        serving_graphs={"prefill64": _StateBugGraph()},
-        signatures={
-            "prefill64": SimpleNamespace(kind="prefill", inputs=("token_ids",))
-        },
-        buffers={"token_ids": step_input, "kv_state": kv_state},
-        export_zero_ranges=((scratch.data_ptr(), scratch.nbytes),),
+        serving_graphs={"decode1": _StatefulCleanGraph()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=("token_ids",))},
+        buffers={"token_ids": step_input, "logits": logits},
+        resources=(req_state, immutable_weight),
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (logits.data_ptr(), logits.nbytes),
+        ),
         device=None,
     )
 
-    with pytest.raises(DisposableReplayError, match="prefill64.*kv_state.*diverged"):
-        check_disposable_zeroing_replay(
-            prepared,
-            storage=storage,
-            include_pools=False,
-            include_unused=False,
-            query_allocation=query,
-            memset_fn=fake_memset,
-        )
-    # Unmapped tail rows 2..3 were never read or overwritten by restore.
-    assert kv_state[2:].tolist() == [[900, 901], [902, 903]]
+    report = check_disposable_sentinel_replay(
+        prepared,
+        storage=storage,
+        include_pools=False,
+        include_unused=False,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=fake_memset,
+    )
+    assert len(report.graphs) == 1
+    assert "resource[0].consumed_tokens" in report.graphs[0].checked_buffers
+    assert "resource[0].consumed_tokens" in report.graphs[0].mutated_buffers
+    # Immutable weight in numeric_storage was not snapshotted or checked as mutable state.
+    assert all("resource[1]" not in name for name in report.graphs[0].checked_buffers)
 
 
-def test_check_disposable_zeroing_replay_rejects_empty_or_unknown_graphs():
-    with pytest.raises(ValueError, match="empty"):
-        check_disposable_zeroing_replay(
-            SimpleNamespace(serving_graphs={}), memset_fn=lambda *_: None
-        )
+def test_active_staging_executes_helios_catalog_and_clamps_device_region():
+    # Simulate a minimal Helios catalog with init, prefill, decode, snapshot, restore, and vision
+    # plus an elastic DeviceRegion with an unmapped tail and a strided persistent view.
+    scratch = torch.zeros((8,), dtype=torch.int32)
+    kv_backing = torch.tensor(
+        [[1, 2], [3, 4], [900, 901], [902, 903]], dtype=torch.int32
+    )
+    region = SimpleNamespace(address=kv_backing.data_ptr(), nbytes=16, extent=32)
+    storage = _StorageStub(device=0, dynamic_regions=(region,))
+    strided_state = torch.zeros((4, 4), dtype=torch.int32)[
+        :, ::2
+    ]  # non-contiguous view
+
+    buffers = {
+        "frame_index": torch.zeros((1,), dtype=torch.int32),
+        "submission_sequence": torch.zeros((1,), dtype=torch.int64),
+        "admission_count": torch.zeros((1,), dtype=torch.int32),
+        "admission_slots": torch.full((2,), -1, dtype=torch.int32),
+        "admission_generations": torch.zeros((2,), dtype=torch.int64),
+        "admission_max_new_tokens": torch.zeros((2,), dtype=torch.int32),
+        "admission_parameters": torch.zeros((2, 6), dtype=torch.float32),
+        "admission_top_k": torch.zeros((2,), dtype=torch.int32),
+        "admission_seed_bits": torch.zeros((2,), dtype=torch.int64),
+        "admission_eos_count": torch.zeros((2,), dtype=torch.int32),
+        "admission_grammar_enabled": torch.zeros((2,), dtype=torch.int32),
+        "state_num_ops": torch.zeros((1,), dtype=torch.int32),
+        "state_request_slots": torch.full((2,), -1, dtype=torch.int32),
+        "state_source_slots": torch.zeros((2,), dtype=torch.int32),
+        "state_destination_slots": torch.zeros((2,), dtype=torch.int32),
+        "state_operation": torch.zeros((2,), dtype=torch.int32),
+        "state_qsa_slots": torch.full((2,), -1, dtype=torch.int32),
+        "state_accepted_tokens": torch.zeros((2,), dtype=torch.int32),
+        "state_expected_consumed": torch.full((2,), -1, dtype=torch.int64),
+        "live_rows": torch.zeros((1,), dtype=torch.int32),
+        "row_slot_ids": torch.full((2,), -1, dtype=torch.int32),
+        "row_generations": torch.zeros((2,), dtype=torch.int64),
+        "query_lengths": torch.zeros((2,), dtype=torch.int32),
+        "sample_enabled": torch.zeros((2,), dtype=torch.int32),
+        "token_ids": torch.zeros((64,), dtype=torch.int64),
+        "prefill_positions": torch.zeros((64, 3), dtype=torch.int64),
+        "page_tables": torch.full((2, 4), -1, dtype=torch.int32),
+        "completion_records": torch.zeros((2, 2, 4), dtype=torch.int64),
+        "state_pool": kv_backing,
+        "memory_capacity": torch.tensor([2, 2], dtype=torch.int32),
+        "strided_state": strided_state,
+        "vision_slot": torch.full((1,), -1, dtype=torch.int32),
+        "vision_generation": torch.zeros((1,), dtype=torch.int64),
+        "vision_num_patches": torch.zeros((1,), dtype=torch.int32),
+        "vision_cu_seqlens": torch.zeros((2,), dtype=torch.int32),
+        "vision_pixel_values": torch.zeros((16, 4), dtype=torch.float32),
+    }
+
+    admitted = {"slot0_gen": 0, "consumed": 0, "snap": False}
+
+    class _InitGraph:
+        def replay(self):
+            assert int(buffers["admission_count"][0]) == 1
+            admitted["slot0_gen"] = int(buffers["admission_generations"][0])
+            buffers["completion_records"][0, 0, 0] = admitted["slot0_gen"]
+
+    class _PrefillGraph:
+        def replay(self):
+            assert int(buffers["live_rows"][0]) == 1
+            qlen = int(buffers["query_lengths"][0])
+            assert qlen == 64
+            admitted["consumed"] = qlen
+            kv_backing[0, 0] = int(buffers["token_ids"][0]) + qlen
+            buffers["completion_records"][0, 0, 1] = qlen
+
+    class _DecodeGraph:
+        def replay(self):
+            assert int(buffers["live_rows"][0]) == 1
+            assert int(buffers["sample_enabled"][0]) == 1
+            strided_state[0, 0] = admitted["consumed"] + 1
+            buffers["completion_records"][0, 0, 2] = strided_state[0, 0]
+
+    class _VisionGraph:
+        def replay(self):
+            patches = int(buffers["vision_num_patches"][0])
+            assert patches == 16
+            strided_state[1, 0] = patches
+
+    backing = {
+        scratch.data_ptr(): scratch,
+        buffers["completion_records"].data_ptr(): buffers["completion_records"],
+    }
+
+    def query(addr: int) -> tuple[int, int]:
+        t = backing[addr]
+        return t.data_ptr(), t.nbytes
+
+    def fake_memset(addr: int, fill_byte: int, size: int) -> None:
+        backing[addr].view(torch.uint8).fill_(fill_byte)
 
     prepared = SimpleNamespace(
-        serving_graphs={"decode1": SimpleNamespace(replay=lambda: None)},
-        export_zero_ranges=(),
-        buffers={},
-        signatures={},
+        max_active=2,
+        serving_graphs={
+            "init1": _InitGraph(),
+            "terminal_prefill64": _PrefillGraph(),
+            "decode1": _DecodeGraph(),
+            "vision16": _VisionGraph(),
+        },
+        signatures={
+            "init1": SimpleNamespace(
+                kind="init",
+                token_capacity=1,
+                batch_capacity=1,
+                inputs=(
+                    "admission_count",
+                    "admission_slots",
+                    "admission_generations",
+                    "state_num_ops",
+                ),
+            ),
+            "terminal_prefill64": SimpleNamespace(
+                kind="terminal_prefill",
+                token_capacity=64,
+                batch_capacity=1,
+                inputs=(
+                    "live_rows",
+                    "row_slot_ids",
+                    "query_lengths",
+                    "token_ids",
+                    "sample_enabled",
+                ),
+            ),
+            "decode1": SimpleNamespace(
+                kind="decode",
+                token_capacity=1,
+                batch_capacity=1,
+                inputs=("live_rows", "row_slot_ids", "sample_enabled"),
+            ),
+            "vision16": SimpleNamespace(
+                kind="vision",
+                token_capacity=16,
+                batch_capacity=1,
+                inputs=(
+                    "vision_slot",
+                    "vision_generation",
+                    "vision_num_patches",
+                    "vision_cu_seqlens",
+                    "vision_pixel_values",
+                ),
+            ),
+        },
+        buffers=buffers,
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (
+                buffers["completion_records"].data_ptr(),
+                buffers["completion_records"].nbytes,
+            ),
+        ),
+        device=None,
     )
-    with pytest.raises(KeyError, match="missing_graph"):
-        check_disposable_zeroing_replay(
-            prepared, graph_names=("missing_graph",), memset_fn=lambda *_: None
+
+    report = check_disposable_sentinel_replay(
+        prepared,
+        storage=storage,
+        include_pools=False,
+        include_unused=False,
+        query_allocation=query,
+        memset_fn=fake_memset,
+    )
+    assert [g.name for g in report.graphs] == [
+        "init1",
+        "terminal_prefill64",
+        "decode1",
+        "vision16",
+    ]
+    assert all(g.active_staged for g in report.graphs)
+    assert all(len(g.mutated_buffers) > 0 for g in report.graphs)
+    # Unmapped tail of kv_backing was never touched.
+    assert kv_backing[2:].tolist() == [[900, 901], [902, 903]]
+
+
+def test_cli_defers_torch_import_rejects_empty_graphs_and_multigpu(monkeypatch):
+    # Importing qualify.disposable_replay in a fresh process must not import torch eagerly
+    # so ignition.cli.environment.apply can configure CUDA_VISIBLE_DEVICES before CUDA init.
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}:{existing}" if existing else str(REPO_ROOT)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, qualify.disposable_replay; assert 'torch' not in sys.modules",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Empty --graphs must be rejected cleanly by argparse (nargs="+").
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["some-model", "--graphs"])
+    assert exc.value.code != 0
+
+    # Multi-GPU plans (world_size > 1) must fail closed instead of deadlocking rank 0.
+    from qualify import disposable_replay as dr
+
+    calls: list[str] = []
+    fake_plan = SimpleNamespace(
+        world_size=2,
+        gpus=(SimpleNamespace(index=0), SimpleNamespace(index=1)),
+        recipe=SimpleNamespace(b12x_environment={"B12X_TEST": "1"}),
+    )
+    monkeypatch.setattr("hyperflare_recipes.recipes.recipes", lambda: ())
+    monkeypatch.setattr(
+        "ignition.cli.parse_args", lambda argv, **kw: SimpleNamespace(config=None)
+    )
+    monkeypatch.setattr(
+        "ignition.cli.config.Configuration.load", lambda path=None: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_model",
+        lambda *a, **k: SimpleNamespace(directory=None),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.Host.discover", lambda: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_parameters", lambda *a, **k: SimpleNamespace()
+    )
+    monkeypatch.setattr("ignition.cli.preparation.derive", lambda *a, **k: fake_plan)
+    monkeypatch.setattr(
+        "ignition.cli.environment.apply", lambda *a, **k: calls.append("env.apply")
+    )
+
+    with pytest.raises(ValueError, match="single-GPU.*world_size=2"):
+        dr._prepare_and_check_cli(
+            SimpleNamespace(
+                model="fake",
+                gpus="0,1",
+                graphs=None,
+                sentinels=[0xA5, 0x5A],
+                no_compile=True,
+                no_pools=False,
+                no_unused=False,
+            ),
+            [],
         )
-    with pytest.raises(ValueError, match="fill_byte"):
-        zero_disposable_ranges([], fill_byte=256, memset_fn=lambda *_: None)
+    assert calls == []
 
 
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires explicit CUDA test opt-in (FLARE_RUN_CUDA_TESTS=1)",
 )
-def test_cuda_zero_disposable_ranges_clears_core_storage_pools_and_adjacent_allocations():
+def test_cuda_fill_disposable_ranges_clears_core_storage_pools_and_adjacent_allocations():
     _run_cuda_snippet(
         """
 from types import SimpleNamespace
 import torch
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.persistent import persistent_empty
-from qualify.disposable_replay import collect_disposable_ranges, zero_disposable_ranges
+from qualify.disposable_replay import collect_disposable_ranges, fill_disposable_ranges
 
 device = torch.device("cuda:0")
 torch.cuda.set_device(device)
@@ -395,13 +690,11 @@ try:
         keep = persistent_empty((4096,), torch.uint8, device)
         keep.fill_(0x33)
         disposable_persistent = persistent_empty((4096,), torch.uint8, device)
-        disposable_persistent.fill_(0x77)
         host_region = storage.host_allocate("disposable_host", (4096,), torch.uint8)
-        host_region.host_view.fill_(0x66)
         with torch.cuda.use_mem_pool(storage.graph_pool):
-            pool_tensor = torch.full((4096,), 0x55, dtype=torch.uint8, device=device)
-        extra_a = torch.full((4096,), 0x44, dtype=torch.uint8, device=device)
-        extra_b = torch.full((4096,), 0x22, dtype=torch.uint8, device=device)
+            pool_tensor = torch.zeros((4096,), dtype=torch.uint8, device=device)
+        extra_a = torch.zeros((4096,), dtype=torch.uint8, device=device)
+        extra_b = torch.zeros((4096,), dtype=torch.uint8, device=device)
         torch.cuda.synchronize(device)
 
         prepared = SimpleNamespace(
@@ -413,15 +706,16 @@ try:
             )
         )
         ranges = collect_disposable_ranges(prepared, storage=storage)
-        summary = zero_disposable_ranges(ranges, device=device)
-        assert summary.cleared_ranges >= 4
-        assert summary.cleared_bytes >= 5 * 4096
-        assert int(disposable_persistent.sum().item()) == 0
-        assert int(host_region.host_view.sum().item()) == 0
-        assert int(pool_tensor.sum().item()) == 0
-        assert int(extra_a.sum().item()) == 0
-        assert int(extra_b.sum().item()) == 0
-        assert torch.all(keep == 0x33)
+        for sentinel in (0xA5, 0x5A):
+            summary = fill_disposable_ranges(ranges, fill_byte=sentinel, device=device)
+            assert summary.filled_ranges >= 4
+            assert summary.filled_bytes >= 5 * 4096
+            assert torch.all(disposable_persistent == sentinel)
+            assert torch.all(host_region.host_view == sentinel)
+            assert torch.all(pool_tensor == sentinel)
+            assert torch.all(extra_a == sentinel)
+            assert torch.all(extra_b == sentinel)
+            assert torch.all(keep == 0x33)
 finally:
     storage.close()
 """
@@ -432,14 +726,14 @@ finally:
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires explicit CUDA test opt-in (FLARE_RUN_CUDA_TESTS=1)",
 )
-def test_cuda_check_disposable_zeroing_replay_passes_clean_catalog_and_catches_buggy_graph():
+def test_cuda_check_disposable_sentinel_replay_passes_clean_and_catches_zero_init_buggy_second_graph():
     _run_cuda_snippet(
         """
 from types import SimpleNamespace
 import torch
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.persistent import persistent_empty
-from qualify.disposable_replay import DisposableReplayError, check_disposable_zeroing_replay
+from qualify.disposable_replay import DisposableReplayError, check_disposable_sentinel_replay
 
 device = torch.device("cuda:0")
 torch.cuda.set_device(device)
@@ -450,8 +744,9 @@ try:
         weight.fill_(2.5)
         token_input = persistent_empty((64,), torch.float32, device)
         token_input.copy_(torch.arange(64, dtype=torch.float32, device=device))
-        scratch = persistent_empty((64,), torch.float32, device)
-        logits = persistent_empty((64,), torch.float32, device)
+        scratch = persistent_empty((64,), torch.int32, device)
+        scratch.zero_()  # Zero-initialized at prep; differential sentinels must still catch reads!
+        logits = persistent_empty((2, 64), torch.float32, device)
 
         stream = torch.cuda.Stream(device=device)
 
@@ -467,22 +762,23 @@ try:
 
         def clean_prefill():
             tmp = token_input * weight
-            scratch.copy_(tmp)
-            logits.copy_(scratch + 1.0)
+            scratch.copy_(tmp.to(torch.int32))
+            logits[0].copy_(scratch.float() + 1.0)  # Partial write: frame 1 untouched!
 
         def clean_decode():
-            scratch.copy_(token_input + weight)
-            logits.copy_(scratch * 3.0)
+            scratch.copy_((token_input + weight).to(torch.int32))
+            logits[0].copy_(scratch.float() * 3.0)
 
         def buggy_decode():
-            logits.copy_(token_input + scratch)
+            # Bug: reads zero-initialized disposable scratch without overwriting it first.
+            logits[0].copy_(token_input + scratch.float())
 
         g_prefill = capture(clean_prefill)
         g_decode = capture(clean_decode)
         g_buggy = capture(buggy_decode)
         try:
-            scratch.fill_(13.0)
-            logits.fill_(-9.0)
+            scratch.zero_()
+            logits.zero_()
             torch.cuda.synchronize(device)
 
             clean_prepared = SimpleNamespace(
@@ -499,16 +795,23 @@ try:
                 ),
                 device=device,
             )
-            report = check_disposable_zeroing_replay(clean_prepared, storage=storage)
+            report = check_disposable_sentinel_replay(
+                clean_prepared, storage=storage, stage_active=False
+            )
             assert [g.name for g in report.graphs] == ["prefill64", "decode1"]
-            assert report.cleared_bytes_per_graph >= scratch.nbytes + logits.nbytes
-            assert all(g.checked_outputs == ("logits",) for g in report.graphs)
+            assert report.sentinels == (0xA5, 0x5A)
+            assert report.filled_bytes_per_pass >= scratch.nbytes + logits.nbytes
+            assert all("logits" in g.mutated_buffers for g in report.graphs)
 
-            scratch.fill_(13.0)
+            # Place buggy graph SECOND behind clean_prefill with zero-initialized scratch.
+            scratch.zero_()
             torch.cuda.synchronize(device)
-            buggy_prepared = SimpleNamespace(
-                serving_graphs={"decode1": g_buggy},
-                signatures={"decode1": SimpleNamespace(kind="decode", inputs=("token_ids",))},
+            mixed_prepared = SimpleNamespace(
+                serving_graphs={"prefill64": g_prefill, "decode1_buggy": g_buggy},
+                signatures={
+                    "prefill64": SimpleNamespace(kind="prefill", inputs=("token_ids",)),
+                    "decode1_buggy": SimpleNamespace(kind="decode", inputs=("token_ids",)),
+                },
                 buffers={"token_ids": token_input, "logits": logits},
                 export_zero_ranges=(
                     (token_input.data_ptr(), token_input.nbytes),
@@ -518,11 +821,13 @@ try:
                 device=device,
             )
             try:
-                check_disposable_zeroing_replay(buggy_prepared, storage=storage)
+                check_disposable_sentinel_replay(
+                    mixed_prepared, storage=storage, stage_active=False
+                )
             except DisposableReplayError as exc:
-                assert "decode1" in str(exc) and "logits" in str(exc)
+                assert "decode1_buggy" in str(exc) and "logits" in str(exc)
             else:
-                raise AssertionError("buggy graph relying on disposable scratch was not caught")
+                raise AssertionError("buggy second graph reading disposable scratch was not caught")
         finally:
             torch.cuda.synchronize(device)
             g_prefill.reset()
@@ -532,3 +837,287 @@ finally:
     storage.close()
 """
     )
+
+
+def test_nondeterministic_float_disambiguation_and_strict_bitwise():
+    import random
+
+    rng = random.Random(123)
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    logits = torch.zeros(8, dtype=torch.float32)
+    status = torch.zeros(4, dtype=torch.int32)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    class _NoisyCleanGraph:
+        def replay(self) -> None:
+            # Simulates atomic BF16 scatter-add noise without reading disposable scratch.
+            noise = torch.tensor(
+                [rng.uniform(-0.05, 0.05) for _ in range(8)], dtype=torch.float32
+            )
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise)
+            status.fill_(7)
+
+    clean_prepared = SimpleNamespace(
+        serving_graphs={"prefill64": _NoisyCleanGraph()},
+        signatures={"prefill64": SimpleNamespace(kind="prefill", inputs=())},
+        buffers={"logits": logits, "status": status},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        clean_prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(report.graphs) == 1
+    res = report.graphs[0]
+    assert res.bitwise_exact is False
+    assert res.nondeterministic_buffers == ("logits",)
+    assert res.repeat_max_abs_diff > 0.0
+    assert res.sentinel_max_abs_diff > 0.0
+
+    with pytest.raises(DisposableReplayError, match="logits"):
+        check_disposable_sentinel_replay(
+            clean_prepared,
+            stage_active=False,
+            strict_bitwise=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+    class _NoisyBuggyFloatGraph:
+        def replay(self) -> None:
+            # Noisy like MoE, AND leaks poisoned float32 scratch (0xFF -> NaN, 0x5A -> 3.8e16).
+            noise = torch.tensor(
+                [rng.uniform(-0.05, 0.05) for _ in range(8)], dtype=torch.float32
+            )
+            leaked = scratch[:4].view(torch.float32)[0]
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise + leaked)
+            status.fill_(7)
+
+    buggy_float_prepared = SimpleNamespace(
+        serving_graphs={"prefill64": _NoisyBuggyFloatGraph()},
+        signatures={"prefill64": SimpleNamespace(kind="prefill", inputs=())},
+        buffers={"logits": logits, "status": status},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="logits"):
+        check_disposable_sentinel_replay(
+            buggy_float_prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+    class _NoisyBuggyControlGraph:
+        def replay(self) -> None:
+            # Float logits are noisy, while deterministic int32 status leaks disposable scratch.
+            noise = torch.tensor(
+                [rng.uniform(-0.05, 0.05) for _ in range(8)], dtype=torch.float32
+            )
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise)
+            status.fill_(int(scratch[0].item()))
+
+    buggy_ctrl_prepared = SimpleNamespace(
+        serving_graphs={"prefill64": _NoisyBuggyControlGraph()},
+        signatures={"prefill64": SimpleNamespace(kind="prefill", inputs=())},
+        buffers={"logits": logits, "status": status},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="status"):
+        check_disposable_sentinel_replay(
+            buggy_ctrl_prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_external_runtime_buffers_and_raw_k_ring_excluded_from_poisoning():
+    backing = torch.zeros(96, dtype=torch.uint8)
+    ple_weights = backing[0:32]
+    scratch = backing[32:64]
+    raw_k_ring = backing[64:96]
+    ple_weights.fill_(11)
+    raw_k_ring.fill_(22)
+    out = torch.zeros(4, dtype=torch.int32)
+    base_ptr = backing.data_ptr()
+    written: list[tuple[int, int, int]] = []
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        written.append((addr, size, fill_byte))
+        offset = addr - base_ptr
+        backing[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, backing.nbytes
+
+    class _ReaderGraph:
+        def replay(self) -> None:
+            # Reads preserved external ple_weights and persistent raw_k_ring; never reads scratch.
+            out[0] = int(ple_weights[0].item()) + int(raw_k_ring[0].item())
+
+    prepared = SimpleNamespace(
+        serving_graphs={"decode1": _ReaderGraph()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"ple_weights": ple_weights, "out": out},
+        resources=({3: SimpleNamespace(raw_k_ring=raw_k_ring)},),
+        export_zero_ranges=((base_ptr, backing.nbytes),),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert report.filled_bytes_per_pass == scratch.nbytes
+    assert all(
+        addr == scratch.data_ptr() and size == scratch.nbytes
+        for addr, size, _ in written
+    )
+    assert int(ple_weights[0].item()) == 11
+    assert int(raw_k_ring[0].item()) == 22
+
+
+def test_active_completion_error_rejected():
+    completion_records = torch.zeros((2, 2, 16), dtype=torch.int64)
+    frame_index = torch.zeros((1,), dtype=torch.int32)
+    admission_count = torch.zeros((1,), dtype=torch.int32)
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    class _FailingAdmissionGraph:
+        def replay(self) -> None:
+            completion_records[0, 0, 5] = 0
+            completion_records[0, 0, 6] = 5  # ADMISSION_ERROR
+
+    prepared = SimpleNamespace(
+        serving_graphs={"init1": _FailingAdmissionGraph()},
+        signatures={
+            "init1": SimpleNamespace(
+                kind="init", inputs=("admission_count", "frame_index")
+            )
+        },
+        buffers={
+            "admission_count": admission_count,
+            "admission_slots": torch.full((2,), -1, dtype=torch.int32),
+            "frame_index": frame_index,
+            "completion_records": completion_records,
+        },
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="error=5"):
+        check_disposable_sentinel_replay(
+            prepared,
+            stage_active=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_cli_rejects_world_size_gt_1(monkeypatch):
+    import qualify.disposable_replay as dr
+
+    monkeypatch.setattr("hyperflare_recipes.recipes.recipes", lambda: {})
+    monkeypatch.setattr(
+        "ignition.cli.parse_args",
+        lambda argv, recipes=None, prog=None: SimpleNamespace(config=None),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.config.Configuration.load", lambda cfg: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_model",
+        lambda cfg, model, recipes=None: SimpleNamespace(
+            directory=None, recipe=SimpleNamespace()
+        ),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.Host.discover", lambda: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_parameters",
+        lambda model, parsed, cfg: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.derive",
+        lambda cfg, model, host, gpus=None, parameters=None: SimpleNamespace(
+            world_size=2, gpus=(0, 1), recipe=SimpleNamespace(b12x_environment={})
+        ),
+    )
+    with pytest.raises(ValueError, match="world_size=1"):
+        dr.main(["dummy-model", "--gpus", "0,1"])
+
+
+def test_cli_applies_environment_before_preparing_and_checks_single_gpu(monkeypatch):
+    import qualify.disposable_replay as dr
+
+    order: list[str] = []
+    env_calls: list[tuple[object, object, object]] = []
+
+    monkeypatch.setattr("hyperflare_recipes.recipes.recipes", lambda: {})
+    monkeypatch.setattr(
+        "ignition.cli.parse_args",
+        lambda argv, recipes=None, prog=None: SimpleNamespace(config=None),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.config.Configuration.load",
+        lambda cfg: SimpleNamespace(directory=lambda key: Path("/tmp")),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_model",
+        lambda cfg, model, recipes=None: SimpleNamespace(
+            directory=Path("/tmp/model"), recipe=SimpleNamespace(prepare=object())
+        ),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.Host.discover", lambda: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.resolve_parameters",
+        lambda model, parsed, cfg: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        "ignition.cli.preparation.derive",
+        lambda cfg, model, host, gpus=None, parameters=None: SimpleNamespace(
+            world_size=1,
+            gpus=(2,),
+            recipe=SimpleNamespace(b12x_environment={"FOO": "bar"}),
+        ),
+    )
+
+    def fake_apply(cfg, gpus, b12x_env):
+        order.append("environment.apply")
+        env_calls.append((cfg, gpus, b12x_env))
+        raise RuntimeError("stop-after-env")
+
+    monkeypatch.setattr("ignition.cli.environment.apply", fake_apply)
+    monkeypatch.setattr(
+        "torch.cuda.set_device",
+        lambda idx: order.append(f"set_device:{idx}"),
+    )
+
+    with pytest.raises(RuntimeError, match="stop-after-env"):
+        dr.main(["dummy-model", "--gpus", "2"])
+    assert order == ["environment.apply"]
+    assert env_calls[0][1] == (2,)
+    assert env_calls[0][2] == {"FOO": "bar"}

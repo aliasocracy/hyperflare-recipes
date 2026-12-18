@@ -288,12 +288,17 @@
     Both candidate exchanges differ in nine output bytes on the repeated
     17-token context; cache contents, query bytes, and selected IDs match exactly.
 
-[ ] Run the shared export-disposable zeroing replay check
+[ ] Run the shared differential-sentinel export-disposable replay check
     (`qualify/disposable_replay.py`) across the remaining recipes' graph
-    catalogs (and compiled/speculative variants). The shared check is
-    implemented and verified on `qwen4_35b` (`Qwen4-35B-A3B-NVFP4`, `--no-compile
-    --no-mtp --max-concurrency 2`: 25/25 graphs passed on SM121 GB10 with 573
-    coalesced disposable ranges / 4,845.45 MiB zeroed before each replay). See
+    catalogs, compiled/speculative variants, and multi-GPU (`world_size > 1`)
+    deployments. The check is implemented and verified on SM121 GB10
+    (`--no-compile --no-mtp --max-concurrency 2`, sentinels `0xa5` / `0x5a`,
+    active staged workloads with zero completion errors) on `qwen4_35b`
+    (`Qwen4-35B-A3B-NVFP4`, 25/25 graphs across 557 ranges / 4,259.95 MiB; 12
+    vision/maintenance graphs bitwise exact and 13 MoE prefill/decode graphs
+    within same-sentinel repeatability and finite under `0xff` NaN poisoning)
+    and `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, 24/24 graphs
+    bitwise exact across 2,161 ranges / 3,924.63 MiB). See
     NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
