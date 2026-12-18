@@ -19,10 +19,17 @@ from b12x.sequence.gdp_decode import (
 from b12x.sequence.gdp_prefill import gdp_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
+from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    QuantizedProjection,
+    UnquantizedProjection,
+    mxfp8_dense_bases,
+    prepare_projection,
+)
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
@@ -193,6 +200,7 @@ class GDPScratch:
     gated: torch.Tensor
     output: torch.Tensor
     reduced_output: torch.Tensor
+    gated_mx: MXFP8Activation | None = None
 
     @classmethod
     def allocate(
@@ -205,6 +213,7 @@ class GDPScratch:
         world_size: int = 1,
         buffers=None,
         output: torch.Tensor | None = None,
+        include_mxfp8_gated: bool = False,
     ) -> GDPScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GDPScratch token capacity must be a positive integer")
@@ -227,6 +236,7 @@ class GDPScratch:
         gated = make((tokens, output_dim), torch.bfloat16)
         local_out = make((tokens, hidden), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, hidden), torch.bfloat16)
+        gated_mx = allocate_mxfp8_activation(tokens, output_dim, device) if include_mxfp8_gated else None
         return cls(
             projected_qkv_gate=projected_qkv_gate,
             projected_qkv=projected_qkv_gate[:, :conv_dim],
@@ -237,12 +247,19 @@ class GDPScratch:
             gated=gated,
             output=local_out,
             reduced_output=reduced_out,
+            gated_mx=gated_mx,
         )
 
     def rows(self, tokens: int) -> GDPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv_gate.shape[0]:
             raise ValueError("GDPScratch rows exceed allocated capacity")
-        return GDPScratch(*(getattr(self, field.name)[:tokens] for field in fields(self)))
+        sliced = {
+            f.name: getattr(self, f.name)[:tokens]
+            for f in fields(self)
+            if f.name != "gated_mx"
+        }
+        sliced["gated_mx"] = self.gated_mx if tokens == self.projected_qkv_gate.shape[0] else None
+        return GDPScratch(**sliced)
 
 
 def _gdp_benchmark_call(
@@ -453,6 +470,8 @@ class PreparedGDP:
         checkpoint_export: bool = False,
         records: GDPRecords | None = None,
         workspace: ScratchArena | torch.Tensor | None = None,
+        encoded=None,
+        activation_mode: str = "auto",
         runtime=None,
         coordinator=None,
     ) -> None:
@@ -524,12 +543,15 @@ class PreparedGDP:
         for tensor in (weights.conv1d, weights.A_log, weights.dt_bias, weights.o_norm):
             record_numeric_tensor(tensor)
 
-        self.proj_qkv_gate = UnquantizedProjection(
+        self.proj_qkv_gate = prepare_projection(
             source,
             weights.wqkv_gate,
             scratch.projected_qkv_gate,
             session=session,
             name=f"{name}.wqkv_gate",
+            workspace=workspace,
+            encoded=encoded,
+            activation_mode=activation_mode,
         )
         self.proj_decay_beta = UnquantizedProjection(
             source,
@@ -695,24 +717,48 @@ class PreparedGDP:
             )
 
         self.o_norm_weight = weights.o_norm.view(self.local_heads, self.v_head_dim)
+        wo_is_quantized = not isinstance(weights.wo, torch.Tensor)
+        use_gated_mx = (
+            wo_is_quantized
+            and scratch.gated_mx is not None
+            and workspace is not None
+            and activation_mode != "a16"
+            and not sm103_projection.is_sm103(self.device)
+        )
+        gated_mx_rows = scratch.gated_mx.as_mxfp8_rows() if use_gated_mx else None
         self.output_norm = PreparedGatedRMSNorm(
             scratch.recurrence,
             scratch.gate.view(self.tokens, self.local_heads, self.v_head_dim),
             self.o_norm_weight,
-            scratch.gated.view(self.tokens, self.local_heads, self.v_head_dim),
+            None if gated_mx_rows is not None else scratch.gated.view(self.tokens, self.local_heads, self.v_head_dim),
             metadata.num_tokens,
             eps=norm_eps,
             round_normalized=False,
             activation="silu",
             norm_before_gate=False,
+            encoded=gated_mx_rows,
         )
-        self.proj_out = UnquantizedProjection(
-            scratch.gated,
-            weights.wo,
-            scratch.output,
-            session=session,
-            name=f"{name}.wo",
-        )
+        if gated_mx_rows is not None:
+            self.proj_out: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
+                scratch.gated,
+                weights.wo,
+                scratch.output,
+                session=session,
+                name=f"{name}.wo",
+                workspace=workspace,
+                encoded=gated_mx_rows,
+                activation_mode="quantized",
+            )
+        else:
+            self.proj_out = prepare_projection(
+                scratch.gated,
+                weights.wo,
+                scratch.output,
+                session=session,
+                name=f"{name}.wo",
+                workspace=workspace,
+                activation_mode=activation_mode,
+            )
         self.all_reduce = (
             PreparedAllReduce(
                 scratch.output,
@@ -816,9 +862,11 @@ class PreparedGDP:
         self,
         source: torch.Tensor,
         *,
+        encoded_bases=None,
         metadata: GDPMetadata | None = None,
         records: GDPRecords | None = None,
     ) -> torch.Tensor:
+        qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         if self._functional_requested:
             if not self._functional_ready:
                 raise RuntimeError("functional PreparedGDP requires completed session finalization")
@@ -826,7 +874,7 @@ class PreparedGDP:
             if meta is None:
                 raise ValueError("functional PreparedGDP requires GDPMetadata")
             rec = self.records if records is None else records
-            qkv_gate = self.proj_qkv_gate(source)
+            qkv_gate = self.proj_qkv_gate(source, **qkv_kwargs)
             decay_beta = self.proj_decay_beta(source)
             projected_qkv = qkv_gate[:, : self.conv_dim]
             gate = qkv_gate[:, self.conv_dim :].view(self.tokens, self.local_heads, self.v_head_dim)
@@ -936,15 +984,25 @@ class PreparedGDP:
                     self.l2_eps,
                     self.decay_lower_bound,
                 )
-            gated = self.output_norm(recurrence, gate, live=meta.num_tokens).view(self.tokens, self.output_dim)
-            local = self.proj_out(gated)
+            if self.output_norm.encoded:
+                assert isinstance(self.proj_out, QuantizedProjection)
+                gated_bases = mxfp8_dense_bases(self.proj_out.encoded_layout, recurrence.device)
+                self.output_norm(recurrence, gate, encoded_bases=gated_bases, live=meta.num_tokens)
+                local = self.proj_out(
+                    recurrence.reshape(self.tokens, self.output_dim),
+                    encoded_bases=gated_bases,
+                    prequantized=True,
+                )
+            else:
+                gated = self.output_norm(recurrence, gate, live=meta.num_tokens).view(self.tokens, self.output_dim)
+                local = self.proj_out(gated)
             return local if self.all_reduce is None else self.all_reduce(local)
 
         if metadata is not None or records is not None:
             raise ValueError("Runtime metadata or records overrides require functional PreparedGDP")
         if self.conv_binding is None or self.recurrent_binding is None:
             raise RuntimeError("PreparedGDP requires completed session finalization before execution")
-        self.proj_qkv_gate(source)
+        self.proj_qkv_gate(source, **qkv_kwargs)
         self.proj_decay_beta(source)
         short_conv.run(self.conv_binding)
         if self.mode == "prefill":

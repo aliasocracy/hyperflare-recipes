@@ -2524,3 +2524,78 @@ def test_ranks_state_row_bytes_match_pinned_snapshot_speculative_tokens_7_cpu() 
             mtp_trailing_pages=True,
         )
         assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int) -> None:
+    """--gdp-quantization mxfp8 parses, validates, reproduces, and adjusts planned weight bytes per TP rank."""
+    from hyperflare_recipes.recipes import ResolvedModel
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext, SpeculationParameters
+
+    from hyperflare_recipes.parameters import DraftQuantizationParameters
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        GDPQuantizationParameters,
+        Mistral5Parameters,
+        RECIPE,
+        _draft_head_bytes,
+        _mxfp8_gdp_weight_savings,
+    )
+
+    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+
+    args_default = parse_args(["export", "nemochonk-nano"], recipes=(RECIPE,))
+    params_default = preparation.resolve_parameters(model, args_default, configuration)
+    assert params_default.gdp_quantization.gdp_quantization is None
+
+    args_mx = parse_args(["export", "nemochonk-nano", "--gdp-quantization", "mxfp8"], recipes=(RECIPE,))
+    params_mx = preparation.resolve_parameters(model, args_mx, configuration)
+    assert params_mx.gdp_quantization.gdp_quantization == "mxfp8"
+
+    assert PreparationConfig(parameters=params_default).gdp_quantization is None
+    assert PreparationConfig(parameters=params_mx).gdp_quantization == "mxfp8"
+
+    with pytest.raises(ValueError, match="gdp_quantization"):
+        PreparationConfig(
+            parameters=Mistral5Parameters(
+                gdp_quantization=GDPQuantizationParameters(gdp_quantization="nvfp4")
+            )
+        )
+
+    devices = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(world_size)
+    )
+    host = preparation.Host(devices, None)
+    gpu_sel = ",".join(str(i) for i in range(world_size))
+    base_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_default)
+    mx_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_mx)
+    assert base_plan.weights_bytes - mx_plan.weights_bytes == expected_savings[world_size]
+
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=world_size, root=params_mx)
+    assert "--gdp-quantization" not in params_default.reproduction_args(ctx)
+    assert "--gdp-quantization" in params_mx.reproduction_args(ctx)
+    assert "mxfp8" in params_mx.reproduction_args(ctx)
+
+    combined = Mistral5Parameters(
+        speculation=SpeculationParameters(draft_tokens=3),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="mxfp8",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+        gdp_quantization=GDPQuantizationParameters(gdp_quantization="mxfp8"),
+    )
+    base_bytes = 60_000_000_000
+    assert (
+        combined.adjust_weights_bytes(base_bytes, ctx)
+        == base_bytes + _draft_head_bytes("mxfp8", world_size) - expected_savings[world_size]
+    )

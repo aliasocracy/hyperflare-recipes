@@ -231,6 +231,52 @@ def quantize_bf16_with_qscale_to_mxfp8(
     return packed
 
 
+@torch.no_grad()
+def quantize_bf16_to_mxfp8(
+    weight: torch.Tensor,
+    *,
+    allocate=None,
+    rows_per_chunk: int = 1024,
+    retain_scale_rows: bool = True,
+) -> MXFP8LinearWeight:
+    """Dynamically quantize a contiguous 2D CUDA BF16 weight matrix to ``MXFP8LinearWeight``."""
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+
+    if weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda or not weight.is_contiguous():
+        raise ValueError(
+            f"Expected contiguous 2D CUDA BF16 weight, got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
+        )
+    rows, cols = (int(d) for d in weight.shape)
+    if rows % 64 != 0 or cols % 128 != 0:
+        raise ValueError(
+            f"Dynamic MXFP8 quantization requires 64-aligned rows and 128-aligned cols, got {(rows, cols)}"
+        )
+    if rows_per_chunk < 1:
+        raise ValueError("rows_per_chunk must be positive")
+
+    alloc = torch.empty if allocate is None else allocate
+    scale_alloc = alloc if retain_scale_rows else torch.empty
+    values = alloc((rows, cols), dtype=torch.float8_e4m3fn, device=weight.device)
+    scales = scale_alloc((rows, cols // 32), dtype=torch.uint8, device=weight.device)
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        block = quantize_mxfp8_rows_torch(weight[start:end])
+        values[start:end].copy_(block.values)
+        scales[start:end].copy_(block.scale_rows.view(torch.uint8).reshape(-1, cols // 32))
+    packed = pack_weight(
+        values,
+        scales,
+        recipe="mxfp8",
+        allocate=allocate,
+        retain_scale_rows=retain_scale_rows,
+    )
+    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
+        if plane is not None:
+            record_numeric_tensor(plane)
+    return packed
+
+
 @weight_container(("read_logit", "write_logit", "retention_logit"))
 @dataclass(frozen=True)
 class WideResidualWeights:
@@ -244,11 +290,11 @@ class WideResidualWeights:
 @weight_container(("wqkv_gate", "w_decay_beta", "wo", "conv1d", "A_log", "dt_bias", "o_norm"))
 @dataclass(frozen=True)
 class GDPWeights:
-    """Rank-local BF16/FP32 weights for one Gated DeltaProduct linear-attention mixer."""
+    """Rank-local weights for one Gated DeltaProduct linear-attention mixer."""
 
-    wqkv_gate: torch.Tensor
+    wqkv_gate: MXFP8LinearWeight | torch.Tensor
     w_decay_beta: torch.Tensor
-    wo: torch.Tensor
+    wo: MXFP8LinearWeight | torch.Tensor
     conv1d: torch.Tensor
     A_log: torch.Tensor
     dt_bias: torch.Tensor
@@ -403,12 +449,15 @@ class Mistral5Weights:
         include_mtp: bool = True,
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
+        gdp_quantization: str | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(
                 f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {draft_head_quantization!r}"
             )
+        if gdp_quantization not in (None, "mxfp8"):
+            raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -424,7 +473,11 @@ class Mistral5Weights:
             readout_logit, norm = loader.load_readout()
             lm_head = loader.load_lm_head()
             blocks = tuple(
-                loader.load_block(block.block_idx, prepare_b12x=prepare_b12x_moe)
+                loader.load_block(
+                    block.block_idx,
+                    prepare_b12x=prepare_b12x_moe,
+                    gdp_quantization=gdp_quantization,
+                )
                 for block in manifest.config.blocks
             )
             mtp = (
@@ -705,8 +758,19 @@ class Mistral5WeightLoader(DirectWeightLoader):
         rows = self.shard.partition(self.config.vocab_size)
         return self.load_bf16_linear("output", rows=rows, temporary=temporary)
 
-    def load_gdp(self, prefix: str, *, temporary: bool = False) -> GDPWeights:
-        """Load head-sharded BF16/FP32 weights for one Gated DeltaProduct layer."""
+    def load_gdp(
+        self,
+        prefix: str,
+        *,
+        quantize_mxfp8: bool = False,
+        temporary: bool = False,
+    ) -> GDPWeights:
+        """Load head-sharded weights for one Gated DeltaProduct layer.
+
+        When ``quantize_mxfp8=True``, dynamically quantizes ``wqkv_gate`` and ``wo`` to
+        packed MXFP8 while keeping ``w_decay_beta``, ``conv1d``, ``A_log``, ``dt_bias``,
+        and ``o_norm`` in native BF16/FP32.
+        """
         gdp = self.config.gdp
         attn = f"{prefix}.attention"
         head_range = self.shard.partition(gdp.n_v_heads)
@@ -718,17 +782,35 @@ class Mistral5WeightLoader(DirectWeightLoader):
         o_range = self.shard.partition(gdp.output_dim, alignment=gdp.v_head_dim)
         beta_range = self.shard.partition(gdp.beta_dim, alignment=gdp.num_householder)
 
-        wqkv_gate = self.load_bf16_linear_group(
-            (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
-            row_ranges=(q_range, k_range, v_range, o_range),
-            temporary=temporary,
-        )
+        if quantize_mxfp8:
+            alloc = None if temporary else persistent_empty
+            wqkv_bf16 = self.load_bf16_linear_group(
+                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
+                row_ranges=(q_range, k_range, v_range, o_range),
+                temporary=True,
+            )
+            wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_to_mxfp8(
+                wqkv_bf16, allocate=alloc
+            )
+            del wqkv_bf16
+        else:
+            wqkv_gate = self.load_bf16_linear_group(
+                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
+                row_ranges=(q_range, k_range, v_range, o_range),
+                temporary=temporary,
+            )
         w_decay_beta = self.load_bf16_linear_group(
             (f"{attn}.w_decay", f"{attn}.w_beta"),
             row_ranges=(head_range, beta_range),
             temporary=temporary,
         )
-        wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
+        if quantize_mxfp8:
+            alloc = None if temporary else persistent_empty
+            wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
+            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_to_mxfp8(wo_bf16, allocate=alloc)
+            del wo_bf16
+        else:
+            wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
         conv1d = self.load_bf16_linear_group(
             (f"{attn}.q_conv1d", f"{attn}.k_conv1d", f"{attn}.v_conv1d"),
             row_ranges=(q_range, k_range, v_range),
@@ -980,15 +1062,22 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        gdp_quantization: str | None = None,
         temporary: bool = False,
     ) -> BlockWeights:
         """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""
+        if gdp_quantization not in (None, "mxfp8"):
+            raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
         spec = self.config.blocks[block_idx]
         mp = spec.mixer_prefix
         attention_norm = self.load_tensor(f"{mp}.attention_norm.weight", temporary=temporary)
         attention_conn = self.load_wide_residual(mp, "attention", temporary=temporary)
         if spec.is_gdp:
-            mixer: GDPWeights | SparseMQAWeights = self.load_gdp(mp, temporary=temporary)
+            mixer: GDPWeights | SparseMQAWeights = self.load_gdp(
+                mp,
+                quantize_mxfp8=(gdp_quantization == "mxfp8"),
+                temporary=temporary,
+            )
         else:
             mixer = self.load_sparse_mqa(
                 mp, has_indexer=spec.has_indexer, dsa=self.config.dsa, temporary=temporary

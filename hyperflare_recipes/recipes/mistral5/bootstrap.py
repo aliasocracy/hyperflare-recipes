@@ -333,6 +333,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def gdp_quantization(self) -> str | None:
+        return self.parameters.gdp_quantization.gdp_quantization
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -390,6 +394,10 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Mistral 5 PreparationConfig requires Mistral5Parameters")
         if type(self.compile_decoder) is not bool or type(self.stream_overlap) is not bool:
             raise TypeError("compile_decoder and stream_overlap must be booleans")
+        if self.gdp_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -1821,6 +1829,7 @@ def prepare_rank(
             include_mtp=config.mtp,
             prepare_b12x_moe=True,
             draft_head_quantization=config.draft_head_quantization,
+            gdp_quantization=config.gdp_quantization,
             progress=progress,
         )
         if config.language_model_only:
