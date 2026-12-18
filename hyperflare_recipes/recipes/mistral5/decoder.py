@@ -40,6 +40,7 @@ from .wide_residual import (
     _expand_embedding_kernel,
     _num_warps_for_block,
     allocate_mxfp8_activation,
+    should_emit_fused_mxfp8 as _should_emit_fused_mxfp8,
 )
 
 
@@ -272,6 +273,7 @@ class DecoderScratch:
         compute_logits: bool = True,
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
+        include_bf16_gdp_gated: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -321,7 +323,13 @@ class DecoderScratch:
             local_logits=local_logits,
             logits=logits,
             gdp=GDPScratch.allocate(
-                tokens, dim, config.gdp, device, world_size=world_size, include_mxfp8_gated=include_mxfp8_gdp_gated
+                tokens,
+                dim,
+                config.gdp,
+                device,
+                world_size=world_size,
+                include_mxfp8_gated=include_mxfp8_gdp_gated,
+                include_bf16_gated=include_bf16_gdp_gated,
             ),
             sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
             dense_ffn=dense_ffn,
@@ -349,35 +357,6 @@ class _PreparedBlock:
 
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
-
-
-def _should_emit_fused_mxfp8(
-    tokens: int,
-    *,
-    activation_mode: str,
-    session: PreparationSession | None,
-    device: torch.device | str | None = None,
-) -> bool:
-    """Return whether wide-residual transitions should fuse MXFP8 activation quantization.
-
-    In ``auto`` mode on SM120/SM121, ``b12x`` selects single-launch BF16-activation
-    A16 kernels below ``SWIGLU_QUANT_MIN_AUTO_ROWS`` (29) without quantizing activations.
-    Gating fused MXFP8 emission to ``tokens >= SWIGLU_QUANT_MIN_AUTO_ROWS`` (or explicit
-    quantized activations via ``activation_mode="quantized"`` or
-    ``session.native_dense_activations``) preserves the A16 path at small batch sizes
-    and avoids padded 128-row scale stores.
-    """
-    if activation_mode == "a16":
-        return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
-    if activation_mode == "quantized":
-        return True
-    if activation_mode == "auto":
-        if bool(getattr(session, "native_dense_activations", False)):
-            return True
-        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
-    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
 
 
 class PreparedMistral5Decoder:
@@ -453,11 +432,22 @@ class PreparedMistral5Decoder:
             moe_workspace.require_reserve_sms(moe_reserve_sms)
 
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
-        has_mxfp8_gdp_wo = (
-            workspace is not None
-            and activation_mode != "a16"
-            and not sm103_projection.is_sm103(self.device)
-            and any(b.spec.is_gdp and _is_mxfp8_weight(b.mixer.wo) for b in weights.blocks)
+        use_fused_mxfp8 = _should_emit_fused_mxfp8(
+            self.tokens,
+            activation_mode=activation_mode,
+            session=session,
+            device=self.device,
+        )
+        gdp_blocks = [b for b in weights.blocks if b.spec.is_gdp]
+        use_mxfp8_gdp_wo = (
+            use_fused_mxfp8
+            and workspace is not None
+            and any(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+        )
+        all_gdp_wo_mxfp8 = (
+            use_mxfp8_gdp_wo
+            and bool(gdp_blocks)
+            and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
         )
         self.scratch = (
             DecoderScratch.allocate(
@@ -468,7 +458,8 @@ class PreparedMistral5Decoder:
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
                 gather_logits=self.gather_logits,
-                include_mxfp8_gdp_gated=has_mxfp8_gdp_wo,
+                include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
+                include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
             )
             if scratch is None
             else scratch
@@ -526,13 +517,6 @@ class PreparedMistral5Decoder:
                 self._gather_grid,
                 **self._gather_options,
             ).compiled
-
-        use_fused_mxfp8 = _should_emit_fused_mxfp8(
-            self.tokens,
-            activation_mode=activation_mode,
-            session=session,
-            device=self.device,
-        )
 
         def _block_mixer_emit_mxfp8(block_w: BlockWeights) -> bool:
             if not use_fused_mxfp8:

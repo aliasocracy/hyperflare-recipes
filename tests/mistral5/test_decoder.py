@@ -278,7 +278,7 @@ def test_real_block0_gdp_prefill_decode_chunked_and_verify() -> None:
 
         # (a) Full-sequence prefill (T=32) vs reference.
         pool.clear_for_preparation()
-        meta_pre.query_start_loc[:2].copy_(torch.tensor([0, 32], dtype=torch.int32, device=device))
+        meta_pre.query_start_loc.copy_(torch.tensor([0, 32], dtype=torch.int32, device=device))
         meta_pre.state_slot_ids[0] = 1
         meta_pre.state_is_fresh[0] = True
         meta_pre.initial_state_indices[0] = 0
@@ -319,7 +319,7 @@ def test_real_block0_gdp_prefill_decode_chunked_and_verify() -> None:
         # (c) Snapshot slot 1 -> slot 3, then run 5 sequential decode steps on slot 1.
         pool.snapshot_slots([1], [3])
         dec_outs = []
-        meta_dec.query_start_loc[:2].copy_(torch.tensor([0, 1], dtype=torch.int32, device=device))
+        meta_dec.query_start_loc.copy_(torch.tensor([0, 1], dtype=torch.int32, device=device))
         meta_dec.state_slot_ids[0] = 1
         meta_dec.state_is_fresh[0] = False
         meta_dec.num_accepted_tokens[0] = 1
@@ -334,7 +334,7 @@ def test_real_block0_gdp_prefill_decode_chunked_and_verify() -> None:
         assert _cosine(state.recurrent_state[1], ref_dec_ssm) > 0.9999
 
         # (d) Speculative verify 4 tokens on slot 3, then commit 2 accepted tokens.
-        meta_ver.query_start_loc[:2].copy_(torch.tensor([0, 4], dtype=torch.int32, device=device))
+        meta_ver.query_start_loc.copy_(torch.tensor([0, 4], dtype=torch.int32, device=device))
         meta_ver.state_slot_ids[0] = 3
         meta_ver.state_is_fresh[0] = False
         meta_ver.num_accepted_tokens[0] = 1
@@ -347,7 +347,7 @@ def test_real_block0_gdp_prefill_decode_chunked_and_verify() -> None:
         assert _cosine(ver_out[:2], ref_v2_out) > 0.9999
         gdp_ver.commit(
             source_state_indices=torch.tensor([3], dtype=torch.int64, device=device),
-            accepted_lens=torch.tensor([2, 0], dtype=torch.int32, device=device),
+            accepted_lens=torch.tensor([2], dtype=torch.int32, device=device),
             num_seqs=torch.tensor([1], dtype=torch.int32, device=device),
         )
         assert _cosine(state.recurrent_state[3], ref_v2_ssm) > 0.9999
@@ -413,7 +413,7 @@ def test_real_block0_gdp_prefill_decode_chunked_and_verify() -> None:
         dec_2v.forward_embeddings(emb5[1:5].contiguous())
         dec_2v.commit_gdp_speculation(
             source_state_indices=torch.tensor([2], dtype=torch.int64, device=device),
-            accepted_lens=torch.tensor([2, 0], dtype=torch.int32, device=device),
+            accepted_lens=torch.tensor([2], dtype=torch.int32, device=device),
             num_seqs=torch.tensor([1], dtype=torch.int32, device=device),
         )
         for bidx in (0, 1):
@@ -935,6 +935,7 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
     from b12x.preparation import PreparationSession
     from ignition.preparation.scratch import ScratchArena
 
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
     from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
     from hyperflare_recipes.recipes.mistral5.gdp import (
         GDPMetadata,
@@ -943,7 +944,7 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
         PreparedGDP,
     )
     from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
-    from hyperflare_recipes.recipes.mistral5.weights import GDPWeights, quantize_bf16_to_mxfp8
+    from hyperflare_recipes.recipes.mistral5.weights import GDPWeights
     from hyperflare_recipes.recipes.mistral5.wide_residual import (
         PreparedWideWriteDualRead,
         allocate_mxfp8_activation,
@@ -1033,6 +1034,15 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
     out_dim = n_heads * v_dim
     beta_dim = n_heads * num_hh
 
+    # Verify non-128-aligned allocate_mxfp8_activation zero-initializes scale_mma M-tail pad rows.
+    act_32 = allocate_mxfp8_activation(32, dim, device)
+    assert bool((act_32.scale_mma == 0).all().item())
+    # Verify GDPScratch.rows rejects slicing when gated_mx is present.
+    s_check = GDPScratch.allocate(32, dim, gdp_cfg, device, include_mxfp8_gated=True, include_bf16_gated=False)
+    assert s_check.gated is None and s_check.gated_mx is not None
+    with pytest.raises(ValueError, match="gated_mx"):
+        s_check.rows(16)
+
     torch.manual_seed(7)
     wqkv_bf = torch.randn((q_dim + k_dim + v_dim_tot + out_dim, dim), device=device, dtype=torch.bfloat16) * 0.05
     wdb_bf = torch.randn((n_heads + beta_dim, dim), device=device, dtype=torch.bfloat16) * 0.05
@@ -1042,14 +1052,18 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
     dt_bias = torch.zeros((n_heads,), device=device, dtype=torch.float32)
     o_norm = torch.ones((out_dim,), device=device, dtype=torch.bfloat16)
 
-    wqkv_mx = quantize_bf16_to_mxfp8(wqkv_bf)
-    wo_mx = quantize_bf16_to_mxfp8(wo_bf)
-    wo_mx_no_rows = quantize_bf16_to_mxfp8(wo_bf, retain_scale_rows=False)
+    wqkv_mx = quantize_bf16_linear_as_mxfp8(wqkv_bf, allocate=None, rows_per_chunk=1024)
+    wo_mx = quantize_bf16_linear_as_mxfp8(wo_bf, allocate=None, rows_per_chunk=1024)
+    wo_mx_no_rows = quantize_bf16_linear_as_mxfp8(wo_bf, allocate=None, rows_per_chunk=1024, retain_scale_rows=False)
     assert wqkv_mx.weight.scale_rows is not None
     assert wo_mx_no_rows.weight.scale_rows is None
 
     with pytest.raises(ValueError, match="64-aligned"):
-        quantize_bf16_to_mxfp8(torch.randn((32, 128), device=device, dtype=torch.bfloat16))
+        quantize_bf16_linear_as_mxfp8(
+            torch.randn((32, 128), device=device, dtype=torch.bfloat16),
+            allocate=None,
+            rows_per_chunk=1024,
+        )
 
     w_bf = GDPWeights(
         wqkv_gate=wqkv_bf, w_decay_beta=wdb_bf, wo=wo_bf, conv1d=conv1d,
@@ -1084,6 +1098,7 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
         ws = ScratchArena(device)
         ws.reserve(64 << 20)
         emit_pre_mx = is_mx and activation_mode != "a16"
+        emit_small_mx = is_mx and activation_mode == "quantized"
         pre_mx = allocate_mxfp8_activation(32, dim, device) if emit_pre_mx else None
 
         with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
@@ -1091,14 +1106,23 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
                 streams, read_logit, norm_w, max_forget=0.99, eps_1=1e-5,
                 store_normed_1=True, emit_mxfp8_1=emit_pre_mx,
             )
-            s_pre = GDPScratch.allocate(32, dim, gdp_cfg, device, include_mxfp8_gated=emit_pre_mx)
-            s_dec = GDPScratch.allocate(1, dim, gdp_cfg, device, include_mxfp8_gated=emit_pre_mx)
-            s_ver = GDPScratch.allocate(4, dim, gdp_cfg, device, include_mxfp8_gated=emit_pre_mx)
-            if emit_pre_mx:
-                # Poison unused BF16 gated buffers to prove fused MXFP8 output_norm -> wo never reads them.
-                s_pre.gated.fill_(float("nan"))
-                s_dec.gated.fill_(float("nan"))
-                s_ver.gated.fill_(float("nan"))
+            # Prefill (M=32 >= 29) omits BF16 gated buffer when fused MXFP8 output_norm is active.
+            s_pre = GDPScratch.allocate(
+                32, dim, gdp_cfg, device,
+                include_mxfp8_gated=emit_pre_mx,
+                include_bf16_gated=not emit_pre_mx,
+            )
+            # Decode (M=1) and verify (M=4) use A16 in auto mode, fused MXFP8 in quantized mode.
+            s_dec = GDPScratch.allocate(
+                1, dim, gdp_cfg, device,
+                include_mxfp8_gated=emit_small_mx,
+                include_bf16_gated=not emit_small_mx,
+            )
+            s_ver = GDPScratch.allocate(
+                4, dim, gdp_cfg, device,
+                include_mxfp8_gated=emit_small_mx,
+                include_bf16_gated=not emit_small_mx,
+            )
             g_pre = PreparedGDP(
                 weights_obj, gdp_cfg, x_pre, s_pre, pool.gdp(0), meta_pre,
                 mode="prefill", session=session, name="t.pre", norm_eps=1e-5,
@@ -1116,6 +1140,9 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
                 mode="verify", session=session, name="t.ver", norm_eps=1e-5,
                 max_width=4, records=recs, workspace=ws, activation_mode=activation_mode,
             )
+            assert g_pre._use_gated_mx is emit_pre_mx
+            assert g_dec._use_gated_mx is emit_small_mx
+            assert g_ver._use_gated_mx is emit_small_mx
             if make_functional:
                 g_pre.functional(session=session)
                 g_dec.functional(session=session)
@@ -1165,6 +1192,7 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
     bf_pre, bf_dec, bf_ver, bf_st = _run_suite(w_bf, is_mx=False)
     mx_pre, mx_dec, mx_ver, mx_st = _run_suite(w_mx, is_mx=True)
     fn_pre, fn_dec, fn_ver, fn_st = _run_suite(w_mx, is_mx=True, make_functional=True)
+    q_pre, q_dec, q_ver, q_st = _run_suite(w_mx, is_mx=True, activation_mode="quantized")
     a16_pre, a16_dec, a16_ver, a16_st = _run_suite(w_mx, is_mx=True, activation_mode="a16")
 
     for label, a, b in (
@@ -1172,6 +1200,10 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
         ("decode", bf_dec, mx_dec),
         ("verify", bf_ver, mx_ver),
         ("commit_state", bf_st, mx_st),
+        ("quantized_prefill", bf_pre, q_pre),
+        ("quantized_decode", bf_dec, q_dec),
+        ("quantized_verify", bf_ver, q_ver),
+        ("quantized_commit", bf_st, q_st),
         ("a16_prefill", bf_pre, a16_pre),
         ("a16_decode", bf_dec, a16_dec),
         ("a16_verify", bf_ver, a16_ver),

@@ -19,7 +19,6 @@ from b12x.sequence.gdp_decode import (
 from b12x.sequence.gdp_prefill import gdp_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
-from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.linear import (
@@ -29,7 +28,7 @@ from hyperflare_recipes.components.linear import (
     prepare_projection,
 )
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding
-from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation, should_emit_fused_mxfp8
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
@@ -197,7 +196,7 @@ class GDPScratch:
     decay_beta: torch.Tensor
     convolved_qkv: torch.Tensor
     recurrence: torch.Tensor
-    gated: torch.Tensor
+    gated: torch.Tensor | None
     output: torch.Tensor
     reduced_output: torch.Tensor
     gated_mx: MXFP8Activation | None = None
@@ -214,6 +213,7 @@ class GDPScratch:
         buffers=None,
         output: torch.Tensor | None = None,
         include_mxfp8_gated: bool = False,
+        include_bf16_gated: bool = True,
     ) -> GDPScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GDPScratch token capacity must be a positive integer")
@@ -233,10 +233,16 @@ class GDPScratch:
         decay_beta = make((tokens, decay_beta_dim), torch.float32)
         convolved_qkv = make((tokens, conv_dim), torch.bfloat16)
         recurrence = make((tokens, local_heads, gdp.v_head_dim), torch.bfloat16)
-        gated = make((tokens, output_dim), torch.bfloat16)
+        if not include_bf16_gated and not include_mxfp8_gated:
+            raise ValueError("GDPScratch requires at least one of include_bf16_gated or include_mxfp8_gated")
+        gated = make((tokens, output_dim), torch.bfloat16) if include_bf16_gated else None
         local_out = make((tokens, hidden), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, hidden), torch.bfloat16)
-        gated_mx = allocate_mxfp8_activation(tokens, output_dim, device) if include_mxfp8_gated else None
+        gated_mx = (
+            allocate_mxfp8_activation(tokens, output_dim, device, allocator=make)
+            if include_mxfp8_gated
+            else None
+        )
         return cls(
             projected_qkv_gate=projected_qkv_gate,
             projected_qkv=projected_qkv_gate[:, :conv_dim],
@@ -253,12 +259,14 @@ class GDPScratch:
     def rows(self, tokens: int) -> GDPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv_gate.shape[0]:
             raise ValueError("GDPScratch rows exceed allocated capacity")
+        if self.gated_mx is not None and tokens != self.projected_qkv_gate.shape[0]:
+            raise ValueError("GDPScratch.rows() cannot slice a scratch carrying packed MXFP8 gated_mx")
         sliced = {
-            f.name: getattr(self, f.name)[:tokens]
+            f.name: (None if getattr(self, f.name) is None else getattr(self, f.name)[:tokens])
             for f in fields(self)
             if f.name != "gated_mx"
         }
-        sliced["gated_mx"] = self.gated_mx if tokens == self.projected_qkv_gate.shape[0] else None
+        sliced["gated_mx"] = self.gated_mx
         return GDPScratch(**sliced)
 
 
@@ -722,10 +730,17 @@ class PreparedGDP:
             wo_is_quantized
             and scratch.gated_mx is not None
             and workspace is not None
-            and activation_mode != "a16"
-            and not sm103_projection.is_sm103(self.device)
+            and should_emit_fused_mxfp8(
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
         )
         gated_mx_rows = scratch.gated_mx.as_mxfp8_rows() if use_gated_mx else None
+        self._use_gated_mx = gated_mx_rows is not None
+        if gated_mx_rows is None and scratch.gated is None:
+            raise ValueError("PreparedGDP requires BF16 scratch.gated when fused MXFP8 output_norm is inactive")
         self.output_norm = PreparedGatedRMSNorm(
             scratch.recurrence,
             scratch.gate.view(self.tokens, self.local_heads, self.v_head_dim),
@@ -740,7 +755,7 @@ class PreparedGDP:
         )
         if gated_mx_rows is not None:
             self.proj_out: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
-                scratch.gated,
+                scratch.recurrence.view(self.tokens, self.output_dim),
                 weights.wo,
                 scratch.output,
                 session=session,
@@ -750,6 +765,7 @@ class PreparedGDP:
                 activation_mode="quantized",
             )
         else:
+            assert scratch.gated is not None
             self.proj_out = prepare_projection(
                 scratch.gated,
                 weights.wo,
@@ -1020,7 +1036,13 @@ class PreparedGDP:
                 decay_lower_bound=self.decay_lower_bound,
             )
         self.output_norm()
-        local = self.proj_out(self.scratch.gated)
+        proj_in = (
+            self.scratch.recurrence.view(self.tokens, self.output_dim)
+            if self._use_gated_mx
+            else self.scratch.gated
+        )
+        assert proj_in is not None
+        local = self.proj_out(proj_in)
         return local if self.all_reduce is None else self.all_reduce(local)
 
 

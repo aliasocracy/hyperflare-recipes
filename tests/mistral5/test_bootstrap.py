@@ -2599,3 +2599,12 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
         combined.adjust_weights_bytes(base_bytes, ctx)
         == base_bytes + _draft_head_bytes("mxfp8", world_size) - expected_savings[world_size]
     )
+
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _preparation_identities
+
+    t_bf, ns_bf, id_bf = _preparation_identities({"dim": 3072}, ["h0"], PreparationConfig(parameters=params_default), world_size)
+    t_mx, ns_mx, id_mx = _preparation_identities({"dim": 3072}, ["h0"], PreparationConfig(parameters=params_mx), world_size)
+    assert ns_bf == {}
+    assert ns_mx == {"gdp_quantization": "mxfp8"}
+    assert t_bf != t_mx
+    assert id_bf != id_mx

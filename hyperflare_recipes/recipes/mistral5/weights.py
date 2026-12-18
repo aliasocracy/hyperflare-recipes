@@ -18,6 +18,7 @@ from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
     prepare_experts_weights,
+    quantize_bf16_linear_as_mxfp8,
 )
 from ignition.preparation.checkpoint import (
     CheckpointError,
@@ -221,52 +222,6 @@ def quantize_bf16_with_qscale_to_mxfp8(
     packed = pack_weight(
         qweight,
         e8m0,
-        recipe="mxfp8",
-        allocate=allocate,
-        retain_scale_rows=retain_scale_rows,
-    )
-    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
-        if plane is not None:
-            record_numeric_tensor(plane)
-    return packed
-
-
-@torch.no_grad()
-def quantize_bf16_to_mxfp8(
-    weight: torch.Tensor,
-    *,
-    allocate=None,
-    rows_per_chunk: int = 1024,
-    retain_scale_rows: bool = True,
-) -> MXFP8LinearWeight:
-    """Dynamically quantize a contiguous 2D CUDA BF16 weight matrix to ``MXFP8LinearWeight``."""
-    from b12x.gemm.blockscaled import pack_weight
-    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
-
-    if weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda or not weight.is_contiguous():
-        raise ValueError(
-            f"Expected contiguous 2D CUDA BF16 weight, got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
-        )
-    rows, cols = (int(d) for d in weight.shape)
-    if rows % 64 != 0 or cols % 128 != 0:
-        raise ValueError(
-            f"Dynamic MXFP8 quantization requires 64-aligned rows and 128-aligned cols, got {(rows, cols)}"
-        )
-    if rows_per_chunk < 1:
-        raise ValueError("rows_per_chunk must be positive")
-
-    alloc = torch.empty if allocate is None else allocate
-    scale_alloc = alloc if retain_scale_rows else torch.empty
-    values = alloc((rows, cols), dtype=torch.float8_e4m3fn, device=weight.device)
-    scales = scale_alloc((rows, cols // 32), dtype=torch.uint8, device=weight.device)
-    for start in range(0, rows, rows_per_chunk):
-        end = min(start + rows_per_chunk, rows)
-        block = quantize_mxfp8_rows_torch(weight[start:end])
-        values[start:end].copy_(block.values)
-        scales[start:end].copy_(block.scale_rows.view(torch.uint8).reshape(-1, cols // 32))
-    packed = pack_weight(
-        values,
-        scales,
         recipe="mxfp8",
         allocate=allocate,
         retain_scale_rows=retain_scale_rows,
@@ -789,8 +744,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 row_ranges=(q_range, k_range, v_range, o_range),
                 temporary=True,
             )
-            wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_to_mxfp8(
-                wqkv_bf16, allocate=alloc
+            wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
+                wqkv_bf16, allocate=alloc, rows_per_chunk=1024
             )
             del wqkv_bf16
         else:
@@ -807,7 +762,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if quantize_mxfp8:
             alloc = None if temporary else persistent_empty
             wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
-            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_to_mxfp8(wo_bf16, allocate=alloc)
+            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(wo_bf16, allocate=alloc, rows_per_chunk=1024)
             del wo_bf16
         else:
             wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
