@@ -1798,12 +1798,14 @@ def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatc
     vocab_rt = SimpleNamespace(kind="vocab", world_size=2)
 
     m5_bootstrap._MTPCollectives(
-        row_counts=(8, 32, 4096),
-        vocab_rows=8,
+        dim_row_counts=(8, 32, 4096),
+        latent_row_counts=(8, 32, 4096),
+        vocab_row_counts=(8,),
         dim=3072,
         latent_dim=768,
         vocab_size=256,
         local_vocab=128,
+        logits_dtype=torch.float32,
         device=torch.device("cpu"),
         runtime=oneshot_rt,
         prefill_runtime=dma_rt,
@@ -1824,12 +1826,14 @@ def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatc
     # Without a separate prefill runtime, all rows fall back to runtime.
     recorded_ar.clear()
     m5_bootstrap._MTPCollectives(
-        row_counts=(8, 32, 512),
-        vocab_rows=8,
+        dim_row_counts=(8, 32, 512),
+        latent_row_counts=(8, 32, 512),
+        vocab_row_counts=(8,),
         dim=3072,
         latent_dim=768,
         vocab_size=256,
         local_vocab=128,
+        logits_dtype=torch.float32,
         device=torch.device("cpu"),
         runtime=oneshot_rt,
         prefill_runtime=None,
