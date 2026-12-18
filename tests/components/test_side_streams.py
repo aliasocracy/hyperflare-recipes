@@ -328,8 +328,8 @@ def test_side_streams_symbolic_zero_dim_byte_span_never_inverts():
         assert side_streams._spans_may_overlap(lo, hi, lo, hi)
 
 
-def test_side_streams_close_and_unregister_release_task_references():
-    """Task.close() and unregister() remove task/event entries and drop the closure reference."""
+def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_ops(monkeypatch):
+    """Task.close() rejects closing with an in-flight event and closed tasks fail with RuntimeError."""
     from hyperflare_recipes.components import side_streams
 
     def _make_task(handle: int):
@@ -340,31 +340,49 @@ def test_side_streams_close_and_unregister_release_task_references():
         task.low_priority = False
         task.high_priority = False
         task.stream_handle = 0
+        task._closed = False
         side_streams._TASKS[handle] = task
-        side_streams._EVENTS[handle] = object()
         return task
 
     h1 = next(side_streams._HANDLES)
     t1 = _make_task(h1)
-    t1.close()
-    assert h1 not in side_streams._TASKS
-    assert h1 not in side_streams._EVENTS
-    assert t1.run is None
-    # Idempotent repeat close.
-    t1.close()
+    side_streams._EVENTS[h1] = object()
+    try:
+        # Must fail closed while an unjoined event is in flight without popping _TASKS or _EVENTS.
+        with pytest.raises(RuntimeError, match="still in flight"):
+            t1.close()
+        assert h1 in side_streams._TASKS
+        assert h1 in side_streams._EVENTS
+        assert t1.run is not None
 
-    h2 = next(side_streams._HANDLES)
-    t2 = _make_task(h2)
-    side_streams.unregister(t2)
-    assert h2 not in side_streams._TASKS
-    assert h2 not in side_streams._EVENTS
-    assert t2.run is None
+        # Once the event is retired/joined, close() succeeds cleanly and is idempotent.
+        side_streams._EVENTS.pop(h1)
+        t1.close()
+        assert h1 not in side_streams._TASKS
+        assert h1 not in side_streams._EVENTS
+        assert t1.run is None
+        t1.close()
 
-    h3 = next(side_streams._HANDLES)
-    t3 = _make_task(h3)
-    side_streams.unregister(h3)
-    assert h3 not in side_streams._TASKS
-    assert h3 not in side_streams._EVENTS
-    assert t3.run is None
-    # Unregistering an unknown handle is a no-op.
-    side_streams.unregister(h3)
+        anchor = torch.zeros((1,), dtype=torch.bfloat16)
+        x = torch.zeros((4,), dtype=torch.bfloat16)
+        y = torch.zeros((4,), dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="closed"):
+            t1.launch(anchor, (x,), (y,))
+        with pytest.raises(RuntimeError, match="closed"):
+            t1.join(anchor, (x,), (y,))
+        with pytest.raises(RuntimeError, match="closed"):
+            t1.wait_on(0, anchor, (y,))
+        with pytest.raises(RuntimeError, match="closed or unregistered"):
+            side_streams._launch._init_fn(anchor, [x], [y], h1, 0)
+        with pytest.raises(RuntimeError, match="closed or unregistered"):
+            side_streams._join._init_fn(anchor, [x], [y], h1)
+        cuda_dep = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
+        with pytest.raises(RuntimeError, match="closed or unregistered"):
+            side_streams._wait_on._init_fn(cuda_dep, [y], h1, 0, False)
+
+        monkeypatch.setattr(side_streams, "TRACE", [])
+        with pytest.raises(RuntimeError, match="closed or unregistered"):
+            side_streams._record("join", h1)
+    finally:
+        side_streams._EVENTS.pop(h1, None)
+        side_streams._TASKS.pop(h1, None)

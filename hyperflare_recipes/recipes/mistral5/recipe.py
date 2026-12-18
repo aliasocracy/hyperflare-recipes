@@ -119,6 +119,9 @@ RECIPE = Recipe(
     served_model_name="NemoChonk-Nano-95B-A7B-Preview",
     prepare=prepare,
     usage=usage,
+    # Sampling defaults verified against the model card:
+    # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+    # (temperature=1.0, top_p=1.0, min_p=0.005; no author-published parameter ranges).
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
         top_p=1.0,

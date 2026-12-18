@@ -41,11 +41,11 @@ from hyperflare_recipes.recipes.mistral5.reference import (
     wide_residual_write_ref,
 )
 from hyperflare_recipes.recipes.mistral5.tokenizer import (
-    TekkenOracle,
     convert_with_config,
     runtime_assets,
     write_hf_tokenizer,
 )
+from tests.mistral5._helpers import TekkenOracle
 from hyperflare_recipes.recipes.mistral5.weights import (
     BlockWeights,
     GDPWeights,

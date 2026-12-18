@@ -12,7 +12,7 @@ from typing import Any
 from hyperflare_recipes.components.frontend_assets import verified_text_asset
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
-from ignition.preparation.frontend import _validate_image_payload, tokenizer_settings
+from ignition.preparation.frontend import ImageProcessorSpec, image_settings, tokenizer_settings
 
 from .config import Mistral5Config
 from .tokenizer import convert_with_config
@@ -51,6 +51,13 @@ IMAGE_SETTINGS: dict[str, Any] = {
 
 # Maximum row-broken image span length for a 1540x1540 image: 55 merged rows * (55 [IMG] + 1 delimiter).
 MAX_IMAGE_SPAN_TOKENS = 55 * 56
+
+IMAGE_SPEC = ImageProcessorSpec(
+    profile="max_side_patch_merge",
+    label="Mistral 5",
+    requires_preprocessor=False,
+    extract=lambda _image, _model: IMAGE_SETTINGS,
+)
 
 _CHAT_TEMPLATE_PATH = Path(__file__).resolve().parent / "assets" / "chat_template.jinja"
 
@@ -154,9 +161,7 @@ def prepare(
     }
     if not language_model_only:
         _validate_vision_params(snapshot_path)
-        result["image"] = {
-            "max_side_patch_merge": _validate_image_payload("max_side_patch_merge", IMAGE_SETTINGS),
-        }
+        result["image"] = image_settings({}, {}, IMAGE_SPEC)
     return result
 
 

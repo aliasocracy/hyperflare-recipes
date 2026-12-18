@@ -634,3 +634,11 @@
     clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
     currently export text-only with `--language-model-only`. Close once their
     vision encoders pass HF parity and multimodal server checks.
+
+[ ] Qualify Mistral 5 (`mistral5` / `nemochonk-nano`) on declared-but-untested
+    topologies: single-host SM120 TP4 (`ignition export` and live `flare run`
+    including overlapped Shortcut MoE with cooperative SM reservation),
+    cross-node RoCE TP (`--ranks` / `ignition join`), and SM103/SM121 hardware
+    execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
+    MTP serving are qualified; see `docs/models/mistral.md`. Close once each
+    remaining topology passes core export and native serving parity checks.

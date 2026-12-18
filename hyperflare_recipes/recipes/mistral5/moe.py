@@ -147,6 +147,7 @@ class PreparedLatentMoE:
         num_valid_tokens: torch.Tensor | None = None,
         shared_encoded=None,
         activation_mode: str = "auto",
+        reserve_sms: int = 0,
         runtime=None,
         coordinator=None,
     ) -> None:
@@ -212,6 +213,7 @@ class PreparedLatentMoE:
             session=session,
             name=f"{name}.experts",
             workspace=routed_workspace,
+            reserve_sms=reserve_sms,
         )
         self.routed_all_reduce = (
             PreparedAllReduce(

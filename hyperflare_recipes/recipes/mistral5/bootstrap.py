@@ -100,6 +100,18 @@ def _default_parameters() -> Mistral5Parameters:
     return replace(RECIPE.parameters, max_concurrency=4)
 
 
+def _sample_rows(config: PreparationConfig, slots: int) -> int:
+    """Return max logit/sampling row count across decode, resume, and speculative rounds."""
+    if not config.mtp:
+        return slots
+    return max(slots, max((b * w for b, w in config.speculative_shapes), default=slots))
+
+
+def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
+    """Return max accepted tokens absorbed by MTP in one speculative decode round."""
+    return max((b * w for b, w in config.speculative_shapes if w > 1), default=slots)
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     """Preparation settings for one Mistral 5 single-rank or tensor-parallel rank group."""
@@ -389,18 +401,29 @@ class _Mistral5Batch:
         )
         self.token_state.prepare()
 
-    def validate(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _resident_rows(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, r = self.inputs, self.requests
         device = r.generation.device
         slots = b.row_slot_ids[: self.rows].long()
         safe_slots = slots.clamp(0, self.capacity - 1)
         row_ids = torch.arange(self.rows, device=device)
+        resident = (row_ids < b.live_rows) & (slots >= 0) & (slots < self.capacity)
+        resident &= b.row_generations[: self.rows] == r.generation[safe_slots]
+        return slots, safe_slots, resident
+
+    def present_rows(self) -> torch.Tensor:
+        """Return per-row mask of resident RUNNING requests in the current submission."""
+        _, safe_slots, resident = self._resident_rows()
+        return resident & (self.requests.status[safe_slots] == RUNNING)
+
+    def validate(self, *, draft_tables: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        b, r = self.inputs, self.requests
+        device = r.generation.device
+        slots, safe_slots, resident = self._resident_rows()
         slot_ids = torch.arange(self.capacity, device=device)
         block_ids = torch.arange(self.blocks, device=device)
         token_offsets = torch.arange(self.tokens, device=device)
 
-        resident = (row_ids < b.live_rows) & (slots >= 0) & (slots < self.capacity)
-        resident &= b.row_generations[: self.rows] == r.generation[safe_slots]
         duplicate = ((slots[:, None] == slots[None, :]) & resident[:, None] & resident[None, :]).sum(1) > 1
         lengths = b.query_lengths[: self.rows] if self.mode == "prefill" else torch.ones_like(safe_slots)
         positions = r.consumed_tokens[safe_slots]
@@ -412,6 +435,17 @@ class _Mistral5Batch:
             ((pages >= 0) & (pages < self.pages))
             | (block_ids >= (ends[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
         ).all(1)
+        if draft_tables is not None and self.mode == "prefill":
+            skip = (positions == 0).long()
+            draft_length = (lengths - skip).clamp_min(0)
+            draft_start = (positions - 1).clamp_min(0)
+            draft_end = draft_start + draft_length
+            valid &= draft_end <= draft_tables.shape[1] * PAGE_TOKENS
+            draft_pages = draft_tables[safe_slots]
+            valid &= (
+                ((draft_pages >= 0) & (draft_pages < self.pages))
+                | (block_ids >= (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+            ).all(1)
         pending = r.pending_token[safe_slots]
         uploaded = b.token_ids[: self.tokens]
         if self.mode == "prefill":
@@ -589,9 +623,13 @@ class _PreparedTextGeneration:
         )
         self.sampling.functional(session=session)
 
-    def forward(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        *,
+        draft_tables: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run forward + sampling; returns ``(final_hidden, active, start_positions, safe_slots)``."""
-        validation_input, present = self.batch.validate()
+        validation_input, present = self.batch.validate(draft_tables=draft_tables)
         totals = self.validation(validation_input)
         active, start_positions, safe_slots = self.batch.begin(totals, present)
         embed_out = self.decoder.embedding()
@@ -645,7 +683,7 @@ class _PreparedMTPPrefill:
         previous = torch.empty((1, self.dim), dtype=torch.bfloat16, device=device)
         gather_rows(g.pool.last_hidden, b.inputs.request_state_rows[slot, 0], previous)
 
-        final_hidden, active, start_positions, safe_slots = g.forward()
+        final_hidden, active, start_positions, safe_slots = g.forward(draft_tables=self.draft_tables)
         before = start_positions[0]
         length = b.metadata.gdp.num_tokens[0].long()
         skip = (before == 0).long()
@@ -765,6 +803,7 @@ class _SpeculativeContext:
         vocabulary_runtime,
         coordinator,
         max_prefill_tokens: int,
+        max_absorb_tokens: int,
         max_batch_size: int,
         max_draft_tokens: int,
         stream_overlap: bool,
@@ -803,7 +842,7 @@ class _SpeculativeContext:
         )
         self.mtp_collectives = (
             _MTPCollectives(
-                row_counts=(max_batch_size, max_prefill_tokens),
+                row_counts=(max_batch_size, max_absorb_tokens, max_prefill_tokens),
                 vocab_rows=max_batch_size,
                 dim=weights.config.dim,
                 latent_dim=weights.config.moe.expert_latent_dim,
@@ -828,6 +867,7 @@ class _SpeculativeContext:
             self.mtp_pool,
             max_batch_size=max_batch_size,
             max_prefill_tokens=max_prefill_tokens,
+            max_absorb_tokens=max_absorb_tokens,
             max_pages_per_seq=blocks,
             default_depth=max(1, max_draft_tokens),
             shard=weights.shard,
@@ -1122,6 +1162,37 @@ class _PreparedSpeculativeRound:
         cols = torch.arange(w, dtype=torch.int64, device=device)
         meta.logit_row_indices.copy_((starts[:, None].long() + cols).clamp(0, b * w - 1).reshape(-1))
 
+    def _validate_round(
+        self,
+        slots: torch.Tensor,
+        safe: torch.Tensor,
+        limits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate speculative widths, target page tables, and shifted draft tables for active rows only."""
+        ctx = self.ctx
+        w = self.width
+        device = safe.device
+        validation, present = self.validator.validate()
+        present_row = self.validator.present_rows()
+        before_req = ctx.requests.consumed_tokens[safe]
+        end = before_req + limits
+        bad = (limits < 1) | (limits > w) | (end > ctx.inputs.page_tables.shape[1] * PAGE_TOKENS)
+        pages = ctx.inputs.page_tables[safe]
+        block_ids = torch.arange(pages.shape[1], device=device)
+        required = block_ids < (end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        bad |= (required & ((pages < 0) | (pages >= self.validator.pages))).any(1)
+        draft_start = (before_req - 1).clamp_min(0)
+        draft_end = draft_start + limits
+        bad |= draft_end > ctx.draft_tables.shape[1] * PAGE_TOKENS
+        draft_pages = ctx.draft_tables[safe]
+        draft_required = block_ids < (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        bad |= (draft_required & ((draft_pages < 0) | (draft_pages >= self.validator.pages))).any(1)
+        bad = present_row & bad
+        slot_ids = torch.arange(ctx.requests.capacity, device=device)
+        bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)
+        validation[0, : ctx.requests.capacity].add_(bad_slots)
+        return validation, present
+
     def __call__(self) -> None:
         ctx = self.ctx
         b, w = self.batch, self.width
@@ -1133,17 +1204,9 @@ class _PreparedSpeculativeRound:
         slots = ctx.inputs.row_slot_ids[:b].long()
         safe = slots.clamp(0, ctx.requests.capacity - 1)
         limits = ctx.inputs.query_lengths[:b]
-
-        validation, present = self.validator.validate()
-        end = ctx.requests.consumed_tokens[safe] + limits
-        bad = (limits < 1) | (limits > w) | (end > ctx.inputs.page_tables.shape[1] * PAGE_TOKENS)
-        pages = ctx.inputs.page_tables[safe]
-        block_ids = torch.arange(pages.shape[1], device=device)
-        required = block_ids < (end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
-        bad |= (required & ((pages < 0) | (pages >= self.validator.pages))).any(1)
         slot_ids = torch.arange(ctx.requests.capacity, device=device)
-        bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)
-        validation[0, : ctx.requests.capacity].add_(bad_slots)
+
+        validation, present = self._validate_round(slots, safe, limits)
 
         totals = self.validation(validation)
         active, _, _ = self.validator.begin(totals, present)
@@ -1350,6 +1413,76 @@ def prepare_rank(
         )
     torch.cuda.empty_cache()
 
+    cleanup = _RankCleanup(device)
+    try:
+        return _prepare_rank_body(
+            snapshot,
+            config,
+            rank=rank,
+            group=group,
+            progress=progress,
+            core_storage=core_storage,
+            shard=shard,
+            device_ordinal=device_ordinal,
+            device=device,
+            manifest=manifest,
+            model_cfg=model_cfg,
+            weights=weights,
+            vision_weights=vision_weights,
+            cleanup=cleanup,
+        )
+    except BaseException:
+        cleanup.close()
+        raise
+
+
+class _RankCleanup:
+    """Track preparation-owned resources so partial ``prepare_rank`` failures release them cleanly."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.graphs: dict[str, object] = {}
+        self.decoders: list[PreparedMistral5Decoder] = []
+        self.session: RecordedPreparationSession | None = None
+        self.grammar_delivery: object | None = None
+        self.collectives: list[object] = []
+
+    def close(self) -> None:
+        if torch.cuda.is_available() and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        for graph in self.graphs.values():
+            graph.reset()
+        for decoder in dict.fromkeys(self.decoders):
+            try:
+                decoder.close()
+            except Exception:
+                pass
+        if self.session is not None:
+            self.session.close()
+        if self.grammar_delivery is not None:
+            self.grammar_delivery.close()
+        for resource in dict.fromkeys(self.collectives):
+            if resource is not None:
+                resource.close()
+
+
+def _prepare_rank_body(
+    snapshot: Path,
+    config: PreparationConfig,
+    *,
+    rank: int,
+    group,
+    progress,
+    core_storage,
+    shard: TensorParallelShard,
+    device_ordinal: int,
+    device: torch.device,
+    manifest,
+    model_cfg: Mistral5Config,
+    weights: Mistral5Weights,
+    vision_weights,
+    cleanup: _RankCleanup,
+) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(
             model_cfg,
@@ -1394,15 +1527,13 @@ def prepare_rank(
             device=device,
         )
         grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
+        cleanup.grammar_delivery = grammar_delivery
 
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = vocabulary_collective = None
-        sample_rows = (
-            max((b * w for b, w in config.speculative_shapes), default=slots)
-            if config.mtp
-            else slots
-        )
+        sample_rows = _sample_rows(config, slots)
+        max_absorb_tokens = _max_absorb_tokens(config, slots)
         max_tokens = max(config.prefill_chunk_size, sample_rows)
         if coordinator is not None and coordinator.spans_hosts:
             gather_bytes = sample_rows * (VOCABULARY // shard.world_size) * 4
@@ -1417,6 +1548,7 @@ def prepare_rank(
                 ring_open=config.roce_chain,
                 core_storage=core_storage,
             )
+            cleanup.collectives.append(collective)
         elif group is not None:
             collective = create_all_reduce_runtime(
                 group,
@@ -1425,6 +1557,7 @@ def prepare_rank(
                 hidden_size=model_cfg.dim,
                 ipc=ipc,
             )
+            cleanup.collectives.append(collective)
             # PreparedAllGather transports FP32 logits as two BF16 lanes per float32.
             vocabulary_collective = create_all_gather_runtime(
                 group,
@@ -1433,6 +1566,7 @@ def prepare_rank(
                 columns=(2 if model_cfg.unemb_logits_in_fp32 else 1) * VOCABULARY,
                 ipc=ipc,
             )
+            cleanup.collectives.append(vocabulary_collective)
 
         tuning_payload = {
             "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
@@ -1458,7 +1592,8 @@ def prepare_rank(
             benchmark_storage=core_storage,
         )
         session.__enter__()
-        workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap)
+        cleanup.session = session
+        workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap, runtime=collective)
         session.register_scratch(workspaces.main)
         if config.stream_overlap:
             session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
@@ -1510,6 +1645,7 @@ def prepare_rank(
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
+                max_absorb_tokens=max_absorb_tokens,
                 max_batch_size=slots,
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
@@ -1612,6 +1748,7 @@ def prepare_rank(
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
             )
+            cleanup.decoders.append(decoder)
             zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
             batch = _Mistral5Batch(
                 inputs,
@@ -1673,6 +1810,7 @@ def prepare_rank(
                         coordinator=coordinator,
                     )
                     decode_decoders[b_cap] = decoder
+                    cleanup.decoders.append(decoder)
                     zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
                     batch = _Mistral5Batch(
                         inputs,
@@ -1703,6 +1841,7 @@ def prepare_rank(
                 name = f"speculative{b_cap}x{width}"
                 round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
                 speculative_rounds.append(round_op)
+                cleanup.decoders.append(round_op.verify_decoder)
                 zero_scratch_tensors.extend(_decoder_scratch_tensors(round_op.verify_decoder.scratch))
                 zero_scratch_tensors.extend(
                     (
@@ -1732,7 +1871,7 @@ def prepare_rank(
                     coordinator=coordinator,
                     session=session,
                     name=name,
-                    logits_dtype=torch.float32,
+                    logits_dtype=torch.float32 if model_cfg.unemb_logits_in_fp32 else torch.bfloat16,
                     workspace=workspaces.main,
                     grammar_delivery=grammar_delivery,
                 )
@@ -1818,6 +1957,7 @@ def prepare_rank(
         warmup_storage=core_storage,
         compile_kinds=_COMPILED_KINDS,
     )
+    cleanup.graphs = graphs
 
     session.freeze()
     pool.clear_for_preparation()
@@ -1921,44 +2061,19 @@ def prepare_rank(
     if spec_ctx is not None:
         for conv_st in spec_ctx.conv_states_by_batch.values():
             zero_tensors.append(conv_st.snapshot)
-        for lane in (spec_ctx.mtp._decode, spec_ctx.mtp._prefill):
-            for attr in (
-                "token_ids",
-                "input_hidden",
-                "embedded",
-                "fused_in",
-                "residual",
-                "normed",
-                "shortcut_in",
-                "qkv",
-                "q_contig",
-                "attn_heads_out",
-                "attn_out",
-                "q_idx_in",
-                "q_idx",
-                "kw_idx",
-                "q_idx_fp8",
-                "query_weights",
-                "selected_positions",
-                "partial_output",
-                "partial_lse",
-                "router_logits",
-                "topk_ids",
-                "topk_weights",
-                "latent_in",
-                "routed_latent",
-                "routed_normed",
-                "routed_out",
-                "output_hidden",
-                "logits",
-            ):
-                value = getattr(lane, attr, None)
-                if isinstance(value, torch.Tensor) and value.is_cuda:
-                    zero_tensors.append(value)
-            zero_tensors.extend(_decoder_scratch_tensors(lane.shared_scratch))
+        zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
 
+    decoders = tuple(
+        dict.fromkeys(
+            (
+                *(dec for dec, _, _ in prefill_decoders.values()),
+                *decode_decoders.values(),
+                *(round_op.verify_decoder for round_op in speculative_rounds),
+            )
+        )
+    )
     close_resources = tuple(
-        c for c in dict.fromkeys((vocabulary_collective, collective)) if c is not None
+        c for c in dict.fromkeys((*decoders, vocabulary_collective, collective)) if c is not None
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,

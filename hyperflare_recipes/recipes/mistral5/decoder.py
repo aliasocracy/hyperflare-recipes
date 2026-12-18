@@ -14,7 +14,7 @@ import triton.language as tl
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components import side_streams
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -75,9 +75,13 @@ class DecoderWorkspaces:
         device: torch.device | str,
         *,
         stream_overlap: bool = True,
+        runtime=None,
+        min_reserve_sms: int = 0,
     ) -> DecoderWorkspaces:
+        if stream_overlap and runtime is not None and getattr(runtime, "world_size", 1) > 1:
+            min_reserve_sms = max(min_reserve_sms, _collective_reserve_sms(runtime))
         main = ScratchArena(device)
-        moe = ScratchArena(device) if stream_overlap else main
+        moe = ScratchArena(device, min_reserve_sms=min_reserve_sms) if stream_overlap else main
         return cls(main=main, moe=moe)
 
     def finalize(self) -> None:
@@ -408,6 +412,9 @@ class PreparedMistral5Decoder:
             raise ValueError(
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
+        moe_reserve_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
+        if moe_reserve_sms > 0 and isinstance(moe_workspace, ScratchArena):
+            moe_workspace.require_reserve_sms(moe_reserve_sms)
 
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         self.scratch = (
@@ -646,10 +653,19 @@ class PreparedMistral5Decoder:
                         num_valid_tokens=metadata.gdp.num_tokens,
                         shared_encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
                         activation_mode=activation_mode,
+                        reserve_sms=moe_reserve_sms,
                         runtime=runtime,
                         coordinator=coordinator,
                     )
                     if self.stream_overlap:
+                        if isinstance(moe_workspace, ScratchArena):
+                            for ar in (mixer.all_reduce, moe_layer.shared_all_reduce):
+                                if ar is not None and not ar.single:
+                                    moe_workspace.register_parallel(
+                                        ar.plan,
+                                        moe_layer.experts.plan,
+                                        reserve_sms=_collective_reserve_sms(ar.runtime),
+                                    )
                         layer_ref = moe_layer
                         if layer_ref.has_routed_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
@@ -797,7 +813,9 @@ class PreparedMistral5Decoder:
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run the 40-block backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
-        meta = self.metadata if metadata is None else metadata
+        if metadata is not None and metadata is not self.metadata:
+            raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
+        meta = self.metadata
         if gdp_records is not None and gdp_records is not self.gdp_records:
             raise ValueError("Bound PreparedMistral5Decoder uses the GDPMultiLayerRecords bound at preparation")
         scratch = self.scratch
@@ -937,7 +955,9 @@ class PreparedMistral5Decoder:
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run embedding lookup followed by the 40-block backbone and optional FP32 ``lm_head``."""
-        meta = self.metadata if metadata is None else metadata
+        if metadata is not None and metadata is not self.metadata:
+            raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
+        meta = self.metadata
         if token_ids is not None and token_ids is not meta.token_ids:
             meta.token_ids.copy_(token_ids)
         embed_out = self.embedding()

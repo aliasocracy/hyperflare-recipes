@@ -169,6 +169,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedRouteGather:self.select_plan": 1,
     },
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
+    "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
     "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
     "recipes.qwen38.ple": {"PreparedPLE:plan": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},

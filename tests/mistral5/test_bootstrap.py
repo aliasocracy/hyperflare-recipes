@@ -459,3 +459,328 @@ def test_exported_core_inspection_if_present() -> None:
     )
     assert proc.returncode == 0, f"flare inspect failed: {proc.stderr}"
     assert "NemoChonk" in proc.stdout or "mistral5" in proc.stdout.lower()
+
+
+def _tiny_mistral5_config() -> Mistral5Config:
+    """Build a minimal 2-block (1 GDP + 1 Sparse MQA+MoE) Mistral5Config with MTP for CPU unit tests."""
+    return Mistral5Config.from_dict(
+        {
+            "dim": 256,
+            "n_layers": 3,
+            "head_dim": 128,
+            "hidden_dim": 512,
+            "n_heads": 4,
+            "n_kv_heads": 1,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": 1024,
+            "tied_embeddings": False,
+            "max_position_embeddings": 4096,
+            "nope": "nope",
+            "hybrid_layer_pattern": "M*E",
+            "layer_naming_convention": "megatron",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": True,
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 64,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 3,
+            },
+            "dsa": {
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "topk": 64,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": 1e-6,
+                "sharing": "off,full,off",
+                "fp8_kv_cache": True,
+                "fp8_indexer": True,
+            },
+            "moe": {
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "routed_scale": 1.0,
+                "expert_hidden_dim": 128,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 64,
+                "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": True,
+                "router_bias_space": "score",
+                "route_every_n": 1,
+                "first_k_dense_replace": 0,
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "wide_embedding": False,
+                    "write_init_scale": 0.01,
+                    "retention": {"init": 0.999, "max_forget": 0.1},
+                }
+            },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "target_activation_layers": "-1",
+                "norm_strategy": "megatron",
+                "is_moe": True,
+                "nope": "nope",
+                "shortcut_moe": True,
+                "dsa": {
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "rope_head_dim": 0,
+                    "topk": 64,
+                    "match_nope": True,
+                    "ssmax_scaling": False,
+                    "norm_eps": 1e-6,
+                    "sharing": None,
+                    "fp8_kv_cache": False,
+                    "fp8_indexer": True,
+                },
+            },
+        }
+    )
+
+
+def test_state_pool_snapshot_restore_mtp_trailing_pages_and_distinct_tables_cpu() -> None:
+    """snapshot_slots and restore_slots index target vs shifted draft tables cleanly for mtp_trailing_pages=True/False."""
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+
+    # Case 1: Production mtp_trailing_pages=True (2-page shifted draft region) with distinct target/draft tables.
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=4,
+        pages=8,
+        device="cpu",
+        speculative_tokens=3,
+        include_mtp=True,
+        mtp_trailing_pages=True,
+    )
+    assert pool.mtp_trailing_pages is True
+    assert pool.region("mtp.key").shape == (4, 2, 64 * 1 * 128 * 2)
+
+    mqa = pool.sparse_mqa(1)
+    mtp_view = pool.mtp()
+    # consumed=91 -> target partial page 1 (physical page 1); draft parts 0 and 1 -> logical 0 (phys 2) & logical 1 (phys 3).
+    mqa.key_cache[1].view(torch.uint8).fill_(42)
+    mtp_view.key_cache[1].fill_(99.0)  # Must NOT be read when draft_page_tables maps logical 0->2, 1->3.
+    mtp_view.key_cache[2].fill_(1.5)
+    mtp_view.key_cache[3].fill_(2.5)
+    mtp_view.index_k_cache[2].fill_(11)
+    mtp_view.index_k_cache[3].fill_(22)
+
+    target_src = torch.tensor([[0, 1, 4, 5]], dtype=torch.int32)
+    draft_src = torch.tensor([[2, 3, 4, 5]], dtype=torch.int32)
+    pool.snapshot_slots([1], [2], page_tables=target_src, draft_page_tables=draft_src, consumed_tokens=[91])
+
+    target_dst = torch.tensor([[4, 5, 0, 1]], dtype=torch.int32)
+    draft_dst = torch.tensor([[6, 7, 0, 1]], dtype=torch.int32)
+    pool.restore_slots([2], [3], page_tables=target_dst, draft_page_tables=draft_dst, consumed_tokens=[91])
+
+    assert torch.equal(mqa.key_cache[5].view(torch.uint8), torch.full_like(mqa.key_cache[5].view(torch.uint8), 42))
+    assert torch.equal(mtp_view.key_cache[6], torch.full_like(mtp_view.key_cache[6], 1.5))
+    assert torch.equal(mtp_view.key_cache[7], torch.full_like(mtp_view.key_cache[7], 2.5))
+    assert torch.equal(mtp_view.index_k_cache[6], torch.full_like(mtp_view.index_k_cache[6], 11))
+    assert torch.equal(mtp_view.index_k_cache[7], torch.full_like(mtp_view.index_k_cache[7], 22))
+    # Target physical page 5 must NOT receive MTP data.
+    assert float(mtp_view.key_cache[5].abs().max().item()) == 0.0
+
+    # Boundary consumed=65 -> part 0 active (logical 0), part 1 inactive.
+    mtp_view.key_cache.zero_()
+    mtp_view.key_cache[2].fill_(3.25)
+    pool.snapshot_slots([1], [2], page_tables=target_src, draft_page_tables=draft_src, consumed_tokens=[65])
+    pool.restore_slots([2], [3], page_tables=target_dst, draft_page_tables=draft_dst, consumed_tokens=[65])
+    assert torch.equal(mtp_view.key_cache[6], torch.full_like(mtp_view.key_cache[6], 3.25))
+    assert float(mtp_view.key_cache[7].abs().max().item()) == 0.0
+
+    # draft_page_tables=None copies only target partial pages without touching MTP pages.
+    mtp_view.key_cache.zero_()
+    mtp_view.key_cache[1].fill_(7.0)
+    pool.snapshot_slots([1], [2], page_tables=target_src, consumed_tokens=[91])
+    pool.restore_slots([2], [3], page_tables=target_dst, consumed_tokens=[91])
+    assert float(mtp_view.key_cache[5].abs().max().item()) == 0.0
+
+    # Case 2: mtp_trailing_pages=False with distinct shifted draft_page_tables.
+    pool_single = Mistral5StatePool.for_model(
+        cfg,
+        slots=4,
+        pages=8,
+        device="cpu",
+        speculative_tokens=3,
+        include_mtp=True,
+        mtp_trailing_pages=False,
+    )
+    mtp_s = pool_single.mtp()
+    mtp_s.key_cache[3].fill_(4.5)
+    pool_single.snapshot_slots([1], [2], page_tables=target_src, draft_page_tables=draft_src, consumed_tokens=[91])
+    pool_single.restore_slots([2], [3], page_tables=target_dst, draft_page_tables=draft_dst, consumed_tokens=[91])
+    assert torch.equal(mtp_s.key_cache[7], torch.full_like(mtp_s.key_cache[7], 4.5))
+    assert float(mtp_s.key_cache[5].abs().max().item()) == 0.0
+
+
+def test_sample_rows_never_undersizes_slots_and_mtp_indexer_table_uses_zero_stride_view_cpu() -> None:
+    """Verify sample_rows >= slots, compact MTP absorb sizing, and 0-stride MTP prefill indexer table."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _max_absorb_tokens, _sample_rows
+    from hyperflare_recipes.recipes.mistral5.mtp import MTPMetadata
+
+    # Force speculative_token_capacity < max_concurrency so max(b * w for w > 1) < slots.
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=16,
+        speculation=replace(RECIPE.parameters.speculation, token_capacity=8),
+    )
+    cfg = PreparationConfig(parameters=params)
+    slots = cfg.request_capacity
+    assert slots == 16
+    assert _max_absorb_tokens(cfg, slots) == 8
+    assert _sample_rows(cfg, slots) == slots
+    assert _sample_rows(SimpleNamespace(mtp=True, speculative_shapes=((1, 4), (2, 2))), slots=8) == 8
+
+    # Verify MTPMetadata.allocate(batch=1) creates a 0-stride view (64 KiB backing, not 256 MiB).
+    meta = MTPMetadata.allocate(4096, 16384, "cpu", batch=1)
+    assert meta.shared_page_table is True
+    assert meta.indexer_page_table.shape == (4096, 16384)
+    assert meta.indexer_page_table.stride() == (0, 1)
+    assert meta.indexer_page_table.untyped_storage().nbytes() == 16384 * 4
+
+
+def test_speculative_validation_masks_inactive_rows_and_checks_draft_tables_cpu() -> None:
+    """Inactive rows with stale row_slot_ids must not fault active requests; invalid draft_tables must fault."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import BatchInputs, _Mistral5Batch, _PreparedSpeculativeRound
+    from hyperflare_recipes.recipes.mistral5.decoder import Mistral5Metadata
+    from ignition.components.sampling import RUNNING, DeviceRequestState
+
+    device = torch.device("cpu")
+    slots, blocks, max_pages = 4, 4, 8
+    requests = DeviceRequestState.allocate(device, vocab_size=1024, capacity=slots)
+    inputs = BatchInputs.allocate(16, blocks, device, capacity=slots)
+    pages_cap = torch.tensor([max_pages], dtype=torch.int64, device=device)
+    shard = TensorParallelShard(0, 1)
+
+    # Active RUNNING request at slot 0 with consumed=10, pending=5, valid page 1 in target and page 2 in draft.
+    requests.status[0] = RUNNING
+    requests.generation[0] = 7
+    requests.consumed_tokens[0] = 10
+    requests.pending_token[0] = 5
+    inputs.live_rows.fill_(1)
+    inputs.row_slot_ids[0] = 0
+    inputs.row_generations[0] = 7
+    inputs.query_lengths[0] = 4
+    inputs.page_tables[0, 0] = 1
+    # Inactive row 1 has STALE row_slot_ids[1] == 0 and query_lengths[1] == 0 (< 1).
+    inputs.row_slot_ids[1] = 0
+    inputs.row_generations[1] = 7
+    inputs.query_lengths[1] = 0
+
+    def _cpu_batch(mode: str, metadata: Mistral5Metadata) -> _Mistral5Batch:
+        batch = _Mistral5Batch.__new__(_Mistral5Batch)
+        batch.inputs = inputs
+        batch.requests = requests
+        batch.metadata = metadata
+        batch.mode = mode
+        batch.shard = shard
+        batch.pages = pages_cap
+        batch.rows = int(metadata.gdp.state_slot_ids.numel())
+        batch.tokens = int(metadata.token_ids.numel())
+        batch.capacity = requests.capacity
+        batch.blocks = int(inputs.page_tables.shape[1])
+        batch.validate_prefill = None
+        return batch
+
+    meta_dec = Mistral5Metadata.allocate(2, 2, blocks, device)
+    batch_dec = _cpu_batch("decode", meta_dec)
+    draft_tables = torch.full_like(inputs.page_tables, -1)
+    draft_tables[0, 0] = 2
+
+    round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
+    round_op.ctx = SimpleNamespace(requests=requests, inputs=inputs, draft_tables=draft_tables)
+    round_op.batch = 2
+    round_op.width = 4
+    round_op.validator = batch_dec
+
+    row_slots = inputs.row_slot_ids[:2].long()
+    safe = row_slots.clamp(0, slots - 1)
+    limits = inputs.query_lengths[:2]
+    assert batch_dec.present_rows().tolist() == [True, False]
+
+    # Exercise production _PreparedSpeculativeRound._validate_round: stale inactive row 1 must NOT poison active slot 0.
+    validation, present = round_op._validate_round(row_slots, safe, limits)
+    assert bool(present[0].item()) is True
+    assert float(validation[0, 0].item()) == 0.0
+
+    # Out-of-range draft_tables on active row 0 (>= max_pages) must fault slot 0.
+    draft_tables[0, 0] = max_pages
+    validation_bad_draft, _ = round_op._validate_round(row_slots, safe, limits)
+    assert float(validation_bad_draft[0, 0].item()) >= 1.0
+    draft_tables[0, 0] = 2
+
+    # Prefill with out-of-range draft_tables (>= max_pages) must flag slot 0 as bad.
+    requests.pending_token[0] = -1
+    requests.consumed_tokens[0] = 0
+    inputs.query_lengths[0] = 4
+    inputs.token_ids[:4] = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    meta_pre = Mistral5Metadata.allocate(16, 1, blocks, device, shared_page_table=True)
+    batch_pre = _cpu_batch("prefill", meta_pre)
+    val_ok, _ = batch_pre.validate(draft_tables=draft_tables)
+    assert float(val_ok[0, 0].item()) == 0.0
+    draft_tables[0, 0] = max_pages  # Out of bounds (>= pages_cap).
+    val_oob, _ = batch_pre.validate(draft_tables=draft_tables)
+    assert float(val_oob[0, 0].item()) == 1.0
+    # Non-MTP prefill (draft_tables=None) ignores draft_tables.
+    val_nomtp, _ = batch_pre.validate(draft_tables=None)
+    assert float(val_nomtp[0, 0].item()) == 0.0
+
+
+def test_rank_cleanup_releases_graphs_decoders_session_grammar_and_collectives_cpu() -> None:
+    """_RankCleanup.close() resets graphs and closes decoders, session, grammar delivery, and collectives."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _RankCleanup
+
+    events: list[str] = []
+
+    class _FakeGraph:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def reset(self) -> None:
+            events.append(f"graph:{self.name}")
+
+    class _FakeClosable:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            events.append(f"close:{self.name}")
+
+    cleanup = _RankCleanup(torch.device("cpu"))
+    shared_coll = _FakeClosable("collective")
+    cleanup.graphs = {"decode1": _FakeGraph("decode1")}
+    cleanup.decoders = [_FakeClosable("prefill"), _FakeClosable("verify")]
+    cleanup.session = _FakeClosable("session")
+    cleanup.grammar_delivery = _FakeClosable("grammar")
+    cleanup.collectives = [shared_coll, shared_coll, _FakeClosable("vocab")]
+
+    cleanup.close()
+    assert events == [
+        "graph:decode1",
+        "close:prefill",
+        "close:verify",
+        "close:session",
+        "close:grammar",
+        "close:collective",
+        "close:vocab",
+    ]

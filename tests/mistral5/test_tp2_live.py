@@ -78,13 +78,17 @@ def _snapshot_path() -> Path:
 
 
 def _ensure_tests_on_pythonpath() -> None:
+    repo_root = str(Path(__file__).resolve().parents[2])
     tests_dir = str(Path(__file__).resolve().parents[1])
-    if tests_dir not in sys.path:
-        sys.path.insert(0, tests_dir)
+    for path_entry in (tests_dir, repo_root):
+        if path_entry not in sys.path:
+            sys.path.insert(0, path_entry)
     current = os.environ.get("PYTHONPATH", "")
     parts = [p for p in current.split(os.pathsep) if p]
-    if tests_dir not in parts:
-        os.environ["PYTHONPATH"] = os.pathsep.join([tests_dir, *parts])
+    for path_entry in (tests_dir, repo_root):
+        if path_entry not in parts:
+            parts.insert(0, path_entry)
+    os.environ["PYTHONPATH"] = os.pathsep.join(parts)
 
 
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -96,23 +100,6 @@ def _cleanup_cuda() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-
-
-def _snapshot_side_stream_handles() -> set[int]:
-    """Return the set of task handles currently registered in ``side_streams._TASKS``."""
-    from hyperflare_recipes.components import side_streams
-
-    return set(side_streams._TASKS)
-
-
-def _release_side_stream_tasks(handles_before: set[int]) -> None:
-    """Drop task handles registered after ``handles_before`` so MoE closures release GPU VRAM."""
-    from hyperflare_recipes.components import side_streams
-
-    for handle in list(side_streams._TASKS):
-        if handle not in handles_before:
-            side_streams._TASKS.pop(handle, None)
-            side_streams._EVENTS.pop(handle, None)
 
 
 def _benchmark_graph(
@@ -435,6 +422,8 @@ def _tp1_reference_worker(rank: int, snap_str: str, prompts_encoded: list[list[i
             },
             out_path,
         )
+        dec_pre.close()
+        dec_dec.close()
 
 
 def _tp2_live_worker(
@@ -521,18 +510,19 @@ def _tp2_live_worker(
                 columns=2 * cfg.vocab_size,
                 ipc=storage.peer_storage,
             )
+            dec_pre = dec_dec = dec_ver = None
             try:
                 from hyperflare_recipes.recipes.mistral5.gdp import GDPMultiLayerRecords
-                from hyperflare_recipes.recipes.mistral5.speculative_state import Mistral5SpeculativeState
+                from tests.mistral5._helpers import Mistral5SpeculativeState
 
                 meta_pre = Mistral5Metadata.allocate(
                     prefill_cap, 1, max_pages, device, shared_page_table=True, logit_rows=1
                 )
                 meta_dec = Mistral5Metadata.allocate(1, 1, max_pages, device, shared_page_table=False)
                 meta_ver = Mistral5Metadata.allocate(4, 1, max_pages, device, shared_page_table=False)
-                ws_pre = DecoderWorkspaces.create(device, stream_overlap=True)
-                ws_dec = DecoderWorkspaces.create(device, stream_overlap=True)
-                ws_ver = DecoderWorkspaces.create(device, stream_overlap=True)
+                ws_pre = DecoderWorkspaces.create(device, stream_overlap=True, runtime=ar_rt)
+                ws_dec = DecoderWorkspaces.create(device, stream_overlap=True, runtime=ar_rt)
+                ws_ver = DecoderWorkspaces.create(device, stream_overlap=True, runtime=ar_rt)
                 ws_mtp = ScratchArena(device)
                 ws_spec = ScratchArena(device)
 
@@ -975,6 +965,9 @@ def _tp2_live_worker(
                         f"{out_prefix}.rank{rank}.pt",
                     )
             finally:
+                for dec in (dec_pre, dec_dec, dec_ver):
+                    if dec is not None:
+                        dec.close()
                 ag_rt.close()
                 ar_rt.close()
     finally:
@@ -990,7 +983,7 @@ def test_tp2_live_40block_backbone_mtp_graph_and_tp1_parity(tmp_path) -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least two CUDA devices in CUDA_VISIBLE_DEVICES")
 
-    from hyperflare_recipes.recipes.mistral5.tokenizer import TekkenOracle
+    from tests.mistral5._helpers import TekkenOracle
 
     snap = _snapshot_path()
     _ensure_tests_on_pythonpath()
@@ -1200,7 +1193,7 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
         PreparedMistral5Decoder,
     )
     from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
-    from hyperflare_recipes.recipes.mistral5.tokenizer import TekkenOracle
+    from tests.mistral5._helpers import TekkenOracle
     from hyperflare_recipes.recipes.mistral5.vision import (
         PreparedPixtralVisionEncoder,
         ReferencePixtralVisionModel,
@@ -1324,10 +1317,12 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
         rotary_cache = None
         _cleanup_cuda()
 
+    from hyperflare_recipes.components import side_streams
+
     # Step 2: Load full 40-block Mistral 5 decoder and run continuous embedding injection + greedy decode.
     results: list[dict[str, object]] = []
     weights = pool = dec_pre = dec_dec = None
-    side_handles_before = _snapshot_side_stream_handles()
+    tasks_before = set(side_streams._TASKS)
     try:
         weights = Mistral5Weights.load(
             manifest,
@@ -1508,12 +1503,16 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
                 )
                 del v_state, requests, batch, prefill_v
     finally:
+        for dec in (dec_pre, dec_dec):
+            if dec is not None:
+                dec.close()
+        assert set(side_streams._TASKS) == tasks_before
         dec_pre = None
         dec_dec = None
         weights = None
         pool = None
-        _release_side_stream_tasks(side_handles_before)
         _cleanup_cuda()
+        assert torch.cuda.memory_allocated(device) < 1 << 30, "decoder.close() failed to release pinned GPU weights"
 
     expected_keywords = {
         "224x224_red_blue": ("red", "blue"),
@@ -1567,9 +1566,9 @@ def test_end_to_end_depth3_mtp_speculative_acceptance_rollback_and_latency() -> 
     )
     from hyperflare_recipes.recipes.mistral5.gdp import GDPMultiLayerRecords
     from hyperflare_recipes.recipes.mistral5.mtp import MTPPool, PreparedMistral5MTP
+    from hyperflare_recipes.components import side_streams
     from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
-    from hyperflare_recipes.recipes.mistral5.speculative_state import Mistral5SpeculativeState
-    from hyperflare_recipes.recipes.mistral5.tokenizer import TekkenOracle
+    from tests.mistral5._helpers import Mistral5SpeculativeState, TekkenOracle
     from hyperflare_recipes.recipes.mistral5.weights import Mistral5Weights, inspect_mistral5_checkpoint
     from ignition.preparation.scratch import ScratchArena
 
@@ -1587,7 +1586,7 @@ def test_end_to_end_depth3_mtp_speculative_acceptance_rollback_and_latency() -> 
     bos = tokenizer.special_to_id["<s>"]
 
     weights = pool = dec_pre = dec_dec = dec_ver = mtp = spec_state = None
-    side_handles_before = _snapshot_side_stream_handles()
+    tasks_before = set(side_streams._TASKS)
     try:
         weights = Mistral5Weights.load(
             manifest,
@@ -2009,6 +2008,10 @@ def test_end_to_end_depth3_mtp_speculative_acceptance_rollback_and_latency() -> 
             ver_graph.reset()
             roll_graph.reset()
     finally:
+        for dec in (dec_pre, dec_dec, dec_ver):
+            if dec is not None:
+                dec.close()
+        assert set(side_streams._TASKS) == tasks_before
         dec_pre = None
         dec_dec = None
         dec_ver = None
@@ -2016,5 +2019,5 @@ def test_end_to_end_depth3_mtp_speculative_acceptance_rollback_and_latency() -> 
         spec_state = None
         weights = None
         pool = None
-        _release_side_stream_tasks(side_handles_before)
         _cleanup_cuda()
+        assert torch.cuda.memory_allocated(device) < 1 << 30, "decoder.close() failed to release pinned GPU weights"

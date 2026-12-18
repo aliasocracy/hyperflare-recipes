@@ -43,7 +43,7 @@ from hyperflare_recipes.recipes.mistral5.reference import (
     load_raw_checkpoint_prefix,
     sparse_mqa_layer_ref,
 )
-from hyperflare_recipes.recipes.mistral5.tokenizer import TekkenOracle
+from tests.mistral5._helpers import TekkenOracle
 from hyperflare_recipes.recipes.mistral5.weights import (
     Mistral5WeightLoader,
     Mistral5Weights,
@@ -104,6 +104,7 @@ def test_state_pool_layout_and_lifecycle() -> None:
         device=device,
         speculative_tokens=3,
         include_mtp=True,
+        mtp_trailing_pages=True,
     )
     assert len(pool.gdp_states()) == 32
     gdp0 = pool.gdp(0)
@@ -128,31 +129,47 @@ def test_state_pool_layout_and_lifecycle() -> None:
     assert mtp_view.key_scales is None and mtp_view.value_scales is None
     assert mtp_view.index_k_cache is not None and mtp_view.index_k_cache.shape == (8, 64 * 132)
 
-    # Populate slot 1 + page 1 (partial boundary page for consumed=91 -> page 1 offset 27).
+    # Populate slot 1 + target page 1 + distinct shifted draft pages 2 (part 0) and 3 (part 1) for consumed=91.
     gdp0.conv_state[1].fill_(1.5)
     gdp0.recurrent_state[1].fill_(2.25)
     mqa3.key_cache[1].view(torch.uint8).fill_(77)
     mqa3.key_scales[1].fill_(0.5)
     mqa3.index_k_cache[1].fill_(33)
-    mtp_view.key_cache[1].fill_(0.75)
+    mtp_view.key_cache[2].fill_(0.75)
+    mtp_view.key_cache[3].fill_(1.25)
 
     page_tables_src = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
-    pool.snapshot_slots([1], [2], page_tables=page_tables_src, consumed_tokens=[91])
+    draft_tables_src = torch.tensor([[2, 3, 0, 1]], dtype=torch.int32, device=device)
+    pool.snapshot_slots(
+        [1],
+        [2],
+        page_tables=page_tables_src,
+        draft_page_tables=draft_tables_src,
+        consumed_tokens=[91],
+    )
 
-    # Reset live slot 1, then restore snapshot slot 2 into live slot 3 + page 5.
+    # Reset live slot 1, then restore snapshot slot 2 into live slot 3 + target page 5 + draft pages 6 and 7.
     pool.init_slots([1])
     assert float(gdp0.conv_state[1].abs().max().item()) == 0.0
     assert float(gdp0.recurrent_state[1].abs().max().item()) == 0.0
 
     page_tables_dst = torch.tensor([[4, 5, 6, 7]], dtype=torch.int32, device=device)
-    pool.restore_slots([2], [3], page_tables=page_tables_dst, consumed_tokens=[91])
+    draft_tables_dst = torch.tensor([[6, 7, 4, 5]], dtype=torch.int32, device=device)
+    pool.restore_slots(
+        [2],
+        [3],
+        page_tables=page_tables_dst,
+        draft_page_tables=draft_tables_dst,
+        consumed_tokens=[91],
+    )
 
     assert torch.equal(gdp0.conv_state[3], torch.full_like(gdp0.conv_state[3], 1.5))
     assert torch.equal(gdp0.recurrent_state[3], torch.full_like(gdp0.recurrent_state[3], 2.25))
     assert torch.equal(mqa3.key_cache[5].view(torch.uint8), torch.full_like(mqa3.key_cache[5].view(torch.uint8), 77))
     assert torch.equal(mqa3.key_scales[5], torch.full_like(mqa3.key_scales[5], 0.5))
     assert torch.equal(mqa3.index_k_cache[5], torch.full_like(mqa3.index_k_cache[5], 33))
-    assert torch.equal(mtp_view.key_cache[5], torch.full_like(mtp_view.key_cache[5], 0.75))
+    assert torch.equal(mtp_view.key_cache[6], torch.full_like(mtp_view.key_cache[6], 0.75))
+    assert torch.equal(mtp_view.key_cache[7], torch.full_like(mtp_view.key_cache[7], 1.25))
 
     # Slot 0 remains immutable and rejected by lifecycle mutators.
     with pytest.raises(ValueError):
@@ -582,6 +599,8 @@ def test_real_block3_sparse_mqa_dsa_moe_and_long_context() -> None:
         streams_ref, _ = fused_block_ref(streams_ref, block3_w.spec, raw_b3, raw_b3, cfg)
         assert _cosine(streams_ovl, streams_ref) > 0.998
 
+    dec_ser.close()
+    dec_ovl.close()
     del dec_ser, dec_ovl, mini_weights, moe_op, mqa_pre, mqa_dec, block3_w, raw_b3, pool
     _cleanup_cuda()
 
@@ -628,129 +647,139 @@ def test_full_40_block_backbone_prefill_decode_chunked_graph_and_vram() -> None:
     ws_dec = DecoderWorkspaces.create(device, stream_overlap=True)
     ws_ser = DecoderWorkspaces.create(device, stream_overlap=False)
 
-    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-        dec_prefill = PreparedMistral5Decoder(
-            weights, pool, meta_pre, mode="prefill", session=session,
-            workspace=ws_pre.main, moe_workspace=ws_pre.moe,
-            stream_overlap=True, compute_logits=True, name="m5.prefill",
-        )
-        dec_decode = PreparedMistral5Decoder(
-            weights, pool, meta_dec, mode="decode", session=session,
-            workspace=ws_dec.main, moe_workspace=ws_dec.moe,
-            stream_overlap=True, compute_logits=True, name="m5.decode",
-        )
-        dec_serial = PreparedMistral5Decoder(
-            weights, pool, meta_ser, mode="prefill", session=session,
-            workspace=ws_ser.main, moe_workspace=ws_ser.moe,
-            stream_overlap=False, compute_logits=True, name="m5.serial",
-        )
-        session.freeze()
-        ws_pre.finalize()
-        ws_pre.freeze()
-        ws_dec.finalize()
-        ws_dec.freeze()
-        ws_ser.finalize()
-        ws_ser.freeze()
+    from hyperflare_recipes.components import side_streams
 
-        torch.cuda.synchronize(device)
-        vram_after_prepare = torch.cuda.memory_allocated(device)
+    tasks_before = set(side_streams._TASKS)
+    dec_prefill = dec_decode = dec_serial = None
+    try:
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            dec_prefill = PreparedMistral5Decoder(
+                weights, pool, meta_pre, mode="prefill", session=session,
+                workspace=ws_pre.main, moe_workspace=ws_pre.moe,
+                stream_overlap=True, compute_logits=True, name="m5.prefill",
+            )
+            dec_decode = PreparedMistral5Decoder(
+                weights, pool, meta_dec, mode="decode", session=session,
+                workspace=ws_dec.main, moe_workspace=ws_dec.moe,
+                stream_overlap=True, compute_logits=True, name="m5.decode",
+            )
+            dec_serial = PreparedMistral5Decoder(
+                weights, pool, meta_ser, mode="prefill", session=session,
+                workspace=ws_ser.main, moe_workspace=ws_ser.moe,
+                stream_overlap=False, compute_logits=True, name="m5.serial",
+            )
+            session.freeze()
+            ws_pre.finalize()
+            ws_pre.freeze()
+            ws_dec.finalize()
+            ws_dec.freeze()
+            ws_ser.finalize()
+            ws_ser.freeze()
 
-        # (a) Prefill + 5 greedy decode steps with stream_overlap=True.
-        pool.clear_for_preparation()
-        meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
-        logits_pre, _ = dec_prefill()
-        assert logits_pre is not None and logits_pre.dtype == torch.float32
-        assert logits_pre.shape == (1, cfg.vocab_size)
-        assert torch.isfinite(logits_pre).all()
+            torch.cuda.synchronize(device)
+            vram_after_prepare = torch.cuda.memory_allocated(device)
 
-        generated: list[int] = [int(logits_pre[0].argmax().item())]
-        first_logits_ovl = logits_pre[0].clone()
-        pos = prompt_len
-        for _ in range(4):
-            meta_dec.populate_single_sequence([generated[-1]], start_pos=pos, state_slot=1, fresh=False)
-            logits_step, _ = dec_decode()
-            assert logits_step is not None and torch.isfinite(logits_step).all()
-            generated.append(int(logits_step[0].argmax().item()))
-            pos += 1
+            # (a) Prefill + 5 greedy decode steps with stream_overlap=True.
+            pool.clear_for_preparation()
+            meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
+            logits_pre, _ = dec_prefill()
+            assert logits_pre is not None and logits_pre.dtype == torch.float32
+            assert logits_pre.shape == (1, cfg.vocab_size)
+            assert torch.isfinite(logits_pre).all()
 
-        decoded_text = tokenizer.decode(generated)
-        assert "Paris" in decoded_text, f"Expected coherent Paris completion for {prompt!r}, got {decoded_text!r}"
+            generated: list[int] = [int(logits_pre[0].argmax().item())]
+            first_logits_ovl = logits_pre[0].clone()
+            pos = prompt_len
+            for _ in range(4):
+                meta_dec.populate_single_sequence([generated[-1]], start_pos=pos, state_slot=1, fresh=False)
+                logits_step, _ = dec_decode()
+                assert logits_step is not None and torch.isfinite(logits_step).all()
+                generated.append(int(logits_step[0].argmax().item()))
+                pos += 1
 
-        # (b) Verify stream_overlap=True vs stream_overlap=False across all 40 blocks.
-        pool.clear_for_preparation()
-        meta_ser.populate_single_sequence(prompt_ids, start_pos=0, state_slot=2)
-        logits_ser, _ = dec_serial()
-        assert logits_ser is not None
-        assert int(logits_ser[0].argmax().item()) == generated[0]
-        cos_ovl_vs_ser = _cosine(first_logits_ovl, logits_ser[0])
-        # 28 dynamic MoE layers accumulate via non-deterministic atomics (~0.9995 across identical serial runs).
-        assert cos_ovl_vs_ser > 0.998, f"40-block overlap vs serial logit cosine={cos_ovl_vs_ser}"
+            decoded_text = tokenizer.decode(generated)
+            assert "Paris" in decoded_text, f"Expected coherent Paris completion for {prompt!r}, got {decoded_text!r}"
 
-        # (c) Verify chunked prefill continuation matches single-shot prefill.
-        split = prompt_len // 2
-        pool.clear_for_preparation()
-        meta_pre.populate_single_sequence(prompt_ids[:split], start_pos=0, state_slot=3, fresh=True)
-        dec_prefill()
-        meta_pre.populate_single_sequence(prompt_ids[split:], start_pos=split, state_slot=3, fresh=False)
-        logits_chunked, _ = dec_prefill()
-        assert logits_chunked is not None
-        assert int(logits_chunked[0].argmax().item()) == generated[0]
-        cos_chunked = _cosine(first_logits_ovl, logits_chunked[0])
-        assert cos_chunked > 0.998, f"40-block chunked prefill logit cosine={cos_chunked}"
+            # (b) Verify stream_overlap=True vs stream_overlap=False across all 40 blocks.
+            pool.clear_for_preparation()
+            meta_ser.populate_single_sequence(prompt_ids, start_pos=0, state_slot=2)
+            logits_ser, _ = dec_serial()
+            assert logits_ser is not None
+            assert int(logits_ser[0].argmax().item()) == generated[0]
+            cos_ovl_vs_ser = _cosine(first_logits_ovl, logits_ser[0])
+            # 28 dynamic MoE layers accumulate via non-deterministic atomics (~0.9995 across identical serial runs).
+            assert cos_ovl_vs_ser > 0.998, f"40-block overlap vs serial logit cosine={cos_ovl_vs_ser}"
 
-        # (d) CUDA graph capture and replay for prefill & decode with zero dynamic allocations.
-        pool.clear_for_preparation()
-        meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
-        pre_graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(pre_graph):
+            # (c) Verify chunked prefill continuation matches single-shot prefill.
+            split = prompt_len // 2
+            pool.clear_for_preparation()
+            meta_pre.populate_single_sequence(prompt_ids[:split], start_pos=0, state_slot=3, fresh=True)
             dec_prefill()
-        torch.cuda.synchronize(device)
+            meta_pre.populate_single_sequence(prompt_ids[split:], start_pos=split, state_slot=3, fresh=False)
+            logits_chunked, _ = dec_prefill()
+            assert logits_chunked is not None
+            assert int(logits_chunked[0].argmax().item()) == generated[0]
+            cos_chunked = _cosine(first_logits_ovl, logits_chunked[0])
+            assert cos_chunked > 0.998, f"40-block chunked prefill logit cosine={cos_chunked}"
 
-        pool.clear_for_preparation()
-        meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
-        allocs_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-        pre_graph.replay()
-        torch.cuda.synchronize(device)
-        allocs_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-        assert allocs_after == allocs_before, "Prefill CUDA graph replay performed dynamic allocations"
-        assert int(dec_prefill.scratch.logits[0].argmax().item()) == generated[0]
-        cos_graph_pre = _cosine(dec_prefill.scratch.logits[0], first_logits_ovl)
-        assert cos_graph_pre > 0.998, f"Prefill graph replay logit cosine={cos_graph_pre}"
+            # (d) CUDA graph capture and replay for prefill & decode with zero dynamic allocations.
+            pool.clear_for_preparation()
+            meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
+            pre_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(pre_graph):
+                dec_prefill()
+            torch.cuda.synchronize(device)
 
-        meta_dec.populate_single_sequence([generated[0]], start_pos=prompt_len, state_slot=1, fresh=False)
-        dec_graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(dec_graph):
-            dec_decode()
-        torch.cuda.synchronize(device)
+            pool.clear_for_preparation()
+            meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
+            allocs_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            pre_graph.replay()
+            torch.cuda.synchronize(device)
+            allocs_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            assert allocs_after == allocs_before, "Prefill CUDA graph replay performed dynamic allocations"
+            assert int(dec_prefill.scratch.logits[0].argmax().item()) == generated[0]
+            cos_graph_pre = _cosine(dec_prefill.scratch.logits[0], first_logits_ovl)
+            assert cos_graph_pre > 0.998, f"Prefill graph replay logit cosine={cos_graph_pre}"
 
-        pool.clear_for_preparation()
-        meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
-        pre_graph.replay()
-        meta_dec.populate_single_sequence([generated[0]], start_pos=prompt_len, state_slot=1, fresh=False)
-        allocs_before_dec = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-        dec_graph.replay()
-        torch.cuda.synchronize(device)
-        allocs_after_dec = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-        assert allocs_after_dec == allocs_before_dec, "Decode CUDA graph replay performed dynamic allocations"
-        assert int(dec_decode.scratch.logits[0].argmax().item()) == generated[1]
+            meta_dec.populate_single_sequence([generated[0]], start_pos=prompt_len, state_slot=1, fresh=False)
+            dec_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(dec_graph):
+                dec_decode()
+            torch.cuda.synchronize(device)
 
-        vram_peak = torch.cuda.max_memory_allocated(device)
-        vram_reserved = torch.cuda.memory_reserved(device)
-        mib = 1024**2
-        gib = 1024**3
-        print(
-            f"\n[Mistral 5 40-block TP1 GPU 0] prompt={prompt!r} -> generated={decoded_text!r} "
-            f"(ids={generated}, overlap_vs_serial_cos={cos_ovl_vs_ser:.7f}, chunked_cos={cos_chunked:.6f})\n"
-            f"  weights:  {vram_after_weights / gib:.2f} GiB ({vram_after_weights / mib:.1f} MiB)\n"
-            f"  pool:     {(vram_after_pool - vram_after_weights) / mib:.1f} MiB\n"
-            f"  prep+ws:  {(vram_after_prepare - vram_after_pool) / mib:.1f} MiB "
-            f"(pre_ws={ws_pre.total_bytes / mib:.1f} MiB, dec_ws={ws_dec.total_bytes / mib:.1f} MiB)\n"
-            f"  peak:     {vram_peak / gib:.2f} GiB, reserved: {vram_reserved / gib:.2f} GiB"
-        )
-        del pre_graph, dec_graph
+            pool.clear_for_preparation()
+            meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
+            pre_graph.replay()
+            meta_dec.populate_single_sequence([generated[0]], start_pos=prompt_len, state_slot=1, fresh=False)
+            allocs_before_dec = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            dec_graph.replay()
+            torch.cuda.synchronize(device)
+            allocs_after_dec = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            assert allocs_after_dec == allocs_before_dec, "Decode CUDA graph replay performed dynamic allocations"
+            assert int(dec_decode.scratch.logits[0].argmax().item()) == generated[1]
 
-    del dec_prefill, dec_decode, dec_serial, weights, pool
-    _cleanup_cuda()
+            vram_peak = torch.cuda.max_memory_allocated(device)
+            vram_reserved = torch.cuda.memory_reserved(device)
+            mib = 1024**2
+            gib = 1024**3
+            print(
+                f"\n[Mistral 5 40-block TP1 GPU 0] prompt={prompt!r} -> generated={decoded_text!r} "
+                f"(ids={generated}, overlap_vs_serial_cos={cos_ovl_vs_ser:.7f}, chunked_cos={cos_chunked:.6f})\n"
+                f"  weights:  {vram_after_weights / gib:.2f} GiB ({vram_after_weights / mib:.1f} MiB)\n"
+                f"  pool:     {(vram_after_pool - vram_after_weights) / mib:.1f} MiB\n"
+                f"  prep+ws:  {(vram_after_prepare - vram_after_pool) / mib:.1f} MiB "
+                f"(pre_ws={ws_pre.total_bytes / mib:.1f} MiB, dec_ws={ws_dec.total_bytes / mib:.1f} MiB)\n"
+                f"  peak:     {vram_peak / gib:.2f} GiB, reserved: {vram_reserved / gib:.2f} GiB"
+            )
+            del pre_graph, dec_graph
+    finally:
+        for dec in (dec_prefill, dec_decode, dec_serial):
+            if dec is not None:
+                dec.close()
+        assert set(side_streams._TASKS) == tasks_before
+        del dec_prefill, dec_decode, dec_serial, weights, pool
+        _cleanup_cuda()
+        assert torch.cuda.memory_allocated(device) < 1 << 30, "decoder.close() failed to release pinned GPU weights"
 
 
 # ---------------------------------------------------------------------------

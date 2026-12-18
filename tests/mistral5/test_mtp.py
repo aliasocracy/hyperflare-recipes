@@ -38,6 +38,8 @@ from hyperflare_recipes.recipes.mistral5.speculative_state import (
     GDP_CONV_STATE_LEN,
     MAX_VERIFY_WIDTH,
     ConvSpeculativeState,
+)
+from tests.mistral5._helpers import (
     GDPSpeculativeRecords,
     Mistral5SpeculativeState,
 )
@@ -1327,3 +1329,66 @@ def test_cuda_graph_zero_alloc_mtp_rollout_and_32layer_speculative_commit(mtp_bu
         )
     finally:
         spec_state.close()
+
+
+def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None:
+    """Verify compact max_absorb_tokens lane matches prefill absorption and skips slot >= total_slots."""
+    device = mtp_bundle["device"]
+    cfg = mtp_bundle["config"]
+    mtp_weights = mtp_bundle["mtp_weights"]
+    embedding = mtp_bundle["embedding"]
+    lm_head = mtp_bundle["lm_head"]
+
+    pool_compact = MTPPool.allocate(4, device)
+    pool_full = MTPPool.allocate(4, device)
+    with PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        embedding,
+        lm_head,
+        pool_compact,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        name="m5.mtp.compact",
+    ) as mtp_compact, PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        embedding,
+        lm_head,
+        pool_full,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_pages_per_seq=4,
+        name="m5.mtp.full",
+    ) as mtp_full:
+        assert mtp_compact._absorb is not None and mtp_compact._absorb.rows == 16
+        assert mtp_compact._prefill.metadata.shared_page_table
+        assert mtp_compact._prefill.metadata.indexer_page_table.stride(0) == 0
+
+        torch.manual_seed(91)
+        tokens = torch.randint(100, 10000, (2, 4), dtype=torch.int64, device=device)
+        hidden = torch.randn((2, 4, cfg.dim), dtype=torch.bfloat16, device=device) * 0.25
+        starts = torch.tensor([0, 3], dtype=torch.int64, device=device)
+        counts = torch.tensor([4, 2], dtype=torch.int32, device=device)
+        page_tables = torch.tensor([[0, 1, -1, -1], [2, 3, -1, -1]], dtype=torch.int32, device=device)
+
+        mtp_compact.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=page_tables)
+        mtp_full.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=page_tables)
+        torch.cuda.synchronize(device)
+
+        assert torch.equal(pool_compact.key_cache, pool_full.key_cache)
+        assert torch.equal(pool_compact.value_cache, pool_full.value_cache)
+        assert torch.equal(pool_compact.index_k_cache, pool_full.index_k_cache)
+
+        # Out-of-range physical page (page=99 >= num_pages=4) must be skipped safely by kernel bounds guard.
+        before_k = pool_compact.key_cache.clone()
+        before_v = pool_compact.value_cache.clone()
+        before_idx = pool_compact.index_k_cache.clone()
+        bad_tables = torch.tensor([[99, -1, -1, -1], [100, -1, -1, -1]], dtype=torch.int32, device=device)
+        mtp_compact.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=bad_tables)
+        torch.cuda.synchronize(device)
+        assert torch.equal(pool_compact.key_cache, before_k)
+        assert torch.equal(pool_compact.value_cache, before_v)
+        assert torch.equal(pool_compact.index_k_cache, before_idx)

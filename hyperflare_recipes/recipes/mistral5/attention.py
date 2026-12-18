@@ -11,11 +11,15 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer
-from b12x.attention.qsa._fp8_block128_kv import (
-    _kernel_args as _fp8_kv_kernel_args,
-    _write_fp8_block128_kv_kernel,
+from b12x.attention.qsa import write_fp8_block128_kv
+from b12x.preparation import (
+    MemoryRequirements,
+    PreparationSession,
+    PreparedCall,
+    compile_only_launches,
+    custom_plan,
+    make_fixed_contract,
 )
-from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
@@ -24,12 +28,51 @@ from hyperflare_recipes.components.selected_attention import PreparedSelectedAtt
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
+from ignition.preparation.tuning import declare
 
 from .config import DSAConfig, Mistral5Config
 from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
 
 _DSA_AMAX_FLOOR = 1e-10
+
+
+@dataclass(frozen=True)
+class _FP8KVWriteQuery:
+    """Stride and dtype signature retaining b12x's public FP8 block-128 KV writer."""
+
+    kv_heads: int
+    head_dim: int
+    key_dtype: str
+    slots_dtype: str
+    key_tok_stride: int
+    key_head_stride: int
+    value_tok_stride: int
+    value_head_stride: int
+    kc_page_stride: int
+    kc_tok_stride: int
+    kc_head_stride: int
+    vc_page_stride: int
+    vc_tok_stride: int
+    vc_head_stride: int
+    ks_page_stride: int
+    ks_tok_stride: int
+    ks_head_stride: int
+    vs_page_stride: int
+    vs_tok_stride: int
+    vs_head_stride: int
+
+
+_FP8_KV_WRITE_CONTRACT = make_fixed_contract(
+    component_id="mistral5.fp8_block128_kv_write",
+    query_type=_FP8KVWriteQuery,
+    backend="triton",
+)
+
+
+class _FP8KVWriteState:
+    def __init__(self, programs) -> None:
+        self.__b12x_programs__ = tuple(programs)
 
 
 @triton.jit
@@ -713,7 +756,6 @@ class PreparedSparseMQA:
         self._decl_selected = decl_selected
 
         self._bf16_kv_compiled = None
-        self._fp8_kv_compiled = None
         k_view = scratch.qkv[:, self.q_size : self.q_size + self.kv_size].view(
             self.tokens, self.n_kv_heads, self.head_dim
         )
@@ -721,27 +763,72 @@ class PreparedSparseMQA:
             self.tokens, self.n_kv_heads, self.head_dim
         )
         if cache.fp8_kv_cache:
-            # Retain the compiled b12x FP8 block-128 KV kernel handle so session.freeze() never causes a JIT miss.
+            # Retain b12x's public FP8 block-128 KV Triton kernel across session.tune() and session.freeze().
             assert cache.key_scales is not None and cache.value_scales is not None
-            inactive_slots = torch.full((self.tokens,), -1, dtype=metadata.slots.dtype, device=self.device)
-            fp8_grid2, fp8_warm_args, self._fp8_kv_options = _fp8_kv_kernel_args(
-                k_view,
-                v_view,
-                cache.key_cache,
-                cache.value_cache,
-                cache.key_scales,
-                cache.value_scales,
-                inactive_slots,
-                0.0,
+            fp8_query = _FP8KVWriteQuery(
+                kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                key_dtype=str(k_view.dtype),
+                slots_dtype=str(metadata.slots.dtype),
+                key_tok_stride=int(k_view.stride(0)),
+                key_head_stride=int(k_view.stride(1)),
+                value_tok_stride=int(v_view.stride(0)),
+                value_head_stride=int(v_view.stride(1)),
+                kc_page_stride=int(cache.key_cache.stride(0)),
+                kc_tok_stride=int(cache.key_cache.stride(1)),
+                kc_head_stride=int(cache.key_cache.stride(2)),
+                vc_page_stride=int(cache.value_cache.stride(0)),
+                vc_tok_stride=int(cache.value_cache.stride(1)),
+                vc_head_stride=int(cache.value_cache.stride(2)),
+                ks_page_stride=int(cache.key_scales.stride(0)),
+                ks_tok_stride=int(cache.key_scales.stride(1)),
+                ks_head_stride=int(cache.key_scales.stride(2)),
+                vs_page_stride=int(cache.value_scales.stride(0)),
+                vs_tok_stride=int(cache.value_scales.stride(1)),
+                vs_head_stride=int(cache.value_scales.stride(2)),
             )
-            self._fp8_kv_grid = (fp8_grid2[0], fp8_grid2[1], 1)
-            self._fp8_kv_compiled = prepare_triton(
-                _write_fp8_block128_kv_kernel,
-                fp8_warm_args,
-                self._fp8_kv_grid,
-                **self._fp8_kv_options,
-            ).compiled
-            self._fp8_kv_compiled._init_handles()
+
+            def _materialize_fp8_kv(_sel, _dev) -> _FP8KVWriteState:
+                inactive_slots = torch.full((self.tokens,), -1, dtype=metadata.slots.dtype, device=self.device)
+                with compile_only_launches() as programs:
+                    write_fp8_block128_kv(
+                        k_view,
+                        v_view,
+                        cache.key_cache,
+                        cache.value_cache,
+                        cache.key_scales,
+                        cache.value_scales,
+                        inactive_slots,
+                    )
+                # Issue one inactive-slot launch so the driver module handle loads before session.freeze().
+                write_fp8_block128_kv(
+                    k_view,
+                    v_view,
+                    cache.key_cache,
+                    cache.value_cache,
+                    cache.key_scales,
+                    cache.value_scales,
+                    inactive_slots,
+                )
+                return _FP8KVWriteState(programs)
+
+            fp8_kv_plan = custom_plan(
+                contract=_FP8_KV_WRITE_CONTRACT,
+                query=fp8_query,
+                compile_jobs=lambda _q, _d: (),
+                memory_requirements=lambda _t, _d: MemoryRequirements(),
+                materialize=_materialize_fp8_kv,
+                device=self.device,
+            )
+            declare(
+                session,
+                (
+                    fp8_kv_plan.request(
+                        name=f"{name}.fp8_kv_write",
+                        prepare_call=lambda _st: PreparedCall(run=lambda: None, output=cache.key_cache),
+                    ),
+                ),
+            )
         else:
             self._bf16_kv_grid = (self.tokens, self.n_kv_heads, 1)
             self._bf16_kv_options = dict(
@@ -845,7 +932,7 @@ class PreparedSparseMQA:
         )
         if self.cache.fp8_kv_cache:
             assert self.cache.key_scales is not None and self.cache.value_scales is not None
-            grid2, args, kwargs = _fp8_kv_kernel_args(
+            write_fp8_block128_kv(
                 k_view,
                 v_view,
                 self.cache.key_cache,
@@ -853,9 +940,7 @@ class PreparedSparseMQA:
                 self.cache.key_scales,
                 self.cache.value_scales,
                 slots,
-                0.0,
             )
-            launch_triton(_write_fp8_block128_kv_kernel, self._fp8_kv_compiled, args, (grid2[0], grid2[1], 1), **kwargs)
         else:
             total_slots = int(self.cache.key_cache.shape[0] * PAGE_TOKENS)
             launch_triton(

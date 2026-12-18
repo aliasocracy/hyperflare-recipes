@@ -36,11 +36,10 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.compile_plan import compile_only_launches
 from b12x.attention import dsa_indexer, qsa
 from b12x.attention.qsa import split_row_limit
 from b12x.moe import fused_moe
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
@@ -229,13 +228,14 @@ def _layer_norm_kernel(
     tl.store(out_ptr + row * out_stride + cols, out, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_slots"])
 def _write_bf16_kv_kernel(
     qkv_ptr,
     slot_mapping_ptr,
     key_cache_ptr,
     value_cache_ptr,
     qkv_stride,
+    total_slots,
     Q_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -244,7 +244,7 @@ def _write_bf16_kv_kernel(
     """Write replicated single-head BF16 K and V slices into paged MTP KV caches."""
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
-    if slot < 0:
+    if slot < 0 or slot >= total_slots.to(tl.int64):
         return
     page = slot // PAGE_SIZE
     offset = slot % PAGE_SIZE
@@ -305,7 +305,7 @@ def _dsa_q_quant_scale_kernel(
     tl.store(query_weights_ptr + pid, w * WEIGHTS_SCALE * scale)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_slots"])
 def _dsa_k_norm_quant_write_kernel(
     kw_ptr,
     k_norm_w_ptr,
@@ -314,6 +314,7 @@ def _dsa_k_norm_quant_write_kernel(
     index_k_fp8_ptr,
     index_k_f32_ptr,
     kw_stride,
+    total_slots,
     INDEX_DIM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     NORM_EPS: tl.constexpr,
@@ -323,7 +324,7 @@ def _dsa_k_norm_quant_write_kernel(
     """Apply k_norm LayerNorm, quantize to FP8 with power-of-two FP32 scale, and write planar index page."""
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
-    if slot < 0:
+    if slot < 0 or slot >= total_slots.to(tl.int64):
         return
     d = tl.arange(0, INDEX_DIM)
     k = tl.load(kw_ptr + row * kw_stride + d).to(tl.float32)
@@ -366,13 +367,14 @@ def _sigmoid_bias_topk_kernel(
     BIAS_IN_LOGIT_SPACE: tl.constexpr,
     MASK_INACTIVE: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     """Normalized sigmoid routing with load-balancing bias and optional inactive-row masking."""
     row = tl.program_id(0).to(tl.int64)
     if MASK_INACTIVE:
         pos = tl.load(positions_ptr + row)
         if pos < 0:
-            k_idx = tl.arange(0, 16)
+            k_idx = tl.arange(0, BLOCK_K)
             k_mask = k_idx < TOP_K
             tl.store(topk_ids_ptr + row * TOP_K + k_idx, -1, mask=k_mask)
             tl.store(topk_weights_ptr + row * TOP_K + k_idx, 0.0, mask=k_mask)
@@ -724,7 +726,11 @@ class MTPMetadata:
         indexer_page_table = (
             page_table
             if batch_rows == rows
-            else torch.full((rows, max_pages), -1, dtype=torch.int32, device=dev)
+            else (
+                page_table[:1].expand(rows, max_pages)
+                if batch_rows == 1
+                else torch.full((rows, max_pages), -1, dtype=torch.int32, device=dev)
+            )
         )
         request_ids = (
             torch.arange(rows, dtype=torch.int32, device=dev)
@@ -739,6 +745,10 @@ class MTPMetadata:
             cache_lengths=torch.zeros((rows,), dtype=torch.int32, device=dev),
             request_ids=request_ids,
         )
+
+    @property
+    def shared_page_table(self) -> bool:
+        return self.indexer_page_table.stride(0) == 0
 
     @classmethod
     def for_decode_batch(
@@ -848,7 +858,293 @@ def _ensure_clamped_relu2_experts(
     return experts
 
 
-class _MTPLane:
+class _MTPCacheWriteLane:
+    """Fixed-capacity cache-write MTP lane for KV and DSA index absorption."""
+
+    def __init__(
+        self,
+        *,
+        rows: int,
+        config: Mistral5Config,
+        mtp_cfg: MTPConfig,
+        dsa_cfg: DSAConfig,
+        weights: MTPWeights,
+        tok_embeddings: torch.Tensor,
+        pool: MTPPool,
+        shard: TensorParallelShard,
+        session: PreparationSession,
+        workspace: ScratchArena,
+        all_reduce: Callable[[torch.Tensor], torch.Tensor] | None,
+        activation_mode: str,
+        name: str,
+        slot_mapping: torch.Tensor | None = None,
+    ) -> None:
+        self.rows = rows
+        self.config = config
+        self.mtp_cfg = mtp_cfg
+        self.dsa_cfg = dsa_cfg
+        self.weights = weights
+        self.pool = pool
+        self.shard = shard
+        self.all_reduce = all_reduce
+
+        device = pool.device
+        dim = config.dim
+        head_dim = config.head_dim
+        local_q_heads = weights.attention.local_q_heads
+        q_size = weights.attention.q_size
+        kv_size = weights.attention.kv_size
+        qkv_width = q_size + 2 * kv_size
+        col_start, col_end = shard.partition(2 * dim, alignment=32)
+        local_fused_dim = col_end - col_start
+        idx_heads = dsa_cfg.n_heads
+        idx_dim = dsa_cfg.head_dim
+        assert weights.attention.indexer is not None
+
+        self.dim = dim
+        self.head_dim = head_dim
+        self.local_q_heads = local_q_heads
+        self.q_size = q_size
+        self.col_start = col_start
+        self.col_end = col_end
+        self.apply_megatron_norm = mtp_cfg.norm_strategy == "megatron"
+
+        self.token_ids = torch.zeros((rows,), dtype=torch.int64, device=device)
+        self.input_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self.embedded = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self.fused_in = torch.zeros((rows, local_fused_dim), dtype=torch.bfloat16, device=device)
+        self.residual = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self.normed = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self.qkv = torch.zeros((rows, qkv_width), dtype=torch.bfloat16, device=device)
+        self.kw_idx = torch.zeros((rows, idx_dim + idx_heads), dtype=torch.bfloat16, device=device)
+        self.slot_mapping = (
+            torch.full((rows,), -1, dtype=torch.int64, device=device)
+            if slot_mapping is None
+            else slot_mapping
+        )
+        self._index_k_fp8 = pool.index_k_cache.view(torch.float8_e4m3fn)
+        self._index_k_f32 = pool.index_k_cache.view(torch.float32)
+
+        self.embedding = PreparedEmbedding(
+            tok_embeddings, self.token_ids, self.embedded, session=session, name=f"{name}.embed"
+        )
+        self.mtp_linear = prepare_projection(
+            self.fused_in,
+            weights.linear,
+            self.residual,
+            session=session,
+            name=f"{name}.mtp_linear",
+            workspace=workspace,
+            activation_mode=activation_mode,
+        )
+        self.qkv_proj = prepare_projection(
+            self.normed,
+            weights.attention.qkv_proj,
+            self.qkv,
+            session=session,
+            name=f"{name}.qkv",
+            workspace=workspace,
+            activation_mode=activation_mode,
+        )
+        self.idx_wk_weights = UnquantizedProjection(
+            self.normed,
+            weights.attention.indexer.wk_weights_proj,
+            self.kw_idx,
+            session=session,
+            name=f"{name}.idx_wk_weights",
+        )
+
+        dim_block = triton.next_power_of_2(dim)
+        head_block = triton.next_power_of_2(head_dim)
+        dummy_norm = weights.norm_e if weights.norm_e is not None else weights.norm
+        dummy_norm_h = weights.norm_h if weights.norm_h is not None else weights.norm
+        self._dummy_norm_e = dummy_norm
+        self._dummy_norm_h = dummy_norm_h
+
+        self._megatron_opts = dict(
+            DIM=dim,
+            COL_START=col_start,
+            COL_END=col_end,
+            EPS=config.norm_eps,
+            APPLY_NORM=self.apply_megatron_norm,
+            BLOCK=dim_block,
+            num_warps=8,
+        )
+        self._megatron_prog = prepare_triton(
+            _megatron_norm_concat_kernel,
+            (
+                self.embedded,
+                self.input_hidden,
+                dummy_norm,
+                dummy_norm_h,
+                self.fused_in,
+                self.embedded.stride(0),
+                self.input_hidden.stride(0),
+                self.fused_in.stride(0),
+            ),
+            (rows, 1, 1),
+            **self._megatron_opts,
+        ).compiled
+
+        self._rms_dim_opts = dict(DIM=dim, EPS=config.norm_eps, BLOCK=dim_block, num_warps=8)
+        self._rms_dim_prog = prepare_triton(
+            _rms_norm_kernel,
+            (self.residual, weights.attention_norm, self.normed, self.residual.stride(0), self.normed.stride(0)),
+            (rows, 1, 1),
+            **self._rms_dim_opts,
+        ).compiled
+
+        total_slots = int(pool.num_pages * MTP_PAGE_SIZE)
+        self._write_kv_opts = dict(
+            Q_SIZE=q_size,
+            HEAD_DIM=head_dim,
+            PAGE_SIZE=MTP_PAGE_SIZE,
+            BLOCK_D=head_block,
+            num_warps=4,
+        )
+        self._write_kv_prog = prepare_triton(
+            _write_bf16_kv_kernel,
+            (
+                self.qkv,
+                self.slot_mapping,
+                pool.key_cache,
+                pool.value_cache,
+                self.qkv.stride(0),
+                total_slots,
+            ),
+            (rows, 1, 1),
+            **self._write_kv_opts,
+        ).compiled
+
+        self._dsa_k_opts = dict(
+            INDEX_DIM=idx_dim,
+            PAGE_SIZE=MTP_PAGE_SIZE,
+            NORM_EPS=dsa_cfg.norm_eps,
+            AMAX_FLOOR=MTP_DSA_AMAX_FLOOR,
+            FP8_MAX=_FP8_E4M3_MAX,
+            num_warps=4,
+        )
+        self._dsa_k_prog = prepare_triton(
+            _dsa_k_norm_quant_write_kernel,
+            (
+                self.kw_idx,
+                weights.attention.indexer.k_norm_weight,
+                weights.attention.indexer.k_norm_bias,
+                self.slot_mapping,
+                self._index_k_fp8,
+                self._index_k_f32,
+                self.kw_idx.stride(0),
+                total_slots,
+            ),
+            (rows, 1, 1),
+            **self._dsa_k_opts,
+        ).compiled
+
+    def rebind_pool(self, pool: MTPPool) -> None:
+        """Bind replacement BF16 KV and FP8 DSA index pool views."""
+        self.pool = pool
+        self._index_k_fp8 = pool.index_k_cache.view(torch.float8_e4m3fn)
+        self._index_k_f32 = pool.index_k_cache.view(torch.float32)
+
+    def _reduce(self, tensor: torch.Tensor) -> None:
+        if self.shard.world_size > 1:
+            assert self.all_reduce is not None
+            reduced = self.all_reduce(tensor)
+            if reduced is not tensor:
+                tensor.copy_(reduced)
+
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        """Return disposable CUDA scratch buffers overwritten on every cache-write call."""
+        tensors = (
+            self.token_ids,
+            self.input_hidden,
+            self.embedded,
+            self.fused_in,
+            self.residual,
+            self.normed,
+            self.qkv,
+            self.kw_idx,
+            self.slot_mapping,
+        )
+        return [t for t in tensors if t.is_cuda]
+
+    def run_cache_write(self) -> None:
+        """Populate MTP BF16 KV and FP8 DSA index K caches for the bound lane inputs."""
+        self.embedding(self.token_ids)
+        launch_triton(
+            _megatron_norm_concat_kernel,
+            self._megatron_prog,
+            (
+                self.embedded,
+                self.input_hidden,
+                self._dummy_norm_e,
+                self._dummy_norm_h,
+                self.fused_in,
+                self.embedded.stride(0),
+                self.input_hidden.stride(0),
+                self.fused_in.stride(0),
+            ),
+            (self.rows, 1, 1),
+            **self._megatron_opts,
+        )
+        self.mtp_linear(self.fused_in)
+        self._reduce(self.residual)
+
+        # Pre-attention RMSNorm.
+        launch_triton(
+            _rms_norm_kernel,
+            self._rms_dim_prog,
+            (
+                self.residual,
+                self.weights.attention_norm,
+                self.normed,
+                self.residual.stride(0),
+                self.normed.stride(0),
+            ),
+            (self.rows, 1, 1),
+            **self._rms_dim_opts,
+        )
+
+        total_slots = int(self.pool.num_pages * MTP_PAGE_SIZE)
+        # QKV projection and paged BF16 KV write.
+        self.qkv_proj(self.normed)
+        launch_triton(
+            _write_bf16_kv_kernel,
+            self._write_kv_prog,
+            (
+                self.qkv,
+                self.slot_mapping,
+                self.pool.key_cache,
+                self.pool.value_cache,
+                self.qkv.stride(0),
+                total_slots,
+            ),
+            (self.rows, 1, 1),
+            **self._write_kv_opts,
+        )
+
+        # Indexer K + weights projection and planar FP8 index K write.
+        self.idx_wk_weights(self.normed)
+        assert self.weights.attention.indexer is not None
+        launch_triton(
+            _dsa_k_norm_quant_write_kernel,
+            self._dsa_k_prog,
+            (
+                self.kw_idx,
+                self.weights.attention.indexer.k_norm_weight,
+                self.weights.attention.indexer.k_norm_bias,
+                self.slot_mapping,
+                self._index_k_fp8,
+                self._index_k_f32,
+                self.kw_idx.stride(0),
+                total_slots,
+            ),
+            (self.rows, 1, 1),
+            **self._dsa_k_opts,
+        )
+
+
+class _MTPLane(_MTPCacheWriteLane):
     """Fixed-capacity prepared MTP execution lane (decode batch or prefill chunk)."""
 
     def __init__(
@@ -872,26 +1168,33 @@ class _MTPLane:
         activation_mode: str,
         name: str,
     ) -> None:
-        self.rows = rows
         self.mode = mode
         self.max_pages = max_pages
-        self.config = config
-        self.mtp_cfg = mtp_cfg
-        self.dsa_cfg = dsa_cfg
-        self.weights = weights
-        self.pool = pool
-        self.shard = shard
-        self.all_reduce = all_reduce
-
         device = pool.device
+        self.metadata = MTPMetadata.allocate(
+            rows, max_pages, device, batch=rows if mode == "decode" else 1
+        )
+        super().__init__(
+            rows=rows,
+            config=config,
+            mtp_cfg=mtp_cfg,
+            dsa_cfg=dsa_cfg,
+            weights=weights,
+            tok_embeddings=tok_embeddings,
+            pool=pool,
+            shard=shard,
+            session=session,
+            workspace=workspace,
+            all_reduce=all_reduce,
+            activation_mode=activation_mode,
+            name=name,
+            slot_mapping=self.metadata.slot_mapping,
+        )
+
         dim = config.dim
         head_dim = config.head_dim
         local_q_heads = weights.attention.local_q_heads
         q_size = weights.attention.q_size
-        kv_size = weights.attention.kv_size
-        qkv_width = q_size + 2 * kv_size
-        col_start, col_end = shard.partition(2 * dim, alignment=32)
-        local_fused_dim = col_end - col_start
         moe_cfg = config.moe
         latent_dim = moe_cfg.expert_latent_dim
         shared_inter = weights.ffn.shared_experts.w1.shape[0] if isinstance(
@@ -903,34 +1206,17 @@ class _MTPLane:
         assert weights.attention.indexer is not None
         assert isinstance(weights.ffn, LatentMoEWeights)
 
-        self.dim = dim
-        self.head_dim = head_dim
-        self.local_q_heads = local_q_heads
-        self.q_size = q_size
-        self.col_start = col_start
-        self.col_end = col_end
-        self.apply_megatron_norm = mtp_cfg.norm_strategy == "megatron"
         self.softmax_scale = head_dim**-0.5
         self.splits = _select_qsa_splits(rows, kv_heads=1, selection_width=topk)
         self.direct_kv_warps = 2
 
-        # Fixed caller-owned activation and metadata buffers.
-        self.token_ids = torch.zeros((rows,), dtype=torch.int64, device=device)
-        self.input_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.embedded = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.fused_in = torch.zeros((rows, local_fused_dim), dtype=torch.bfloat16, device=device)
-        self.residual = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.normed = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
         self.shortcut_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-
-        self.qkv = torch.zeros((rows, qkv_width), dtype=torch.bfloat16, device=device)
         self.q_contig = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
         self.attn_heads_out = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
         self.attn_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
 
         self.q_idx_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
         self.q_idx = torch.zeros((rows, idx_heads * idx_dim), dtype=torch.bfloat16, device=device)
-        self.kw_idx = torch.zeros((rows, idx_dim + idx_heads), dtype=torch.bfloat16, device=device)
         self.q_idx_fp8 = torch.zeros((rows, idx_heads, idx_dim), dtype=torch.float8_e4m3fn, device=device)
         self.query_weights = torch.zeros((rows, idx_heads), dtype=torch.float32, device=device)
         self.selected_positions = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
@@ -961,34 +1247,6 @@ class _MTPLane:
         self.shared_scratch = UngatedMLPScratch.allocate(rows, dim, shared_inter, device)
         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
 
-        self.metadata = MTPMetadata.allocate(
-            rows, max_pages, device, batch=rows if mode == "decode" else 1
-        )
-        self._index_k_fp8 = pool.index_k_cache.view(torch.float8_e4m3fn)
-        self._index_k_f32 = pool.index_k_cache.view(torch.float32)
-
-        # Prepared embedding and projections.
-        self.embedding = PreparedEmbedding(
-            tok_embeddings, self.token_ids, self.embedded, session=session, name=f"{name}.embed"
-        )
-        self.mtp_linear = prepare_projection(
-            self.fused_in,
-            weights.linear,
-            self.residual,
-            session=session,
-            name=f"{name}.mtp_linear",
-            workspace=workspace,
-            activation_mode=activation_mode,
-        )
-        self.qkv_proj = prepare_projection(
-            self.normed,
-            weights.attention.qkv_proj,
-            self.qkv,
-            session=session,
-            name=f"{name}.qkv",
-            workspace=workspace,
-            activation_mode=activation_mode,
-        )
         self.wo_proj = prepare_projection(
             self.attn_heads_out.view(rows, q_size),
             weights.attention.wo,
@@ -1006,13 +1264,6 @@ class _MTPLane:
             name=f"{name}.idx_wq_b",
             workspace=workspace,
             activation_mode=activation_mode,
-        )
-        self.idx_wk_weights = UnquantizedProjection(
-            self.normed,
-            weights.attention.indexer.wk_weights_proj,
-            self.kw_idx,
-            session=session,
-            name=f"{name}.idx_wk_weights",
         )
         self.router_proj = UnquantizedProjection(
             self.shortcut_in,
@@ -1112,51 +1363,15 @@ class _MTPLane:
                 direct_kv_warps=self.direct_kv_warps,
             )
 
-        # Prepare Triton kernels for allocation-free CUDA-graph replay.
         dim_block = triton.next_power_of_2(dim)
         latent_block = triton.next_power_of_2(latent_dim)
-        head_block = triton.next_power_of_2(head_dim)
         expert_block = triton.next_power_of_2(moe_cfg.num_experts)
-        dummy_norm = weights.norm_e if weights.norm_e is not None else weights.norm
-        dummy_norm_h = weights.norm_h if weights.norm_h is not None else weights.norm
+        topk_block = triton.next_power_of_2(moe_cfg.num_experts_per_tok)
         dummy_bias = (
             weights.ffn.router_biases
             if weights.ffn.router_biases is not None
             else self.router_logits[0]
         )
-
-        self._megatron_opts = dict(
-            DIM=dim,
-            COL_START=col_start,
-            COL_END=col_end,
-            EPS=config.norm_eps,
-            APPLY_NORM=self.apply_megatron_norm,
-            BLOCK=dim_block,
-            num_warps=8,
-        )
-        self._megatron_prog = prepare_triton(
-            _megatron_norm_concat_kernel,
-            (
-                self.embedded,
-                self.input_hidden,
-                dummy_norm,
-                dummy_norm_h,
-                self.fused_in,
-                self.embedded.stride(0),
-                self.input_hidden.stride(0),
-                self.fused_in.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._megatron_opts,
-        ).compiled
-
-        self._rms_dim_opts = dict(DIM=dim, EPS=config.norm_eps, BLOCK=dim_block, num_warps=8)
-        self._rms_dim_prog = prepare_triton(
-            _rms_norm_kernel,
-            (self.residual, weights.attention_norm, self.normed, self.residual.stride(0), self.normed.stride(0)),
-            (rows, 1, 1),
-            **self._rms_dim_opts,
-        ).compiled
 
         self._rms_latent_opts = dict(DIM=latent_dim, EPS=config.norm_eps, BLOCK=latent_block, num_warps=4)
         self._rms_latent_prog = prepare_triton(
@@ -1221,26 +1436,6 @@ class _MTPLane:
             **self._ln_q_opts,
         ).compiled
 
-        self._write_kv_opts = dict(
-            Q_SIZE=q_size,
-            HEAD_DIM=head_dim,
-            PAGE_SIZE=MTP_PAGE_SIZE,
-            BLOCK_D=head_block,
-            num_warps=4,
-        )
-        self._write_kv_prog = prepare_triton(
-            _write_bf16_kv_kernel,
-            (
-                self.qkv,
-                self.metadata.slot_mapping,
-                pool.key_cache,
-                pool.value_cache,
-                self.qkv.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._write_kv_opts,
-        ).compiled
-
         q_copy_block = 256
         self._extract_q_grid = (rows, triton.cdiv(q_size, q_copy_block), 1)
         self._extract_q_opts = dict(Q_SIZE=q_size, BLOCK=q_copy_block, num_warps=4)
@@ -1273,29 +1468,6 @@ class _MTPLane:
             **self._dsa_q_opts,
         ).compiled
 
-        self._dsa_k_opts = dict(
-            INDEX_DIM=idx_dim,
-            PAGE_SIZE=MTP_PAGE_SIZE,
-            NORM_EPS=dsa_cfg.norm_eps,
-            AMAX_FLOOR=MTP_DSA_AMAX_FLOOR,
-            FP8_MAX=_FP8_E4M3_MAX,
-            num_warps=4,
-        )
-        self._dsa_k_prog = prepare_triton(
-            _dsa_k_norm_quant_write_kernel,
-            (
-                self.kw_idx,
-                weights.attention.indexer.k_norm_weight,
-                weights.attention.indexer.k_norm_bias,
-                self.metadata.slot_mapping,
-                self._index_k_fp8,
-                self._index_k_f32,
-                self.kw_idx.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._dsa_k_opts,
-        ).compiled
-
         self._router_opts = dict(
             NUM_EXPERTS=moe_cfg.num_experts,
             TOP_K=moe_cfg.num_experts_per_tok,
@@ -1304,6 +1476,7 @@ class _MTPLane:
             BIAS_IN_LOGIT_SPACE=(moe_cfg.router_bias_space == "logit"),
             MASK_INACTIVE=True,
             BLOCK_E=expert_block,
+            BLOCK_K=topk_block,
             num_warps=4,
         )
         self._router_prog = prepare_triton(
@@ -1320,95 +1493,51 @@ class _MTPLane:
             **self._router_opts,
         ).compiled
 
-        self._dummy_norm_e = dummy_norm
-        self._dummy_norm_h = dummy_norm_h
         self._dummy_bias = dummy_bias
 
     def rebind_pool(self, pool: MTPPool) -> None:
         """Bind replacement BF16 KV and FP8 DSA index pool views."""
-        self.pool = pool
-        self._index_k_fp8 = pool.index_k_cache.view(torch.float8_e4m3fn)
-        self._index_k_f32 = pool.index_k_cache.view(torch.float32)
+        super().rebind_pool(pool)
         self.dsa.rebind_cache(pool.index_k_cache)
 
-    def _reduce(self, tensor: torch.Tensor) -> None:
-        if self.shard.world_size > 1:
-            assert self.all_reduce is not None
-            reduced = self.all_reduce(tensor)
-            if reduced is not tensor:
-                tensor.copy_(reduced)
-
-    def run_cache_write(self) -> None:
-        """Populate MTP BF16 KV and FP8 DSA index K caches for the bound lane inputs."""
-        self.embedding(self.token_ids)
-        launch_triton(
-            _megatron_norm_concat_kernel,
-            self._megatron_prog,
-            (
-                self.embedded,
-                self.input_hidden,
-                self._dummy_norm_e,
-                self._dummy_norm_h,
-                self.fused_in,
-                self.embedded.stride(0),
-                self.input_hidden.stride(0),
-                self.fused_in.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._megatron_opts,
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        """Return disposable CUDA scratch buffers, excluding persistent constant ``request_ids``."""
+        tensors = super().disposable_tensors()
+        extra = (
+            self.shortcut_in,
+            self.q_contig,
+            self.attn_heads_out,
+            self.attn_out,
+            self.q_idx_in,
+            self.q_idx,
+            self.q_idx_fp8,
+            self.query_weights,
+            self.selected_positions,
+            self.partial_output,
+            self.partial_lse,
+            self.router_logits,
+            self.topk_ids,
+            self.topk_weights,
+            self.latent_in,
+            self.routed_latent,
+            self.routed_normed,
+            self.routed_out,
+            self.shared_scratch.projected,
+            self.shared_scratch.intermediate,
+            self.shared_scratch.output,
+            self.output_hidden,
+            self.logits,
+            self.draft_tokens_step,
+            # Exclude metadata.request_ids: initialized once to arange(rows) for decode and never rewritten per call.
+            self.metadata.positions,
+            self.metadata.page_table,
+            self.metadata.indexer_page_table,
+            self.metadata.cache_lengths,
         )
-        self.mtp_linear(self.fused_in)
-        self._reduce(self.residual)
-
-        # Pre-attention RMSNorm.
-        launch_triton(
-            _rms_norm_kernel,
-            self._rms_dim_prog,
-            (
-                self.residual,
-                self.weights.attention_norm,
-                self.normed,
-                self.residual.stride(0),
-                self.normed.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._rms_dim_opts,
-        )
-
-        # QKV projection and paged BF16 KV write.
-        self.qkv_proj(self.normed)
-        launch_triton(
-            _write_bf16_kv_kernel,
-            self._write_kv_prog,
-            (
-                self.qkv,
-                self.metadata.slot_mapping,
-                self.pool.key_cache,
-                self.pool.value_cache,
-                self.qkv.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._write_kv_opts,
-        )
-
-        # Indexer K + weights projection and planar FP8 index K write.
-        self.idx_wk_weights(self.normed)
-        assert self.weights.attention.indexer is not None
-        launch_triton(
-            _dsa_k_norm_quant_write_kernel,
-            self._dsa_k_prog,
-            (
-                self.kw_idx,
-                self.weights.attention.indexer.k_norm_weight,
-                self.weights.attention.indexer.k_norm_bias,
-                self.metadata.slot_mapping,
-                self._index_k_fp8,
-                self._index_k_f32,
-                self.kw_idx.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._dsa_k_opts,
-        )
+        for item in extra:
+            if isinstance(item, torch.Tensor) and item.is_cuda:
+                tensors.append(item)
+        return tensors
 
     def run_full(self, *, compute_logits: bool = True) -> None:
         """Run the complete 1-layer MTP forward pass into fixed lane output buffers."""
@@ -1599,6 +1728,7 @@ class PreparedMistral5MTP:
         *,
         max_batch_size: int = 8,
         max_prefill_tokens: int = 256,
+        max_absorb_tokens: int | None = None,
         max_pages_per_seq: int = 64,
         default_depth: int = MTP_DEFAULT_DEPTH,
         shard: TensorParallelShard | None = None,
@@ -1627,6 +1757,8 @@ class PreparedMistral5MTP:
             raise ValueError("PreparedMistral5MTP requires DSA indexer weights")
         if max_batch_size <= 0 or max_prefill_tokens <= 0 or max_pages_per_seq <= 0 or default_depth <= 0:
             raise ValueError("MTP capacities and depth must be positive integers")
+        if max_absorb_tokens is not None and (type(max_absorb_tokens) is not int or max_absorb_tokens <= 0):
+            raise ValueError("max_absorb_tokens must be a positive integer or None")
 
         tp_shard = TensorParallelShard(0, 1) if shard is None else shard
         if tp_shard.world_size > 1 and all_reduce is None:
@@ -1703,6 +1835,25 @@ class PreparedMistral5MTP:
             activation_mode=activation_mode,
             name=f"{name}.prefill",
         )
+        self._absorb: _MTPCacheWriteLane | None = (
+            _MTPCacheWriteLane(
+                rows=max_absorb_tokens,
+                config=config,
+                mtp_cfg=mtp_cfg,
+                dsa_cfg=dsa_cfg,
+                weights=weights,
+                tok_embeddings=tok_embeddings,
+                pool=pool,
+                shard=tp_shard,
+                session=active_session,
+                workspace=self.workspace,
+                all_reduce=all_reduce,
+                activation_mode=activation_mode,
+                name=f"{name}.absorb",
+            )
+            if max_absorb_tokens is not None and max_absorb_tokens < self.max_prefill_tokens
+            else None
+        )
 
         # Full-vocab staging buffer when vocab_all_gather is used on TP > 1.
         self._full_logits: torch.Tensor | None = None
@@ -1723,7 +1874,7 @@ class PreparedMistral5MTP:
         # Prepare rollout and batch-absorption helper Triton kernels.
         self._init_rollout_cache: dict[tuple[int, int], object] = {}
         self._advance_rollout_cache: dict[tuple[int, bool], object] = {}
-        self._pack_absorb_cache: dict[tuple[int, int, int], object] = {}
+        self._pack_absorb_cache: dict[tuple[int, int, int, int], object] = {}
         # Pre-warm the canonical full-batch rollout kernels immediately so CUDA graph capture never compiles.
         self._get_init_rollout_prog(self.max_batch_size, self.max_pages_per_seq)
         self._get_advance_rollout_prog(self.max_batch_size, True)
@@ -1746,10 +1897,23 @@ class PreparedMistral5MTP:
         self.close()
 
     def rebind_pool(self, pool: MTPPool) -> None:
-        """Bind replacement BF16 KV and FP8 DSA index cache views across both lanes."""
+        """Bind replacement BF16 KV and FP8 DSA index cache views across all lanes."""
         self.pool = pool
         self._decode.rebind_pool(pool)
         self._prefill.rebind_pool(pool)
+        if self._absorb is not None:
+            self._absorb.rebind_pool(pool)
+
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        """Return disposable CUDA scratch buffers owned by this MTP drafter for export zero-ranging."""
+        tensors: list[torch.Tensor] = []
+        for lane in (self._decode, self._prefill, self._absorb):
+            if lane is not None:
+                tensors.extend(lane.disposable_tensors())
+        for item in (self._full_logits, self._rollout_draft_tokens, self._rollout_hidden):
+            if isinstance(item, torch.Tensor) and item.is_cuda:
+                tensors.append(item)
+        return tensors
 
     def _get_init_rollout_prog(self, src_batch: int, src_pages: int):
         key = (src_batch, src_pages)
@@ -1901,8 +2065,9 @@ class PreparedMistral5MTP:
         # Broadcast single-sequence page table into prefill lane metadata.
         lane.metadata.page_table.fill_(-1)
         lane.metadata.page_table[0, :pages_avail].copy_(pt_1d)
-        lane.metadata.indexer_page_table.fill_(-1)
-        lane.metadata.indexer_page_table[:, :pages_avail].copy_(pt_1d.unsqueeze(0))
+        if not lane.metadata.shared_page_table:
+            lane.metadata.indexer_page_table.fill_(-1)
+            lane.metadata.indexer_page_table[:, :pages_avail].copy_(pt_1d.unsqueeze(0))
         lane.metadata.request_ids.zero_()
 
         out_hidden = (
@@ -2000,14 +2165,20 @@ class PreparedMistral5MTP:
         if int(page_tables.shape[0]) != batch or src_pages > self.max_pages_per_seq:
             raise ValueError("absorb_batch page_tables shape mismatch")
 
-        lane = self._prefill
-        key = (batch, width, src_pages)
+        total_tokens = batch * width
+        lane: _MTPCacheWriteLane = (
+            self._absorb
+            if (self._absorb is not None and total_tokens <= self._absorb.rows)
+            else self._prefill
+        )
+        lane_rows = lane.rows
+        key = (lane_rows, batch, width, src_pages)
         entry = self._pack_absorb_cache.get(key)
         if entry is None:
             opts = dict(
                 BATCH=batch,
                 WIDTH=width,
-                MAX_TOKENS=self.max_prefill_tokens,
+                MAX_TOKENS=lane_rows,
                 DIM=self.config.dim,
                 MAX_PAGES=src_pages,
                 PAGE_SIZE=MTP_PAGE_SIZE,
@@ -2024,14 +2195,14 @@ class PreparedMistral5MTP:
                     page_tables,
                     lane.token_ids,
                     lane.input_hidden,
-                    lane.metadata.slot_mapping,
+                    lane.slot_mapping,
                     token_ids.stride(0),
                     token_ids.stride(1),
                     hidden_states.stride(0),
                     hidden_states.stride(1),
                     page_tables.stride(0),
                 ),
-                (self.max_prefill_tokens, 1, 1),
+                (lane_rows, 1, 1),
                 **opts,
             ).compiled
             entry = (prog, opts)
@@ -2048,14 +2219,14 @@ class PreparedMistral5MTP:
                 page_tables,
                 lane.token_ids,
                 lane.input_hidden,
-                lane.metadata.slot_mapping,
+                lane.slot_mapping,
                 token_ids.stride(0),
                 token_ids.stride(1),
                 hidden_states.stride(0),
                 hidden_states.stride(1),
                 page_tables.stride(0),
             ),
-            (self.max_prefill_tokens, 1, 1),
+            (lane_rows, 1, 1),
             **opts,
         )
         lane.run_cache_write()

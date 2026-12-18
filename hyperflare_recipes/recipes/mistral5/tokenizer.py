@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import regex as re
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, pre_tokenizers, processors
 from tokenizers.models import BPE
 
@@ -253,78 +252,3 @@ def runtime_assets(
     if template is not None:
         assets["chat_template"] = verified_file_asset(Path(template))
     return assets
-
-
-class TekkenOracle:
-    """Direct Python Tekken BPE encoder/decoder built from ``tekken.json``."""
-
-    def __init__(self, snapshot: str | Path) -> None:
-        data = _load_tekken_payload(snapshot)
-        pattern, vocab_size, num_special, special_tokens, bpe_ranks = _parse_tekken_tables(data)
-        self.vocab_size = vocab_size
-        self.num_special = num_special
-        self.pattern = re.compile(pattern)
-        self.bpe_ranks = bpe_ranks
-        self.special_to_id: dict[str, int] = {entry["token_str"]: int(entry["rank"]) for entry in special_tokens}
-        self.id_to_special: dict[int, str] = {int(entry["rank"]): entry["token_str"] for entry in special_tokens}
-        self.id_is_control: dict[int, bool] = {
-            int(entry["rank"]): bool(entry.get("is_control", True)) for entry in special_tokens
-        }
-        self.id_to_bytes: dict[int, bytes] = {rank + num_special: raw for raw, rank in bpe_ranks.items()}
-        # Longest-first alternation matches Tekken's special-token splitting semantics.
-        ordered_specials = sorted(self.special_to_id.keys(), key=len, reverse=True)
-        self._special_regex = re.compile("|".join(re.escape(tok) for tok in ordered_specials))
-
-    def _bpe_encode_bytes(self, piece: bytes) -> list[int]:
-        if piece in self.bpe_ranks:
-            return [self.bpe_ranks[piece] + self.num_special]
-        parts = [bytes([b]) for b in piece]
-        while len(parts) >= 2:
-            best_rank: int | None = None
-            best_idx = -1
-            for i in range(len(parts) - 1):
-                merged = parts[i] + parts[i + 1]
-                rank = self.bpe_ranks.get(merged)
-                if rank is not None and (best_rank is None or rank < best_rank):
-                    best_rank = rank
-                    best_idx = i
-            if best_rank is None:
-                break
-            parts[best_idx : best_idx + 2] = [parts[best_idx] + parts[best_idx + 1]]
-        return [self.bpe_ranks[p] + self.num_special for p in parts]
-
-    def encode(self, text: str, *, allow_special: bool = True) -> list[int]:
-        if not text:
-            return []
-        ids: list[int] = []
-        pos = 0
-        if allow_special:
-            for match in self._special_regex.finditer(text):
-                if match.start() > pos:
-                    for piece in self.pattern.findall(text[pos : match.start()]):
-                        ids.extend(self._bpe_encode_bytes(piece.encode("utf-8")))
-                ids.append(self.special_to_id[match.group(0)])
-                pos = match.end()
-        if pos < len(text):
-            for piece in self.pattern.findall(text[pos:]):
-                ids.extend(self._bpe_encode_bytes(piece.encode("utf-8")))
-        return ids
-
-    def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
-        out: list[str] = []
-        byte_buf = bytearray()
-
-        def flush() -> None:
-            if byte_buf:
-                out.append(byte_buf.decode("utf-8", errors="replace"))
-                byte_buf.clear()
-
-        for token_id in token_ids:
-            if token_id < self.num_special:
-                flush()
-                if not skip_special_tokens or not self.id_is_control[token_id]:
-                    out.append(self.id_to_special[token_id])
-            else:
-                byte_buf.extend(self.id_to_bytes[token_id])
-        flush()
-        return "".join(out)

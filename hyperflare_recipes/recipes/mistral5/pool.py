@@ -189,6 +189,7 @@ class Mistral5StatePool(PagedStateStorage):
     shard: TensorParallelShard | None
     speculative_tokens: int
     include_mtp: bool
+    mtp_trailing_pages: bool = False
 
     @classmethod
     def for_model(
@@ -224,6 +225,7 @@ class Mistral5StatePool(PagedStateStorage):
             shard=shard,
             speculative_tokens=speculative_tokens,
             include_mtp=include_mtp,
+            mtp_trailing_pages=bool(mtp_trailing_pages),
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -351,6 +353,58 @@ class Mistral5StatePool(PagedStateStorage):
         for slot in slot_ids:
             self.backing[slot].zero_()
 
+    def _lookup_physical_page(self, table: torch.Tensor, idx: int, logical_page: int, label: str) -> int:
+        if not (0 <= logical_page < int(table.shape[1])):
+            raise ValueError(f"{label} logical page {logical_page} out of table width {int(table.shape[1])}")
+        physical_page = int(table[idx, logical_page].item())
+        if not (0 <= physical_page < self.num_pages):
+            raise ValueError(f"Invalid {label} physical page {physical_page} for logical page {logical_page}")
+        return physical_page
+
+    def _transfer_partial_pages(
+        self,
+        *,
+        idx: int,
+        saved_slot: int,
+        consumed: int,
+        page_tables: torch.Tensor,
+        draft_page_tables: torch.Tensor | None,
+        snapshot: bool,
+    ) -> None:
+        if consumed > 0 and consumed % PAGE_TOKENS != 0:
+            logical_page = consumed // PAGE_TOKENS
+            physical_page = self._lookup_physical_page(page_tables, idx, logical_page, "target")
+            for name, page_plane in self.target_partial_pages():
+                if snapshot:
+                    self.region(name)[saved_slot].copy_(page_plane[physical_page])
+                else:
+                    page_plane[physical_page].copy_(self.region(name)[saved_slot])
+        if draft_page_tables is None:
+            return
+        if self.mtp_trailing_pages:
+            # Match PreparedStateTransfer's shifted two-page trailing draft contract.
+            for part in (0, 1):
+                logical = consumed // PAGE_TOKENS + part - 1
+                active = consumed > 1 and logical >= 0 and (part == 0 or consumed % PAGE_TOKENS >= 2)
+                if not active:
+                    continue
+                physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
+                for name, page_plane in self.draft_pages():
+                    if snapshot:
+                        self.region(name)[saved_slot, part].copy_(page_plane[physical_page])
+                    else:
+                        page_plane[physical_page].copy_(self.region(name)[saved_slot, part])
+        else:
+            draft_consumed = consumed - 1
+            if draft_consumed > 0 and draft_consumed % PAGE_TOKENS != 0:
+                logical = draft_consumed // PAGE_TOKENS
+                physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
+                for name, page_plane in self.draft_pages():
+                    if snapshot:
+                        self.region(name)[saved_slot].copy_(page_plane[physical_page])
+                    else:
+                        page_plane[physical_page].copy_(self.region(name)[saved_slot])
+
     def snapshot_slots(
         self,
         source_slots: Sequence[int] | torch.Tensor,
@@ -358,8 +412,13 @@ class Mistral5StatePool(PagedStateStorage):
         *,
         page_tables: torch.Tensor | None = None,
         consumed_tokens: Sequence[int] | torch.Tensor | None = None,
+        draft_page_tables: torch.Tensor | None = None,
     ) -> None:
-        """Snapshot continuation rows and optional trailing partial pages into ``destination_slots``."""
+        """Snapshot continuation rows and optional trailing partial pages into ``destination_slots``.
+
+        Target Sparse MQA partial pages are indexed through ``page_tables``. Shifted
+        MTP draft planes are transferred only when ``draft_page_tables`` is supplied.
+        """
         src_ids = _normalize_slot_list(source_slots, limit=self.num_slots, allow_zero=False, label="snapshot source")
         dst_ids = _normalize_slot_list(
             destination_slots, limit=self.num_slots, allow_zero=False, label="snapshot destination"
@@ -381,6 +440,13 @@ class Mistral5StatePool(PagedStateStorage):
                 raise ValueError("consumed_tokens length must match slot count")
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
+        if draft_page_tables is not None:
+            if not self.include_mtp:
+                raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
+            if page_tables is None or consumed_list is None:
+                raise ValueError("draft_page_tables requires page_tables and consumed_tokens")
+            if draft_page_tables.ndim != 2 or int(draft_page_tables.shape[0]) != len(src_ids):
+                raise ValueError("draft_page_tables must be 2D with batch dimension matching slot count")
 
         for idx, (src, dst) in enumerate(zip(src_ids, dst_ids, strict=True)):
             if src != dst:
@@ -388,13 +454,14 @@ class Mistral5StatePool(PagedStateStorage):
             if page_tables is not None and consumed_list is not None:
                 consumed = consumed_list[idx]
                 self.consumed_tokens[dst].fill_(consumed)
-                if consumed > 0 and consumed % PAGE_TOKENS != 0:
-                    logical_page = consumed // PAGE_TOKENS
-                    physical_page = int(page_tables[idx, logical_page].item())
-                    if not (0 <= physical_page < self.num_pages):
-                        raise ValueError(f"Invalid physical page {physical_page} for logical page {logical_page}")
-                    for name, page_plane in self.pages.items():
-                        self.region(name)[dst].copy_(page_plane[physical_page])
+                self._transfer_partial_pages(
+                    idx=idx,
+                    saved_slot=dst,
+                    consumed=consumed,
+                    page_tables=page_tables,
+                    draft_page_tables=draft_page_tables,
+                    snapshot=True,
+                )
 
     def restore_slots(
         self,
@@ -403,8 +470,13 @@ class Mistral5StatePool(PagedStateStorage):
         *,
         page_tables: torch.Tensor | None = None,
         consumed_tokens: Sequence[int] | torch.Tensor | None = None,
+        draft_page_tables: torch.Tensor | None = None,
     ) -> None:
-        """Restore continuation rows and optional trailing partial pages from ``source_slots``."""
+        """Restore continuation rows and optional trailing partial pages from ``source_slots``.
+
+        Target Sparse MQA partial pages are restored through ``page_tables``. Shifted
+        MTP draft planes are restored only when ``draft_page_tables`` is supplied.
+        """
         src_ids = _normalize_slot_list(source_slots, limit=self.num_slots, allow_zero=False, label="restore source")
         dst_ids = _normalize_slot_list(
             destination_slots, limit=self.num_slots, allow_zero=False, label="restore destination"
@@ -426,19 +498,27 @@ class Mistral5StatePool(PagedStateStorage):
                 raise ValueError("consumed_tokens length must match slot count")
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
+        if draft_page_tables is not None:
+            if not self.include_mtp:
+                raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
+            if page_tables is None or consumed_list is None:
+                raise ValueError("draft_page_tables requires page_tables and consumed_tokens")
+            if draft_page_tables.ndim != 2 or int(draft_page_tables.shape[0]) != len(src_ids):
+                raise ValueError("draft_page_tables must be 2D with batch dimension matching slot count")
 
         for idx, (src, dst) in enumerate(zip(src_ids, dst_ids, strict=True)):
             if src != dst:
                 self.backing[dst].copy_(self.backing[src])
             if page_tables is not None and consumed_list is not None:
                 consumed = consumed_list[idx]
-                if consumed > 0 and consumed % PAGE_TOKENS != 0:
-                    logical_page = consumed // PAGE_TOKENS
-                    physical_page = int(page_tables[idx, logical_page].item())
-                    if not (0 <= physical_page < self.num_pages):
-                        raise ValueError(f"Invalid physical page {physical_page} for logical page {logical_page}")
-                    for name, page_plane in self.pages.items():
-                        page_plane[physical_page].copy_(self.region(name)[src])
+                self._transfer_partial_pages(
+                    idx=idx,
+                    saved_slot=src,
+                    consumed=consumed,
+                    page_tables=page_tables,
+                    draft_page_tables=draft_page_tables,
+                    snapshot=False,
+                )
 
 
 __all__ = [
