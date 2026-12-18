@@ -407,8 +407,12 @@ def test_memory_planning_tp1_tp2_tp4(world_size: int) -> None:
         selected=tuple(range(world_size)),
         parameters=params,
     )
+    from ignition.components.capacity import request_capacity
+
     assert plan.world_size == world_size
     assert plan.costs.page_bytes == 411_904
+    assert plan.live_rows == 1 + request_capacity(params.max_concurrency)
+    assert plan.costs.state_row_bytes == RECIPE.ranks[world_size].state_row_bytes
 
 
 def test_frontend_contract_template_and_codec_encoding_cpu() -> None:
@@ -2407,15 +2411,116 @@ def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
         assert plan.live_rows == 1 + request_capacity(params_7.max_concurrency)
         assert plan.costs.state_row_bytes == RECIPE.ranks[world_size].state_row_bytes
 
-    snap = _SNAPSHOT_CANDIDATE
-    if (snap / "params.json").is_file():
-        model_cfg = Mistral5Config.load(snap)
-        for world_size in (1, 2, 4):
-            layout_7 = continuation_layout(
-                model_cfg,
-                TensorParallelShard(0, world_size),
-                speculative_tokens=7,
-                include_mtp=True,
-                mtp_trailing_pages=True,
-            )
-            assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
+    # Unconditional offline CI check against full NemoChonk-Nano geometry.
+    full_cfg = Mistral5Config.from_dict(
+        {
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "nope": "nope",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": False, "write_init_scale": 0.01, "retention": {"init": 0.999, "max_forget": 0.1}}},
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 3,
+            },
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "match_nope": True,
+                "norm_eps": 1e-6,
+                "fp8_indexer": True,
+                "fp8_kv_cache": True,
+            },
+            "moe": {
+                "route_every_n": 1,
+                "first_k_dense_replace": 0,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "expert_hidden_dim": 4096,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 768,
+                "expert_latent_rms_norm": True,
+                "routed_scale": 3.16,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": True,
+                "router_bias_space": "score",
+            },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "is_moe": True,
+                "nope": "nope",
+                "shortcut_moe": True,
+                "norm_strategy": "megatron",
+                "dsa": {
+                    "topk": 2048,
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "rope_head_dim": 0,
+                    "match_nope": True,
+                    "norm_eps": 1e-6,
+                    "fp8_indexer": True,
+                    "fp8_kv_cache": False,
+                },
+            },
+            "quantization": {
+                "qscheme_act": "BLOCK",
+                "qformat_weight": "fp8_e4m3",
+                "qdynamic_act": True,
+                "qscheme_weight": "BLOCK",
+                "use_ue8m0_for_qscales": True,
+                "block_size_out": 1,
+                "block_size_in": 32,
+                "qformat_act": "fp8_e4m3",
+                "quantize_attn_projections": True,
+                "quantize_indexer_q_projection": True,
+            },
+            "converted": {"PackMxfp4RoutedExperts": True},
+        }
+    )
+    for world_size in (1, 2, 4):
+        layout_7 = continuation_layout(
+            full_cfg,
+            TensorParallelShard(0, world_size),
+            speculative_tokens=7,
+            include_mtp=True,
+            mtp_trailing_pages=True,
+        )
+        assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
+
+
+def test_ranks_state_row_bytes_match_pinned_snapshot_speculative_tokens_7_cpu() -> None:
+    """Verify RECIPE.ranks state_row_bytes against the pinned NemoChonk-Nano snapshot (skipped if uncached)."""
+    snap = _require_snapshot()
+    model_cfg = Mistral5Config.load(snap)
+    for world_size in (1, 2, 4):
+        layout_7 = continuation_layout(
+            model_cfg,
+            TensorParallelShard(0, world_size),
+            speculative_tokens=7,
+            include_mtp=True,
+            mtp_trailing_pages=True,
+        )
+        assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
