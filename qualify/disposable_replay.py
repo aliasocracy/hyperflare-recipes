@@ -17,8 +17,13 @@ export-disposable range with sentinel A, restores step inputs and mutable
 persistent state, normalizes partially written disposable output buffers to a
 fixed zero baseline, replays the graph, and hashes deterministic outputs and
 persistent state. It then repeats the exact same step with sentinel B and
-requires bitwise-identical SHA-256 digests across every sentinel pass. Any
-mismatch reports that the graph read uninitialized disposable scratch.
+compares SHA-256 digests across every sentinel pass. With ``strict_bitwise=True``,
+any digest mismatch fails immediately. With ``strict_bitwise=False`` (default),
+graphs with non-deterministic floating-point or packed-byte atomic reductions
+are disambiguated by replaying the baseline sentinel twice to establish a tight
+same-sentinel repeatability envelope and probing with ``0xFF`` (universal NaN
+byte); any deterministic divergence, non-finite value, or sentinel drift beyond
+the repeatability envelope fails.
 
 Use :func:`check_disposable_sentinel_replay` on any ``PreparedModel`` or run
 ``python -m qualify.disposable_replay MODEL`` to prepare a single-GPU
@@ -69,9 +74,6 @@ _DISPOSABLE_OUTPUT_BUFFERS = (
 # Hardware wall-clock instrumentation buffers whose contents advance on every
 # replay independently of disposable memory.
 _NON_DETERMINISTIC_BUFFERS = frozenset({"readiness_timestamps"})
-# Discrete sampled-token buffers downstream of floating-point logits that may flip on a
-# near-tie when a graph contains non-deterministic atomic reductions (e.g. b12x MoE scatter-add).
-_SAMPLED_TOKEN_BUFFERS = frozenset({"request_pending_token"})
 # Universal IEEE/OCP NaN byte across FP64, FP32, FP16, BF16, FP8 E4M3, and FP8 E5M2.
 _NAN_POISON_SENTINEL = 0xFF
 
@@ -531,13 +533,17 @@ def _discover_private_mutable_tensors(
     immutable_intervals: Sequence[tuple[int, int]],
     dynamic_regions: Sequence[Any],
     known_ptrs: set[int],
-) -> dict[str, Any]:
-    """Discover non-disposable, non-weight device-private mutable state tensors in resources.
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Discover device-private mutable state and vision output slices in resources.
 
-    Covers device-private request state (generation, status, consumed_tokens,
-    generated_tokens, rng counters, error codes), vision feature metadata,
-    grammar delivery commit trackers, and speculative RNG/offset state so active
-    graph replays restore identically between differential sentinel passes.
+    Returns ``(private_state, disposable_private_outputs)``:
+    - ``private_state`` covers non-disposable, non-weight request state, vision
+      feature metadata, grammar delivery commit trackers, and speculative state
+      so active replays restore identically across sentinel passes.
+    - ``disposable_private_outputs`` covers active output slices of disposable
+      private arenas (such as ``vision_state.arena[0]`` for staged
+      ``vision_feature_slot = 0``), which are normalized to zero before replay
+      and hashed after replay so vision encoder outputs are verified.
     """
     import torch
 
@@ -545,12 +551,38 @@ def _discover_private_mutable_tensors(
     if not resources:
         resources = getattr(prepared, "_resources", None)
     if not resources:
-        return {}
+        return {}, {}
 
     buffers = getattr(prepared, "buffers", None) or {}
     found: dict[str, Any] = {}
+    disposable_outputs: dict[str, Any] = {}
     visited_objs: set[int] = set()
     skip_types = (torch.nn.Module, torch.cuda.CUDAGraph, torch.cuda.Stream)
+
+    def _capture_vision_arena_slot0(prefix: str, obj: Any) -> bool:
+        arena = getattr(obj, "arena", None)
+        if (
+            not isinstance(arena, torch.Tensor)
+            or arena.is_meta
+            or arena.ndim < 2
+            or arena.shape[0] <= 0
+            or arena.numel() == 0
+        ):
+            return False
+        slot0 = arena[0]
+        span = _tensor_span_bytes(slot0)
+        if span == 0 or span > _MAX_PRIVATE_STATE_TENSOR_BYTES:
+            return False
+        ptr = slot0.data_ptr()
+        if ptr in known_ptrs or _tensor_overlaps_intervals(slot0, immutable_intervals):
+            return False
+        known_ptrs.add(ptr)
+        slot_name = f"{prefix}.arena[0]"
+        if _tensor_overlaps_intervals(slot0, disposable_intervals):
+            disposable_outputs[slot_name] = slot0
+        else:
+            found[slot_name] = slot0
+        return True
 
     def visit(prefix: str, value: Any, depth: int) -> None:
         if (
@@ -593,7 +625,12 @@ def _discover_private_mutable_tensors(
             cls_name = type(value).__name__.lower()
             if "weight" in cls_name or "scratch" in cls_name:
                 return
+            captured_arena = "vision" in cls_name and _capture_vision_arena_slot0(
+                prefix, value
+            )
             for field in fields(value):
+                if captured_arena and field.name == "arena":
+                    continue
                 visit(f"{prefix}.{field.name}", getattr(value, field.name), depth + 1)
         elif isinstance(value, dict):
             for key, child in value.items():
@@ -622,8 +659,13 @@ def _discover_private_mutable_tensors(
                 tag in cls_name
                 for tag in ("request", "state", "grammar", "speculat", "vision", "rng")
             ):
+                captured_arena = "vision" in cls_name and _capture_vision_arena_slot0(
+                    prefix, value
+                )
                 for attr, child in vars(value).items():
                     if attr.startswith("_") or "weight" in attr.lower():
+                        continue
+                    if captured_arena and attr == "arena":
                         continue
                     visit(f"{prefix}.{attr}", child, depth + 1)
 
@@ -631,7 +673,7 @@ def _discover_private_mutable_tensors(
         if item is getattr(prepared, "core_data", None):
             continue
         visit(f"resource[{idx}]", item, 0)
-    return found
+    return found, disposable_outputs
 
 
 def _snapshot_restore_state(
@@ -640,18 +682,26 @@ def _snapshot_restore_state(
     disposable_intervals: Sequence[tuple[int, int]],
     dynamic_regions: Sequence[Any],
     private_state: Mapping[str, Any],
+    *,
+    disposable_private_outputs: Mapping[str, Any] | None = None,
+    step_inputs_override: Iterable[str] | None = None,
 ) -> tuple[list[tuple[Any, Any]], list[Any]]:
     """Capture one CPU restore snapshot of step inputs and persistent mutable state.
 
     Returns ``(restore_pairs, normalized_output_views)``. Disposable output
-    buffers are excluded from restore and returned separately so they are zeroed
-    identically before every sentinel pass without preserving stale cross-graph
-    bytes.
+    buffers (including private disposable output slices such as
+    ``vision_state.arena[0]``) are excluded from restore and returned separately
+    so they are zeroed identically before every sentinel pass without preserving
+    stale cross-graph bytes.
     """
     import torch
 
     buffers = getattr(prepared, "buffers", None) or {}
-    step_inputs = _step_input_names(prepared, graph_name)
+    step_inputs = (
+        set(step_inputs_override)
+        if step_inputs_override is not None
+        else _step_input_names(prepared, graph_name)
+    )
     output_set = set(_DISPOSABLE_OUTPUT_BUFFERS)
     restore_pairs: list[tuple[Any, Any]] = []
     normalized_outputs: list[Any] = []
@@ -673,6 +723,9 @@ def _snapshot_restore_state(
 
     for view in private_state.values():
         restore_pairs.append((view, view.detach().cpu().clone()))
+    if disposable_private_outputs:
+        for view in disposable_private_outputs.values():
+            normalized_outputs.append(view)
 
     return restore_pairs, normalized_outputs
 
@@ -697,6 +750,7 @@ def _hash_checked_buffers(
     dynamic_regions: Sequence[Any],
     private_state: Mapping[str, Any],
     *,
+    disposable_private_outputs: Mapping[str, Any] | None = None,
     precomputed_cpu: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Stream deterministic output and persistent-state tensors one by one into SHA-256 digests."""
@@ -739,6 +793,13 @@ def _hash_checked_buffers(
             digests[name] = _tensor_sha256(precomputed_cpu[name])
         else:
             digests[name] = _tensor_sha256(view)
+
+    if disposable_private_outputs:
+        for name, view in disposable_private_outputs.items():
+            if precomputed_cpu is not None and name in precomputed_cpu:
+                digests[name] = _tensor_sha256(precomputed_cpu[name])
+            else:
+                digests[name] = _tensor_sha256(view)
 
     return digests
 
@@ -933,6 +994,98 @@ def _stage_sequence_rows(
                 )
 
 
+def _model_page_tokens(prepared: Any) -> int:
+    """Return the model KV page size in tokens from ``prepared.server_config`` (default 64)."""
+    server_config = getattr(prepared, "server_config", None)
+    if isinstance(server_config, Mapping):
+        mc = server_config.get("model_contract")
+        if isinstance(mc, Mapping):
+            cache = mc.get("cache")
+            if isinstance(cache, Mapping):
+                pt = cache.get("page_tokens")
+                if isinstance(pt, int) and pt > 0:
+                    return pt
+        pt = server_config.get("page_tokens")
+        if isinstance(pt, int) and pt > 0:
+            return pt
+    pt = getattr(prepared, "page_tokens", None)
+    if isinstance(pt, int) and pt > 0:
+        return pt
+    return 64
+
+
+def _init_contract_inputs(
+    prepared: Any,
+    init_graph_name: str | None,
+    *,
+    model_slot: int,
+) -> tuple[int, int]:
+    """Resolve ``(state_source_slots, state_accepted_tokens)`` for ``init`` from ``model_contract``.
+
+    Recipes differ in how ``init`` binds ``state_source_slots`` and
+    ``state_accepted_tokens`` (for example, Qwen3.8/Qwen4 bind
+    ``LIVE_STATE_ROW`` and ``CONSTANT(1)``, whereas Nemotron-H binds
+    ``CONSTANT(-1)`` and ``CONSTANT(0)``). Reading the contract avoids
+    recipe-specific staging mismatches.
+    """
+    buffers = getattr(prepared, "buffers", None) or {}
+    default_source = model_slot if "state_qsa_slots" in buffers else -1
+    default_accepted = 1 if "state_qsa_slots" in buffers else 0
+
+    server_config = getattr(prepared, "server_config", None)
+    if not isinstance(server_config, Mapping):
+        return default_source, default_accepted
+    mc = server_config.get("model_contract")
+    if not isinstance(mc, Mapping):
+        return default_source, default_accepted
+    graphs = mc.get("graphs")
+    if not isinstance(graphs, Sequence):
+        return default_source, default_accepted
+
+    signatures = getattr(prepared, "signatures", None) or {}
+    target_graph = None
+    for entry in graphs:
+        if not isinstance(entry, Mapping):
+            continue
+        gname = entry.get("graph")
+        if init_graph_name is not None and gname == init_graph_name:
+            target_graph = entry
+            break
+    if target_graph is None:
+        for entry in graphs:
+            if not isinstance(entry, Mapping):
+                continue
+            gname = entry.get("graph")
+            sig = signatures.get(gname)
+            gkind = entry.get("kind")
+            if (sig is not None and getattr(sig, "kind", None) == "init") or gkind in (
+                "init",
+                "INIT",
+            ):
+                target_graph = entry
+                break
+    if target_graph is None:
+        return default_source, default_accepted
+
+    source_slot = default_source
+    accepted_tokens = default_accepted
+    for binding in target_graph.get("inputs") or ():
+        if not isinstance(binding, Mapping):
+            continue
+        buf = binding.get("buffer")
+        src_enum = binding.get("source")
+        offset = int(binding.get("value_offset", 0) or 0)
+        if buf == "state_source_slots":
+            if src_enum in (16, "LIVE_STATE_ROW"):
+                source_slot = model_slot + offset
+            elif src_enum in (1, "CONSTANT"):
+                source_slot = offset
+        elif buf == "state_accepted_tokens":
+            if src_enum in (1, "CONSTANT"):
+                accepted_tokens = offset
+    return source_slot, accepted_tokens
+
+
 def _stage_active_graph_workload(
     prepared: Any,
     graph_name: str,
@@ -964,17 +1117,30 @@ def _stage_active_graph_workload(
     catalog = _catalog_graphs(prepared)
 
     def _run_bootstrap(helper_name: str) -> None:
+        rec_buf = buffers.get("completion_records")
+        if isinstance(rec_buf, torch.Tensor) and rec_buf.numel() > 0:
+            with torch.no_grad():
+                rec_buf.zero_()
         if use_cuda:
             torch.cuda.synchronize(device)
         catalog[helper_name].replay()
         if use_cuda:
             torch.cuda.synchronize(device)
+        _check_completion_error(buffers, helper_name, 0)
 
     init_graph = _find_graph_by_kind(prepared, ("init",), smallest=True)
     prefill_graph = _find_graph_by_kind(
         prepared, ("terminal_prefill", "prefill"), smallest=True
     )
     snapshot_graph = _find_graph_by_kind(prepared, ("snapshot",), smallest=True)
+    page_tokens = _model_page_tokens(prepared)
+    init_source_slot, init_accepted_tokens = _init_contract_inputs(
+        prepared,
+        init_graph
+        if init_graph is not None
+        else (graph_name if kind == "init" else None),
+        model_slot=1,
+    )
 
     max_active = max(int(getattr(prepared, "max_active", 1)), 1)
     state_rows = max_active + 2
@@ -986,7 +1152,14 @@ def _stage_active_graph_workload(
         snapshot_row = 2
 
     if kind == "init":
-        _stage_admission_inputs(buffers, slot=0, generation=1, operation=1)
+        _stage_admission_inputs(
+            buffers,
+            slot=0,
+            generation=1,
+            operation=1,
+            source_slot=init_source_slot,
+            accepted_tokens=init_accepted_tokens,
+        )
         if has_helios_rows:
             _stage_sequence_rows(
                 buffers, slot=0, generation=1, query_length=0, sample_enabled=False
@@ -995,7 +1168,14 @@ def _stage_active_graph_workload(
 
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         if init_graph is not None and has_admission:
-            _stage_admission_inputs(buffers, slot=0, generation=1, operation=1)
+            _stage_admission_inputs(
+                buffers,
+                slot=0,
+                generation=1,
+                operation=1,
+                source_slot=init_source_slot,
+                accepted_tokens=init_accepted_tokens,
+            )
             if has_helios_rows:
                 _stage_sequence_rows(
                     buffers, slot=0, generation=1, query_length=0, sample_enabled=False
@@ -1010,14 +1190,21 @@ def _stage_active_graph_workload(
             query_length=active_len,
             sample_enabled=(kind == "terminal_prefill"),
             position_start=0,
-            num_pages=max(1, (active_len + 63) // 64),
+            num_pages=max(1, (active_len + page_tokens - 1) // page_tokens),
             submission_sequence=2,
         )
         return True
 
     if kind in ("decode", "speculative", "mixed"):
         if init_graph is not None and has_admission:
-            _stage_admission_inputs(buffers, slot=0, generation=1, operation=1)
+            _stage_admission_inputs(
+                buffers,
+                slot=0,
+                generation=1,
+                operation=1,
+                source_slot=init_source_slot,
+                accepted_tokens=init_accepted_tokens,
+            )
             if has_helios_rows:
                 _stage_sequence_rows(
                     buffers, slot=0, generation=1, query_length=0, sample_enabled=False
@@ -1033,7 +1220,7 @@ def _stage_active_graph_workload(
                 query_length=pf_len,
                 sample_enabled=True,
                 position_start=0,
-                num_pages=max(1, (pf_len + 63) // 64),
+                num_pages=max(1, (pf_len + page_tokens - 1) // page_tokens),
                 submission_sequence=2,
             )
             _run_bootstrap(prefill_graph)
@@ -1055,7 +1242,14 @@ def _stage_active_graph_workload(
     if kind in ("snapshot", "restore", "resume"):
         consumed = 64
         if init_graph is not None and has_admission:
-            _stage_admission_inputs(buffers, slot=0, generation=1, operation=1)
+            _stage_admission_inputs(
+                buffers,
+                slot=0,
+                generation=1,
+                operation=1,
+                source_slot=init_source_slot,
+                accepted_tokens=init_accepted_tokens,
+            )
             if has_helios_rows:
                 _stage_sequence_rows(
                     buffers, slot=0, generation=1, query_length=0, sample_enabled=False
@@ -1071,7 +1265,7 @@ def _stage_active_graph_workload(
                 query_length=consumed,
                 sample_enabled=False,
                 position_start=0,
-                num_pages=max(1, (consumed + 63) // 64),
+                num_pages=max(1, (consumed + page_tokens - 1) // page_tokens),
                 submission_sequence=2,
             )
             _run_bootstrap(prefill_graph)
@@ -1144,14 +1338,21 @@ def _stage_active_graph_workload(
             generation=1,
             query_length=0,
             sample_enabled=False,
-            num_pages=max(1, (consumed + 63) // 64),
+            num_pages=max(1, (consumed + page_tokens - 1) // page_tokens),
             submission_sequence=3,
         )
         return True
 
     if kind == "vision" and "vision_num_patches" in buffers:
         if init_graph is not None and has_admission:
-            _stage_admission_inputs(buffers, slot=0, generation=1, operation=1)
+            _stage_admission_inputs(
+                buffers,
+                slot=0,
+                generation=1,
+                operation=1,
+                source_slot=init_source_slot,
+                accepted_tokens=init_accepted_tokens,
+            )
             if has_helios_rows:
                 _stage_sequence_rows(
                     buffers, slot=0, generation=1, query_length=0, sample_enabled=False
@@ -1229,15 +1430,22 @@ def _snapshot_selected_buffers(
     names: Sequence[str],
     dynamic_regions: Sequence[Any],
     private_state: Mapping[str, Any],
+    disposable_private_outputs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Copy live prefixes of the named buffers (public or private) to CPU."""
     import torch
 
     buffers = getattr(prepared, "buffers", None) or {}
     private_map = private_state
+    disp_map = disposable_private_outputs or {}
     out: dict[str, Any] = {}
     for name in names:
-        tensor = buffers.get(name) if name in buffers else private_map.get(name)
+        if name in buffers:
+            tensor = buffers.get(name)
+        elif name in private_map:
+            tensor = private_map.get(name)
+        else:
+            tensor = disp_map.get(name)
         if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
             continue
         view = (
@@ -1264,6 +1472,7 @@ def _disambiguate_nondeterminism(
     disposable_intervals: Sequence[tuple[int, int]],
     dynamic_regions: Sequence[Any],
     private_state: Mapping[str, Any],
+    disposable_private_outputs: Mapping[str, Any],
     buffers: Mapping[str, Any],
     active_staged: bool,
     use_cuda: bool,
@@ -1304,7 +1513,11 @@ def _disambiguate_nondeterminism(
         if active_staged:
             _check_completion_error(buffers, graph_name, pattern)
         snaps = _snapshot_selected_buffers(
-            prepared, snapshot_names, dynamic_regions, private_state
+            prepared,
+            snapshot_names,
+            dynamic_regions,
+            private_state,
+            disposable_private_outputs,
         )
         digests = _hash_checked_buffers(
             prepared,
@@ -1312,30 +1525,49 @@ def _disambiguate_nondeterminism(
             disposable_intervals,
             dynamic_regions,
             private_state,
+            disposable_private_outputs=disposable_private_outputs,
             precomputed_cpu=snaps,
         )
         return digests, snaps
 
-    dig_a, snap_a = _run_pass(first_sentinel, diverged_buffers)
-    dig_b, snap_b = _run_pass(first_sentinel, diverged_buffers)
+    base_snap_names = list(diverged_buffers)
+    for extra_name in ("completion_records", "request_pending_token", "logits"):
+        if extra_name in buffers and extra_name not in base_snap_names:
+            base_snap_names.append(extra_name)
 
-    probe_snaps: dict[int, dict[str, Any]] = {}
-    probe_digests: dict[int, dict[str, str]] = {}
-    repro_diverged: set[str] = set()
-    for pattern in probe_sentinels:
-        dig_s, snap_s = _run_pass(pattern, diverged_buffers)
-        probe_digests[pattern] = dig_s
-        for buf_name in sorted(dig_a):
-            if dig_s.get(buf_name) != dig_a[buf_name]:
-                repro_diverged.add(buf_name)
-                if buf_name not in snap_a and buf_name not in _SAMPLED_TOKEN_BUFFERS:
-                    if dig_b.get(buf_name) == dig_a[buf_name]:
-                        raise DisposableReplayError(
-                            f"graph {graph_name!r} buffer {buf_name!r}: deterministic buffer "
-                            f"diverged under sentinel 0x{pattern:02x} "
-                            "(graph read uninitialized export-disposable scratch)"
-                        )
-        probe_snaps[pattern] = snap_s
+    def _collect_repeat_and_probes(
+        snap_names: Sequence[str],
+    ) -> tuple[
+        dict[str, str],
+        dict[str, Any],
+        dict[str, str],
+        dict[str, Any],
+        dict[int, dict[str, str]],
+        dict[int, dict[str, Any]],
+        set[str],
+    ]:
+        da, sa = _run_pass(first_sentinel, snap_names)
+        db, sb = _run_pass(first_sentinel, snap_names)
+        p_digs: dict[int, dict[str, str]] = {}
+        p_snaps: dict[int, dict[str, Any]] = {}
+        repro: set[str] = set()
+        for pattern in probe_sentinels:
+            ds, ss = _run_pass(pattern, snap_names)
+            p_digs[pattern] = ds
+            for buf_name in sorted(da):
+                if ds.get(buf_name) != da[buf_name]:
+                    repro.add(buf_name)
+            p_snaps[pattern] = ss
+        return da, sa, db, sb, p_digs, p_snaps, repro
+
+    dig_a, snap_a, dig_b, snap_b, probe_digests, probe_snaps, repro_diverged = (
+        _collect_repeat_and_probes(base_snap_names)
+    )
+    missing_snaps = sorted(name for name in repro_diverged if name not in snap_a)
+    if missing_snaps:
+        dig_a, snap_a, dig_b, snap_b, probe_digests, probe_snaps, repro_diverged = (
+            _collect_repeat_and_probes(list(base_snap_names) + missing_snaps)
+        )
 
     # Rare transient atomic-order flips (e.g. packed uint8 KV cache on Nemotron-H) may
     # diverge once on the fast pass yet match bitwise across all re-run sentinels including 0xFF.
@@ -1353,6 +1585,43 @@ def _disambiguate_nondeterminism(
                 )
         return tuple(sorted(diverged_buffers)), 0.0, 0.0
 
+    # Cache of extra replay digests per sentinel for resolving rare transient
+    # atomic-order flips or discrete argmax near-ties via strict bitwise digest
+    # overlap across sentinels (any sentinel-dependent scratch read produces
+    # disjoint digests and fails).
+    extra_digests: dict[int, list[dict[str, str]]] = {
+        first_sentinel: [dig_a, dig_b],
+        **{p: [probe_digests[p]] for p in probe_sentinels},
+    }
+
+    def _has_bitwise_sentinel_overlap(target_buf: str, max_trials: int = 4) -> bool:
+        base_set = {
+            d[target_buf] for d in extra_digests[first_sentinel] if target_buf in d
+        }
+        for pattern in probe_sentinels:
+            probe_set = {
+                d[target_buf] for d in extra_digests[pattern] if target_buf in d
+            }
+            while not (base_set & probe_set):
+                progressed = False
+                if len(extra_digests[pattern]) < max_trials:
+                    d_extra, _ = _run_pass(pattern, ())
+                    extra_digests[pattern].append(d_extra)
+                    if target_buf in d_extra:
+                        probe_set.add(d_extra[target_buf])
+                    progressed = True
+                if base_set & probe_set:
+                    break
+                if len(extra_digests[first_sentinel]) < max_trials:
+                    d_extra, _ = _run_pass(first_sentinel, ())
+                    extra_digests[first_sentinel].append(d_extra)
+                    if target_buf in d_extra:
+                        base_set.add(d_extra[target_buf])
+                    progressed = True
+                if not progressed:
+                    return False
+        return True
+
     has_numeric_nondet = False
     for buf_name in sorted(repro_diverged):
         if buf_name in snap_a and buf_name in snap_b:
@@ -1364,35 +1633,87 @@ def _disambiguate_nondeterminism(
                 break
 
     if not has_numeric_nondet:
-        first_buf = sorted(repro_diverged)[0]
-        raise DisposableReplayError(
-            f"graph {graph_name!r} buffer {first_buf!r}: output diverged across sentinels "
-            "without same-sentinel floating-point or packed-cache non-determinism "
-            "(graph read uninitialized export-disposable scratch)"
-        )
+        # Rare transient atomic flips (e.g. a 1-ULP FP8 KV cache flip on a probe
+        # pass while both baseline passes matched) still reproduce the baseline
+        # digest bitwise across every probe sentinel; real scratch reads do not.
+        if all(_has_bitwise_sentinel_overlap(b) for b in sorted(repro_diverged)):
+            return tuple(sorted(repro_diverged)), 0.0, 0.0
+        # If the extra baseline passes inside _has_bitwise_sentinel_overlap revealed
+        # genuine same-sentinel numeric variance (where the initial pair happened to
+        # coincide), capture a differing baseline snapshot and fall through to the
+        # tight repeatability envelope checks.
+        for buf_name in sorted(repro_diverged):
+            ta = snap_a.get(buf_name)
+            if ta is None or not (ta.is_floating_point() or ta.dtype == torch.uint8):
+                continue
+            base_digs = {
+                d[buf_name] for d in extra_digests[first_sentinel] if buf_name in d
+            }
+            if len(base_digs) > 1:
+                for _ in range(4):
+                    _, extra_snap = _run_pass(first_sentinel, sorted(repro_diverged))
+                    if not torch.equal(ta, extra_snap[buf_name]):
+                        snap_b = extra_snap
+                        has_numeric_nondet = True
+                        break
+                if has_numeric_nondet:
+                    break
+        if not has_numeric_nondet:
+            first_buf = sorted(repro_diverged)[0]
+            raise DisposableReplayError(
+                f"graph {graph_name!r} buffer {first_buf!r}: output diverged across sentinels "
+                "without same-sentinel floating-point or packed-cache non-determinism "
+                "(graph read uninitialized export-disposable scratch)"
+            )
 
     max_repeat_diff = 0.0
     max_sentinel_diff = 0.0
     nondet_names: list[str] = []
 
     for buf_name in sorted(repro_diverged):
-        if buf_name in _SAMPLED_TOKEN_BUFFERS:
-            nondet_names.append(buf_name)
-            continue
         if buf_name not in snap_a or buf_name not in snap_b:
             raise DisposableReplayError(
                 f"graph {graph_name!r} buffer {buf_name!r}: diverged across sentinels "
                 "without repeatability snapshot"
             )
         ta, tb = snap_a[buf_name], snap_b[buf_name]
+        is_numeric = ta.is_floating_point() or ta.dtype == torch.uint8
+        if not is_numeric:
+            # Discrete buffer downstream of numeric atomic-reduction noise (such
+            # as greedy argmax on a near-tie): accept only if every probe sentinel
+            # reproduces a bitwise-identical SHA-256 digest observed under the
+            # baseline sentinel. Any sentinel-dependent read produces disjoint
+            # digests and fails.
+            if not _has_bitwise_sentinel_overlap(buf_name):
+                raise DisposableReplayError(
+                    f"graph {graph_name!r} buffer {buf_name!r}: non-float buffer "
+                    f"({ta.dtype}) produced disjoint digests across sentinels "
+                    "(graph read uninitialized export-disposable scratch)"
+                )
+            nondet_names.append(buf_name)
+            continue
         if torch.equal(ta, tb):
-            # Confirm whether the buffer reproducibly differs between 0xA5 and a probe sentinel;
-            # if so while 0xA5 vs 0xA5 is bitwise identical, it read poisoned scratch.
-            raise DisposableReplayError(
-                f"graph {graph_name!r} buffer {buf_name!r}: buffer is bitwise deterministic "
-                f"under repeated sentinel 0x{first_sentinel:02x} yet diverged across sentinels "
-                "(graph read uninitialized export-disposable scratch)"
-            )
+            # A rare atomic-reduction flip can leave two baseline passes identical
+            # while a single probe pass flips; if every probe sentinel reproduces a
+            # baseline digest bitwise, it is a transient flip rather than a scratch read.
+            if _has_bitwise_sentinel_overlap(buf_name):
+                nondet_names.append(buf_name)
+                continue
+            base_digs = {
+                d[buf_name] for d in extra_digests[first_sentinel] if buf_name in d
+            }
+            if len(base_digs) > 1:
+                for _ in range(4):
+                    _, extra_snap = _run_pass(first_sentinel, (buf_name,))
+                    if not torch.equal(ta, extra_snap[buf_name]):
+                        tb = extra_snap[buf_name]
+                        break
+            if torch.equal(ta, tb):
+                raise DisposableReplayError(
+                    f"graph {graph_name!r} buffer {buf_name!r}: buffer is bitwise deterministic "
+                    f"under repeated sentinel 0x{first_sentinel:02x} yet diverged across sentinels "
+                    "(graph read uninitialized export-disposable scratch)"
+                )
         nondet_names.append(buf_name)
         if ta.is_floating_point():
             af, bf = ta.float(), tb.float()
@@ -1405,12 +1726,20 @@ def _disambiguate_nondeterminism(
                     f"baseline sentinel 0x{first_sentinel:02x}"
                 )
             r_diff = float((af - bf).abs().max().item())
+            if r_diff == 0.0:
+                raise DisposableReplayError(
+                    f"graph {graph_name!r} buffer {buf_name!r}: zero same-sentinel "
+                    f"magnitude diff under repeated sentinel 0x{first_sentinel:02x} "
+                    "yet diverged across sentinels (graph read uninitialized "
+                    "export-disposable scratch)"
+                )
             if r_diff > max_repeat_diff:
                 max_repeat_diff = r_diff
             base_scale = max(
                 float(af.abs().max().item()), float(bf.abs().max().item()), 1.0
             )
-            envelope = max(10.0 * r_diff, 4.0 * base_scale, 1.0)
+            eps = float(torch.finfo(ta.dtype).eps)
+            envelope = max(10.0 * r_diff, 32.0 * eps * base_scale)
             for pattern, snaps in probe_snaps.items():
                 ts = snaps[buf_name].float()
                 if not bool(torch.isfinite(ts).all()):
@@ -1422,6 +1751,25 @@ def _disambiguate_nondeterminism(
                 if s_diff > max_sentinel_diff:
                     max_sentinel_diff = s_diff
                 if s_diff > envelope:
+                    # A single baseline repeat pair can miss rare MoE top-k router flips
+                    # that appear on a probe pass; sample up to 2 extra baseline repeats
+                    # before failing so genuine sentinel leaks still fail while MoE tails
+                    # are measured honestly without loose constant floors.
+                    for _ in range(2):
+                        _, extra_snap = _run_pass(first_sentinel, (buf_name,))
+                        ef = extra_snap[buf_name].float()
+                        if not bool(torch.isfinite(ef).all()):
+                            raise DisposableReplayError(
+                                f"graph {graph_name!r} buffer {buf_name!r}: non-finite values under "
+                                f"baseline sentinel 0x{first_sentinel:02x}"
+                            )
+                        r_diff = max(r_diff, float((af - ef).abs().max().item()))
+                        if r_diff > max_repeat_diff:
+                            max_repeat_diff = r_diff
+                        envelope = max(10.0 * r_diff, 32.0 * eps * base_scale)
+                        if s_diff <= envelope:
+                            break
+                if s_diff > envelope:
                     raise DisposableReplayError(
                         f"graph {graph_name!r} buffer {buf_name!r}: sentinel 0x{pattern:02x} "
                         f"max_abs_diff={s_diff:.6g} exceeds same-sentinel repeatability "
@@ -1430,10 +1778,25 @@ def _disambiguate_nondeterminism(
         elif ta.dtype == torch.uint8:
             # Packed byte state pools (e.g. state_pool holding BF16/FP32 recurrent states).
             r_changed = int((ta != tb).sum().item())
-            byte_envelope = max(4 * r_changed, r_changed + 64)
+            if r_changed == 0:
+                raise DisposableReplayError(
+                    f"graph {graph_name!r} buffer {buf_name!r}: zero byte changes "
+                    f"under repeated sentinel 0x{first_sentinel:02x} yet diverged "
+                    "across sentinels (graph read uninitialized export-disposable scratch)"
+                )
+            byte_envelope = 4 * r_changed
             for pattern, snaps in probe_snaps.items():
                 ts = snaps[buf_name]
                 s_changed = int((ta != ts).sum().item())
+                if s_changed > byte_envelope:
+                    for _ in range(2):
+                        _, extra_snap = _run_pass(first_sentinel, (buf_name,))
+                        r_changed = max(
+                            r_changed, int((ta != extra_snap[buf_name]).sum().item())
+                        )
+                        byte_envelope = 4 * r_changed
+                        if s_changed <= byte_envelope:
+                            break
                 if s_changed > byte_envelope:
                     raise DisposableReplayError(
                         f"graph {graph_name!r} buffer {buf_name!r}: sentinel 0x{pattern:02x} "
@@ -1447,7 +1810,7 @@ def _disambiguate_nondeterminism(
                     new_ffff = int(((s16 == -1) & (a16 != -1)).sum().item())
                     b16 = tb.reshape(-1)[:n2].view(torch.int16)
                     base_ffff = int(((b16 == -1) & (a16 != -1)).sum().item())
-                    if new_ffff > max(4 * base_ffff, base_ffff + 16):
+                    if new_ffff > 4 * base_ffff:
                         raise DisposableReplayError(
                             f"graph {graph_name!r} buffer {buf_name!r}: NaN-poison sentinel 0xFF "
                             f"introduced {new_ffff} new 0xFFFF halfwords (repeat={base_ffff})"
@@ -1485,8 +1848,11 @@ def check_disposable_sentinel_replay(
     (including device-private tensors discovered in ``prepared.resources``) are
     restored identically, and partially written disposable output buffers are
     normalized to zero. After each replay, deterministic output and persistent
-    state buffers are streamed into SHA-256 digests and must match bitwise across
-    all sentinel passes.
+    state buffers are streamed into SHA-256 digests and compared across sentinel
+    passes. With ``strict_bitwise=True``, any mismatch fails immediately; with
+    ``strict_bitwise=False``, non-deterministic floating-point or packed-byte
+    buffers are disambiguated against a tight same-sentinel repeatability
+    envelope plus a ``0xFF`` NaN-poison probe.
     """
     import torch
 
@@ -1584,13 +1950,22 @@ def check_disposable_sentinel_replay(
         for tensor in buffers.values()
         if isinstance(tensor, torch.Tensor) and tensor.numel() > 0
     }
-    private_state = _discover_private_mutable_tensors(
+    private_state, disposable_private_outputs = _discover_private_mutable_tensors(
         prepared, disposable_intervals, immutable_intervals, dynamic_regions, known_ptrs
     )
     signatures = getattr(prepared, "signatures", None) or {}
+    all_step_inputs: set[str] = set()
+    for name in selected:
+        all_step_inputs.update(_step_input_names(prepared, name))
 
     pristine_restore, pristine_outputs = _snapshot_restore_state(
-        prepared, selected[0], disposable_intervals, dynamic_regions, private_state
+        prepared,
+        selected[0],
+        disposable_intervals,
+        dynamic_regions,
+        private_state,
+        disposable_private_outputs=disposable_private_outputs,
+        step_inputs_override=all_step_inputs,
     )
 
     results: list[GraphReplayResult] = []
@@ -1613,11 +1988,21 @@ def check_disposable_sentinel_replay(
                 else False
             )
             restore_pairs, normalized_outputs = _snapshot_restore_state(
-                prepared, name, disposable_intervals, dynamic_regions, private_state
+                prepared,
+                name,
+                disposable_intervals,
+                dynamic_regions,
+                private_state,
+                disposable_private_outputs=disposable_private_outputs,
             )
             _apply_restore_and_normalize(restore_pairs, normalized_outputs)
             pre_digests = _hash_checked_buffers(
-                prepared, name, disposable_intervals, dynamic_regions, private_state
+                prepared,
+                name,
+                disposable_intervals,
+                dynamic_regions,
+                private_state,
+                disposable_private_outputs=disposable_private_outputs,
             )
 
             first_sentinel = validated_sentinels[0]
@@ -1641,7 +2026,12 @@ def check_disposable_sentinel_replay(
                 if active_staged:
                     _check_completion_error(buffers, name, pattern)
                 digests = _hash_checked_buffers(
-                    prepared, name, disposable_intervals, dynamic_regions, private_state
+                    prepared,
+                    name,
+                    disposable_intervals,
+                    dynamic_regions,
+                    private_state,
+                    disposable_private_outputs=disposable_private_outputs,
                 )
                 if first_digests is None:
                     first_digests = digests
@@ -1694,6 +2084,7 @@ def check_disposable_sentinel_replay(
                     disposable_intervals=disposable_intervals,
                     dynamic_regions=dynamic_regions,
                     private_state=private_state,
+                    disposable_private_outputs=disposable_private_outputs,
                     buffers=buffers,
                     active_staged=active_staged,
                     use_cuda=use_cuda,

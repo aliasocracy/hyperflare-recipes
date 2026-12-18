@@ -1121,3 +1121,539 @@ def test_cli_applies_environment_before_preparing_and_checks_single_gpu(monkeypa
     assert order == ["environment.apply"]
     assert env_calls[0][1] == (2,)
     assert env_calls[0][2] == {"FOO": "bar"}
+
+
+def test_init_contract_staging_and_bootstrap_completion_error():
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    def _make_buffers():
+        return {
+            "frame_index": torch.zeros(1, dtype=torch.int32),
+            "submission_sequence": torch.zeros(1, dtype=torch.int64),
+            "admission_count": torch.zeros(1, dtype=torch.int32),
+            "admission_slots": torch.full((2,), -1, dtype=torch.int32),
+            "admission_generations": torch.zeros(2, dtype=torch.int64),
+            "admission_sampling_params": torch.zeros((2, 4), dtype=torch.float32),
+            "state_num_ops": torch.zeros(1, dtype=torch.int32),
+            "state_request_slots": torch.full((2,), -1, dtype=torch.int32),
+            "state_source_slots": torch.full((2,), -1, dtype=torch.int32),
+            "state_destination_slots": torch.zeros(2, dtype=torch.int32),
+            "state_operation": torch.zeros(2, dtype=torch.int32),
+            "state_qsa_slots": torch.full((2,), -1, dtype=torch.int32),
+            "state_accepted_tokens": torch.zeros(2, dtype=torch.int32),
+            "state_expected_consumed": torch.full((2,), -1, dtype=torch.int32),
+            "live_rows": torch.zeros(1, dtype=torch.int32),
+            "row_slot_ids": torch.full((2,), -1, dtype=torch.int32),
+            "row_generations": torch.zeros(2, dtype=torch.int64),
+            "request_state_rows": torch.zeros((2, 8), dtype=torch.int32),
+            "query_lengths": torch.zeros(2, dtype=torch.int32),
+            "sample_enabled": torch.zeros(2, dtype=torch.int32),
+            "page_tables": torch.full((2, 4), -1, dtype=torch.int32),
+            "token_ids": torch.zeros(128, dtype=torch.int32),
+            "completion_records": torch.zeros((2, 2, 16), dtype=torch.int64),
+        }
+
+    # Case 1: Qwen3.8/Qwen4-style contract (LIVE_STATE_ROW + CONSTANT(1)).
+    bufs_qwen = _make_buffers()
+    seen_qwen: list[tuple[int, int]] = []
+
+    class _QwenInitGraph:
+        def replay(self) -> None:
+            src = int(bufs_qwen["state_source_slots"][0].item())
+            acc = int(bufs_qwen["state_accepted_tokens"][0].item())
+            seen_qwen.append((src, acc))
+            if src != 1 or acc != 1:
+                bufs_qwen["completion_records"][0, 0, 6] = 72
+
+    class _NoopPrefill:
+        def replay(self) -> None:
+            bufs_qwen["completion_records"][0, 0, 6] = 0
+
+    prepared_qwen = SimpleNamespace(
+        serving_graphs={"init1": _QwenInitGraph(), "prefill64": _NoopPrefill()},
+        signatures={
+            "init1": SimpleNamespace(
+                kind="init", inputs=("state_source_slots",), token_capacity=1
+            ),
+            "prefill64": SimpleNamespace(
+                kind="prefill", inputs=("token_ids",), token_capacity=64
+            ),
+        },
+        buffers=bufs_qwen,
+        server_config={
+            "model_contract": {
+                "cache": {"page_tokens": 64},
+                "graphs": [
+                    {
+                        "graph": "init1",
+                        "inputs": [
+                            {
+                                "buffer": "state_source_slots",
+                                "source": 16,
+                                "value_offset": 0,
+                            },
+                            {
+                                "buffer": "state_accepted_tokens",
+                                "source": 1,
+                                "value_offset": 1,
+                            },
+                        ],
+                    }
+                ],
+            }
+        },
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        prepared_qwen,
+        stage_active=True,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(report.graphs) == 2
+    assert seen_qwen and all(pair == (1, 1) for pair in seen_qwen)
+
+    # Case 2: Nemotron-H-style contract (CONSTANT(-1) + CONSTANT(0)) + bootstrap error check.
+    bufs_nem = _make_buffers()
+    seen_nem: list[tuple[int, int]] = []
+
+    class _FailingBootstrapInit:
+        def replay(self) -> None:
+            seen_nem.append(
+                (
+                    int(bufs_nem["state_source_slots"][0].item()),
+                    int(bufs_nem["state_accepted_tokens"][0].item()),
+                )
+            )
+            bufs_nem["completion_records"][0, 0, 6] = 72
+
+    prepared_nem = SimpleNamespace(
+        serving_graphs={"init1": _FailingBootstrapInit(), "prefill64": _NoopPrefill()},
+        signatures={
+            "init1": SimpleNamespace(
+                kind="init", inputs=("state_source_slots",), token_capacity=1
+            ),
+            "prefill64": SimpleNamespace(
+                kind="prefill", inputs=("token_ids",), token_capacity=64
+            ),
+        },
+        buffers=bufs_nem,
+        server_config={
+            "model_contract": {
+                "cache": {"page_tokens": 64},
+                "graphs": [
+                    {
+                        "graph": "init1",
+                        "inputs": [
+                            {
+                                "buffer": "state_source_slots",
+                                "source": 1,
+                                "value_offset": -1,
+                            },
+                            {
+                                "buffer": "state_accepted_tokens",
+                                "source": 1,
+                                "value_offset": 0,
+                            },
+                        ],
+                    }
+                ],
+            }
+        },
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="error=72"):
+        check_disposable_sentinel_replay(
+            prepared_nem,
+            graph_names=("prefill64",),
+            stage_active=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+    assert seen_nem == [(-1, 0)]
+
+
+def test_tight_repeatability_envelope_catches_small_finite_sentinel_leak():
+    import random
+
+    rng = random.Random(7)
+    scratch = torch.zeros(32, dtype=torch.uint8)
+    logits = torch.zeros(8, dtype=torch.float32)
+    packed = torch.zeros(128, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    class _SmallFiniteFloatLeak:
+        def replay(self) -> None:
+            # Tiny atomic noise (~1e-3), large base scale (~10.0), and a finite
+            # sentinel-dependent shift of 0.5 (well below 4 * base_scale and 1.0,
+            # yet far above 10 * r_diff).
+            noise = torch.tensor(
+                [rng.uniform(-1e-3, 1e-3) for _ in range(8)], dtype=torch.float32
+            )
+            leak = 0.0 if int(scratch[0].item()) == 0xA5 else 0.5
+            logits.copy_(torch.full((8,), 10.0, dtype=torch.float32) + noise + leak)
+
+    prepared_float = SimpleNamespace(
+        serving_graphs={"decode1": _SmallFiniteFloatLeak()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"logits": logits},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(
+        DisposableReplayError, match="exceeds same-sentinel repeatability"
+    ):
+        check_disposable_sentinel_replay(
+            prepared_float,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+    step = 0
+
+    class _SmallPackedByteLeak:
+        def replay(self) -> None:
+            nonlocal step
+            step += 1
+            packed.zero_()
+            # Only 2 bytes vary across same-sentinel repeats, while a different
+            # sentinel corrupts 16 bytes (< r_changed + 64, > 4 * r_changed).
+            packed[0] = step % 2
+            packed[1] = (step + 1) % 2
+            if int(scratch[0].item()) != 0xA5:
+                packed[10:26] = 0x77
+
+    prepared_u8 = SimpleNamespace(
+        serving_graphs={"decode1": _SmallPackedByteLeak()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"state_pool": packed},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="exceeding repeat envelope"):
+        check_disposable_sentinel_replay(
+            prepared_u8,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_request_pending_token_sentinel_flip_not_exempted():
+    import random
+
+    rng = random.Random(99)
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    logits = torch.zeros(8, dtype=torch.float32)
+    pending = torch.zeros(2, dtype=torch.int64)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    class _TokenFlipOnSentinel:
+        def replay(self) -> None:
+            noise = torch.tensor(
+                [rng.uniform(-1e-3, 1e-3) for _ in range(8)], dtype=torch.float32
+            )
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise)
+            # Token ID flips deterministically with sentinel byte.
+            pending[0] = 42 if int(scratch[0].item()) == 0xA5 else 99
+
+    prepared = SimpleNamespace(
+        serving_graphs={"decode1": _TokenFlipOnSentinel()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"logits": logits, "request_pending_token": pending},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="request_pending_token"):
+        check_disposable_sentinel_replay(
+            prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_vision_arena_slot0_hashed_and_catches_disposable_leak():
+    @dataclass
+    class _VisionFeatureState:
+        arena: torch.Tensor
+        count: torch.Tensor
+
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    arena = torch.zeros((4, 8, 4), dtype=torch.float32)
+    count = torch.zeros(2, dtype=torch.int32)
+    vision_state = _VisionFeatureState(arena=arena, count=count)
+
+    spans = {
+        scratch.data_ptr(): (scratch, scratch.nbytes),
+        arena.data_ptr(): (arena, arena.nbytes),
+    }
+
+    def query(addr: int) -> tuple[int, int]:
+        for base, (_, size) in spans.items():
+            if base <= addr < base + size:
+                return base, size
+        raise KeyError(addr)
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        for base, (tensor, total) in spans.items():
+            if base <= addr < base + total:
+                raw = tensor.view(torch.uint8).reshape(-1)
+                off = addr - base
+                raw[off : off + size] = fill_byte
+                return
+        raise KeyError(addr)
+
+    class _CleanVisionGraph:
+        def replay(self) -> None:
+            arena[0, :2].fill_(1.5)
+            count[0] = 2
+
+    class _BuggyVisionGraph:
+        def replay(self) -> None:
+            arena[0, :2].fill_(float(scratch[0].item()))
+            count[0] = 2
+
+    clean_prepared = SimpleNamespace(
+        serving_graphs={"vision16": _CleanVisionGraph()},
+        signatures={"vision16": SimpleNamespace(kind="vision", inputs=())},
+        buffers={},
+        resources=(vision_state,),
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (arena.data_ptr(), arena.nbytes),
+        ),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        clean_prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    checked = report.graphs[0].checked_buffers
+    assert any(name.endswith(".arena[0]") for name in checked)
+    assert any(name.endswith(".arena[0]") for name in report.graphs[0].mutated_buffers)
+
+    buggy_prepared = SimpleNamespace(
+        serving_graphs={"vision16": _BuggyVisionGraph()},
+        signatures={"vision16": SimpleNamespace(kind="vision", inputs=())},
+        buffers={},
+        resources=(vision_state,),
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (arena.data_ptr(), arena.nbytes),
+        ),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match=r"arena\[0\]"):
+        check_disposable_sentinel_replay(
+            buggy_prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_pristine_restore_unions_step_inputs_and_respects_page_tokens():
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    token_ids = torch.full((256,), 7, dtype=torch.int32)
+    vision_pixels = torch.full((16, 4), 3.0, dtype=torch.float32)
+    query_lengths = torch.zeros(2, dtype=torch.int32)
+    page_tables = torch.full((2, 4), -1, dtype=torch.int32)
+    live_rows = torch.zeros(1, dtype=torch.int32)
+    row_slot_ids = torch.full((2,), -1, dtype=torch.int32)
+    row_generations = torch.zeros(2, dtype=torch.int64)
+    sample_enabled = torch.zeros(2, dtype=torch.int32)
+    completion_records = torch.zeros((2, 2, 16), dtype=torch.int64)
+    vision_num_patches = torch.zeros(1, dtype=torch.int32)
+
+    spans = {
+        scratch.data_ptr(): (scratch, scratch.nbytes),
+        token_ids.data_ptr(): (token_ids, token_ids.nbytes),
+        vision_pixels.data_ptr(): (vision_pixels, vision_pixels.nbytes),
+    }
+
+    def query(addr: int) -> tuple[int, int]:
+        for base, (_, size) in spans.items():
+            if base <= addr < base + size:
+                return base, size
+        raise KeyError(addr)
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        for base, (tensor, total) in spans.items():
+            if base <= addr < base + total:
+                raw = tensor.view(torch.uint8).reshape(-1)
+                off = addr - base
+                raw[off : off + size] = fill_byte
+                return
+        raise KeyError(addr)
+
+    observed_qlen: list[int] = []
+    observed_pages: list[list[int]] = []
+
+    class _PrefillGraph:
+        def replay(self) -> None:
+            observed_qlen.append(int(query_lengths[0].item()))
+            observed_pages.append(page_tables[0].tolist())
+
+    class _VisionGraph:
+        def replay(self) -> None:
+            pass
+
+    prepared = SimpleNamespace(
+        serving_graphs={"prefill256": _PrefillGraph(), "vision16": _VisionGraph()},
+        signatures={
+            "prefill256": SimpleNamespace(
+                kind="prefill", inputs=("token_ids",), token_capacity=256
+            ),
+            "vision16": SimpleNamespace(
+                kind="vision", inputs=("vision_pixel_values",), token_capacity=16
+            ),
+        },
+        buffers={
+            "token_ids": token_ids,
+            "vision_pixel_values": vision_pixels,
+            "vision_num_patches": vision_num_patches,
+            "query_lengths": query_lengths,
+            "page_tables": page_tables,
+            "live_rows": live_rows,
+            "row_slot_ids": row_slot_ids,
+            "row_generations": row_generations,
+            "sample_enabled": sample_enabled,
+            "completion_records": completion_records,
+        },
+        server_config={"model_contract": {"cache": {"page_tokens": 16}}},
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (token_ids.data_ptr(), token_ids.nbytes),
+            (vision_pixels.data_ptr(), vision_pixels.nbytes),
+        ),
+        device=None,
+    )
+    check_disposable_sentinel_replay(
+        prepared,
+        stage_active=True,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert observed_qlen and all(q == 64 for q in observed_qlen)
+    assert observed_pages and all(p == [0, 1, 2, 3] for p in observed_pages)
+    # Second graph's disposable step input must be restored to its pristine value.
+    assert torch.equal(vision_pixels, torch.full((16, 4), 3.0, dtype=torch.float32))
+    assert torch.equal(token_ids, torch.full((256,), 7, dtype=torch.int32))
+
+
+def test_discrete_buffer_bitwise_overlap_passes_tie_and_rejects_sentinel_leak():
+    import random
+
+    rng = random.Random(31)
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    logits = torch.zeros(8, dtype=torch.float32)
+    records = torch.zeros((2, 2, 17), dtype=torch.int64)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    # Case A: sentinel-dependent corruption in completion_records -> disjoint digests -> MUST FAIL.
+    class _SentinelCorruptRecordsGraph:
+        def replay(self) -> None:
+            noise = torch.tensor(
+                [rng.uniform(-1e-3, 1e-3) for _ in range(8)], dtype=torch.float32
+            )
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise)
+            tok = 11 if int(scratch[0].item()) == 0xA5 else 12
+            records.zero_()
+            records[0, 0, 4] = tok
+            records[0, 0, 16] = tok
+
+    bad_prepared = SimpleNamespace(
+        serving_graphs={"terminal_prefill64": _SentinelCorruptRecordsGraph()},
+        signatures={
+            "terminal_prefill64": SimpleNamespace(kind="terminal_prefill", inputs=())
+        },
+        buffers={"logits": logits, "completion_records": records},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match="disjoint digests"):
+        check_disposable_sentinel_replay(
+            bad_prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+    # Case B: sentinel-independent transient tie -> bitwise digest overlap across sentinels -> PASSES
+    # with strict_bitwise=False, and FAILS with strict_bitwise=True.
+    call_idx = 0
+
+    class _TransientTieRecordsGraph:
+        def replay(self) -> None:
+            nonlocal call_idx
+            call_idx += 1
+            noise = torch.tensor(
+                [rng.uniform(-1e-3, 1e-3) for _ in range(8)], dtype=torch.float32
+            )
+            logits.copy_(torch.arange(8, dtype=torch.float32) + noise)
+            tok = 11 if (call_idx % 2 == 0) else 12
+            records.zero_()
+            records[0, 0, 4] = tok
+            records[0, 0, 16] = tok
+
+    ok_prepared = SimpleNamespace(
+        serving_graphs={"terminal_prefill64": _TransientTieRecordsGraph()},
+        signatures={
+            "terminal_prefill64": SimpleNamespace(kind="terminal_prefill", inputs=())
+        },
+        buffers={"logits": logits, "completion_records": records},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        ok_prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert report.graphs[0].bitwise_exact is False
+    assert "completion_records" in report.graphs[0].nondeterministic_buffers
+
+    with pytest.raises(DisposableReplayError, match="completion_records"):
+        check_disposable_sentinel_replay(
+            ok_prepared,
+            stage_active=False,
+            strict_bitwise=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
