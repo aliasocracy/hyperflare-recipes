@@ -80,7 +80,7 @@ _NAN_POISON_SENTINEL = 0xFF
 # declared in export_zero_ranges solely so native export does not duplicate them
 # in the snapshot payload. They hold live weights or protocol state during active
 # replay and must not be overwritten with sentinel bytes.
-_EXTERNAL_RUNTIME_BUFFER_PREFIXES = ("ple_", "engram_", "tiered_")
+_EXTERNAL_RUNTIME_BUFFER_PREFIXES = ("ple_", "tether_ple_", "engram_", "tiered_")
 
 # Upper bound for any single unnamed private resource tensor snapshotted as
 # mutable state (protects against copying unrecorded multi-GiB embedding tables).
@@ -392,8 +392,6 @@ def _tensor_span_bytes(tensor: Any) -> int:
     if tensor.numel() == 0:
         return 0
     strides = tensor.stride()
-    if any(st < 0 for st in strides):
-        return int(tensor.untyped_storage().nbytes())
     max_elem = sum(
         (dim - 1) * st for dim, st in zip(tensor.shape, strides, strict=True)
     )
@@ -1738,10 +1736,18 @@ def _disambiguate_nondeterminism(
             base_scale = max(
                 float(af.abs().max().item()), float(bf.abs().max().item()), 1.0
             )
-            eps = float(torch.finfo(ta.dtype).eps)
+            # Use FP32 comparison precision (not storage eps, which would be 12.5%-25% on FP8/BF16).
+            eps = float(torch.finfo(torch.float32).eps)
             envelope = max(10.0 * r_diff, 32.0 * eps * base_scale)
+            is_fp8 = ta.element_size() == 1
+            ta_u8 = ta.view(torch.uint8) if is_fp8 else None
+            r_changed_fp8 = (
+                int((ta_u8 != tb.view(torch.uint8)).sum().item()) if is_fp8 else 0
+            )
+            fp8_byte_envelope = 4 * r_changed_fp8
             for pattern, snaps in probe_snaps.items():
-                ts = snaps[buf_name].float()
+                raw_ts = snaps[buf_name]
+                ts = raw_ts.float()
                 if not bool(torch.isfinite(ts).all()):
                     raise DisposableReplayError(
                         f"graph {graph_name!r} buffer {buf_name!r}: sentinel 0x{pattern:02x} "
@@ -1750,14 +1756,22 @@ def _disambiguate_nondeterminism(
                 s_diff = float((af - ts).abs().max().item())
                 if s_diff > max_sentinel_diff:
                     max_sentinel_diff = s_diff
-                if s_diff > envelope:
+                s_changed_fp8 = (
+                    int((ta_u8 != raw_ts.view(torch.uint8)).sum().item())
+                    if is_fp8
+                    else 0
+                )
+                exceeds_mag = s_diff > envelope
+                exceeds_fp8_count = is_fp8 and s_changed_fp8 > fp8_byte_envelope
+                if exceeds_mag or exceeds_fp8_count:
                     # A single baseline repeat pair can miss rare MoE top-k router flips
                     # that appear on a probe pass; sample up to 2 extra baseline repeats
                     # before failing so genuine sentinel leaks still fail while MoE tails
                     # are measured honestly without loose constant floors.
                     for _ in range(2):
                         _, extra_snap = _run_pass(first_sentinel, (buf_name,))
-                        ef = extra_snap[buf_name].float()
+                        raw_ef = extra_snap[buf_name]
+                        ef = raw_ef.float()
                         if not bool(torch.isfinite(ef).all()):
                             raise DisposableReplayError(
                                 f"graph {graph_name!r} buffer {buf_name!r}: non-finite values under "
@@ -1767,13 +1781,27 @@ def _disambiguate_nondeterminism(
                         if r_diff > max_repeat_diff:
                             max_repeat_diff = r_diff
                         envelope = max(10.0 * r_diff, 32.0 * eps * base_scale)
-                        if s_diff <= envelope:
+                        if is_fp8:
+                            r_changed_fp8 = max(
+                                r_changed_fp8,
+                                int((ta_u8 != raw_ef.view(torch.uint8)).sum().item()),
+                            )
+                            fp8_byte_envelope = 4 * r_changed_fp8
+                        exceeds_mag = s_diff > envelope
+                        exceeds_fp8_count = is_fp8 and s_changed_fp8 > fp8_byte_envelope
+                        if not (exceeds_mag or exceeds_fp8_count):
                             break
-                if s_diff > envelope:
+                if exceeds_mag:
                     raise DisposableReplayError(
                         f"graph {graph_name!r} buffer {buf_name!r}: sentinel 0x{pattern:02x} "
                         f"max_abs_diff={s_diff:.6g} exceeds same-sentinel repeatability "
                         f"envelope={envelope:.6g} (repeat_diff={r_diff:.6g})"
+                    )
+                if exceeds_fp8_count:
+                    raise DisposableReplayError(
+                        f"graph {graph_name!r} buffer {buf_name!r}: sentinel 0x{pattern:02x} "
+                        f"changed {s_changed_fp8} FP8 elements, exceeding repeat envelope "
+                        f"{fp8_byte_envelope} (repeat_changed={r_changed_fp8})"
                     )
         elif ta.dtype == torch.uint8:
             # Packed byte state pools (e.g. state_pool holding BF16/FP32 recurrent states).
@@ -1897,6 +1925,15 @@ def check_disposable_sentinel_replay(
         or ()
     )
     for item in resources:
+        if (
+            stage_active
+            and callable(getattr(item, "build_startup_tuning_graph", None))
+            and callable(getattr(item, "zero_ranges", None))
+        ):
+            raise ValueError(
+                "active disposable sentinel replay does not yet support tiered_moe "
+                "runtimes whose startup directory state requires tiered_moe_init replay"
+            )
         if isinstance(item, Mapping):
             for child in item.values():
                 ring = getattr(child, "raw_k_ring", None)
@@ -1932,7 +1969,10 @@ def check_disposable_sentinel_replay(
                 out.append((cur, end - cur))
         return out
 
-    poisonable_ranges = _subtract(ranges, external_intervals)
+    immutable_intervals = _immutable_weight_intervals(prepared, storage)
+    poisonable_ranges = _subtract(
+        ranges, (*external_intervals, *immutable_intervals)
+    )
     split_ranges = (
         split_ranges_at_allocation_boundaries(
             poisonable_ranges, query_allocation=query_allocation
@@ -1944,7 +1984,6 @@ def check_disposable_sentinel_replay(
     dynamic_regions = (
         () if storage is None else tuple(getattr(storage, "dynamic_regions", ()))
     )
-    immutable_intervals = _immutable_weight_intervals(prepared, storage)
     known_ptrs = {
         tensor.data_ptr()
         for tensor in buffers.values()

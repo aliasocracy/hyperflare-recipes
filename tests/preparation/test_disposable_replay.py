@@ -1935,3 +1935,146 @@ def test_init_contract_inputs_matches_real_qwen38_contract_prepare():
         server_config={"model_contract": model_contract},
     )
     assert dr._init_contract_inputs(prepared_no_sigs, None, model_slot=1) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16, torch.float8_e4m3fn]
+)
+def test_low_precision_float_repeatability_envelope_catches_small_leaks(dtype):
+    """BF16 and FP8 E4M3 buffers do not inherit a 25%/400% storage-eps floor, and FP8 enforces changed-element cap."""
+    scratch = torch.zeros(32, dtype=torch.uint8)
+    buf = torch.zeros(32, dtype=dtype)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(_addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    calls = 0
+
+    class _LowPrecisionLeak:
+        def replay(self) -> None:
+            nonlocal calls
+            calls += 1
+            out = torch.full((32,), 8.0, dtype=torch.float32)
+            if dtype == torch.float8_e4m3fn:
+                # 1-element repeat jitter of 1 ULP near 1.0 (0.125), while a different
+                # sentinel corrupts 16 elements by 1.0 (well below 400% of base_scale=8.0,
+                # and exceeding 4 * repeat_changed=4).
+                out[0] = 1.0 if (calls % 2) else 1.125
+                if int(scratch[0].item()) != 0xA5:
+                    out[4:20] = 7.0
+            elif dtype == torch.bfloat16:
+                # 1 ULP repeat jitter at 0.5 (~0.004), while a different sentinel adds 0.5
+                # (well below old 25% floor of 2.0 on base_scale=8.0, above 10 * r_diff).
+                out[0] = 0.5 if (calls % 2) else 0.50390625
+                if int(scratch[0].item()) != 0xA5:
+                    out[1:] = 8.5
+            else:
+                out[0] = 8.0 if (calls % 2) else 8.001
+                if int(scratch[0].item()) != 0xA5:
+                    out[1:] = 8.5
+            buf.copy_(out.to(dtype))
+
+    prepared = SimpleNamespace(
+        serving_graphs={"decode1": _LowPrecisionLeak()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"logits": buf},
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(
+        DisposableReplayError,
+        match=r"(exceeds same-sentinel repeatability|exceeding repeat envelope)",
+    ):
+        check_disposable_sentinel_replay(
+            prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_tether_ple_immutable_weights_and_active_tiered_moe_handling():
+    """tether_ple_* and immutable weights are excluded from poisoning; active tiered_moe fails closed."""
+    from ignition.preparation.rebuild_manifest import declare_weights
+
+    scratch = torch.zeros(32, dtype=torch.uint8)
+    tether_weights = torch.full((16,), 0x22, dtype=torch.uint8)
+    resident_weight = torch.full((16,), 0x44, dtype=torch.uint8)
+    out = torch.zeros(4, dtype=torch.float32)
+    spans = {
+        scratch.data_ptr(): (scratch, scratch.nbytes),
+        tether_weights.data_ptr(): (tether_weights, tether_weights.nbytes),
+        resident_weight.data_ptr(): (resident_weight, resident_weight.nbytes),
+    }
+
+    def query(addr: int) -> tuple[int, int]:
+        for base, (_, size) in spans.items():
+            if base <= addr < base + size:
+                return base, size
+        raise KeyError(addr)
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        for base, (tensor, total) in spans.items():
+            if base <= addr < base + total:
+                raw = tensor.view(torch.uint8).reshape(-1)
+                off = addr - base
+                raw[off : off + size] = fill_byte
+                return
+        raise KeyError(addr)
+
+    class _ReadsLiveWeightsGraph:
+        def replay(self) -> None:
+            # Must stay identical across sentinels because neither tether_ple_* nor
+            # declared resident weights may be poisoned.
+            out.fill_(float(tether_weights[0].item() + resident_weight[0].item()))
+
+    rebuild = declare_weights({"w": resident_weight}, components=("w",))
+    prepared = SimpleNamespace(
+        serving_graphs={"decode1": _ReadsLiveWeightsGraph()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"tether_ple_weights": tether_weights, "logits": out},
+        rebuild_weights=rebuild,
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (tether_weights.data_ptr(), tether_weights.nbytes),
+            (resident_weight.data_ptr(), resident_weight.nbytes),
+        ),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert report.graphs[0].bitwise_exact is True
+    assert int(tether_weights[0].item()) == 0x22
+    assert int(resident_weight[0].item()) == 0x44
+
+    class _FakeTieredMoeRuntime:
+        def build_startup_tuning_graph(self):
+            return None
+
+        def zero_ranges(self):
+            return ()
+
+    prepared_tiered = SimpleNamespace(
+        serving_graphs={"decode1": _ReadsLiveWeightsGraph()},
+        signatures={"decode1": SimpleNamespace(kind="decode", inputs=())},
+        buffers={"logits": out},
+        resources=(_FakeTieredMoeRuntime(),),
+        export_zero_ranges=((scratch.data_ptr(), scratch.nbytes),),
+        device=None,
+    )
+    with pytest.raises(ValueError, match="tiered_moe_init"):
+        check_disposable_sentinel_replay(
+            prepared_tiered,
+            stage_active=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
