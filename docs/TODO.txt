@@ -288,9 +288,12 @@
     Both candidate exchanges differ in nine output bytes on the repeated
     17-token context; cache contents, query bytes, and selected IDs match exactly.
 
-[ ] Add a shared check that zeroes every export-disposable range before
-    replaying each captured graph, and run it for every recipe's graph catalog.
-    tests/recipes/test_glm53_indexer_cuda.py does this for one operator. See
+[ ] Run the shared export-disposable zeroing replay check
+    (`qualify/disposable_replay.py`) across the remaining recipes' graph
+    catalogs (and compiled/speculative variants). The shared check is
+    implemented and verified on `qwen4_35b` (`Qwen4-35B-A3B-NVFP4`, `--no-compile
+    --no-mtp --max-concurrency 2`: 25/25 graphs passed on SM121 GB10 with 573
+    coalesced disposable ranges / 4,845.45 MiB zeroed before each replay). See
     NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
