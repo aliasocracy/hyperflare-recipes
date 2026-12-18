@@ -661,8 +661,7 @@ def test_cli_defers_torch_import_rejects_empty_graphs_and_multigpu(monkeypatch):
                 graphs=None,
                 sentinels=[0xA5, 0x5A],
                 no_compile=True,
-                no_pools=False,
-                no_unused=False,
+                strict_bitwise=False,
             ),
             [],
         )
@@ -1657,3 +1656,282 @@ def test_discrete_buffer_bitwise_overlap_passes_tie_and_rejects_sentinel_leak():
             query_allocation=query,
             memset_fn=memset_cpu,
         )
+
+
+def test_vision_arena_slot0_nondeterministic_float_disambiguation():
+    """Disposable float vision_state.arena[0] reaches _disambiguate_nondeterminism and records 0xFF."""
+    @dataclass
+    class _VisionFeatureState:
+        arena: torch.Tensor
+        count: torch.Tensor
+
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    arena = torch.zeros((4, 8, 4), dtype=torch.float32)
+    count = torch.zeros(2, dtype=torch.int32)
+    vision_state = _VisionFeatureState(arena=arena, count=count)
+
+    spans = {
+        scratch.data_ptr(): (scratch, scratch.nbytes),
+        arena.data_ptr(): (arena, arena.nbytes),
+    }
+
+    def query(addr: int) -> tuple[int, int]:
+        for base, (_, size) in spans.items():
+            if base <= addr < base + size:
+                return base, size
+        raise KeyError(addr)
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        for base, (tensor, total) in spans.items():
+            if base <= addr < base + total:
+                raw = tensor.view(torch.uint8).reshape(-1)
+                off = addr - base
+                raw[off : off + size] = fill_byte
+                return
+        raise KeyError(addr)
+
+    # Small sentinel-independent float jitter (simulates atomic reduction order noise).
+    class _NondetVisionGraph:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def replay(self) -> None:
+            self.calls += 1
+            jitter = 1e-5 if (self.calls % 2) else 0.0
+            arena[0, :2].fill_(2.0 + jitter)
+            count[0] = 2
+
+    prepared = SimpleNamespace(
+        serving_graphs={"vision16": _NondetVisionGraph()},
+        signatures={"vision16": SimpleNamespace(kind="vision", inputs=())},
+        buffers={},
+        resources=(vision_state,),
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (arena.data_ptr(), arena.nbytes),
+        ),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        prepared,
+        stage_active=False,
+        strict_bitwise=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    res = report.graphs[0]
+    assert res.bitwise_exact is False
+    assert any(name.endswith(".arena[0]") for name in res.nondeterministic_buffers)
+    assert res.sentinels == (0xA5, 0x5A, 0xFF)
+
+    prepared_strict = SimpleNamespace(
+        serving_graphs={"vision16": _NondetVisionGraph()},
+        signatures={"vision16": SimpleNamespace(kind="vision", inputs=())},
+        buffers={},
+        resources=(vision_state,),
+        export_zero_ranges=(
+            (scratch.data_ptr(), scratch.nbytes),
+            (arena.data_ptr(), arena.nbytes),
+        ),
+        device=None,
+    )
+    with pytest.raises(DisposableReplayError, match=r"arena\[0\]"):
+        check_disposable_sentinel_replay(
+            prepared_strict,
+            stage_active=False,
+            strict_bitwise=True,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+
+def test_snapshot_restore_staging_respects_memory_capacity_bounds():
+    """Snapshot/restore staging stays within memory_capacity[0] and fails cleanly when < 3 rows exist."""
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+    raw_view = scratch.view(torch.uint8)
+
+    def query(_addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        off = addr - base_ptr
+        raw_view[off : off + size] = fill_byte
+
+    def _make_buffers(state_rows: int) -> dict[str, torch.Tensor]:
+        return {
+            "memory_capacity": torch.tensor([state_rows, 64], dtype=torch.int64),
+            "live_rows": torch.zeros(1, dtype=torch.int32),
+            "row_slot_ids": torch.full((4,), -1, dtype=torch.int32),
+            "row_generations": torch.zeros(4, dtype=torch.int64),
+            "query_lengths": torch.zeros(4, dtype=torch.int32),
+            "token_ids": torch.zeros(16, dtype=torch.int64),
+            "page_tables": torch.full((4, 8), -1, dtype=torch.int32),
+            "request_state_rows": torch.zeros((4, 2), dtype=torch.int64),
+            "admission_count": torch.zeros(1, dtype=torch.int32),
+            "admission_slots": torch.full((4,), -1, dtype=torch.int32),
+            "admission_generations": torch.zeros(4, dtype=torch.int64),
+            "state_request_slots": torch.full((4,), -1, dtype=torch.int64),
+            "state_source_slots": torch.full((4,), -1, dtype=torch.int64),
+            "state_destination_slots": torch.full((4,), -1, dtype=torch.int64),
+            "state_operation": torch.zeros(4, dtype=torch.int32),
+            "state_expected_consumed": torch.full((4,), -1, dtype=torch.int64),
+            "state_num_ops": torch.zeros(1, dtype=torch.int32),
+            "completion_records": torch.zeros((2, 4, 16), dtype=torch.int64),
+        }
+
+    # Case 1: max_active=2, memory_capacity=[3, 64] (backed_slots = 1 + slots = 3 -> valid rows {0, 1, 2}).
+    bufs3 = _make_buffers(3)
+    seen_snap: list[tuple[int, int]] = []
+    seen_rest: list[tuple[int, int]] = []
+
+    class _Noop:
+        def replay(self) -> None:
+            pass
+
+    class _RecordSnap:
+        def replay(self) -> None:
+            seen_snap.append(
+                (
+                    int(bufs3["state_source_slots"][0].item()),
+                    int(bufs3["state_destination_slots"][0].item()),
+                )
+            )
+
+    class _RecordRestore:
+        def replay(self) -> None:
+            seen_rest.append(
+                (
+                    int(bufs3["state_source_slots"][0].item()),
+                    int(bufs3["state_destination_slots"][0].item()),
+                )
+            )
+
+    prepared3 = SimpleNamespace(
+        max_active=2,
+        serving_graphs={
+            "init1": _Noop(),
+            "prefill64": _Noop(),
+            "snapshot1": _RecordSnap(),
+            "restore1": _RecordRestore(),
+        },
+        signatures={
+            "init1": SimpleNamespace(kind="init", inputs=("state_source_slots",), token_capacity=1),
+            "prefill64": SimpleNamespace(kind="prefill", inputs=("token_ids",), token_capacity=64),
+            "snapshot1": SimpleNamespace(kind="snapshot", inputs=("state_destination_slots",), token_capacity=1),
+            "restore1": SimpleNamespace(kind="restore", inputs=("state_source_slots",), token_capacity=1),
+        },
+        buffers=bufs3,
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    report3 = check_disposable_sentinel_replay(
+        prepared3,
+        graph_names=("snapshot1", "restore1"),
+        stage_active=True,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(report3.graphs) == 2
+    assert seen_snap and all(pair == (1, 2) for pair in seen_snap)
+    assert seen_rest and all(pair == (2, 1) for pair in seen_rest)
+
+    # Case 2: memory_capacity=[2, 64] (null row 0 + live row 1 only): snapshot/restore fail cleanly; init works.
+    bufs2 = _make_buffers(2)
+    prepared2 = SimpleNamespace(
+        max_active=1,
+        serving_graphs={
+            "init1": _Noop(),
+            "snapshot1": _Noop(),
+            "restore1": _Noop(),
+        },
+        signatures={
+            "init1": SimpleNamespace(kind="init", inputs=("state_source_slots",), token_capacity=1),
+            "snapshot1": SimpleNamespace(kind="snapshot", inputs=("state_destination_slots",), token_capacity=1),
+            "restore1": SimpleNamespace(kind="restore", inputs=("state_source_slots",), token_capacity=1),
+        },
+        buffers=bufs2,
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    init_report = check_disposable_sentinel_replay(
+        prepared2,
+        graph_names=("init1",),
+        stage_active=True,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(init_report.graphs) == 1
+    for gname in ("snapshot1", "restore1"):
+        with pytest.raises(ValueError, match=r"memory_capacity\[0\]=2 < 3"):
+            check_disposable_sentinel_replay(
+                prepared2,
+                graph_names=(gname,),
+                stage_active=True,
+                query_allocation=query,
+                memset_fn=memset_cpu,
+            )
+
+
+def test_init_contract_inputs_matches_real_qwen38_contract_prepare():
+    """_init_contract_inputs resolves real qwen38.contract.prepare() enum values and value_offset."""
+    from hyperflare_recipes.recipes.qwen38 import contract as qwen38_contract
+    from qualify import disposable_replay as dr
+    from ignition.preparation.execution import GraphSignature
+
+    consumed_region = SimpleNamespace(offset=0, nbytes=8)
+    layout = SimpleNamespace(
+        row_bytes=64,
+        regions=(SimpleNamespace(name="consumed_tokens", offset=0, nbytes=8, shape=(1,), dtype=torch.int64),),
+        region=lambda name: consumed_region,
+    )
+    pool = SimpleNamespace(
+        layout=layout,
+        backing=torch.zeros((3, 64), dtype=torch.uint8),
+        pages={"layer0.key": torch.zeros((4, 64), dtype=torch.uint8)},
+    )
+    buffers = {
+        "state_pool": pool.backing,
+        "request_pending_token": torch.zeros(4, dtype=torch.int64),
+        "page_tables": torch.zeros((4, 4), dtype=torch.int32),
+        "cache.layer0.key": pool.pages["layer0.key"],
+    }
+    signatures = {
+        "init1": GraphSignature(
+            kind="init",
+            inputs=(
+                "state_source_slots",
+                "state_destination_slots",
+                "state_request_slots",
+                "state_operation",
+                "state_expected_consumed",
+                "state_num_ops",
+                "state_qsa_slots",
+                "state_accepted_tokens",
+                "admission_count",
+                "admission_slots",
+                "admission_generations",
+            ),
+            token_capacity=1,
+            batch_capacity=1,
+        )
+    }
+    model_contract = qwen38_contract.prepare(
+        signatures,
+        buffers,
+        pool,
+        image_slots=0,
+        page_tokens=64,
+        draft_lag=None,
+    )
+    prepared = SimpleNamespace(
+        signatures=signatures,
+        server_config={"model_contract": model_contract},
+    )
+    assert dr._init_contract_inputs(prepared, "init1", model_slot=1) == (1, 1)
+    # Also exercise fallback lookup by protobuf GraphOperation enum (p.INIT == 1) without signatures.
+    prepared_no_sigs = SimpleNamespace(
+        signatures={},
+        server_config={"model_contract": model_contract},
+    )
+    assert dr._init_contract_inputs(prepared_no_sigs, None, model_slot=1) == (1, 1)

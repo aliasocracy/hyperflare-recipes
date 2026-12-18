@@ -52,7 +52,6 @@ _RESERVED_STEP_INPUT_BUFFERS = frozenset(
         "logprob_token_ids",
         "logprob_token_id_counts",
         "prompt_target_tokens",
-        "grammar_proposal_mailbox",
         "grammar_row_mask_index",
         "grammar_masks",
     }
@@ -511,19 +510,12 @@ def _immutable_weight_intervals(
                     intervals.append((int(addr), int(addr) + int(nbytes)))
     rebuild = getattr(prepared, "rebuild_weights", None)
     if rebuild is not None:
-        try:
-            from ignition.preparation.rebuild_manifest import (
-                WeightDeclaration,
-                declared_views,
-            )
+        from ignition.preparation.rebuild_manifest import declared_views
 
-            if isinstance(rebuild, WeightDeclaration):
-                for _name, _owner, tensor, _group, _storage in declared_views(rebuild):
-                    if not tensor.is_meta and tensor.numel() > 0:
-                        ptr = tensor.data_ptr()
-                        intervals.append((ptr, ptr + _tensor_span_bytes(tensor)))
-        except Exception:
-            pass
+        for _name, _owner, tensor, _group, _storage in declared_views(rebuild):
+            if not tensor.is_meta and tensor.numel() > 0:
+                ptr = tensor.data_ptr()
+                intervals.append((ptr, ptr + _tensor_span_bytes(tensor)))
     return tuple(intervals)
 
 
@@ -1051,6 +1043,8 @@ def _init_contract_inputs(
         if init_graph_name is not None and gname == init_graph_name:
             target_graph = entry
             break
+    from ignition.preparation import runtime_core_pb2 as p
+
     if target_graph is None:
         for entry in graphs:
             if not isinstance(entry, Mapping):
@@ -1061,6 +1055,7 @@ def _init_contract_inputs(
             if (sig is not None and getattr(sig, "kind", None) == "init") or gkind in (
                 "init",
                 "INIT",
+                p.INIT,
             ):
                 target_graph = entry
                 break
@@ -1076,12 +1071,12 @@ def _init_contract_inputs(
         src_enum = binding.get("source")
         offset = int(binding.get("value_offset", 0) or 0)
         if buf == "state_source_slots":
-            if src_enum in (16, "LIVE_STATE_ROW"):
+            if src_enum in (p.LIVE_STATE_ROW, "LIVE_STATE_ROW"):
                 source_slot = model_slot + offset
-            elif src_enum in (1, "CONSTANT"):
+            elif src_enum in (p.CONSTANT, "CONSTANT"):
                 source_slot = offset
         elif buf == "state_accepted_tokens":
-            if src_enum in (1, "CONSTANT"):
+            if src_enum in (p.CONSTANT, "CONSTANT"):
                 accepted_tokens = offset
     return source_slot, accepted_tokens
 
@@ -1143,13 +1138,18 @@ def _stage_active_graph_workload(
     )
 
     max_active = max(int(getattr(prepared, "max_active", 1)), 1)
-    state_rows = max_active + 2
     cap = buffers.get("memory_capacity")
     if isinstance(cap, torch.Tensor) and cap.numel() > 0:
-        state_rows = max(int(cap.reshape(-1)[0].item()), max_active + 2)
-    snapshot_row = min(max_active + 1, state_rows - 1)
-    if snapshot_row <= 1:
-        snapshot_row = 2
+        actual_rows = int(cap.reshape(-1)[0].item())
+    else:
+        actual_rows = max_active + 2
+    snapshot_row = min(max_active + 1, actual_rows - 1)
+    if kind in ("snapshot", "restore") and actual_rows < 3:
+        raise ValueError(
+            f"cannot stage {kind!r} workload for graph {graph_name!r}: "
+            f"memory_capacity[0]={actual_rows} < 3 "
+            "(requires null row 0, live row 1, and a distinct snapshot row)"
+        )
 
     if kind == "init":
         _stage_admission_inputs(
@@ -2053,17 +2053,22 @@ def check_disposable_sentinel_replay(
             nondet_buffers: tuple[str, ...] = ()
             repeat_max = 0.0
             sentinel_max = 0.0
+            graph_sentinels = validated_sentinels
             if diverged_names:
-                has_numeric_diverged = any(
-                    isinstance(t, torch.Tensor)
-                    and (t.is_floating_point() or t.dtype == torch.uint8)
-                    for bname in diverged_names
-                    for t in (
-                        buffers.get(bname)
-                        if bname in buffers
-                        else private_state.get(bname),
-                    )
-                )
+                has_numeric_diverged = False
+                for bname in diverged_names:
+                    if bname in buffers:
+                        tensor_val = buffers[bname]
+                    elif bname in private_state:
+                        tensor_val = private_state[bname]
+                    else:
+                        tensor_val = disposable_private_outputs.get(bname)
+                    if isinstance(tensor_val, torch.Tensor) and (
+                        tensor_val.is_floating_point()
+                        or tensor_val.dtype == torch.uint8
+                    ):
+                        has_numeric_diverged = True
+                        break
                 if strict_bitwise or not has_numeric_diverged:
                     assert diverged_pattern is not None
                     raise DisposableReplayError(
@@ -2091,6 +2096,8 @@ def check_disposable_sentinel_replay(
                     effective_device=effective_device,
                     memset_fn=memset_fn,
                 )
+                if _NAN_POISON_SENTINEL not in graph_sentinels:
+                    graph_sentinels = (*graph_sentinels, _NAN_POISON_SENTINEL)
                 bitwise_exact = False
 
             mutated = tuple(
@@ -2103,7 +2110,7 @@ def check_disposable_sentinel_replay(
                 GraphReplayResult(
                     name=name,
                     kind=None if sig is None else getattr(sig, "kind", None),
-                    sentinels=validated_sentinels,
+                    sentinels=graph_sentinels,
                     filled_ranges=last_summary.filled_ranges,
                     filled_bytes=last_summary.filled_bytes,
                     checked_buffers=tuple(sorted(first_digests)),
@@ -2211,8 +2218,6 @@ def _prepare_and_check_cli(
                 graph_names=graph_names,
                 storage=storage,
                 sentinels=tuple(args.sentinels),
-                include_pools=not args.no_pools,
-                include_unused=not args.no_unused,
                 strict_bitwise=args.strict_bitwise,
                 progress=lambda message: print(message, file=sys.stderr, flush=True),
             )
@@ -2248,12 +2253,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--no-compile", action="store_true", help="Disable Inductor forward compilation"
-    )
-    parser.add_argument(
-        "--no-pools", action="store_true", help="Exclude CoreStorage scratch pools"
-    )
-    parser.add_argument(
-        "--no-unused", action="store_true", help="Exclude CoreStorage unused_ranges()"
     )
     parser.add_argument(
         "--strict-bitwise",
