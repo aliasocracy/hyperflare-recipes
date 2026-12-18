@@ -1,3 +1,9 @@
+[ ] Qualify `qwen35_08b` (`Qwen/Qwen3.5-0.8B`, text + vision) on SM120 and
+    SM103 GPUs with full numerical parity checks (GB10 SM121 smoke export and
+    live `flare run` serving passed), and add `qwen38_dense/chat_template.qwen35.patch.json`
+    to `tests/frontend/prepare_templates.py` in `NVIDIA/hyperflare-inference`
+    so the offline template-patch CI deselect can be removed.
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
     Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2
