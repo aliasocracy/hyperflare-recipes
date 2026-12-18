@@ -376,6 +376,7 @@ class Mistral5Weights:
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
+    draft_head: object | None = None
 
     @classmethod
     def load(
@@ -386,6 +387,7 @@ class Mistral5Weights:
         shard: TensorParallelShard = TensorParallelShard(0, 1),
         include_mtp: bool = True,
         prepare_b12x_moe: bool = True,
+        draft_head_quantization: str | None = None,
         progress=None,
     ) -> Mistral5Weights:
         before = allocated_tensor_bytes(device)
@@ -408,6 +410,16 @@ class Mistral5Weights:
                 if include_mtp and manifest.config.mtp is not None
                 else None
             )
+        draft_head = None
+        if mtp is not None and draft_head_quantization is not None:
+            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+
+            if not isinstance(lm_head, torch.Tensor) or lm_head.dtype != torch.bfloat16:
+                raise ValueError("draft head quantization requires BF16 checkpoint lm_head weights")
+            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
+            if draft_head_quantization not in converters:
+                raise ValueError(f"unsupported draft_head_quantization: {draft_head_quantization!r}")
+            draft_head = converters[draft_head_quantization](lm_head)
         return cls(
             config=manifest.config,
             shard=shard,
@@ -418,6 +430,7 @@ class Mistral5Weights:
             blocks=blocks,
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            draft_head=draft_head,
         )
 
 

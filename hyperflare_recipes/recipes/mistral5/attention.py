@@ -13,6 +13,7 @@ import triton.language as tl
 from b12x.attention import dsa_indexer
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
+    CompileJob,
     MemoryRequirements,
     PreparationSession,
     PreparedCall,
@@ -68,6 +69,70 @@ _FP8_KV_WRITE_CONTRACT = make_fixed_contract(
     query_type=_FP8KVWriteQuery,
     backend="triton",
 )
+
+
+_DTYPE_BY_NAME = {
+    "torch.bfloat16": torch.bfloat16,
+    "torch.float16": torch.float16,
+    "torch.int32": torch.int32,
+    "torch.int64": torch.int64,
+}
+
+
+def compile_fp8_kv_write_programs(query_payload, ordinal: int) -> _FP8KVWriteState:
+    """Precompile b12x FP8 block-128 KV Triton kernel during the preparation compile phase."""
+    query = _FP8KVWriteQuery(**dict(query_payload))
+    key_dtype = _DTYPE_BY_NAME[query.key_dtype]
+    slots_dtype = _DTYPE_BY_NAME[query.slots_dtype]
+    groups = query.head_dim // 128
+    key = torch.empty_strided(
+        (1, query.kv_heads, query.head_dim),
+        (query.key_tok_stride, query.key_head_stride, 1),
+        dtype=key_dtype,
+        device="meta",
+    )
+    value = torch.empty_strided(
+        (1, query.kv_heads, query.head_dim),
+        (query.value_tok_stride, query.value_head_stride, 1),
+        dtype=key_dtype,
+        device="meta",
+    )
+    key_cache = torch.empty_strided(
+        (1, PAGE_TOKENS, query.kv_heads, query.head_dim),
+        (query.kc_page_stride, query.kc_tok_stride, query.kc_head_stride, 1),
+        dtype=torch.float8_e4m3fn,
+        device="meta",
+    )
+    value_cache = torch.empty_strided(
+        (1, PAGE_TOKENS, query.kv_heads, query.head_dim),
+        (query.vc_page_stride, query.vc_tok_stride, query.vc_head_stride, 1),
+        dtype=torch.float8_e4m3fn,
+        device="meta",
+    )
+    key_scales = torch.empty_strided(
+        (1, PAGE_TOKENS, query.kv_heads, groups),
+        (query.ks_page_stride, query.ks_tok_stride, query.ks_head_stride, 1),
+        dtype=torch.float32,
+        device="meta",
+    )
+    value_scales = torch.empty_strided(
+        (1, PAGE_TOKENS, query.kv_heads, groups),
+        (query.vs_page_stride, query.vs_tok_stride, query.vs_head_stride, 1),
+        dtype=torch.float32,
+        device="meta",
+    )
+    slots = torch.empty((1,), dtype=slots_dtype, device="meta")
+    with torch.cuda.device(ordinal), compile_only_launches() as programs:
+        write_fp8_block128_kv(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            key_scales,
+            value_scales,
+            slots,
+        )
+    return _FP8KVWriteState(programs)
 
 
 class _FP8KVWriteState:
@@ -815,7 +880,13 @@ class PreparedSparseMQA:
             fp8_kv_plan = custom_plan(
                 contract=_FP8_KV_WRITE_CONTRACT,
                 query=fp8_query,
-                compile_jobs=lambda _q, _d: (),
+                compile_jobs=lambda q, detected: (
+                    CompileJob.create(
+                        "hyperflare_recipes.recipes.mistral5.attention:compile_fp8_kv_write_programs",
+                        _FP8_KV_WRITE_CONTRACT.encode_query(q),
+                        detected.ordinal,
+                    ),
+                ),
                 memory_requirements=lambda _t, _d: MemoryRequirements(),
                 materialize=_materialize_fp8_kv,
                 device=self.device,

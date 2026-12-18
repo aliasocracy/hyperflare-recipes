@@ -11,13 +11,19 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import (
+    ParameterContext,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+    mxfp8_packed_bytes,
+)
 
 # Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
 _VISION_BYTES = 3_339_231_232
@@ -65,6 +71,21 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("nvfp4", "mxfp8"),
+    )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        head = self.draft_quantization.draft_head_quantization
+        if head is None or self.speculation is None or self.speculation.draft_tokens < 1:
+            return weights_bytes
+        world_size = context.world_size or 1
+        rows, cols = 262_144 // world_size, 3_072
+        if head == "mxfp8":
+            return weights_bytes + mxfp8_packed_bytes(rows, cols)
+        # NVFP4 keeps packed values, one E4M3 scale per 16 values, and one FP32 gain.
+        return weights_bytes + rows * (cols // 2 + cols // 16) + 4
 
 
 def prepare(

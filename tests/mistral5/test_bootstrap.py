@@ -784,3 +784,115 @@ def test_rank_cleanup_releases_graphs_decoders_session_grammar_and_collectives_c
         "close:collective",
         "close:vocab",
     ]
+
+
+def test_draft_head_quantization_parameters_and_config_validation_cpu() -> None:
+    """Mistral5Parameters accounts for sharded draft head bytes and PreparationConfig validates draft_head_quantization."""
+    from ignition.parameters import ParameterContext, SpeculationParameters, VisionParameters
+    from hyperflare_recipes.parameters import DraftQuantizationParameters, mxfp8_packed_bytes
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE, Mistral5Parameters
+
+    spec3 = SpeculationParameters(method="mtp", draft_tokens=3)
+    spec0 = SpeculationParameters(method="mtp", draft_tokens=0)
+    vision = VisionParameters(language_model_only=True)
+
+    params_nvfp4 = Mistral5Parameters(
+        vision=vision,
+        speculation=spec3,
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="nvfp4",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+    )
+    params_mxfp8 = Mistral5Parameters(
+        vision=vision,
+        speculation=spec3,
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="mxfp8",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+    )
+    params_none = Mistral5Parameters(vision=vision, speculation=spec3)
+    params_nodraft = Mistral5Parameters(
+        vision=vision,
+        speculation=spec0,
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="nvfp4",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+    )
+
+    ckpt = RECIPE.checkpoints[0]
+    ctx_tp1 = ParameterContext(checkpoint=ckpt, recipe=RECIPE, world_size=1)
+    ctx_tp2 = ParameterContext(checkpoint=ckpt, recipe=RECIPE, world_size=2)
+    base = 1_000_000
+
+    expected_nvfp4_tp1 = 262_144 * (3_072 // 2 + 3_072 // 16) + 4
+    expected_nvfp4_tp2 = 131_072 * (3_072 // 2 + 3_072 // 16) + 4
+    expected_mxfp8_tp1 = mxfp8_packed_bytes(262_144, 3_072)
+    expected_mxfp8_tp2 = mxfp8_packed_bytes(131_072, 3_072)
+
+    assert params_none.adjust_weights_bytes(base, ctx_tp1) == base
+    assert params_nodraft.adjust_weights_bytes(base, ctx_tp1) == base
+    assert params_nvfp4.adjust_weights_bytes(base, ctx_tp1) == base + expected_nvfp4_tp1
+    assert params_nvfp4.adjust_weights_bytes(base, ctx_tp2) == base + expected_nvfp4_tp2
+    assert params_mxfp8.adjust_weights_bytes(base, ctx_tp1) == base + expected_mxfp8_tp1
+    assert params_mxfp8.adjust_weights_bytes(base, ctx_tp2) == base + expected_mxfp8_tp2
+
+    cfg_ok = PreparationConfig(parameters=params_nvfp4)
+    assert cfg_ok.draft_head_quantization == "nvfp4"
+
+    with pytest.raises(ValueError, match="unsupported draft_head_quantization"):
+        PreparationConfig(
+            parameters=Mistral5Parameters(
+                vision=vision,
+                speculation=spec3,
+                draft_quantization=DraftQuantizationParameters(
+                    draft_head_quantization="int4",
+                    draft_head_choices=("nvfp4", "mxfp8"),
+                ),
+            )
+        )
+
+    with pytest.raises(ValueError, match="--draft-head-quantization requires enabled MTP speculation"):
+        PreparationConfig(
+            parameters=Mistral5Parameters(
+                vision=vision,
+                speculation=None,
+                draft_quantization=DraftQuantizationParameters(
+                    draft_head_quantization="nvfp4",
+                    draft_head_choices=("nvfp4", "mxfp8"),
+                ),
+            )
+        )
+
+    with pytest.raises(ValueError, match="--draft-head-quantization requires enabled MTP speculation"):
+        PreparationConfig(parameters=params_nodraft)
+
+
+def test_mtp_decode_lane_lookup_and_roce_vocab_guard_cpu() -> None:
+    """PreparedMistral5MTP.decode_lane picks the smallest covering lane and decoder accepts RoCE gather runtimes."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.mistral5.mtp import PreparedMistral5MTP
+
+    stub = PreparedMistral5MTP.__new__(PreparedMistral5MTP)
+    stub.max_batch_size = 16
+    stub._decode_batches = (1, 4, 8, 16)
+    stub._decode_lanes = {b: SimpleNamespace(rows=b) for b in stub._decode_batches}
+    stub._decode = stub._decode_lanes[16]
+    stub._full_logits_by_batch = {b: f"buf_{b}" for b in stub._decode_batches}
+
+    assert stub.decode_lane(1).rows == 1
+    assert stub.decode_lane(2).rows == 4
+    assert stub.decode_lane(4).rows == 4
+    assert stub.decode_lane(5).rows == 8
+    assert stub.decode_lane(16).rows == 16
+    assert stub.full_logits_buffer(1) == "buf_1"
+    assert stub.full_logits_buffer(4) == "buf_4"
+    assert stub.full_logits_buffer(3) is None
+
+    with pytest.raises(ValueError, match="decode batch"):
+        stub.decode_lane(0)
+    with pytest.raises(ValueError, match="decode batch"):
+        stub.decode_lane(17)

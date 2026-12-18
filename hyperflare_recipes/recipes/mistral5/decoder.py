@@ -756,10 +756,13 @@ class PreparedMistral5Decoder:
         if compute_logits:
             assert self.scratch.local_logits is not None and self.scratch.logits is not None
             vocab_rt = runtime if vocabulary_runtime is None else vocabulary_runtime
-            if self.world_size > 1 and (vocab_rt is None or not hasattr(vocab_rt, "max_batch_size")):
+            if self.world_size > 1 and (
+                vocab_rt is None
+                or not (hasattr(vocab_rt, "max_batch_size") or hasattr(vocab_rt, "max_gather_bytes"))
+            ):
                 raise ValueError(
                     "PreparedMistral5Decoder(compute_logits=True) with world_size > 1 requires "
-                    "an all-gather vocabulary_runtime (with max_batch_size)"
+                    "an all-gather vocabulary_runtime (with max_batch_size or max_gather_bytes)"
                 )
             self.lm_head = PreparedVocabularyProjection(
                 self.scratch.selected_hidden,

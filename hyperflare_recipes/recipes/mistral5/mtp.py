@@ -28,7 +28,7 @@ autoregressive rollout with zero dynamic allocations, and TP1/TP2/TP4 sharding.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING
@@ -1159,7 +1159,7 @@ class _MTPLane(_MTPCacheWriteLane):
         weights: MTPWeights,
         prepared_experts: PreparedExperts,
         tok_embeddings: torch.Tensor,
-        lm_head: torch.Tensor | None,
+        lm_head: object | None,
         pool: MTPPool,
         shard: TensorParallelShard,
         session: PreparationSession,
@@ -1310,18 +1310,31 @@ class _MTPLane(_MTPCacheWriteLane):
             activation_mode=activation_mode,
         )
 
-        # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
+        # Optional lm_head projection (BF16->FP32 unquantized or quantized NVFP4/MXFP8->BF16 draft head).
         if lm_head is not None:
-            local_vocab = int(lm_head.shape[0])
-            logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
-            self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
-            self.lm_head_proj: UnquantizedProjection | None = UnquantizedProjection(
-                self.output_hidden,
-                lm_head,
-                self.logits,
-                session=session,
-                name=f"{name}.lm_head",
-            )
+            if isinstance(lm_head, torch.Tensor):
+                local_vocab = int(lm_head.shape[0])
+                logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
+                self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
+                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | None = UnquantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                )
+            else:
+                local_vocab = int(lm_head.out_features)
+                self.logits = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)
+                self.lm_head_proj = QuantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                    workspace=workspace,
+                    activation_mode="a16",
+                )
             self.draft_tokens_step: torch.Tensor | None = torch.zeros((rows,), dtype=torch.int64, device=device)
         else:
             self.logits = None
@@ -1723,10 +1736,11 @@ class PreparedMistral5MTP:
         config: Mistral5Config,
         weights: MTPWeights,
         tok_embeddings: torch.Tensor,
-        lm_head: torch.Tensor | None,
+        lm_head: object | None,
         pool: MTPPool,
         *,
         max_batch_size: int = 8,
+        decode_batches: Sequence[int] | None = None,
         max_prefill_tokens: int = 256,
         max_absorb_tokens: int | None = None,
         max_pages_per_seq: int = 64,
@@ -1765,8 +1779,10 @@ class PreparedMistral5MTP:
             raise ValueError("TP > 1 PreparedMistral5MTP requires an explicit all_reduce callback")
         if tok_embeddings.device != pool.device:
             raise ValueError("tok_embeddings must reside on the MTPPool device")
-        if lm_head is not None and lm_head.device != pool.device:
-            raise ValueError("lm_head must reside on the MTPPool device")
+        if lm_head is not None:
+            lm_head_device = lm_head.device if isinstance(lm_head, torch.Tensor) else (lm_head.values.device if hasattr(lm_head, "values") else lm_head.weight.values.device)
+            if lm_head_device != pool.device:
+                raise ValueError("lm_head must reside on the MTPPool device")
 
         self.config = config
         self.mtp_cfg = mtp_cfg
@@ -1797,25 +1813,38 @@ class PreparedMistral5MTP:
 
         self.workspace = ScratchArena(self.device) if workspace is None else workspace
 
-        self._decode = _MTPLane(
-            rows=self.max_batch_size,
-            mode="decode",
-            max_pages=self.max_pages_per_seq,
-            config=config,
-            mtp_cfg=mtp_cfg,
-            dsa_cfg=dsa_cfg,
-            weights=weights,
-            prepared_experts=prepared_experts,
-            tok_embeddings=tok_embeddings,
-            lm_head=lm_head,
-            pool=pool,
-            shard=tp_shard,
-            session=active_session,
-            workspace=self.workspace,
-            all_reduce=all_reduce,
-            activation_mode=activation_mode,
-            name=f"{name}.decode",
+        requested_batches = (
+            (self.max_batch_size,)
+            if decode_batches is None
+            else tuple(int(b) for b in decode_batches)
         )
+        for b in requested_batches:
+            if not 0 < b <= self.max_batch_size:
+                raise ValueError(f"decode_batches entry {b} must lie in [1, {self.max_batch_size}]")
+        self._decode_batches: tuple[int, ...] = tuple(sorted(set(requested_batches) | {self.max_batch_size}))
+        self._decode_lanes: dict[int, _MTPLane] = {
+            b: _MTPLane(
+                rows=b,
+                mode="decode",
+                max_pages=self.max_pages_per_seq,
+                config=config,
+                mtp_cfg=mtp_cfg,
+                dsa_cfg=dsa_cfg,
+                weights=weights,
+                prepared_experts=prepared_experts,
+                tok_embeddings=tok_embeddings,
+                lm_head=lm_head,
+                pool=pool,
+                shard=tp_shard,
+                session=active_session,
+                workspace=self.workspace,
+                all_reduce=all_reduce,
+                activation_mode=activation_mode,
+                name=f"{name}.decode" if b == self.max_batch_size else f"{name}.decode{b}",
+            )
+            for b in self._decode_batches
+        }
+        self._decode = self._decode_lanes[self.max_batch_size]
         self._prefill = _MTPLane(
             rows=self.max_prefill_tokens,
             mode="prefill",
@@ -1855,13 +1884,17 @@ class PreparedMistral5MTP:
             else None
         )
 
-        # Full-vocab staging buffer when vocab_all_gather is used on TP > 1.
+        # Per-lane full-vocab staging buffers when vocab_all_gather is used on TP > 1.
+        self._full_logits_by_batch: dict[int, torch.Tensor] = {}
         self._full_logits: torch.Tensor | None = None
         if lm_head is not None and vocab_all_gather is not None:
-            logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
-            self._full_logits = torch.zeros(
-                (self.max_batch_size, config.vocab_size), dtype=logits_dtype, device=self.device
-            )
+            assert self._decode.logits is not None
+            logits_dtype = self._decode.logits.dtype
+            for b in self._decode_batches:
+                self._full_logits_by_batch[b] = torch.zeros(
+                    (b, config.vocab_size), dtype=logits_dtype, device=self.device
+                )
+            self._full_logits = self._full_logits_by_batch[self.max_batch_size]
 
         # Fixed rollout output buffers for zero-allocation CUDA graph capture.
         self._rollout_draft_tokens = torch.zeros(
@@ -1896,10 +1929,27 @@ class PreparedMistral5MTP:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def decode_lane(self, batch: int) -> _MTPLane:
+        """Return the smallest prepared decode lane covering ``batch`` rows."""
+        if not 0 < batch <= self.max_batch_size:
+            raise ValueError(f"decode batch {batch} must lie in [1, {self.max_batch_size}]")
+        lane = self._decode_lanes.get(batch)
+        if lane is not None:
+            return lane
+        for b in self._decode_batches:
+            if b >= batch:
+                return self._decode_lanes[b]
+        return self._decode
+
+    def full_logits_buffer(self, lane_rows: int) -> torch.Tensor | None:
+        """Return the gathered full-vocab staging buffer for ``lane_rows``."""
+        return self._full_logits_by_batch.get(lane_rows)
+
     def rebind_pool(self, pool: MTPPool) -> None:
         """Bind replacement BF16 KV and FP8 DSA index cache views across all lanes."""
         self.pool = pool
-        self._decode.rebind_pool(pool)
+        for lane in self._decode_lanes.values():
+            lane.rebind_pool(pool)
         self._prefill.rebind_pool(pool)
         if self._absorb is not None:
             self._absorb.rebind_pool(pool)
@@ -1907,10 +1957,10 @@ class PreparedMistral5MTP:
     def disposable_tensors(self) -> list[torch.Tensor]:
         """Return disposable CUDA scratch buffers owned by this MTP drafter for export zero-ranging."""
         tensors: list[torch.Tensor] = []
-        for lane in (self._decode, self._prefill, self._absorb):
+        for lane in (*self._decode_lanes.values(), self._prefill, self._absorb):
             if lane is not None:
                 tensors.extend(lane.disposable_tensors())
-        for item in (self._full_logits, self._rollout_draft_tokens, self._rollout_hidden):
+        for item in (*self._full_logits_by_batch.values(), self._rollout_draft_tokens, self._rollout_hidden):
             if isinstance(item, torch.Tensor) and item.is_cuda:
                 tensors.append(item)
         return tensors
@@ -2000,16 +2050,22 @@ class PreparedMistral5MTP:
             self._advance_rollout_cache[key] = entry
         return entry
 
-    def _sample_decode_tokens(self, out_tokens: torch.Tensor) -> torch.Tensor:
-        """Select draft tokens from the decode lane's logits without host syncs."""
-        d = self._decode
+    def _sample_decode_tokens(
+        self,
+        out_tokens: torch.Tensor,
+        *,
+        lane: _MTPLane | None = None,
+    ) -> torch.Tensor:
+        """Select draft tokens from a decode lane's logits without host syncs."""
+        d = self._decode if lane is None else lane
         assert d.logits is not None
         if self.sample_fn is not None:
             self.sample_fn(d.logits, out_tokens)
             return d.logits
         if self.vocab_all_gather is not None:
-            assert self._full_logits is not None
-            full_logits = self.vocab_all_gather(d.logits, self._full_logits)
+            full_buf = self._full_logits_by_batch.get(d.rows)
+            assert full_buf is not None
+            full_logits = self.vocab_all_gather(d.logits, full_buf)
             torch.argmax(full_logits, dim=-1, out=out_tokens)
             return full_logits
         torch.argmax(d.logits, dim=-1, out=out_tokens)
@@ -2261,7 +2317,7 @@ class PreparedMistral5MTP:
         if int(metadata.page_table.shape[0]) != batch or src_pages > self.max_pages_per_seq:
             raise ValueError("step metadata page_table shape mismatch")
 
-        d = self._decode
+        d = self.decode_lane(batch)
         d.token_ids[:batch].copy_(token_ids)
         d.input_hidden[:batch].copy_(hidden_states)
         d.metadata.positions[:batch].copy_(metadata.positions)
@@ -2270,7 +2326,7 @@ class PreparedMistral5MTP:
         d.metadata.page_table[:batch, :src_pages].copy_(metadata.page_table)
         if src_pages < self.max_pages_per_seq:
             d.metadata.page_table[:batch, src_pages:].fill_(-1)
-        if batch < self.max_batch_size:
+        if batch < d.rows:
             d.token_ids[batch:].zero_()
             d.input_hidden[batch:].zero_()
             d.metadata.positions[batch:].fill_(-1)
@@ -2290,7 +2346,7 @@ class PreparedMistral5MTP:
             return hidden_res, None, None
 
         assert d.draft_tokens_step is not None
-        logits_full = self._sample_decode_tokens(d.draft_tokens_step)
+        logits_full = self._sample_decode_tokens(d.draft_tokens_step, lane=d)
         if out_logits is not None:
             out_logits.copy_(logits_full[:batch])
             logits_res = out_logits
