@@ -795,10 +795,12 @@ def _pc_compiled_blocks_per_sm(compiled: object) -> int:
 
 def _record_pc_cooperative_capture(
     compiled: object,
+    total_ctas: int,
     *,
     n_split: int,
+    blocks_per_sm: int | None = None,
 ) -> None:
-    """Record clampable cooperative grid policy and minimum SM floor during graph capture."""
+    """Record cooperative grid policy and minimum SM floor during graph capture."""
     from b12x._lib.utils import device as b12x_device
 
     min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
@@ -813,20 +815,32 @@ def _record_pc_cooperative_capture(
         record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
     except ImportError:
         pass
-    if not min_sms_active and not (policy_active and callable(record_policy)):
+    can_record_policy = policy_active and callable(record_policy)
+    if not min_sms_active and not can_record_policy:
         return
     init_handles = getattr(compiled, "_init_handles", None)
     if callable(init_handles):
         init_handles()
-    if min_sms_active:
-        # 1 + n_split guarantees blocks_per_sm * avail_sms >= 1 + n_split even at 1 block/SM,
-        # so runtime clamping can never shrink grid.x below 1 producer + 1 consumer group.
-        b12x_device.record_min_compute_sms(1 + int(n_split))
-    if policy_active and callable(record_policy):
+    if can_record_policy:
         function = int(getattr(compiled, "function", 0) or 0)
         if function <= 0:
             raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
         record_policy(function, "clamp_largest_axis")
+        if min_sms_active:
+            # 1 + n_split guarantees blocks_per_sm * avail_sms >= 1 + n_split even at 1 block/SM,
+            # so runtime clamping can never shrink grid.x below 1 producer + 1 consumer group.
+            b12x_device.record_min_compute_sms(1 + int(n_split))
+    elif min_sms_active:
+        # Without cooperative policy tracking, keep the conservative grid-derived SM floor so
+        # consumers that do not clamp unannotated cooperative grids cannot understate SM needs.
+        if blocks_per_sm is None:
+            blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
+        if blocks_per_sm <= 0:
+            raise RuntimeError(
+                f"cooperative combine-down kernel has invalid occupancy blocks_per_sm={blocks_per_sm}"
+            )
+        required_sms = (int(total_ctas) + blocks_per_sm - 1) // blocks_per_sm
+        b12x_device.record_min_compute_sms(required_sms)
 
 
 @triton.jit
@@ -1417,7 +1431,7 @@ def _hc_combine_down_pc_splitn(
     total_ctas = active_sms * blocks_per_sm
     if compiled is not None and blocks_per_sm > 0 and total_ctas >= min_ctas:
         compiled[(total_ctas, 1, 1)](*pc_args)
-        _record_pc_cooperative_capture(compiled, n_split=n_split)
+        _record_pc_cooperative_capture(compiled, total_ctas, n_split=n_split, blocks_per_sm=blocks_per_sm)
         return
     # Active SM count on the current stream/context or compiled occupancy of this
     # specialization cannot hold all cooperative CTAs concurrently; fall back to

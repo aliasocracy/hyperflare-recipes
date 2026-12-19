@@ -2025,9 +2025,7 @@ def test_sm121_pc_combine_down_runtime_clamped_grids_match_reference(
         raise AssertionError("PC kernel recompiled when active_sms changed")
 
     monkeypatch.setattr(hc._combine_norm_down_pc_splitn_no_norm.fn, "_do_compile", _forbid_pc_compile)
-    for sim_sms in (40, 44):
-        if sim_sms > active_sms:
-            continue
+    for sim_sms in dict.fromkeys((min(active_sms, 40), min(active_sms, 44), 1 + n_split)):
         monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev, s=sim_sms: s)
         c, _ir, b, ni = launch_tiled_combine_down_no_norm(state, block, inj, gain, down_w, spec=nn_spec)
         torch.cuda.synchronize(device)

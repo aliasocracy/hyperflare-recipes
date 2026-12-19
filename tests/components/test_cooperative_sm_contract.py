@@ -933,7 +933,9 @@ def test_pc_combine_down_out_of_resources_and_prelaunch_fallback(monkeypatch):
     monkeypatch.setattr(
         hc_comb,
         "_record_pc_cooperative_capture",
-        lambda compiled, *, n_split: recorded_captures.append(n_split),
+        lambda compiled, total_ctas, *, n_split, blocks_per_sm=None: recorded_captures.append(
+            (total_ctas, n_split, blocks_per_sm)
+        ),
     )
 
     call_args = (
@@ -963,22 +965,60 @@ def test_pc_combine_down_out_of_resources_and_prelaunch_fallback(monkeypatch):
         monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev, s=sms: s)
         hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
     assert pc_launches == [(80, 1, 1), (88, 1, 1), (96, 1, 1)]
-    assert recorded_captures == [3, 3, 3]
+    assert recorded_captures == [(80, 3, 2), (88, 3, 2), (96, 3, 2)]
     assert len(fallback_calls) == 2
 
-    # 4. Verify _record_pc_cooperative_capture records clamp_largest_axis and min_compute_sms = 1 + n_split.
+    # 4. Verify _record_pc_cooperative_capture records clamp_largest_axis + min_compute_sms = 1 + n_split
+    #    when policy tracking is active, and falls back to grid-derived ceil(total_ctas / blocks_per_sm)
+    #    when policy tracking is inactive or unavailable.
     monkeypatch.undo()
+    from contextlib import contextmanager
+    import threading
+
     from b12x._lib.utils.device import track_capture_min_compute_sms
     from ignition.runtime_patches import static_triton as _static_triton
 
     track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
-    if track_policies is not None:
-        for n_split, fn_handle in ((3, 0x1234), (2, 0x5678)):
-            fake_compiled = SimpleNamespace(function=fn_handle, _init_handles=lambda: None)
-            with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
-                hc_comb._record_pc_cooperative_capture(fake_compiled, n_split=n_split)
-            assert sm_tr["min_compute_sms"] == 1 + n_split
-            assert pol_tr == {fn_handle: "clamp_largest_axis"}
+    if track_policies is None:
+        policy_local = threading.local()
+
+        def _fallback_record_policy(function: int, policy: str) -> None:
+            stack = getattr(policy_local, "stack", None)
+            if stack:
+                stack[-1][int(function)] = policy
+
+        @contextmanager
+        def _fallback_track_policies():
+            entry: dict[int, str] = {}
+            policy_local.stack = [entry]
+            try:
+                yield entry
+            finally:
+                policy_local.stack.pop()
+
+        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
+        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
+        track_policies = _fallback_track_policies
+
+    for n_split, fn_handle in ((3, 0x1234), (2, 0x5678)):
+        fake_compiled = SimpleNamespace(function=fn_handle, _init_handles=lambda: None)
+        with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+            hc_comb._record_pc_cooperative_capture(fake_compiled, 96, n_split=n_split, blocks_per_sm=2)
+        assert sm_tr["min_compute_sms"] == 1 + n_split
+        assert pol_tr == {fn_handle: "clamp_largest_axis"}
+
+    # Policy tracker inactive (no outer track_policies context) -> conservative grid-derived SM floor.
+    fake_compiled = SimpleNamespace(function=0x9ABC, _init_handles=lambda: None)
+    with track_capture_min_compute_sms() as sm_tr:
+        hc_comb._record_pc_cooperative_capture(fake_compiled, 96, n_split=3, blocks_per_sm=2)
+    assert sm_tr["min_compute_sms"] == 48
+
+    # Policy recorder unavailable -> conservative grid-derived SM floor.
+    monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", None, raising=False)
+    with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+        hc_comb._record_pc_cooperative_capture(fake_compiled, 80, n_split=3, blocks_per_sm=2)
+    assert sm_tr["min_compute_sms"] == 40
+    assert pol_tr == {}
 
 
 @pytest.mark.parametrize(
