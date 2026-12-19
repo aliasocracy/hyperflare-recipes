@@ -936,10 +936,82 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
 
 
 def test_selected_attention_contract_semantic_version_cpu() -> None:
-    """PreparedSelectedAttention.CONTRACT uses semantic_version 3 after adding the direct FP8 tactic."""
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 4 with return_lse query state."""
     from hyperflare_recipes.components import selected_attention
 
-    assert selected_attention.CONTRACT.semantic_version == 3
+    assert selected_attention.CONTRACT.semantic_version == 4
+
+
+def test_selected_attention_return_lse_contract_cpu() -> None:
+    """Query.return_lse=True preserves direct FP8-TC eligibility, defaults, and output_lse validation."""
+    from hyperflare_recipes.components import selected_attention
+
+    q_facts = ((256, 8, 256), (2048, 256, 1), "bfloat16")
+    kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "float8_e4m3fn")
+    scale_facts = ((64, 64, 1, 2), (128, 2, 2, 1), "float32")
+    req_facts = ((256,), (1,), "int32")
+    sel_facts = ((256, 2048), (2048, 1), "int32")
+
+    q_no_lse = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        return_lse=False,
+    )
+    q_lse = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        return_lse=True,
+    )
+    q_per_tensor_lse = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        return_lse=True,
+    )
+    assert q_lse.direct is True
+    assert q_lse.supports_fp8_direct is True
+    assert q_per_tensor_lse.supports_fp8_direct is True
+    assert selected_attention._tactics(q_lse) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+    assert selected_attention._tactics(q_per_tensor_lse) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+    assert selected_attention.CONTRACT.default_config(q_lse, None).tactic == (1, 4, False)
+    assert selected_attention.CONTRACT.encode_query(q_lse) != selected_attention.CONTRACT.encode_query(q_no_lse)
+
+    q_split_facts = ((4, 8, 256), (2048, 256, 1), "bfloat16")
+    req_split_facts = ((4,), (1,), "int32")
+    sel_split_facts = ((4, 2048), (2048, 1), "int32")
+    q_split_lse = selected_attention.Query(
+        operands=(q_split_facts, kv_facts, kv_facts, req_split_facts, sel_split_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        return_lse=True,
+    )
+    assert q_split_lse.direct is False
+    assert q_split_lse.supports_fp8_direct is False
+    assert selected_attention.CONTRACT.default_config(q_split_lse, None).tactic == (4, 2, False)
+
+    # Validate output_lse contract rejections on CPU tensors before plan/buffer allocation.
+    q_t = torch.empty((4, 8, 256), dtype=torch.bfloat16)
+    kv_t = torch.empty((2, 64, 1, 256), dtype=torch.float8_e4m3fn)
+    sc_t = torch.empty((2, 64, 1, 2), dtype=torch.float32)
+    pages_t = torch.zeros((1, 2), dtype=torch.int32)
+    req_t = torch.zeros((4,), dtype=torch.int32)
+    pos_t = torch.zeros((4,), dtype=torch.int64)
+    sel_t = torch.zeros((4, 64), dtype=torch.int32)
+    out_t = torch.empty_like(q_t)
+    invalid_lses = (
+        torch.empty((4, 8, 1), dtype=torch.float32),
+        torch.empty((3, 8), dtype=torch.float32),
+        torch.empty((4, 4), dtype=torch.float32),
+        torch.empty((4, 8), dtype=torch.bfloat16),
+        torch.empty((8, 4), dtype=torch.float32).t(),
+    )
+    for bad_lse in invalid_lses:
+        with pytest.raises(ValueError, match="output_lse"):
+            selected_attention.PreparedSelectedAttention(
+                q_t, kv_t, kv_t, pages_t, req_t, pos_t, sel_t, out_t,
+                key_scales=sc_t, value_scales=sc_t, output_lse=bad_lse,
+                session=None, workspace=None, name="invalid_lse",
+            )
 
 
 def test_uses_quantized_dense_activation_gating_cpu(monkeypatch) -> None:

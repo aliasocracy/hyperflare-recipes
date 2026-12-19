@@ -271,6 +271,24 @@ def test_selected_attention_preserves_noncontiguous_output_layout(monkeypatch):
     torch.testing.assert_close(result, q)
 
 
+def test_selected_attention_functional_returns_output_and_lse(monkeypatch):
+    from hyperflare_recipes.components import selected_attention as module
+    op = object.__new__(module.PreparedSelectedAttention)
+    q = torch.ones(3, 2, 4)
+    output = torch.empty_like(q)
+    output_lse = torch.empty((3, 2), dtype=torch.float32)
+    op.arguments = (q, q, q, None, None, None, None, output)
+    op.output_gate, op.output_lse, op.descale, op.plan = None, output_lse, torch.ones(1), plan()
+    op.functional(session=None)
+    def fake_execute(*args):
+        args[7].copy_(args[0])
+        args[14].fill_(1.5)
+    monkeypatch.setattr(module, "_execute", fake_execute)
+    result, lse = op(q, torch.zeros(1, 1), torch.zeros(3), torch.zeros(3), torch.zeros(3, 1))
+    torch.testing.assert_close(result, q)
+    torch.testing.assert_close(lse, torch.full((3, 2), 1.5))
+
+
 def test_dense_declaration_survives_repeated_functional_finalization(monkeypatch):
     from hyperflare_recipes.components import dense_mla as module
     callbacks, requests = [], []

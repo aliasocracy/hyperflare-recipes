@@ -219,3 +219,240 @@ def test_prepared_selected_attention_fp8_block128_direct_tactic(monkeypatch, gat
         ).item()
         assert rms_err < 0.01, f"rms_err={rms_err}"
         assert cos > 0.998, f"cos={cos}"
+
+
+
+def _build_fp8_block128_selected_attention_fixture(
+    *,
+    device: torch.device,
+    tokens: int,
+    q_heads: int = 8,
+    kv_heads: int = 1,
+    head_dim: int = 256,
+    page_size: int = 64,
+    num_pages: int = 64,
+    sel_width: int = 2048,
+    gated: bool = False,
+    seed: int = 97,
+):
+    torch.manual_seed(seed)
+    seq_len = num_pages * page_size
+    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+    k_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+    v_bf16 = torch.randn_like(k_bf16)
+    token_scale = torch.linspace(0.6, 1.6, seq_len, device=device, dtype=torch.float32).view(num_pages, page_size, 1, 1)
+    k_bf16 = (k_bf16.float() * token_scale).to(torch.bfloat16)
+    v_bf16 = (v_bf16.float() * token_scale).to(torch.bfloat16)
+    k_bf16[..., :128] = (k_bf16[..., :128].float() * 0.4).to(torch.bfloat16)
+    k_bf16[..., 128:] = (k_bf16[..., 128:].float() * 1.2).to(torch.bfloat16)
+    v_bf16[..., :128] = (v_bf16[..., :128].float() * 0.4).to(torch.bfloat16)
+    v_bf16[..., 128:] = (v_bf16[..., 128:].float() * 1.6).to(torch.bfloat16)
+
+    def quant_block128(t):
+        blk = t.float().view(num_pages, page_size, kv_heads, head_dim // 128, 128)
+        sc = (blk.abs().amax(dim=-1) / 448.0).clamp(min=1e-6)
+        q_fp8 = (blk / sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view_as(t)
+        return q_fp8.contiguous(), sc.contiguous()
+
+    k_cache, k_scales = quant_block128(k_bf16)
+    v_cache, v_scales = quant_block128(v_bf16)
+    pages = torch.arange(num_pages, device=device, dtype=torch.int32)[None]
+    requests = torch.zeros(tokens, device=device, dtype=torch.int32)
+    positions = torch.full((tokens,), seq_len - 1, device=device, dtype=torch.int64)
+    positions[-1] = -1
+    selected = torch.randint(0, seq_len, (tokens, sel_width), device=device, dtype=torch.int32)
+    selected[1, :] = -1
+    if tokens > 2:
+        selected[2, 17:] = -1
+    gate = torch.randn(tokens, q_heads, device=device, dtype=torch.bfloat16) if gated else None
+
+    k_deq = (
+        k_cache.float().view(seq_len, kv_heads, 2, 128) * k_scales.view(seq_len, kv_heads, 2, 1)
+    ).view(seq_len, kv_heads, head_dim)
+    v_deq = (
+        v_cache.float().view(seq_len, kv_heads, 2, 128) * v_scales.view(seq_len, kv_heads, 2, 1)
+    ).view(seq_len, kv_heads, head_dim)
+
+    expected_out = torch.zeros((tokens, q_heads, head_dim), device=device, dtype=torch.bfloat16)
+    expected_lse = torch.full((tokens, q_heads), float("-inf"), device=device, dtype=torch.float32)
+    heads_per_kv = q_heads // kv_heads
+    scale = head_dim ** -0.5
+    for row in range(tokens):
+        pos = int(positions[row].item())
+        if pos < 0:
+            continue
+        row_sel = selected[row]
+        valid = row_sel[(row_sel >= 0) & (row_sel <= pos)].long()
+        if valid.numel() == 0:
+            continue
+        for kv_h in range(kv_heads):
+            q_slice = q[row, kv_h * heads_per_kv : (kv_h + 1) * heads_per_kv].float()
+            k_slice = k_deq[valid, kv_h]
+            v_slice = v_deq[valid, kv_h]
+            scores = (q_slice @ k_slice.t()) * scale
+            expected_lse[row, kv_h * heads_per_kv : (kv_h + 1) * heads_per_kv] = torch.logsumexp(scores, dim=-1)
+            out_row = torch.softmax(scores, dim=-1) @ v_slice
+            if gate is not None:
+                out_row = out_row * gate[row, kv_h * heads_per_kv : (kv_h + 1) * heads_per_kv].float().sigmoid().unsqueeze(-1)
+            expected_out[row, kv_h * heads_per_kv : (kv_h + 1) * heads_per_kv] = out_row.to(torch.bfloat16)
+    return q, k_cache, v_cache, k_scales, v_scales, pages, requests, positions, selected, gate, expected_out, expected_lse
+
+
+def _check_graph_with_lse(operation, output, output_lse, arena):
+    operation()
+    compiled = compile_forward(operation)
+    compiled()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    baseline_out = output.clone()
+    baseline_lse = output_lse.clone()
+    output.fill_(float("nan"))
+    output_lse.fill_(float("nan"))
+    arena.tensor.fill_(0x7F)
+    allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+    torch.testing.assert_close(output, baseline_out, atol=0, rtol=0)
+    torch.testing.assert_close(output_lse, baseline_lse, atol=0, rtol=0)
+    graph.reset()
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("gated", [False, True])
+def test_prepared_selected_attention_fp8_block128_return_lse(monkeypatch, gated, functional):
+    """PreparedSelectedAttention exposes direct FP8-TC with output_lse and matches reference under CUDAGraph replay."""
+    from dataclasses import replace as _replace
+    from hyperflare_recipes.components import selected_attention as sa
+    from hyperflare_recipes.components.native_operator import NativeConfig
+
+    device = torch.device("cuda:0")
+    tokens = 129
+    q, k_cache, v_cache, k_scales, v_scales, pages, requests, positions, selected, gate, expected_out, expected_lse = (
+        _build_fp8_block128_selected_attention_fixture(
+            device=device, tokens=tokens, q_heads=8, kv_heads=1, gated=gated, seed=97 + int(gated)
+        )
+    )
+    empty_rows = (1, tokens - 1)
+    valid_rows = [r for r in range(tokens) if r not in empty_rows]
+
+    # 1) Verify autotune exposes (1, 2, True) when output_lse is declared and selects a legal tactic.
+    output_auto = torch.empty_like(q)
+    lse_auto = torch.empty((tokens, q.shape[1]), device=device, dtype=torch.float32)
+    arena_auto = ScratchArena(device)
+    with PreparationSession(device=device, autotune=True, compile_workers=0) as session:
+        operation = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output_auto,
+            output_gate=gate, key_scales=k_scales, value_scales=v_scales, output_lse=lse_auto,
+            session=session, workspace=arena_auto, name="selected_fp8_lse_auto",
+        )
+        assert operation.plan.query.return_lse is True
+        assert operation.plan.query.supports_fp8_direct is True
+        assert (1, 2, True) in sa._tactics(operation.plan.query)
+        session.freeze()
+        arena_auto.finalize()
+        arena_auto.freeze()
+        assert operation.plan.selection is not None
+        assert operation.plan.selection.config.tactic in ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    # 2) Run BF16 direct (1, 4, False) and FP8-TC direct (1, 2, True) with NaN-initialized output/LSE CUDAGraph replay.
+    def run_forced(tactic, run_name):
+        monkeypatch.setattr(
+            sa,
+            "CONTRACT",
+            _replace(sa.CONTRACT, default_config=lambda _q, _d=None: NativeConfig(tactic)),
+        )
+        out_buf = torch.full_like(q, float("nan"))
+        lse_buf = torch.full((tokens, q.shape[1]), float("nan"), device=device, dtype=torch.float32)
+        arena = ScratchArena(device)
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            op = PreparedSelectedAttention(
+                q, k_cache, v_cache, pages, requests, positions, selected, out_buf,
+                output_gate=gate, key_scales=k_scales, value_scales=v_scales, output_lse=lse_buf,
+                session=session, workspace=arena, name=run_name,
+            )
+            session.freeze()
+            arena.finalize()
+            arena.freeze()
+            assert op.plan.selection is not None
+            assert op.plan.selection.config.tactic == tactic
+            if functional:
+                attention = op.functional(session=session)
+                arena.release_preparation()
+                def run_op():
+                    o, l = attention(q, pages, requests, positions, selected, output_gate=gate)
+                    out_buf.copy_(o)
+                    lse_buf.copy_(l)
+            else:
+                run_op = op
+            _check_graph_with_lse(run_op, out_buf, lse_buf, arena)
+        return out_buf, lse_buf
+
+    out_bf16, lse_bf16 = run_forced((1, 4, False), "selected_bf16_lse_forced")
+    out_fp8, lse_fp8 = run_forced((1, 2, True), "selected_fp8_lse_forced")
+
+    for row in empty_rows:
+        assert torch.all(out_fp8[row] == 0)
+        assert torch.all(torch.isneginf(lse_fp8[row]))
+        assert torch.all(out_bf16[row] == 0)
+        assert torch.all(torch.isneginf(lse_bf16[row]))
+
+    torch.testing.assert_close(out_fp8[valid_rows], expected_out[valid_rows], rtol=0.05, atol=0.10)
+    rms_err = (out_fp8[valid_rows].float() - expected_out[valid_rows].float()).pow(2).mean().sqrt().item()
+    cos = torch.nn.functional.cosine_similarity(
+        out_fp8[valid_rows].float().flatten(), expected_out[valid_rows].float().flatten(), dim=0
+    ).item()
+    assert rms_err < 0.01, f"rms_err={rms_err}"
+    assert cos > 0.998, f"cos={cos}"
+
+    lse_err_ref = (lse_fp8[valid_rows] - expected_lse[valid_rows]).abs().max().item()
+    lse_err_bf16 = (lse_fp8[valid_rows] - lse_bf16[valid_rows]).abs().max().item()
+    assert lse_err_ref < 5e-2, f"lse_err_ref={lse_err_ref}"
+    assert lse_err_bf16 < 5e-2, f"lse_err_bf16={lse_err_bf16}"
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_prepared_selected_attention_split_return_lse(functional):
+    """Split-route PreparedSelectedAttention writes output and output_lse under CUDAGraph replay."""
+    device = torch.device("cuda:0")
+    tokens = 4
+    q, k_cache, v_cache, k_scales, v_scales, pages, requests, positions, selected, _, expected_out, expected_lse = (
+        _build_fp8_block128_selected_attention_fixture(
+            device=device, tokens=tokens, q_heads=8, kv_heads=1, gated=False, seed=103
+        )
+    )
+    empty_rows = (1, tokens - 1)
+    valid_rows = [r for r in range(tokens) if r not in empty_rows]
+
+    out_buf = torch.full_like(q, float("nan"))
+    lse_buf = torch.full((tokens, q.shape[1]), float("nan"), device=device, dtype=torch.float32)
+    arena = ScratchArena(device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        op = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, out_buf,
+            key_scales=k_scales, value_scales=v_scales, output_lse=lse_buf,
+            session=session, workspace=arena, name="selected_split_lse",
+        )
+        assert op.plan.query.direct is False
+        assert op.plan.query.return_lse is True
+        session.freeze()
+        arena.finalize()
+        arena.freeze()
+        if functional:
+            attention = op.functional(session=session)
+            arena.release_preparation()
+            def run_op():
+                o, l = attention(q, pages, requests, positions, selected)
+                out_buf.copy_(o)
+                lse_buf.copy_(l)
+        else:
+            run_op = op
+        _check_graph_with_lse(run_op, out_buf, lse_buf, arena)
+
+    for row in empty_rows:
+        assert torch.all(out_buf[row] == 0)
+        assert torch.all(torch.isneginf(lse_buf[row]))
+    torch.testing.assert_close(out_buf[valid_rows], expected_out[valid_rows], rtol=0.05, atol=0.05)
+    lse_err = (lse_buf[valid_rows] - expected_lse[valid_rows]).abs().max().item()
+    assert lse_err < 1e-2, f"split lse_err={lse_err}"
