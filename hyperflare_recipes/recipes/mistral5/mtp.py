@@ -49,6 +49,7 @@ from hyperflare_recipes.components.linear import (
     QuantizedProjection,
     UnquantizedProjection,
     prepare_projection,
+    slice_linear_weight_rows,
 )
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -878,95 +879,11 @@ def _accepts_out_keyword(fn: Callable[..., object] | None) -> bool:
     return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
-def _slice_kv_proj_weight(
-    qkv_proj: object,
-    q_size: int,
-    kv_size: int,
-) -> object | None:
-    """Return a zero-copy ``[K; V]`` row slice of ``qkv_proj``, or ``None`` if unaligned or unsupported.
-
-    ``qkv_proj`` packs ``[Q; K; V]`` along output dimension 0 with ``q_size``
-    leading query rows followed by ``2 * kv_size`` replicated key and value rows.
-    Contiguous 2D tensors slice directly when 16-byte aligned on CUDA; packed
-    ``MXFP8LinearWeight`` weights slice without copying ``values``, ``scale_mma``,
-    or ``scale_rows`` when ``q_size`` and ``2 * kv_size`` are multiples of the
-    128-row MXFP8 MMA scale tile.
-    """
-    row_start = q_size
-    kv_width = 2 * kv_size
-    row_end = row_start + kv_width
-    if row_start < 0 or kv_width <= 0:
+def _slice_kv_proj_weight(qkv_proj, q_size: int, kv_size: int):
+    """Return a zero-copy ``[K; V]`` row slice of ``qkv_proj``, or ``None`` if unsupported."""
+    if q_size < 0 or kv_size <= 0:
         return None
-    if isinstance(qkv_proj, torch.Tensor):
-        if qkv_proj.ndim != 2 or row_end > qkv_proj.shape[0] or not qkv_proj.is_contiguous():
-            return None
-        sliced = qkv_proj[row_start:row_end]
-        if sliced.device.type == "cuda" and sliced.data_ptr() % 16:
-            return None
-        return sliced
-
-    from b12x.gemm import blockscaled
-    from b12x.quantization import mxfp8
-
-    if not isinstance(qkv_proj, blockscaled.MXFP8LinearWeight):
-        return None
-    packed = qkv_proj.weight
-    if (
-        packed.values_tiled is not None
-        or row_start % 128 != 0
-        or kv_width % 128 != 0
-        or row_end > qkv_proj.out_features
-        or packed.values.ndim != 2
-        or packed.values.shape != (qkv_proj.out_features, qkv_proj.padded_in_features)
-        or not packed.values.is_contiguous()
-        or packed.scale_mma.device.type != "cuda"
-    ):
-        return None
-
-    sub_values = packed.values[row_start:row_end]
-    if sub_values.data_ptr() % 16:
-        return None
-    try:
-        physical = mxfp8.dense_scale_storage(packed.scale_mma)
-    except ValueError:
-        return None
-    t0, t1 = row_start // 128, row_end // 128
-    if t1 > physical.shape[1]:
-        return None
-    sub_phys = physical[:, t0:t1, :, :, :, :].view(
-        1, t1 - t0, physical.shape[2], 32, 4, 4
-    )
-    try:
-        sub_scale_mma = mxfp8.dense_scale_view_from_storage(
-            sub_phys, kv_width, qkv_proj.padded_in_features
-        )
-    except ValueError:
-        return None
-
-    sub_scale_rows = None
-    if packed.scale_rows is not None:
-        if (
-            packed.scale_rows.ndim != 3
-            or packed.scale_rows.shape[0] != 1
-            or packed.scale_rows.shape[1] < row_end
-            or not packed.scale_rows.is_contiguous()
-        ):
-            return None
-        sub_scale_rows = packed.scale_rows[:, row_start:row_end, :].view(
-            1, kv_width, packed.scale_rows.shape[2]
-        )
-    return blockscaled.MXFP8LinearWeight(
-        weight=mxfp8.MXFP8Rows(
-            values=sub_values,
-            scale_rows=sub_scale_rows,
-            scale_mma=sub_scale_mma,
-            values_tiled=None,
-        ),
-        in_features=qkv_proj.in_features,
-        padded_in_features=qkv_proj.padded_in_features,
-        out_features=kv_width,
-    )
-
+    return slice_linear_weight_rows(qkv_proj, q_size, q_size + 2 * kv_size)
 
 def _contiguous_kv_view(buf: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     """Return an offset-zero contiguous ``[rows, width]`` view aliasing ``buf``."""
@@ -1206,26 +1123,7 @@ class _MTPCacheWriteLane:
         ).compiled
 
         total_slots = int(pool.num_pages * MTP_PAGE_SIZE)
-        self._write_kv_opts = dict(
-            Q_SIZE=write_kv_q_offset,
-            HEAD_DIM=head_dim,
-            PAGE_SIZE=MTP_PAGE_SIZE,
-            BLOCK_D=head_block,
-            num_warps=4,
-        )
-        self._write_kv_prog = prepare_triton(
-            _write_bf16_kv_kernel,
-            (
-                self.qkv,
-                self.slot_mapping,
-                pool.key_cache,
-                pool.value_cache,
-                self.qkv.stride(0),
-                total_slots,
-            ),
-            (rows, 1, 1),
-            **self._write_kv_opts,
-        ).compiled
+        self._write_kv_opts, self._write_kv_prog = self._prepare_kv_write(self.qkv, write_kv_q_offset)
 
         self._dsa_k_opts = dict(
             INDEX_DIM=idx_dim,
@@ -1292,6 +1190,32 @@ class _MTPCacheWriteLane:
                 seen.add(id(t))
                 result.append(t)
         return result
+
+    def _prepare_kv_write(
+        self, qkv_buf: torch.Tensor, q_size_offset: int
+    ) -> tuple[dict[str, object], object]:
+        head_dim = self.head_dim
+        opts: dict[str, object] = dict(
+            Q_SIZE=q_size_offset,
+            HEAD_DIM=head_dim,
+            PAGE_SIZE=MTP_PAGE_SIZE,
+            BLOCK_D=triton.next_power_of_2(head_dim),
+            num_warps=4,
+        )
+        prog = prepare_triton(
+            _write_bf16_kv_kernel,
+            (
+                qkv_buf,
+                self.slot_mapping,
+                self.pool.key_cache,
+                self.pool.value_cache,
+                qkv_buf.stride(0),
+                int(self.pool.num_pages * MTP_PAGE_SIZE),
+            ),
+            (self.rows, 1, 1),
+            **opts,
+        ).compiled
+        return opts, prog
 
     def _run_cache_write_with(
         self,
@@ -1470,26 +1394,9 @@ class _MTPLane(_MTPCacheWriteLane):
                 workspace=workspace,
                 activation_mode=activation_mode,
             )
-            self._write_kv_only_opts: dict[str, object] | None = dict(
-                Q_SIZE=0,
-                HEAD_DIM=config.head_dim,
-                PAGE_SIZE=MTP_PAGE_SIZE,
-                BLOCK_D=triton.next_power_of_2(config.head_dim),
-                num_warps=4,
+            self._write_kv_only_opts, self._write_kv_only_prog = self._prepare_kv_write(
+                self._kv_only_buf, 0
             )
-            self._write_kv_only_prog: object | None = prepare_triton(
-                _write_bf16_kv_kernel,
-                (
-                    self._kv_only_buf,
-                    self.slot_mapping,
-                    pool.key_cache,
-                    pool.value_cache,
-                    self._kv_only_buf.stride(0),
-                    int(pool.num_pages * MTP_PAGE_SIZE),
-                ),
-                (rows, 1, 1),
-                **self._write_kv_only_opts,
-            ).compiled
         else:
             self._kv_only_buf = None
             self._kv_only_cache_proj = None

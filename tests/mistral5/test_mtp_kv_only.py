@@ -732,7 +732,7 @@ def test_prepared_mistral5_mtp_kv_only_absorb_and_full_lane_coexistence_cuda() -
         assert torch.equal(pool_co.value_cache, pool_full.value_cache)
         assert torch.equal(pool_co.index_k_cache, pool_full.index_k_cache)
 
-        # 3. CUDA graph capture of absorb_batch + rollout performs zero dynamic allocations and matches eager.
+        # 3. CUDA graph capture of absorb_batch performs zero dynamic allocations and matches eager.
         b_toks = torch.randint(0, cfg.vocab_size, (2, 3), generator=gen, dtype=torch.int64, device=device)
         b_hids = torch.randn((2, 3, cfg.dim), generator=gen, dtype=torch.bfloat16, device=device) * 0.25
         b_starts = torch.tensor([128, 0], dtype=torch.int64, device=device)
@@ -761,3 +761,68 @@ def test_prepared_mistral5_mtp_kv_only_absorb_and_full_lane_coexistence_cuda() -
         assert torch.equal(pool_co.key_cache, eager_k)
         assert torch.equal(pool_co.value_cache, eager_v)
         assert torch.equal(pool_co.index_k_cache, eager_idx)
+
+
+@torch.no_grad()
+def test_mtp_cache_write_lane_kv_only_autotune_parity_cuda() -> None:
+    """Verify autotune=True (a16 vs quantized) kv_only cache-write parity at M=4096 on CUDA."""
+    device = _require_cuda()
+    cfg = _make_config()
+    assert cfg.mtp is not None
+    shard = TensorParallelShard(0, 1)
+    weights, tok_embeddings, _ = _make_synthetic_mtp_weights(
+        cfg, device, shard=shard, qkv_fmt="mxfp8", include_full_ffn=False, seed=419
+    )
+
+    rows = 4096
+    pages = rows // MTP_PAGE_SIZE + 2
+    pool_full = MTPPool.allocate(pages, device, head_dim=cfg.head_dim)
+    pool_kv = MTPPool.allocate(pages, device, head_dim=cfg.head_dim)
+    arena_full = ScratchArena(device)
+    arena_kv = ScratchArena(device)
+    with (
+        PreparationSession(device=device, autotune=True, compile_workers=0) as sess_full,
+        PreparationSession(device=device, autotune=True, compile_workers=0) as sess_kv,
+    ):
+        lane_full = _MTPCacheWriteLane(
+            rows=rows, config=cfg, mtp_cfg=cfg.mtp, dsa_cfg=cfg.mtp.dsa,
+            weights=weights, tok_embeddings=tok_embeddings, pool=pool_full,
+            shard=shard, session=sess_full, workspace=arena_full,
+            all_reduce=None, activation_mode="auto", name="t.auto.full", kv_only=False,
+        )
+        lane_kv = _MTPCacheWriteLane(
+            rows=rows, config=cfg, mtp_cfg=cfg.mtp, dsa_cfg=cfg.mtp.dsa,
+            weights=weights, tok_embeddings=tok_embeddings, pool=pool_kv,
+            shard=shard, session=sess_kv, workspace=arena_kv,
+            all_reduce=None, activation_mode="auto", name="t.auto.kv", kv_only=True,
+        )
+        sess_full.freeze(); sess_kv.freeze()
+        arena_full.finalize(); arena_full.freeze()
+        arena_kv.finalize(); arena_kv.freeze()
+
+    tok = torch.randint(0, cfg.vocab_size, (rows,), dtype=torch.int64, device=device)
+    hid = torch.randn((rows, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
+    slots = torch.arange(rows, dtype=torch.int64, device=device)
+
+    pool_full.zero_()
+    pool_kv.zero_()
+    for lane in (lane_full, lane_kv):
+        lane.token_ids.copy_(tok)
+        lane.input_hidden.copy_(hid)
+        lane.slot_mapping.copy_(slots)
+    lane_full.run_cache_write()
+    lane_kv.run_cache_write()
+    torch.cuda.synchronize(device)
+
+    k_cos = torch.nn.functional.cosine_similarity(
+        pool_full.key_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
+        pool_kv.key_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
+        dim=0,
+    ).item()
+    v_cos = torch.nn.functional.cosine_similarity(
+        pool_full.value_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
+        pool_kv.value_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
+        dim=0,
+    ).item()
+    assert k_cos > 0.999 and v_cos > 0.999, f"autotune kv_only diverged: k={k_cos}, v={v_cos}"
+    assert torch.equal(pool_full.index_k_cache, pool_kv.index_k_cache)
