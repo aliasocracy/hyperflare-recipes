@@ -2,8 +2,9 @@
 
 - **Checkpoint and topology:** `nemochonk-nano` / `mistral5` ->
   `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3` (58.9 GiB stored /
-  55.8 GiB sharded text and draft device bytes plus 3.11 GiB replicated vision
-  weights per rank; 1.75 GiB draft weights; declared TP1, TP2, or TP4;
+  55.8 GiB sharded text and draft device bytes plus 3.11 GiB TP1 / 1.59 GiB
+  TP2 / 0.82 GiB TP4 vision weights per rank (64.5 MiB replicated
+  front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer tower); 1.75 GiB draft weights; declared TP1, TP2, or TP4;
   1,048,576-token context; 64-token logical pages;
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
@@ -51,7 +52,7 @@
   all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
   while decode, speculative verification, validation, and smaller prefill chunks
   use the right-sized one-shot PCIe all-reduce channel.
-- **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
+- **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
   vision-language adapter projecting into 3,072-dim text hidden states (up to

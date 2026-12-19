@@ -815,3 +815,13 @@ def test_pixtral_vision_tp_full_30_layer_cuda_vram_savings() -> None:
         assert measured[ws] == EXPECTED_VISION_BYTES_BY_TP[ws], (ws, measured[ws], EXPECTED_VISION_BYTES_BY_TP[ws])
     assert measured[1] - measured[2] == 1_635_778_560
     assert measured[1] - measured[4] == 2_453_667_840
+
+
+def test_recipe_rank_costs_match_tp_sharded_vision_bytes():
+    """Verify Mistral 5 declared RankCosts.vision_bytes matches exact TP-sharded bytes."""
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    for world_size in (1, 2, 4):
+        expected = EXPECTED_VISION_BYTES_BY_TP[world_size]
+        assert RECIPE.ranks[world_size].vision_bytes == expected
+        assert RECIPE.plain_ranks[world_size].vision_bytes == expected
