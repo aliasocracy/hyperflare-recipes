@@ -39,12 +39,45 @@ def metadata_tensor(facts):
     return torch.empty_strided(shape, stride, dtype=getattr(torch, dtype), device="meta")
 
 
+# Direct selected-position attention launches rows * kv_heads CTAs without
+# partial-output merge scratch. Exposing direct tactics alongside split tactics
+# starting at 64 CTAs lets autotuning pick direct on smaller-SM GPUs (such as
+# 48-SM GB10 at M=64..128 with kv_heads=1 or M=32..64 with kv_heads=2) while
+# keeping small decode batches split-only and preserving split defaults when
+# autotune=False.
+_MIN_DIRECT_CTAS = 64
+
+
+def _is_contiguous_facts(facts):
+    shape, stride, _ = facts
+    expected = 1
+    for size, step in zip(reversed(shape), reversed(stride), strict=True):
+        if size > 1 and step != expected:
+            return False
+        expected *= size
+    return True
+
+
+def _is_page_token_head_facts(facts):
+    shape, stride, _ = facts
+    if len(shape) != 4 or stride[3] != 1:
+        return False
+    _, page_size, kv_heads, inner_dim = shape
+    page_stride, token_stride, head_stride, _ = stride
+    if min(page_stride, token_stride, head_stride) <= 0:
+        return False
+    token_span = (kv_heads - 1) * head_stride + inner_dim
+    page_span = (page_size - 1) * token_stride + token_span
+    return head_stride >= inner_dim and token_stride >= token_span and page_stride >= page_span
+
+
 @dataclass(frozen=True)
 class Query:
     operands: tuple
     output_gate: tuple | None = None
     key_scales: tuple | None = None
     value_scales: tuple | None = None
+    output_contiguous: bool = True
 
     @property
     def rows(self):
@@ -55,8 +88,22 @@ class Query:
         return self.rows > split_row_limit(self.operands[1][0][2])
 
     @property
+    def allows_direct(self):
+        if self.direct:
+            return True
+        kv_heads = self.operands[1][0][2]
+        if kv_heads <= 0 or self.rows * kv_heads < _MIN_DIRECT_CTAS:
+            return False
+        return (
+            self.output_contiguous
+            and _is_contiguous_facts(self.operands[0])
+            and _is_page_token_head_facts(self.operands[1])
+            and _is_page_token_head_facts(self.operands[2])
+        )
+
+    @property
     def supports_fp8_direct(self):
-        if not self.direct:
+        if not self.allows_direct:
             return False
         q_shape, _, q_dtype = self.operands[0]
         k_shape, _, k_dtype = self.operands[1]
@@ -84,15 +131,20 @@ class Query:
         )
 
 
-def _tactics(query):
-    if not query.direct:
-        return tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+def _direct_tactics(query):
     tactics = tuple((1, warps, False) for warps in (4, 2, 1))
     return tactics + ((1, 2, True),) if query.supports_fp8_direct else tactics
 
 
+def _tactics(query):
+    if query.direct:
+        return _direct_tactics(query)
+    tactics = tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+    return tactics + _direct_tactics(query) if query.allows_direct else tactics
+
+
 CONTRACT = native_contract(
-    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=3
+    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=4
 )
 
 
@@ -127,8 +179,9 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
          key_scales=None, value_scales=None):
     rows, heads, dim = query.shape
     splits, warps, selected_forward_fp8 = state.tactic
+    is_direct = splits == 1
     partial = lse = None
-    if not state.query.direct:
+    if not is_direct:
         size = rows * splits * heads * dim
         values = scratch.view(torch.float32)
         partial = values[:size].view(rows, splits, heads, dim)
@@ -139,7 +192,7 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
         partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
         splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
-        output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
+        direct=is_direct, output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
         key_scales=key_scales, value_scales=value_scales, _prepared=state.programs)
 
 
@@ -179,7 +232,8 @@ class PreparedSelectedAttention:
         q = Query(tuple(tensor_facts(x) for x in (query, key, value, requests, selected)),
                   tensor_facts(output_gate) if output_gate is not None else None,
                   tensor_facts(key_scales) if key_scales is not None else None,
-                  tensor_facts(value_scales) if value_scales is not None else None)
+                  tensor_facts(value_scales) if value_scales is not None else None,
+                  output_contiguous=output.is_contiguous())
         scale_facts = () if q.key_scales is None else (q.key_scales, q.value_scales)
 
         device, heads, dim = query.device, query.shape[1], query.shape[2]
@@ -192,7 +246,7 @@ class PreparedSelectedAttention:
             return attach_programs(State(q, tactic, programs), *programs.values())
 
         self.plan = native_plan(contract=CONTRACT, query=q, device=query.device,
-            scratch_bytes=lambda t: 0 if q.direct else q.rows * t[0] * heads * (dim + 1) * 4,
+            scratch_bytes=lambda t: 0 if t[0] == 1 else q.rows * t[0] * heads * (dim + 1) * 4,
             materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
                 "hyperflare_recipes.components.selected_attention:compile_attention",
                 q.operands, q.output_gate, t[1], d.ordinal, t[2], *scale_facts),))
@@ -221,7 +275,7 @@ class PreparedSelectedAttention:
                     gate = benchmark_resource(session, ("selected_gqa_gate", name),
                         lambda: torch.empty_strided(output_gate.shape, output_gate.stride(),
                             device=output_gate.device, dtype=output_gate.dtype).normal_())
-            nbytes = 0 if q.direct else q.rows * state.tactic[0] * query.shape[1] * (query.shape[2] + 1) * 4
+            nbytes = 0 if state.tactic[0] == 1 else q.rows * state.tactic[0] * query.shape[1] * (query.shape[2] + 1) * 4
             scratch = planned_scratch((scratch_buffer_spec(CONTRACT.component_id, nbytes=nbytes,
                                                           device=query.device),), workspace)
             return PreparedCall(
