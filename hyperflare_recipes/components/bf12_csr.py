@@ -92,14 +92,32 @@ def _require_cuda_support(device: torch.device, context: str) -> None:
 def pack_bf12_csr_head(weight: torch.Tensor) -> BF12CSRLinearWeight:
     """Losslessly pack a contiguous BF16 ``[N, K]`` weight into persistent BF12 + CSR storage.
 
-    Allocates persistent ``CoreStorage``-backed tensors aligned to 256 bytes and
-    records numeric metadata on every persistent tensor.
+    Allocates persistent ``CoreStorage``-backed tensors and records numeric
+    metadata on every persistent tensor. When ``torch.distributed`` is active
+    with ``world_size > 1``, ``csr_col_val`` is zero-padded to the cross-rank
+    maximum ``nnz`` so all tensor-parallel ranks present identical tensor
+    shapes to AOT Inductor forward guards without changing any row range in
+    ``csr_row_ptr``.
     """
     _require_cuda_support(weight.device, "BF12 + CSR lm_head packing")
     packed = pack_bf12_csr_weight(weight)
+    raw_col_val = packed.csr_col_val
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        max_nnz_t = torch.tensor(
+            [raw_col_val.numel()], dtype=torch.int64, device=raw_col_val.device
+        )
+        torch.distributed.all_reduce(max_nnz_t, op=torch.distributed.ReduceOp.MAX)
+        max_nnz = int(max_nnz_t.item())
+        if max_nnz > raw_col_val.numel():
+            padded = torch.zeros(
+                (max_nnz,), dtype=raw_col_val.dtype, device=raw_col_val.device
+            )
+            if raw_col_val.numel() > 0:
+                padded[: raw_col_val.numel()].copy_(raw_col_val)
+            raw_col_val = padded
     packed_dense = persistent_copy(packed.packed_dense)
     csr_row_ptr = persistent_copy(packed.csr_row_ptr)
-    csr_col_val = persistent_copy(packed.csr_col_val)
+    csr_col_val = persistent_copy(raw_col_val)
     for tensor in (packed_dense, csr_row_ptr, csr_col_val):
         record_numeric_tensor(tensor)
     return BF12CSRLinearWeight(

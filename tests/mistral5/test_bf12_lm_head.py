@@ -60,8 +60,12 @@ def test_lm_head_quantization_parameters_and_planning_cpu(
     from ignition.cli.config import Configuration
     from ignition.parameters import ParameterContext
 
-    savings = _bf12_lm_head_weight_savings(world_size)
-    assert savings > 0
+    expected_savings = {
+        1: 397_410_300,
+        2: 198_705_148,
+        4: 99_352_572,
+    }[world_size]
+    assert _bf12_lm_head_weight_savings(world_size) == expected_savings
 
     cfg_path = tmp_path / "flare.toml"
     cfg_path.write_text("", encoding="utf-8")
@@ -103,7 +107,7 @@ def test_lm_head_quantization_parameters_and_planning_cpu(
     bf12_plan = preparation.derive(
         configuration, model, host, gpus=gpu_sel, parameters=params_bf12
     )
-    assert base_plan.weights_bytes - bf12_plan.weights_bytes == savings
+    assert base_plan.weights_bytes - bf12_plan.weights_bytes == expected_savings
 
     ctx = ParameterContext(
         recipe=RECIPE,
@@ -533,3 +537,164 @@ def test_mistral5_weights_load_bf12_lm_head_and_draft_head_cuda(
         assert recorded_draft_heads == [None]
     else:
         assert recorded_draft_heads[0] is not None
+
+
+def test_pack_bf12_csr_head_pads_csr_col_val_across_tp_ranks(monkeypatch) -> None:
+    """TP>1 packing zero-pads csr_col_val to cross-rank max_nnz for AOT guard parity."""
+    from b12x.gemm.bf12_csr_gemv import unpack_bf12_csr_weight
+    from hyperflare_recipes.components.bf12_csr import (
+        BF12CSRProjection,
+        pack_bf12_csr_head,
+    )
+
+    device = _require_sm12x()
+    gen = torch.Generator(device=device).manual_seed(77)
+    w = (torch.randn((256, 512), generator=gen, device=device, dtype=torch.float32) * 0.05).to(
+        torch.bfloat16
+    )
+    w[0, 0] = torch.tensor(1024.0, dtype=torch.bfloat16, device=device)
+    w[17, 33] = torch.tensor(-2048.0, dtype=torch.bfloat16, device=device)
+
+    unpadded = pack_bf12_csr_head(w)
+    local_nnz = int(unpadded.csr_col_val.numel())
+    assert local_nnz >= 2
+    peer_max_nnz = local_nnz + 128
+
+    all_reduce_calls: list[tuple[int, object]] = []
+
+    def _fake_all_reduce(tensor, op=None):
+        all_reduce_calls.append((int(tensor.item()), op))
+        tensor.fill_(peer_max_nnz)
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+
+    padded = pack_bf12_csr_head(w)
+    assert all_reduce_calls == [(local_nnz, torch.distributed.ReduceOp.MAX)]
+    assert padded.csr_col_val.shape == (peer_max_nnz,)
+    assert int(padded.csr_row_ptr[-1].item()) == local_nnz
+    assert torch.all(padded.csr_col_val[local_nnz:] == 0)
+
+    from b12x.gemm.bf12_csr_gemv import BF12CSRWeight
+    unpacked = unpack_bf12_csr_weight(
+        BF12CSRWeight(
+            packed_dense=padded.packed_dense,
+            csr_row_ptr=padded.csr_row_ptr,
+            csr_col_val=padded.csr_col_val[:local_nnz],
+            exp_lut=padded.exp_lut,
+            out_features=padded.out_features,
+            in_features=padded.in_features,
+        )
+    )
+    assert torch.equal(unpacked.view(torch.uint16), w.view(torch.uint16))
+
+    x = torch.randn((8, 512), generator=gen, device=device, dtype=torch.float32).to(torch.bfloat16)
+    out = torch.full((8, 256), float("nan"), device=device, dtype=torch.float32)
+    session = PreparationSession()
+    proj = BF12CSRProjection(x, padded, out, session=session, name="test.bf12.padded")
+    session.freeze()
+    proj(x)
+    ref = x.float() @ w.float().T
+    cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+    max_abs = (out - ref).abs().max().item()
+    assert torch.isfinite(out).all()
+    assert cos > 0.99999 and max_abs < 2e-2
+
+
+def test_mtp_lane_bf12_lm_head_real_checkpoint() -> None:
+    """Verify real-checkpoint output.weight BF12 CSR headroom and _MTPLane BF12 execution parity."""
+    import os
+    from b12x.gemm.bf12_csr_gemv import unpack_bf12_csr_weight
+    from hyperflare_recipes.components.bf12_csr import (
+        BF12CSRProjection,
+        pack_bf12_csr_head,
+    )
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.weights import inspect_mistral5_checkpoint
+    from hyperflare_recipes.recipes.mistral5.mtp import MTPPool, PreparedMistral5MTP
+    from hyperflare_recipes.recipes.mistral5.weights import Mistral5WeightLoader
+
+    snap = os.environ.get("FLARE_MISTRAL5_SNAPSHOT")
+    if not snap:
+        pytest.skip("set FLARE_MISTRAL5_SNAPSHOT to run real-checkpoint MTP BF12 test")
+
+    device = _require_sm12x()
+    manifest = inspect_mistral5_checkpoint(snap)
+    cfg = manifest.config
+    with Mistral5WeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        prefixes=("tok_embeddings.", "output.", "mtp_"),
+        include_mtp=True,
+    ) as loader:
+        tok_embeddings = loader.load_embeddings(temporary=True)
+        raw_lm_head = loader.load_lm_head(temporary=True)
+        mtp_weights = loader.load_mtp(0, prepare_b12x=True, temporary=True)
+
+    bf12_lm_head = pack_bf12_csr_head(raw_lm_head)
+    # Confirm real-checkpoint CSR outlier storage stays well inside the 4 MiB planning headroom.
+    assert bf12_lm_head.csr_col_val.nbytes < (4 << 20)
+    unpacked = unpack_bf12_csr_weight(bf12_lm_head.as_b12x_weight())
+    assert torch.equal(unpacked.view(torch.uint16), raw_lm_head.view(torch.uint16))
+
+    pool_bf16 = MTPPool.allocate(num_pages=4, device=device, head_dim=cfg.head_dim)
+    pool_bf12 = MTPPool.allocate(num_pages=4, device=device, head_dim=cfg.head_dim)
+    mtp_bf16 = PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        raw_lm_head,
+        pool_bf16,
+        max_batch_size=1,
+        max_prefill_tokens=64,
+        max_pages_per_seq=4,
+    )
+    mtp_bf12 = PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        bf12_lm_head,
+        pool_bf12,
+        max_batch_size=1,
+        max_prefill_tokens=64,
+        max_pages_per_seq=4,
+    )
+    assert isinstance(mtp_bf12._decode.lm_head_proj, BF12CSRProjection)
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    prompt_tokens = torch.tensor([1, 200, 400, 800, 1600], dtype=torch.int64, device=device)
+    prompt_hiddens = (
+        torch.randn((5, cfg.dim), generator=gen, device=device, dtype=torch.float32) * 0.2
+    ).to(torch.bfloat16)
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+
+    pool_bf16.zero_()
+    pool_bf12.zero_()
+    mtp_bf16.absorb(prompt_tokens[1:4], prompt_hiddens[:3], page_table=page_table[0])
+    mtp_bf12.absorb(prompt_tokens[1:4], prompt_hiddens[:3], page_table=page_table[0])
+
+    positions = torch.tensor([3], dtype=torch.int64, device=device)
+    out_bf16 = mtp_bf16.rollout(
+        prompt_tokens[4:5],
+        prompt_hiddens[3:4],
+        positions=positions,
+        page_table=page_table,
+        depth=3,
+    )
+    out_bf12 = mtp_bf12.rollout(
+        prompt_tokens[4:5],
+        prompt_hiddens[3:4],
+        positions=positions,
+        page_table=page_table,
+        depth=3,
+    )
+    assert torch.equal(out_bf12.draft_tokens, out_bf16.draft_tokens)
+    assert mtp_bf16._decode.logits is not None and mtp_bf12._decode.logits is not None
+    cos = torch.nn.functional.cosine_similarity(
+        mtp_bf12._decode.logits[:1].float().flatten(),
+        mtp_bf16._decode.logits[:1].float().flatten(),
+        dim=0,
+    ).item()
+    assert cos > 0.9995
