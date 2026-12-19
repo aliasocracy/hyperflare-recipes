@@ -60,11 +60,13 @@ class Query:
             return False
         q_shape, _, q_dtype = self.operands[0]
         k_shape, _, k_dtype = self.operands[1]
-        _, _, v_dtype = self.operands[2]
+        v_shape, _, v_dtype = self.operands[2]
         sel_shape = self.operands[4][0]
         if q_dtype != "bfloat16" or k_dtype != "float8_e4m3fn" or v_dtype != "float8_e4m3fn":
             return False
-        if q_shape[-1] != 256 or q_shape[1] // k_shape[2] > 16:
+        if q_shape[-1] != 256 or k_shape[-1] != 256 or v_shape[-1] != 256:
+            return False
+        if k_shape[2] <= 0 or q_shape[1] % k_shape[2] != 0 or q_shape[1] // k_shape[2] > 16:
             return False
         if len(sel_shape) > 2 and sel_shape[1] != 1:
             return False
@@ -77,8 +79,8 @@ class Query:
         return (
             ks_dtype == "float32"
             and vs_dtype == "float32"
-            and ks_shape[-1] == q_shape[-1] // 128
-            and vs_shape[-1] == q_shape[-1] // 128
+            and ks_shape == (*k_shape[:-1], 2)
+            and vs_shape == (*v_shape[:-1], 2)
         )
 
 

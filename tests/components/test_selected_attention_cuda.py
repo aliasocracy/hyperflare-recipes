@@ -118,16 +118,30 @@ def test_prepared_region_selection(tokens, first_region):
 
 @pytest.mark.parametrize("functional", [False, True])
 @pytest.mark.parametrize("gated", [False, True])
-def test_prepared_selected_attention_fp8_block128_direct_tactic(gated, functional):
+def test_prepared_selected_attention_fp8_block128_direct_tactic(monkeypatch, gated, functional):
+    from dataclasses import replace as _replace
+    from hyperflare_recipes.components import selected_attention as sa
+    from hyperflare_recipes.components.native_operator import NativeConfig
+
     torch.manual_seed(93)
     device = torch.device("cuda:0")
     tokens, q_heads, kv_heads, head_dim = 256, 16, 1, 256
     num_pages, page_size, sel_width = 32, 64, 2048
     seq_len = num_pages * page_size
 
-    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
-    k_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+    # Calibrate unit-std attention scores with 3x-4x distinct block-128 and per-token
+    # magnitudes so ignored QK (max_abs ~1.48) or swapped block-128 scales (max_abs ~3.94,
+    # rms_err ~0.12) fail parity by >15x while valid FP8-TC stays within rms_err ~0.003.
+    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=torch.bfloat16)
+    k_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16)
     v_bf16 = torch.randn_like(k_bf16)
+    token_scale = torch.linspace(0.6, 1.6, seq_len, device=device, dtype=torch.float32).view(num_pages, page_size, 1, 1)
+    k_bf16 = (k_bf16.float() * token_scale).to(torch.bfloat16)
+    v_bf16 = (v_bf16.float() * token_scale).to(torch.bfloat16)
+    k_bf16[..., :128] = (k_bf16[..., :128].float() * 0.4).to(torch.bfloat16)
+    k_bf16[..., 128:] = (k_bf16[..., 128:].float() * 1.2).to(torch.bfloat16)
+    v_bf16[..., :128] = (v_bf16[..., :128].float() * 0.4).to(torch.bfloat16)
+    v_bf16[..., 128:] = (v_bf16[..., 128:].float() * 1.6).to(torch.bfloat16)
 
     def quant_block128(t):
         blk = t.float().view(num_pages, page_size, kv_heads, head_dim // 128, 128)
@@ -153,24 +167,55 @@ def test_prepared_selected_attention_fp8_block128_direct_tactic(gated, functiona
     expected[-1].zero_()
     if gate is not None:
         expected = (expected.float() * gate.float().sigmoid()[..., None]).to(torch.bfloat16)
+    assert expected[:-1, :, 128:].float().pow(2).mean().sqrt().item() > 0.05
 
+    # 1) Verify autotune exposes (1, 2, True) on the prepared query and selects a legal tactic.
     arena = ScratchArena(device)
     with PreparationSession(device=device, autotune=True, compile_workers=0) as session:
         operation = PreparedSelectedAttention(
             q, k_cache, v_cache, pages, requests, positions, selected, output,
             output_gate=gate, key_scales=k_scales, value_scales=v_scales,
-            session=session, workspace=arena, name="selected_fp8_block128",
+            session=session, workspace=arena, name="selected_fp8_block128_auto",
         )
+        assert operation.plan.query.supports_fp8_direct is True
+        assert (1, 2, True) in sa._tactics(operation.plan.query)
         session.freeze()
         arena.finalize()
         arena.freeze()
         assert operation.plan.selection is not None
         assert operation.plan.selection.config.tactic in ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    # 2) Deterministically force (1, 2, True) so FP8-TC parity, scratch poisoning, and
+    #    CUDAGraph replay are always verified regardless of host GPU autotune winner.
+    monkeypatch.setattr(
+        sa,
+        "CONTRACT",
+        _replace(sa.CONTRACT, default_config=lambda _q, _d=None: NativeConfig((1, 2, True))),
+    )
+    output_fp8 = torch.empty_like(q)
+    arena_fp8 = ScratchArena(device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        operation = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output_fp8,
+            output_gate=gate, key_scales=k_scales, value_scales=v_scales,
+            session=session, workspace=arena_fp8, name="selected_fp8_block128_forced",
+        )
+        session.freeze()
+        arena_fp8.finalize()
+        arena_fp8.freeze()
+        assert operation.plan.selection is not None
+        assert operation.plan.selection.config.tactic == (1, 2, True)
         if functional:
             attention = operation.functional(session=session)
-            arena.release_preparation()
+            arena_fp8.release_preparation()
             def run_op():
-                return output.copy_(attention(q, pages, requests, positions, selected, output_gate=gate))
+                return output_fp8.copy_(attention(q, pages, requests, positions, selected, output_gate=gate))
         else:
             run_op = operation
-        check_graph(run_op, output, arena, expected, rtol=0.04, atol=0.04)
+        check_graph(run_op, output_fp8, arena_fp8, expected, rtol=0.05, atol=0.10)
+        rms_err = (output_fp8[:-1].float() - expected[:-1].float()).pow(2).mean().sqrt().item()
+        cos = torch.nn.functional.cosine_similarity(
+            output_fp8[:-1].float().flatten(), expected[:-1].float().flatten(), dim=0
+        ).item()
+        assert rms_err < 0.01, f"rms_err={rms_err}"
+        assert cos > 0.998, f"cos={cos}"

@@ -1445,11 +1445,28 @@ def test_selected_attention_direct_tactics_prefer_4_warps_cpu() -> None:
     assert selected_attention._tactics(bf16_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
 
     q192_facts = ((4096, 8, 192), (1536, 192, 1), "bfloat16")
-    kv192_facts = ((16, 128, 2, 192), (49152, 384, 192, 1), "float8_e4m3fn")
-    sel2_facts = ((4096, 2, 4104), (8208, 4104, 1), "int32")
-    multi_group_query = selected_attention.Query(operands=(q192_facts, kv192_facts, kv192_facts, req_facts, sel2_facts))
+    kv192_facts = ((16, 128, 1, 192), (24576, 192, 192, 1), "float8_e4m3fn")
+    head192_query = selected_attention.Query(operands=(q192_facts, kv192_facts, kv192_facts, req_facts, sel_facts))
+    assert head192_query.supports_fp8_direct is False
+    assert selected_attention._tactics(head192_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    sel2_facts = ((4096, 2, 2048), (4096, 2048, 1), "int32")
+    multi_group_query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel2_facts))
     assert multi_group_query.supports_fp8_direct is False
     assert selected_attention._tactics(multi_group_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q32_facts = ((4096, 32, 256), (8192, 256, 1), "bfloat16")
+    wide_gqa_query = selected_attention.Query(operands=(q32_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert wide_gqa_query.supports_fp8_direct is False
+    assert selected_attention._tactics(wide_gqa_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q_split_facts = ((4, 16, 256), (4096, 256, 1), "bfloat16")
+    req_split_facts = ((4,), (1,), "int32")
+    sel_split_facts = ((4, 2048), (2048, 1), "int32")
+    split_query = selected_attention.Query(operands=(q_split_facts, kv_facts, kv_facts, req_split_facts, sel_split_facts))
+    assert split_query.direct is False
+    assert split_query.supports_fp8_direct is False
+    assert selected_attention._tactics(split_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])
