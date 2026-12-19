@@ -1220,3 +1220,246 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
         cos = _cosine(a, b)
         thresh = 0.99999 if label.startswith("functional_") else 0.995
         assert cos > thresh, f"{label} cosine {cos:.6f} <= {thresh}"
+
+
+def test_dsa_layer_norm_mxfp8_kernel_parity_cuda() -> None:
+    """Verify fused LayerNorm + MXFP8 matches separate LayerNorm + b12x quantizer across M shapes."""
+    import triton
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        _layer_norm_kernel,
+        _layer_norm_mxfp8_kernel,
+        _ln_mxfp8_num_warps,
+    )
+    from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
+
+    device = torch.device("cuda")
+    dim = 3072
+    block = triton.next_power_of_2(dim)
+    k_tiles = dim // 128
+    eps = 1e-6
+
+    torch.manual_seed(202604)
+    w = torch.randn((dim,), dtype=torch.bfloat16, device=device)
+    b = torch.randn((dim,), dtype=torch.bfloat16, device=device)
+    b_zero = torch.zeros((dim,), dtype=torch.bfloat16, device=device)
+
+    for tokens in (29, 32, 48, 64, 96, 128, 256, 1024, 4096):
+        x = torch.randn((tokens, dim), dtype=torch.bfloat16, device=device) * 2.5
+        # Exercise amax == 0.0 handling on row 0 when bias is zero.
+        x[0].zero_()
+        bias = b_zero if tokens == 29 else b
+
+        ref_bf16 = torch.empty_like(x)
+        _layer_norm_kernel[(tokens,)](
+            x, w, bias, ref_bf16,
+            x_row_stride=int(x.stride(0)),
+            out_row_stride=int(ref_bf16.stride(0)),
+            DIM=dim, EPS=eps, BLOCK=block, num_warps=4,
+        )
+        ref_mx = allocate_mxfp8_activation(tokens, dim, device)
+        ref_mx.values.view(torch.uint8).fill_(0xA5)
+        ref_mx.scale_rows.fill_(0xFF)
+        ref_mx.scale_mma.fill_(0xFF)
+        mxfp8.quantize_mxfp8_rows_cute(ref_bf16, ref_mx.values, ref_mx.scale_rows, ref_mx.scale_mma)
+
+        fused_mx = allocate_mxfp8_activation(tokens, dim, device)
+        fused_mx.values.view(torch.uint8).fill_(0xA5)
+        fused_mx.scale_rows.fill_(0xFF)
+        fused_mx.scale_mma.fill_(0xFF)
+        padded_rows = ((tokens + 127) // 128) * 128
+        _layer_norm_mxfp8_kernel[(padded_rows,)](
+            x, w, bias,
+            fused_mx.values, fused_mx.scale_rows, fused_mx.scale_mma,
+            tokens, int(x.stride(0)),
+            DIM=dim, EPS=eps, BLOCK=block, K_TILES=k_tiles,
+            num_warps=_ln_mxfp8_num_warps(block),
+        )
+
+        # Every scale byte (including padded 128-row MMA tail filled with 127) must match b12x bit-for-bit.
+        assert torch.equal(fused_mx.scale_rows, ref_mx.scale_rows), f"scale_rows mismatch at M={tokens}"
+        assert torch.equal(fused_mx.scale_mma, ref_mx.scale_mma), f"scale_mma mismatch at M={tokens}"
+        assert not (fused_mx.scale_mma == 0xFF).any(), f"unwritten 0xFF poison left in scale_mma at M={tokens}"
+        if tokens == 29:
+            assert (fused_mx.scale_rows[0, 0] == 127).all()
+            assert (fused_mx.values[0].view(torch.uint8) == 0).all()
+
+        val_diff = int((fused_mx.values.view(torch.uint8) != ref_mx.values.view(torch.uint8)).sum().item())
+        assert val_diff <= max(2, fused_mx.values.numel() // 100_000), (
+            f"Unexpected FP8 value divergence at M={tokens}: {val_diff}/{fused_mx.values.numel()}"
+        )
+        # Verify dequantized cosine similarity >= 0.99999.
+        scales = torch.pow(2.0, fused_mx.scale_rows[0].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
+        ref_scales = torch.pow(2.0, ref_mx.scale_rows[0].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
+        deq_fused = fused_mx.values.float() * scales
+        deq_ref = ref_mx.values.float() * ref_scales
+        cos = _cosine(deq_fused, deq_ref)
+        assert cos > 0.99999, f"Dequantized cosine {cos:.7f} <= 0.99999 at M={tokens}"
+
+
+def test_prepared_dsa_indexer_fused_mxfp8_replay_and_a16_cuda() -> None:
+    """Verify PreparedDSAIndexer fused LayerNorm+MXFP8 replay, poisoning, functional mode, and A16 fallback."""
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        DSAIndexerScratch,
+        PreparedDSAIndexer,
+    )
+    from hyperflare_recipes.recipes.mistral5.config import DSAConfig
+    from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        DSAIndexerWeights,
+        quantize_bf16_linear_as_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    hidden = 3072
+    dsa = DSAConfig(topk=512, n_heads=4, head_dim=128, rope_head_dim=0, match_nope=True, ssmax_scaling=False, norm_eps=1e-6, sharing=None, fp8_indexer=True, fp8_kv_cache=True)
+    q_dim = dsa.n_heads * dsa.head_dim
+    kw_dim = dsa.head_dim + dsa.n_heads
+
+    torch.manual_seed(202605)
+    wq_b_bf = torch.randn((q_dim, hidden), dtype=torch.bfloat16, device=device) * 0.04
+    wq_b_mx = quantize_bf16_linear_as_mxfp8(wq_b_bf, allocate=None, rows_per_chunk=1024)
+    wk_w = torch.randn((kw_dim, hidden), dtype=torch.bfloat16, device=device) * 0.04
+    q_norm_w = torch.randn((hidden,), dtype=torch.bfloat16, device=device) * 0.2 + 1.0
+    q_norm_b = torch.randn((hidden,), dtype=torch.bfloat16, device=device) * 0.1
+    k_norm_w = torch.ones((dsa.head_dim,), dtype=torch.bfloat16, device=device)
+    k_norm_b = torch.zeros((dsa.head_dim,), dtype=torch.bfloat16, device=device)
+
+    w_bf = DSAIndexerWeights(
+        wq_b=wq_b_bf, wk_weights_proj=wk_w,
+        q_input_norm_weight=q_norm_w, q_input_norm_bias=q_norm_b,
+        k_norm_weight=k_norm_w, k_norm_bias=k_norm_b,
+        head_dim=dsa.head_dim, n_heads=dsa.n_heads,
+    )
+    w_mx = DSAIndexerWeights(
+        wq_b=wq_b_mx, wk_weights_proj=wk_w,
+        q_input_norm_weight=q_norm_w, q_input_norm_bias=q_norm_b,
+        k_norm_weight=k_norm_w, k_norm_bias=k_norm_b,
+        head_dim=dsa.head_dim, n_heads=dsa.n_heads,
+    )
+
+    # 1. M=16 in auto mode keeps A16 BF16 path (fused MXFP8 inactive).
+    pages_16 = 2
+    idx_cache_16 = torch.zeros((pages_16, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
+    meta_16 = SparseMQAMetadata.allocate(16, 1, pages_16, device, shared_page_table=True)
+    scratch_16 = DSAIndexerScratch.allocate(16, hidden, dsa, device)
+    src_16 = torch.randn((16, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    ws_16 = ScratchArena(device)
+    ws_16.reserve(16 << 20)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        idx_a16 = PreparedDSAIndexer(
+            w_mx, dsa, src_16, scratch_16, idx_cache_16, meta_16,
+            mode="prefill", session=session, name="t.idx16", workspace=ws_16, activation_mode="auto",
+        )
+        assert not idx_a16._fuse_q_mxfp8
+        assert idx_a16.proj_q.activation_mode == "auto"
+        session.freeze()
+        ws_16.finalize()
+        ws_16.freeze()
+
+    # 2. Fused MXFP8 path across non-128-multiple and 4096 rows with CUDA graph replay + poisoning.
+    for tokens in (29, 32, 96, 128, 4096):
+        pages = (tokens + PAGE_TOKENS - 1) // PAGE_TOKENS
+        cache_ref = torch.zeros((pages, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
+        cache_mx = torch.zeros_like(cache_ref)
+        meta = SparseMQAMetadata.allocate(tokens, 1, pages, device, shared_page_table=True)
+        meta.page_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+        meta.slots.copy_(torch.arange(tokens, dtype=torch.int64, device=device))
+        meta.cache_lengths.copy_(torch.arange(1, tokens + 1, dtype=torch.int32, device=device))
+
+        src_live = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        sc_ref = DSAIndexerScratch.allocate(tokens, hidden, dsa, device)
+        sc_mx = DSAIndexerScratch.allocate(
+            tokens, hidden, dsa, device, include_mxfp8_q=True, include_bf16_q=False
+        )
+        assert sc_mx.q_normed is None and sc_mx.q_mx is not None
+
+        ws = ScratchArena(device)
+        ws.reserve(64 << 20)
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            op_ref = PreparedDSAIndexer(
+                w_bf, dsa, src_live, sc_ref, cache_ref, meta,
+                mode="prefill", session=session, name=f"t.ref{tokens}", workspace=ws,
+            )
+            op_mx = PreparedDSAIndexer(
+                w_mx, dsa, src_live, sc_mx, cache_mx, meta,
+                mode="prefill", session=session, name=f"t.mx{tokens}", workspace=ws,
+                activation_mode="auto",
+            )
+            assert op_mx._fuse_q_mxfp8
+            assert op_mx._q_mx is sc_mx.q_mx
+            assert op_mx.proj_q.activation_mode == "quantized"
+            session.freeze()
+            ws.finalize()
+            ws.freeze()
+
+            # Capture CUDA graph for op_mx.
+            op_mx(src_live)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                op_mx(src_live)
+
+            # Mutate live input, poison output with NaN and MXFP8 scratch with 0xA5, then replay.
+            src_live.copy_(torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.5)
+            cache_ref.zero_()
+            cache_mx.zero_()
+            sc_mx.q_raw.fill_(float("nan"))
+            sc_mx.q_mx.values.view(torch.uint8).fill_(0xA5)
+            sc_mx.q_mx.scale_rows.fill_(0xA5)
+            sc_mx.q_mx.scale_mma.fill_(0xA5)
+            sc_mx.selected_positions.fill_(-99)
+
+            op_ref(src_live)
+            graph.replay()
+            torch.cuda.synchronize()
+
+            assert torch.isfinite(sc_mx.q_raw).all(), f"Non-finite q_raw after replay at M={tokens}"
+            assert not (sc_mx.q_mx.scale_mma == 0xA5).any(), f"Unwritten poison in scale_mma at M={tokens}"
+            cos_q = _cosine(sc_ref.q_raw, sc_mx.q_raw)
+            assert cos_q > 0.996, f"PreparedDSAIndexer q_raw cosine {cos_q:.6f} <= 0.996 at M={tokens}"
+            assert torch.equal(cache_ref, cache_mx), f"Index K cache diverged at M={tokens}"
+            # Top-k indices are unordered per row; compare as sets across sampled rows.
+            sample_rows = [0, tokens // 2, tokens - 1]
+            overlaps = []
+            for r in sample_rows:
+                ref_set = set(sc_ref.selected_positions[r].tolist()) - {-1}
+                mx_set = set(sc_mx.selected_positions[r].tolist()) - {-1}
+                if ref_set:
+                    overlaps.append(len(ref_set & mx_set) / len(ref_set))
+            mean_overlap = sum(overlaps) / len(overlaps)
+            assert mean_overlap > 0.92, f"Selected positions set overlap {mean_overlap:.4f} <= 0.92 at M={tokens}"
+
+    # 3. Functional mode at non-128-multiple M=96 matches captured graph replay.
+    tokens = 96
+    pages = 2
+    cache_g = torch.zeros((pages, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
+    cache_f = torch.zeros_like(cache_g)
+    meta = SparseMQAMetadata.allocate(tokens, 1, pages, device, shared_page_table=True)
+    meta.page_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+    meta.slots.copy_(torch.arange(tokens, dtype=torch.int64, device=device))
+    meta.cache_lengths.copy_(torch.arange(1, tokens + 1, dtype=torch.int32, device=device))
+    src = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    sc_g = DSAIndexerScratch.allocate(tokens, hidden, dsa, device, include_mxfp8_q=True, include_bf16_q=False)
+    sc_f = DSAIndexerScratch.allocate(tokens, hidden, dsa, device, include_mxfp8_q=True, include_bf16_q=False)
+    ws = ScratchArena(device)
+    ws.reserve(32 << 20)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        op_g = PreparedDSAIndexer(
+            w_mx, dsa, src, sc_g, cache_g, meta,
+            mode="prefill", session=session, name="t.g96", workspace=ws, activation_mode="auto",
+        )
+        op_f = PreparedDSAIndexer(
+            w_mx, dsa, src, sc_f, cache_f, meta,
+            mode="prefill", session=session, name="t.f96", workspace=ws, activation_mode="auto",
+        ).functional(session=session)
+        session.freeze()
+        ws.finalize()
+        ws.freeze()
+        sel_g = op_g(src).clone()
+        sel_f = op_f(src).clone()
+        assert torch.equal(sel_g, sel_f)
+        assert torch.equal(cache_g, cache_f)

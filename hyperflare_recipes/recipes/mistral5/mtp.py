@@ -57,9 +57,11 @@ from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+from .attention import _layer_norm_mxfp8_kernel, _ln_mxfp8_num_warps, wq_b_weight_supports_fused_mxfp8
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
 
 if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
@@ -1346,7 +1348,22 @@ class _MTPLane(_MTPCacheWriteLane):
             else self.attn_out
         )
 
-        self.q_idx_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self._fuse_idx_wq_b_mxfp8 = (
+            workspace is not None
+            and wq_b_weight_supports_fused_mxfp8(weights.attention.indexer.wq_b, device, dim)
+            and uses_quantized_dense_activation(
+                rows,
+                activation_mode=activation_mode,
+                session=session,
+                device=device,
+            )
+        )
+        self.q_idx_in: torch.Tensor | None = (
+            None if self._fuse_idx_wq_b_mxfp8 else torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        )
+        self.q_idx_mx: MXFP8Activation | None = (
+            allocate_mxfp8_activation(rows, dim, device) if self._fuse_idx_wq_b_mxfp8 else None
+        )
         self.q_idx = torch.zeros((rows, idx_heads * idx_dim), dtype=torch.bfloat16, device=device)
         self.q_idx_fp8 = torch.zeros((rows, idx_heads, idx_dim), dtype=torch.float8_e4m3fn, device=device)
         self.query_weights = torch.zeros((rows, idx_heads), dtype=torch.float32, device=device)
@@ -1412,15 +1429,29 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             activation_mode=activation_mode,
         )
-        self.idx_wq_b = prepare_projection(
-            self.q_idx_in,
-            weights.attention.indexer.wq_b,
-            self.q_idx,
-            session=session,
-            name=f"{name}.idx_wq_b",
-            workspace=workspace,
-            activation_mode=activation_mode,
-        )
+        if self._fuse_idx_wq_b_mxfp8:
+            assert self.q_idx_mx is not None
+            self.idx_wq_b: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
+                self.normed,
+                weights.attention.indexer.wq_b,
+                self.q_idx,
+                session=session,
+                name=f"{name}.idx_wq_b",
+                workspace=workspace,
+                activation_mode="quantized",
+                encoded=self.q_idx_mx.as_mxfp8_rows(),
+            )
+        else:
+            assert self.q_idx_in is not None
+            self.idx_wq_b = prepare_projection(
+                self.q_idx_in,
+                weights.attention.indexer.wq_b,
+                self.q_idx,
+                session=session,
+                name=f"{name}.idx_wq_b",
+                workspace=workspace,
+                activation_mode=activation_mode,
+            )
         self.router_proj = UnquantizedProjection(
             self.shortcut_in,
             weights.ffn.gate,
@@ -1604,20 +1635,49 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._res_add2_rms_opts,
         ).compiled
 
-        self._ln_q_opts = dict(DIM=dim, EPS=dsa_cfg.norm_eps, BLOCK=dim_block, num_warps=8)
-        self._ln_q_prog = prepare_triton(
-            _layer_norm_kernel,
-            (
-                self.normed,
-                weights.attention.indexer.q_input_norm_weight,
-                weights.attention.indexer.q_input_norm_bias,
-                self.q_idx_in,
-                self.normed.stride(0),
-                self.q_idx_in.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._ln_q_opts,
-        ).compiled
+        if self._fuse_idx_wq_b_mxfp8:
+            assert self.q_idx_mx is not None
+            padded_rows = ((rows + 127) // 128) * 128
+            self._ln_q_grid = (padded_rows, 1, 1)
+            self._ln_q_opts = dict(
+                DIM=dim,
+                EPS=dsa_cfg.norm_eps,
+                BLOCK=dim_block,
+                K_TILES=dim // 128,
+                num_warps=_ln_mxfp8_num_warps(dim_block),
+            )
+            self._ln_q_prog = prepare_triton(
+                _layer_norm_mxfp8_kernel,
+                (
+                    self.normed,
+                    weights.attention.indexer.q_input_norm_weight,
+                    weights.attention.indexer.q_input_norm_bias,
+                    self.q_idx_mx.values,
+                    self.q_idx_mx.scale_rows,
+                    self.q_idx_mx.scale_mma,
+                    rows,
+                    int(self.normed.stride(0)),
+                ),
+                self._ln_q_grid,
+                **self._ln_q_opts,
+            ).compiled
+        else:
+            assert self.q_idx_in is not None
+            self._ln_q_grid = (rows, 1, 1)
+            self._ln_q_opts = dict(DIM=dim, EPS=dsa_cfg.norm_eps, BLOCK=dim_block, num_warps=8)
+            self._ln_q_prog = prepare_triton(
+                _layer_norm_kernel,
+                (
+                    self.normed,
+                    weights.attention.indexer.q_input_norm_weight,
+                    weights.attention.indexer.q_input_norm_bias,
+                    self.q_idx_in,
+                    self.normed.stride(0),
+                    self.q_idx_in.stride(0),
+                ),
+                self._ln_q_grid,
+                **self._ln_q_opts,
+            ).compiled
 
         q_copy_block = 256
         self._extract_q_grid = (rows, triton.cdiv(q_size, q_copy_block), 1)
@@ -1693,7 +1753,12 @@ class _MTPLane(_MTPCacheWriteLane):
             self.attn_heads_out,
             self.local_attn_out,
             self.attn_out,
-            self.q_idx_in,
+            *((self.q_idx_in,) if self.q_idx_in is not None else ()),
+            *(
+                (self.q_idx_mx.values, self.q_idx_mx.scale_rows, self.q_idx_mx.scale_mma)
+                if self.q_idx_mx is not None
+                else ()
+            ),
             self.q_idx,
             self.q_idx_fp8,
             self.query_weights,
@@ -1764,21 +1829,42 @@ class _MTPLane(_MTPCacheWriteLane):
         )
 
         # DSA query preparation and FP8 top-2048 selection.
-        launch_triton(
-            _layer_norm_kernel,
-            self._ln_q_prog,
-            (
-                self.normed,
-                self.weights.attention.indexer.q_input_norm_weight,
-                self.weights.attention.indexer.q_input_norm_bias,
-                self.q_idx_in,
-                self.normed.stride(0),
-                self.q_idx_in.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._ln_q_opts,
-        )
-        self.idx_wq_b(self.q_idx_in)
+        if self._fuse_idx_wq_b_mxfp8:
+            assert self.q_idx_mx is not None
+            launch_triton(
+                _layer_norm_mxfp8_kernel,
+                self._ln_q_prog,
+                (
+                    self.normed,
+                    self.weights.attention.indexer.q_input_norm_weight,
+                    self.weights.attention.indexer.q_input_norm_bias,
+                    self.q_idx_mx.values,
+                    self.q_idx_mx.scale_rows,
+                    self.q_idx_mx.scale_mma,
+                    self.rows,
+                    int(self.normed.stride(0)),
+                ),
+                self._ln_q_grid,
+                **self._ln_q_opts,
+            )
+            self.idx_wq_b(self.normed, encoded_bases=self.q_idx_mx.bases, prequantized=True)
+        else:
+            assert self.q_idx_in is not None
+            launch_triton(
+                _layer_norm_kernel,
+                self._ln_q_prog,
+                (
+                    self.normed,
+                    self.weights.attention.indexer.q_input_norm_weight,
+                    self.weights.attention.indexer.q_input_norm_bias,
+                    self.q_idx_in,
+                    self.normed.stride(0),
+                    self.q_idx_in.stride(0),
+                ),
+                self._ln_q_grid,
+                **self._ln_q_opts,
+            )
+            self.idx_wq_b(self.q_idx_in)
         launch_triton(
             _dsa_q_quant_scale_kernel,
             self._dsa_q_prog,

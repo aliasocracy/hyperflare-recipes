@@ -89,6 +89,7 @@ from .decoder import (
     Mistral5Metadata,
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
+    decoder_indexer_q_scratch_flags,
     decoder_weights_support_fused_w2_mxfp8,
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
@@ -1168,6 +1169,14 @@ class _SpeculativeContext:
             session=session,
             device=device,
         )
+        verify_idx_mx, verify_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_verify_tokens,
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         self.shared_verify_scratch = DecoderScratch.allocate(
             max_verify_tokens,
             weights.config,
@@ -1180,6 +1189,8 @@ class _SpeculativeContext:
             allocate_intermediate=not verify_all_fused,
             include_mxfp8_gdp_gated=verify_gdp_mx,
             include_bf16_gdp_gated=verify_gdp_bf16,
+            include_mxfp8_indexer_q=verify_idx_mx,
+            include_bf16_indexer_q=verify_idx_bf16,
         )
 
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
@@ -2330,6 +2341,14 @@ def _prepare_rank_body(
             session=session,
             device=device,
         )
+        prefill_idx_mx, prefill_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_prefill_cap,
+            max_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_prefill_scratch = DecoderScratch.allocate(
             max_prefill_cap,
             model_cfg,
@@ -2341,6 +2360,8 @@ def _prepare_rank_body(
             allocate_intermediate=not prefill_all_fused,
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
+            include_mxfp8_indexer_q=prefill_idx_mx,
+            include_bf16_indexer_q=prefill_idx_bf16,
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):

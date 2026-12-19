@@ -24,7 +24,12 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
+from .attention import (
+    PreparedSparseMQA,
+    SparseMQAMetadata,
+    SparseMQAScratch,
+    wq_b_weight_supports_fused_mxfp8,
+)
 from .config import FusedBlockSpec, Mistral5Config
 from .gdp import (
     GDPMetadata,
@@ -279,6 +284,8 @@ class DecoderScratch:
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -324,7 +331,7 @@ class DecoderScratch:
             mixer_mx=allocate_mxfp8_activation(tokens, dim, device),
             shortcut_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
             ffn_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
-            ffn_mx=allocate_mxfp8_activation(tokens, dim, device),
+            ffn_mx=(ffn_mx := allocate_mxfp8_activation(tokens, dim, device)),
             final_hidden=final_hidden,
             selected_hidden=selected_hidden,
             local_logits=local_logits,
@@ -338,7 +345,18 @@ class DecoderScratch:
                 include_mxfp8_gated=include_mxfp8_gdp_gated,
                 include_bf16_gated=include_bf16_gdp_gated,
             ),
-            sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
+            # Sparse MQA executes strictly before mixer_write_ffn_read populates ffn_mx,
+            # and neither the routed MoE nor KV-write side stream touches ffn_mx.
+            sparse_mqa=SparseMQAScratch.allocate(
+                tokens,
+                config,
+                device,
+                world_size=world_size,
+                has_indexer=True,
+                include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+                include_bf16_indexer_q=include_bf16_indexer_q,
+                indexer_q_mx=ffn_mx if include_mxfp8_indexer_q else None,
+            ),
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
             moe=LatentMoEScratch.allocate(
@@ -446,6 +464,40 @@ def decoder_gdp_gated_scratch_flags(
         device=device,
     )
     all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
+        min_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    return include_mxfp8, not all_fused
+
+
+def decoder_indexer_q_scratch_flags(
+    weights: Mistral5Weights,
+    min_tokens: int,
+    max_tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Return ``(include_mxfp8_indexer_q, include_bf16_indexer_q)`` for a shared decoder scratch."""
+    mqa_blocks = [
+        b for b in weights.blocks
+        if not b.spec.is_gdp and b.mixer.indexer is not None
+    ]
+    if not mqa_blocks or device is None:
+        return False, True
+    hidden = int(weights.config.dim)
+    any_mxfp8 = any(wq_b_weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    all_mxfp8 = all(wq_b_weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    include_mxfp8 = any_mxfp8 and uses_quantized_dense_activation(
+        max_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    all_fused = all_mxfp8 and uses_quantized_dense_activation(
         min_tokens,
         activation_mode=activation_mode,
         session=session,
@@ -597,6 +649,17 @@ class PreparedMistral5Decoder:
             and bool(gdp_blocks)
             and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
         )
+        if workspace is not None:
+            use_mxfp8_idx_q, use_bf16_idx_q = decoder_indexer_q_scratch_flags(
+                weights,
+                self.tokens,
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
+        else:
+            use_mxfp8_idx_q, use_bf16_idx_q = False, True
         self.scratch = (
             DecoderScratch.allocate(
                 self.tokens,
@@ -609,6 +672,8 @@ class PreparedMistral5Decoder:
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
+                include_mxfp8_indexer_q=use_mxfp8_idx_q,
+                include_bf16_indexer_q=use_bf16_idx_q,
             )
             if scratch is None
             else scratch

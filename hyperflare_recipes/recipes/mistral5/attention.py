@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 from b12x.attention import dsa_indexer
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
@@ -25,6 +26,7 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.selected_attention import (
@@ -40,6 +42,7 @@ from ignition.preparation.tuning import declare
 from .config import DSAConfig, Mistral5Config
 from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
+from .wide_residual import MXFP8Activation, _store_padded_mxfp8_row, allocate_mxfp8_activation
 
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
@@ -163,6 +166,87 @@ def _layer_norm_kernel(
     b = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     y = (centered * inv_std * w + b).to(tl.bfloat16)
     tl.store(out_ptr + row * out_row_stride + cols, y, mask=mask)
+
+
+def _ln_mxfp8_num_warps(block_size: int) -> int:
+    return min(max(block_size // 256, 4), 16)
+
+
+def wq_b_weight_supports_fused_mxfp8(
+    weight,
+    device: torch.device | str,
+    hidden: int,
+) -> bool:
+    """Return True when ``wq_b`` on ``device`` can consume fused MXFP8 activations."""
+    if torch.device(device).type != "cuda" or hidden <= 0 or hidden % 128 != 0:
+        return False
+    if isinstance(weight, torch.Tensor):
+        return False
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight) and int(weight.padded_in_features) == hidden
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _layer_norm_mxfp8_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    q_ptr,
+    scale_rows_ptr,
+    scale_mma_ptr,
+    num_tokens,
+    x_row_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    """Fused FP32 LayerNorm + block-32 MXFP8 quantization in b12x dense MMA layout."""
+    row = tl.program_id(0).to(tl.int64)
+    num_groups: tl.constexpr = BLOCK // 32
+    if row >= num_tokens:
+        _store_padded_mxfp8_row(scale_mma_ptr, row, K_TILES, num_groups)
+        return
+    groups = tl.arange(0, num_groups)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    mask = offs < DIM
+    x = tl.load(x_ptr + row * x_row_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(tl.sum(x, axis=1), axis=0) / DIM
+    centered = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(tl.sum(centered * centered, axis=1), axis=0) / DIM
+    inv_std = tl.rsqrt(var + EPS)
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Round after LayerNorm to BF16 before MXFP8 quantization to match reference precision.
+    y = (centered * inv_std * w + b).to(tl.bfloat16).to(tl.float32)
+
+    amax = tl.max(tl.abs(y), axis=1)
+    scaled_max = libdevice.div_rn(amax, 448.0)
+    bits = scaled_max.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
+    inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
+    inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
+    q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * DIM + offs,
+        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=mask,
+    )
+    sf_k: tl.constexpr = DIM // 32
+    e8m0_u8 = tl.where(groups < sf_k, e8m0, 127).to(tl.uint8)
+    tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
+    sf_offs = (
+        (row // 128) * (K_TILES * 512)
+        + (groups // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (groups % 4)
+    )
+    tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups < (K_TILES * 4))
 
 
 @triton.jit
@@ -346,12 +430,13 @@ class SparseMQAMetadata:
 class DSAIndexerScratch:
     """Caller-owned scratch buffers for one ``PreparedDSAIndexer`` invocation."""
 
-    q_normed: torch.Tensor
+    q_normed: torch.Tensor | None
     q_raw: torch.Tensor
     kw_raw: torch.Tensor
     q_fp8: torch.Tensor
     query_weights: torch.Tensor
     selected_positions: torch.Tensor
+    q_mx: MXFP8Activation | None = None
 
     @classmethod
     def allocate(
@@ -362,28 +447,51 @@ class DSAIndexerScratch:
         device: torch.device | str,
         *,
         buffers=None,
+        include_mxfp8_q: bool = False,
+        include_bf16_q: bool = True,
+        q_mx: MXFP8Activation | None = None,
     ) -> DSAIndexerScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DSAIndexerScratch tokens must be a positive integer")
+        if not include_bf16_q and not include_mxfp8_q:
+            raise ValueError("DSAIndexerScratch requires at least one of include_bf16_q or include_mxfp8_q")
 
         def make(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             if buffers is None:
                 return torch.zeros(shape, dtype=dtype, device=device)
             return buffers.zeros(shape, dtype)
 
+        if include_mxfp8_q and hidden % 128 == 0:
+            resolved_q_mx = (
+                q_mx
+                if q_mx is not None and q_mx.values.shape == (tokens, hidden)
+                else allocate_mxfp8_activation(tokens, hidden, device, allocator=make)
+            )
+        else:
+            resolved_q_mx = None
+        need_bf16 = include_bf16_q or resolved_q_mx is None
         return cls(
-            q_normed=make((tokens, hidden), torch.bfloat16),
+            q_normed=make((tokens, hidden), torch.bfloat16) if need_bf16 else None,
             q_raw=make((tokens, dsa.n_heads * dsa.head_dim), torch.bfloat16),
             kw_raw=make((tokens, dsa.head_dim + dsa.n_heads), torch.bfloat16),
             q_fp8=make((tokens, dsa.n_heads, dsa.head_dim), torch.float8_e4m3fn),
             query_weights=make((tokens, dsa.n_heads), torch.float32),
             selected_positions=make((tokens, dsa.topk), torch.int32),
+            q_mx=resolved_q_mx,
         )
 
     def rows(self, tokens: int) -> DSAIndexerScratch:
-        if type(tokens) is not int or not 0 < tokens <= self.q_normed.shape[0]:
+        if type(tokens) is not int or not 0 < tokens <= self.q_raw.shape[0]:
             raise ValueError("DSAIndexerScratch rows exceed allocated capacity")
-        return DSAIndexerScratch(*(getattr(self, field.name)[:tokens] for field in fields(self)))
+        return DSAIndexerScratch(
+            q_normed=None if self.q_normed is None else self.q_normed[:tokens],
+            q_raw=self.q_raw[:tokens],
+            kw_raw=self.kw_raw[:tokens],
+            q_fp8=self.q_fp8[:tokens],
+            query_weights=self.query_weights[:tokens],
+            selected_positions=self.selected_positions[:tokens],
+            q_mx=None if self.q_mx is None else self.q_mx.rows(tokens),
+        )
 
 
 class PreparedDSAIndexer:
@@ -435,24 +543,102 @@ class PreparedDSAIndexer:
         ):
             record_numeric_tensor(tensor)
 
-        if isinstance(weights.wq_b, torch.Tensor):
-            self.proj_q = UnquantizedProjection(
-                scratch.q_normed,
-                weights.wq_b,
-                scratch.q_raw,
+        self._fuse_q_mxfp8 = (
+            workspace is not None
+            and self.tokens > 0
+            and wq_b_weight_supports_fused_mxfp8(weights.wq_b, self.device, self.hidden)
+            and uses_quantized_dense_activation(
+                self.tokens,
+                activation_mode=activation_mode,
                 session=session,
-                name=f"{name}.wq_b",
+                device=self.device,
             )
-        else:
-            self.proj_q = QuantizedProjection(
-                scratch.q_normed,
+        )
+        self._q_mx: MXFP8Activation | None = None
+        self._ln_block = triton.next_power_of_2(self.hidden)
+        if self._fuse_q_mxfp8:
+            if scratch.q_mx is not None and scratch.q_mx.values.shape == (self.tokens, self.hidden):
+                self._q_mx = scratch.q_mx
+            else:
+                self._q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, self.device)
+            self.proj_q: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
+                source,
                 weights.wq_b,
                 scratch.q_raw,
                 session=session,
                 name=f"{name}.wq_b",
                 workspace=workspace,
-                activation_mode=activation_mode,
+                activation_mode="quantized",
+                encoded=self._q_mx.as_mxfp8_rows(),
             )
+            padded_rows = ((self.tokens + 127) // 128) * 128
+            self._ln_grid = (padded_rows, 1, 1)
+            self._ln_options = dict(
+                DIM=self.hidden,
+                EPS=self.norm_eps,
+                BLOCK=self._ln_block,
+                K_TILES=self.hidden // 128,
+                num_warps=_ln_mxfp8_num_warps(self._ln_block),
+            )
+            self._ln_compiled = prepare_triton(
+                _layer_norm_mxfp8_kernel,
+                (
+                    source,
+                    weights.q_input_norm_weight,
+                    weights.q_input_norm_bias,
+                    self._q_mx.values,
+                    self._q_mx.scale_rows,
+                    self._q_mx.scale_mma,
+                    self.tokens,
+                    int(source.stride(0)),
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            ).compiled
+        else:
+            if scratch.q_normed is None:
+                raise ValueError(
+                    "PreparedDSAIndexer requires BF16 scratch.q_normed when fused MXFP8 LayerNorm is inactive"
+                )
+            if isinstance(weights.wq_b, torch.Tensor):
+                self.proj_q = UnquantizedProjection(
+                    scratch.q_normed,
+                    weights.wq_b,
+                    scratch.q_raw,
+                    session=session,
+                    name=f"{name}.wq_b",
+                )
+            else:
+                self.proj_q = QuantizedProjection(
+                    scratch.q_normed,
+                    weights.wq_b,
+                    scratch.q_raw,
+                    session=session,
+                    name=f"{name}.wq_b",
+                    workspace=workspace,
+                    activation_mode=activation_mode,
+                )
+            self._ln_grid = (self.tokens, 1, 1)
+            self._ln_options = dict(
+                x_row_stride=int(source.stride(0)),
+                out_row_stride=int(scratch.q_normed.stride(0)),
+                DIM=self.hidden,
+                EPS=self.norm_eps,
+                BLOCK=self._ln_block,
+                num_warps=4,
+            )
+            self._ln_compiled = prepare_triton(
+                _layer_norm_kernel,
+                (
+                    source,
+                    weights.q_input_norm_weight,
+                    weights.q_input_norm_bias,
+                    scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            ).compiled
+
         self.proj_kw = UnquantizedProjection(
             source,
             weights.wk_weights_proj,
@@ -460,29 +646,6 @@ class PreparedDSAIndexer:
             session=session,
             name=f"{name}.wk_weights_proj",
         )
-
-        # Warm up LayerNorm, query/weight quantization, and index-K write kernels.
-        self._ln_block = triton.next_power_of_2(self.hidden)
-        self._ln_grid = (self.tokens, 1, 1)
-        self._ln_options = dict(
-            x_row_stride=int(source.stride(0)),
-            out_row_stride=int(scratch.q_normed.stride(0)),
-            DIM=self.hidden,
-            EPS=self.norm_eps,
-            BLOCK=self._ln_block,
-            num_warps=4,
-        )
-        self._ln_compiled = prepare_triton(
-            _layer_norm_kernel,
-            (
-                source,
-                weights.q_input_norm_weight,
-                weights.q_input_norm_bias,
-                scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        ).compiled
 
         self._qw_grid = (self.tokens, self.n_heads, 1)
         self._qw_options = dict(
@@ -563,6 +726,7 @@ class PreparedDSAIndexer:
             self.proj_kw.functional(session=session)
             self.selection.functional(session=session)
             self.scratch = None
+            self._q_mx = None
         return self
 
     def __call__(
@@ -573,15 +737,35 @@ class PreparedDSAIndexer:
     ) -> torch.Tensor:
         meta = self.metadata if metadata is None else metadata
         if self._functional_mode:
-            q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
-            launch_triton(
-                _layer_norm_kernel,
-                self._ln_compiled,
-                (source, self.weights.q_input_norm_weight, self.weights.q_input_norm_bias, q_normed),
-                self._ln_grid,
-                **self._ln_options,
-            )
-            q_raw = self.proj_q(q_normed)
+            if self._fuse_q_mxfp8:
+                q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, source.device)
+                launch_triton(
+                    _layer_norm_mxfp8_kernel,
+                    self._ln_compiled,
+                    (
+                        source,
+                        self.weights.q_input_norm_weight,
+                        self.weights.q_input_norm_bias,
+                        q_mx.values,
+                        q_mx.scale_rows,
+                        q_mx.scale_mma,
+                        self.tokens,
+                        int(source.stride(0)),
+                    ),
+                    self._ln_grid,
+                    **self._ln_options,
+                )
+                q_raw = self.proj_q(source, encoded_bases=q_mx.bases, prequantized=True)
+            else:
+                q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
+                launch_triton(
+                    _layer_norm_kernel,
+                    self._ln_compiled,
+                    (source, self.weights.q_input_norm_weight, self.weights.q_input_norm_bias, q_normed),
+                    self._ln_grid,
+                    **self._ln_options,
+                )
+                q_raw = self.proj_q(q_normed)
             kw_raw = self.proj_kw(source)
             total_slots = int(self.index_k_cache.shape[0] * PAGE_TOKENS)
             launch_triton(
@@ -618,19 +802,40 @@ class PreparedDSAIndexer:
             )
 
         assert self.scratch is not None
-        launch_triton(
-            _layer_norm_kernel,
-            self._ln_compiled,
-            (
-                source,
-                self.weights.q_input_norm_weight,
-                self.weights.q_input_norm_bias,
-                self.scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        )
-        self.proj_q(self.scratch.q_normed)
+        if self._fuse_q_mxfp8:
+            assert self._q_mx is not None
+            launch_triton(
+                _layer_norm_mxfp8_kernel,
+                self._ln_compiled,
+                (
+                    source,
+                    self.weights.q_input_norm_weight,
+                    self.weights.q_input_norm_bias,
+                    self._q_mx.values,
+                    self._q_mx.scale_rows,
+                    self._q_mx.scale_mma,
+                    self.tokens,
+                    int(source.stride(0)),
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            )
+            self.proj_q(source, encoded_bases=self._q_mx.bases, prequantized=True)
+        else:
+            assert self.scratch.q_normed is not None
+            launch_triton(
+                _layer_norm_kernel,
+                self._ln_compiled,
+                (
+                    source,
+                    self.weights.q_input_norm_weight,
+                    self.weights.q_input_norm_bias,
+                    self.scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            )
+            self.proj_q(self.scratch.q_normed)
         self.proj_kw(source)
         total_slots = int(self.index_k_cache.shape[0] * PAGE_TOKENS)
         launch_triton(
@@ -685,6 +890,9 @@ class SparseMQAScratch:
         has_indexer: bool = True,
         buffers=None,
         output: torch.Tensor | None = None,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
+        indexer_q_mx: MXFP8Activation | None = None,
     ) -> SparseMQAScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("SparseMQAScratch token capacity must be a positive integer")
@@ -703,7 +911,16 @@ class SparseMQAScratch:
         local_out = make((tokens, config.dim), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, config.dim), torch.bfloat16)
         idx_scratch = (
-            DSAIndexerScratch.allocate(tokens, config.dim, dsa_cfg, device, buffers=buffers)
+            DSAIndexerScratch.allocate(
+                tokens,
+                config.dim,
+                dsa_cfg,
+                device,
+                buffers=buffers,
+                include_mxfp8_q=include_mxfp8_indexer_q,
+                include_bf16_q=include_bf16_indexer_q,
+                q_mx=indexer_q_mx,
+            )
             if has_indexer
             else None
         )
@@ -1039,4 +1256,5 @@ __all__ = [
     "PreparedSparseMQA",
     "SparseMQAMetadata",
     "SparseMQAScratch",
+    "wq_b_weight_supports_fused_mxfp8",
 ]
