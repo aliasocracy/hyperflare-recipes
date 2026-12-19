@@ -127,12 +127,70 @@ def test_lm_head_quantization_parameters_and_planning_cpu(
     assert id_bf != id_b12
 
 
-def test_bf12_csr_rejects_unsupported_cuda_device_cpu(monkeypatch) -> None:
-    """pack_bf12_csr_head and BF12CSRProjection reject unsupported CUDA devices cleanly."""
-    monkeypatch.setattr(bf12_mod.bf12_csr_gemv, "is_supported", lambda device: False)
-    fake_cuda = SimpleNamespace(type="cuda", index=0)
+def test_bf12_csr_rejects_cpu_and_unsupported_devices_cpu(monkeypatch) -> None:
+    """Public pack_bf12_csr_head, BF12CSRProjection, prepare_projection, and validate reject unsupported inputs."""
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.components.linear import prepare_projection
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    cpu_w = torch.randn((16, 32), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="SM120/SM121"):
-        bf12_mod._require_cuda_support(fake_cuda, "BF12 + CSR lm_head packing")
+        pack_bf12_csr_head(cpu_w)
+
+    fake_weight = BF12CSRLinearWeight(
+        packed_dense=torch.zeros((1, 1, 3072), dtype=torch.uint8),
+        csr_row_ptr=torch.zeros((17,), dtype=torch.int32),
+        csr_col_val=torch.zeros((0,), dtype=torch.uint32),
+        exp_lut=(0,) * 16,
+        out_features=16,
+        in_features=128,
+    )
+    with pytest.raises(ValueError, match="SM120/SM121"):
+        BF12CSRProjection(torch.zeros((1, 128), dtype=torch.bfloat16), fake_weight, torch.zeros((1, 16), dtype=torch.bfloat16), session=SimpleNamespace(), name="lm_head")
+
+    with pytest.raises(TypeError, match="BF12CSRLinearWeight"):
+        prepare_projection(torch.zeros((1, 128), dtype=torch.bfloat16), fake_weight, torch.zeros((1, 16), dtype=torch.bfloat16), session=SimpleNamespace(), name="lm_head", workspace=None)
+
+    monkeypatch.setattr(bf12_mod.bf12_csr_gemv, "is_supported", lambda device: False)
+    fake_cuda_tensor = SimpleNamespace(device=SimpleNamespace(type="cuda", index=0))
+    with pytest.raises(ValueError, match="SM120/SM121"):
+        pack_bf12_csr_head(fake_cuda_tensor)
+    fake_cuda_weight = SimpleNamespace(
+        packed_dense=fake_cuda_tensor,
+        csr_row_ptr=fake_cuda_tensor,
+        csr_col_val=fake_cuda_tensor,
+        exp_lut=(0,) * 16,
+        out_features=16,
+        in_features=128,
+        as_b12x_weight=lambda: fake_cuda_tensor,
+    )
+    monkeypatch.setattr(bf12_mod, "_as_b12x_weight", lambda w: fake_cuda_weight)
+    with pytest.raises(ValueError, match="SM120/SM121"):
+        BF12CSRProjection(fake_cuda_tensor, fake_cuda_weight, fake_cuda_tensor, session=SimpleNamespace(), name="lm_head")
+
+    from dataclasses import replace
+    from hyperflare_recipes.recipes.mistral5.recipe import LMHeadQuantizationParameters
+
+    params_bf12 = replace(
+        RECIPE.parameters,
+        lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="bf12"),
+    )
+    sm103_ctx = ParameterContext(
+        checkpoint=RECIPE.checkpoints[0],
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(10, 3)),),
+        root=params_bf12,
+    )
+    with pytest.raises(UsageError, match="SM120 or SM121"):
+        params_bf12.validate(sm103_ctx)
+    sm120_ctx = ParameterContext(
+        checkpoint=RECIPE.checkpoints[0],
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(12, 0)),),
+        root=params_bf12,
+    )
+    params_bf12.validate(sm120_ctx)
 
 
 def test_bf12_csr_head_numeric_metadata_and_declare_weights_cuda(monkeypatch) -> None:

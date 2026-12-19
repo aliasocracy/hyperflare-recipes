@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import ClassVar
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
     ParameterGroup,
@@ -148,10 +149,16 @@ class LMHeadQuantizationParameters(ParameterGroup):
         choices=("bf12",),
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="losslessly pack lm_head into bit-exact BF12 + CSR storage;"
-        " saves ~380 MiB / world_size and accelerates decode, verify, and prefill logits",
+        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
         status_label=lambda v: f"lm_head {v}" if v else None,
     )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization == "bf12":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization bf12 requires SM120 or SM121 GPUs")
 
 
 @dataclass(frozen=True)

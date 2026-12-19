@@ -22,10 +22,11 @@
   FFNs (tanh-clamped at 16.0); a 3-stream static-logit wide residual connects
   sublayers. Target Sparse MQA KV caches use FP8 E4M3 with block-128 scales and
   planar FP8 DSA index keys. Output logits accumulate in FP32
-  (`unemb_logits_in_fp32=true`). Passing `--lm-head-quantization bf12` on
-  SM120/SM121 losslessly packs the BF16 `lm_head` into b12x BF12 + CSR
-  storage at load time (preserving exact BF16 weight values while reducing
-  resident `lm_head` storage by ~380 MiB / `world_size`). In default `auto` activation mode on SM120,
+  (`unemb_logits_in_fp32=true`). Passing `--lm-head-quantization bf12` (SM120/SM121 only; currently
+  unqualified pending SM120 export and live serving verification) losslessly
+  packs the BF16 `lm_head` into b12x BF12 + CSR storage at load time
+  (preserving exact BF16 weight values while reducing resident `lm_head`
+  storage by ~380 MiB / `world_size`). In default `auto` activation mode on SM120,
   dense MXFP8 projections across the backbone and MTP drafter use A16 kernels
   below 29 tokens and quantized MXFP8 activations at or above 29 tokens (or for
   all batch sizes when `--native-dense-activations` is passed); wide-residual

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -431,24 +432,22 @@ class Mistral5Weights:
         ) as loader:
             embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
+            raw_lm_head = loader.load_lm_head(temporary=(lm_head_quantization == "bf12"))
+            draft_head = (
+                _quantize_draft_head(raw_lm_head, draft_head_quantization)
+                if load_mtp
+                else None
+            )
             if lm_head_quantization == "bf12":
                 from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
 
-                raw_lm_head = loader.load_lm_head(temporary=True)
-                draft_head = (
-                    _quantize_draft_head(raw_lm_head, draft_head_quantization)
-                    if load_mtp
-                    else None
-                )
                 lm_head: torch.Tensor | object = pack_bf12_csr_head(raw_lm_head)
                 del raw_lm_head
+                if torch.device(device).type == "cuda":
+                    gc.collect()
+                    torch.cuda.empty_cache()
             else:
-                lm_head = loader.load_lm_head()
-                draft_head = (
-                    _quantize_draft_head(lm_head, draft_head_quantization)
-                    if load_mtp
-                    else None
-                )
+                lm_head = raw_lm_head
             blocks = tuple(
                 loader.load_block(
                     block.block_idx,

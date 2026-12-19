@@ -82,9 +82,9 @@ def _as_b12x_weight(weight: BF12CSRLinearWeight | BF12CSRWeight) -> BF12CSRWeigh
 
 
 def _require_cuda_support(device: torch.device, context: str) -> None:
-    if device.type == "cuda" and not bf12_csr_gemv.is_supported(device):
+    if device.type != "cuda" or not bf12_csr_gemv.is_supported(device):
         raise ValueError(
-            f"{context} requires SM120/SM121 with CuTe-DSL support, unsupported on {device}"
+            f"{context} requires SM120/SM121 CUDA with CuTe-DSL support, unsupported on {device}"
         )
 
 
@@ -97,9 +97,9 @@ def pack_bf12_csr_head(weight: torch.Tensor) -> BF12CSRLinearWeight:
     """
     _require_cuda_support(weight.device, "BF12 + CSR lm_head packing")
     packed = pack_bf12_csr_weight(weight)
-    packed_dense = persistent_copy(packed.packed_dense, alignment=256)
-    csr_row_ptr = persistent_copy(packed.csr_row_ptr, alignment=256)
-    csr_col_val = persistent_copy(packed.csr_col_val, alignment=256)
+    packed_dense = persistent_copy(packed.packed_dense)
+    csr_row_ptr = persistent_copy(packed.csr_row_ptr)
+    csr_col_val = persistent_copy(packed.csr_col_val)
     for tensor in (packed_dense, csr_row_ptr, csr_col_val):
         record_numeric_tensor(tensor)
     return BF12CSRLinearWeight(
