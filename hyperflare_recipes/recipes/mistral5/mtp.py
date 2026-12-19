@@ -1083,7 +1083,6 @@ class _MTPCacheWriteLane:
         )
 
         dim_block = triton.next_power_of_2(dim)
-        head_block = triton.next_power_of_2(head_dim)
         dummy_norm = weights.norm_e if weights.norm_e is not None else weights.norm
         dummy_norm_h = weights.norm_h if weights.norm_h is not None else weights.norm
         self._dummy_norm_e = dummy_norm

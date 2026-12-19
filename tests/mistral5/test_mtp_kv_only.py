@@ -800,8 +800,9 @@ def test_mtp_cache_write_lane_kv_only_autotune_parity_cuda() -> None:
         arena_full.finalize(); arena_full.freeze()
         arena_kv.finalize(); arena_kv.freeze()
 
-    tok = torch.randint(0, cfg.vocab_size, (rows,), dtype=torch.int64, device=device)
-    hid = torch.randn((rows, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
+    gen = torch.Generator(device=device).manual_seed(99)
+    tok = torch.randint(0, cfg.vocab_size, (rows,), dtype=torch.int64, device=device, generator=gen)
+    hid = torch.randn((rows, cfg.dim), dtype=torch.bfloat16, device=device, generator=gen) * 0.3
     slots = torch.arange(rows, dtype=torch.int64, device=device)
 
     pool_full.zero_()
@@ -814,15 +815,14 @@ def test_mtp_cache_write_lane_kv_only_autotune_parity_cuda() -> None:
     lane_kv.run_cache_write()
     torch.cuda.synchronize(device)
 
-    k_cos = torch.nn.functional.cosine_similarity(
-        pool_full.key_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
-        pool_kv.key_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
-        dim=0,
-    ).item()
-    v_cos = torch.nn.functional.cosine_similarity(
-        pool_full.value_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
-        pool_kv.value_cache[: rows // MTP_PAGE_SIZE].float().flatten(),
-        dim=0,
-    ).item()
-    assert k_cos > 0.999 and v_cos > 0.999, f"autotune kv_only diverged: k={k_cos}, v={v_cos}"
+    k_ref = pool_full.key_cache[: rows // MTP_PAGE_SIZE].float().flatten()
+    k_got = pool_kv.key_cache[: rows // MTP_PAGE_SIZE].float().flatten()
+    v_ref = pool_full.value_cache[: rows // MTP_PAGE_SIZE].float().flatten()
+    v_got = pool_kv.value_cache[: rows // MTP_PAGE_SIZE].float().flatten()
+    k_cos = torch.nn.functional.cosine_similarity(k_ref, k_got, dim=0).item()
+    v_cos = torch.nn.functional.cosine_similarity(v_ref, v_got, dim=0).item()
+    k_rel = ((k_got - k_ref).norm() / k_ref.norm().clamp_min(1e-6)).item()
+    v_rel = ((v_got - v_ref).norm() / v_ref.norm().clamp_min(1e-6)).item()
+    assert k_cos > 0.999 and v_cos > 0.999, f"autotune kv_only cosine diverged: k={k_cos}, v={v_cos}"
+    assert k_rel < 0.05 and v_rel < 0.05, f"autotune kv_only rel_l2 diverged: k={k_rel}, v={v_rel}"
     assert torch.equal(pool_full.index_k_cache, pool_kv.index_k_cache)
