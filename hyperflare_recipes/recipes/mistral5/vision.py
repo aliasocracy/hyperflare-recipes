@@ -939,7 +939,6 @@ class PreparedPixtralVisionEncoder:
         rotary_cache: torch.Tensor | None = None,
         runtime: Any = None,
         coordinator: Any = None,
-        collective: Any = None,
     ) -> None:
         cfg = weights.spec
         active_shard = _resolve_vision_shard(cfg, weights.shard)
@@ -966,37 +965,29 @@ class PreparedPixtralVisionEncoder:
             raise ValueError("Pixtral vision scratch attention tensors do not match rank-local head geometry")
         if scratch.mlp.intermediate.shape != (capacity, local_inter):
             raise ValueError("Pixtral vision scratch MLP width does not match rank-local intermediate width")
-        if runtime is not None and collective is not None:
-            raise ValueError("PreparedPixtralVisionEncoder accepts either runtime or collective, not both")
-
         if world_size == 1:
             if runtime is not None and int(getattr(runtime, "world_size", 1)) > 1:
                 raise ValueError("single-rank Pixtral vision weights cannot use a multi-rank collective runtime")
-            if collective is not None:
-                raise ValueError("single-rank Pixtral vision weights cannot use an external collective")
-            reduce_op: Any = None
+            reduce_op: PreparedAllReduce | None = None
         else:
             if scratch.reduced is None or scratch.reduced.shape != (capacity, cfg.hidden_size):
                 raise ValueError("TP-sharded Pixtral vision scratch requires a reduced buffer matching hidden_size")
-            if collective is not None:
-                reduce_op = collective
-            elif runtime is not None:
-                rt_world = getattr(runtime, "world_size", None)
-                if rt_world is not None and int(rt_world) != world_size:
-                    raise ValueError(
-                        f"Pixtral vision collective runtime world_size ({rt_world}) "
-                        f"does not match shard world_size ({world_size})"
-                    )
-                reduce_op = PreparedAllReduce(
-                    scratch.projected,
-                    scratch.reduced,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.reduce",
+            if runtime is None:
+                raise ValueError(f"TP-sharded Pixtral vision (world_size={world_size}) requires a collective runtime")
+            rt_world = getattr(runtime, "world_size", None)
+            if rt_world is not None and int(rt_world) != world_size:
+                raise ValueError(
+                    f"Pixtral vision collective runtime world_size ({rt_world}) "
+                    f"does not match shard world_size ({world_size})"
                 )
-            else:
-                raise ValueError(f"TP-sharded Pixtral vision (world_size={world_size}) requires runtime or collective")
+            reduce_op = PreparedAllReduce(
+                scratch.projected,
+                scratch.reduced,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.reduce",
+            )
 
         self.config = cfg
         self.shard = active_shard
@@ -1093,7 +1084,7 @@ class PreparedPixtralVisionEncoder:
         """Convert all prepared operators to invocation-local storage for compilation and capture."""
         self.patch_embed.functional(session=session)
         self.ln_pre = self.ln_pre.functional()
-        if self.reduce is not None and hasattr(self.reduce, "functional"):
+        if self.reduce is not None:
             self.reduce.functional(session=session)
         for layer in self.layers:
             layer.functional(session=session)

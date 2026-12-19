@@ -53,7 +53,10 @@
   (sized to 8,067 hidden-width rows / 47.27 MiB max payload whenever vision is
   enabled, including `prefill_chunk < 1024`) share the copy-engine PCIe DMA ring,
   while decode, speculative verification, validation, and smaller text prefill
-  chunks use the right-sized one-shot PCIe all-reduce channel.
+  chunks use the right-sized one-shot PCIe all-reduce channel; on multi-host
+  RoCE topologies (declared, unqualified), the shared RoCE runtime likewise
+  widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
+  enabled.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and

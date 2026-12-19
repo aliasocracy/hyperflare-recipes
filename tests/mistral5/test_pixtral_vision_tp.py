@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.parallel import TensorParallelShard
+import hyperflare_recipes.recipes.mistral5.vision as vision_mod
 from hyperflare_recipes.recipes.mistral5.vision import (
     PixtralVisionSpec,
     PixtralVisionWeights,
@@ -183,6 +185,57 @@ class _LockstepSumCollective:
     def abort(self) -> None:
         self._enter.abort()
         self._exit.abort()
+
+
+class _LockstepRankRuntime:
+    """Per-rank collective runtime adapter backed by ``_LockstepSumCollective``."""
+
+    def __init__(self, rank: int, lockstep: _LockstepSumCollective) -> None:
+        self.rank = rank
+        self.world_size = lockstep.world_size
+        self._reduce = lockstep.rank_collective(rank)
+
+    def reduce(self, source: torch.Tensor) -> torch.Tensor:
+        return self._reduce(source)
+
+
+class _LockstepPreparedAllReduce:
+    """Drop-in ``PreparedAllReduce`` test double verifying shipped runtime wiring."""
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        runtime: _LockstepRankRuntime,
+        coordinator: Any = None,
+        session: Any = None,
+        name: str = "",
+    ) -> None:
+        assert isinstance(runtime, _LockstepRankRuntime)
+        assert source.shape == output.shape and source.dtype == output.dtype
+        self.source = source
+        self.output: torch.Tensor | None = output
+        self.runtime = runtime
+        self.coordinator = coordinator
+        self.session = session
+        self.name = name
+        self.functional_session: Any = None
+        self.call_count = 0
+
+    def functional(self, *, session: Any) -> _LockstepPreparedAllReduce:
+        self.functional_session = session
+        self.output = None
+        return self
+
+    def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        self.call_count += 1
+        reduced = self.runtime.reduce(source)
+        target = self.output if output is None else output
+        if target is not None:
+            target.copy_(reduced)
+            return target
+        return reduced
 
 
 @dataclass
@@ -357,7 +410,7 @@ def test_pixtral_vision_tp_weight_slicing_metadata_and_direct_loader_cpu(
         torch.testing.assert_close(w2_full, raw[f"{p}.feed_forward.w2.weight"], rtol=0, atol=0)
 
 
-def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
+def test_pixtral_vision_tp_scratch_and_validation_errors_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify VisionScratch TP shapes, zero extra buffers on TP1, and strict contract rejections."""
     spec = PixtralVisionSpec()
 
@@ -423,22 +476,64 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
     s1_tiny = VisionScratch.allocate(16, "cpu", spec=tiny_spec)
     s2_tiny = VisionScratch.allocate(16, "cpu", spec=tiny_spec, shard=TensorParallelShard(0, 2))
 
-    with pytest.raises(ValueError, match="requires runtime or collective"):
+    rt2 = SimpleNamespace(world_size=2)
+    with pytest.raises(ValueError, match="requires a collective runtime"):
         PreparedPixtralVisionEncoder(w2, s2_tiny, meta, session=None)
     with pytest.raises(ValueError, match="does not match weights partition"):
-        PreparedPixtralVisionEncoder(w2, s1_tiny, meta, session=None, collective=lambda x: x)
-    with pytest.raises(ValueError, match="cannot use an external collective"):
-        PreparedPixtralVisionEncoder(w1, s1_tiny, meta, session=None, collective=lambda x: x)
-    with pytest.raises(ValueError, match="either runtime or collective"):
-        PreparedPixtralVisionEncoder(w2, s2_tiny, meta, session=None, runtime=object(), collective=lambda x: x)
+        PreparedPixtralVisionEncoder(w2, s1_tiny, meta, session=None, runtime=rt2)
+    with pytest.raises(TypeError):
+        PreparedPixtralVisionEncoder(w2, s2_tiny, meta, session=None, collective=lambda x: x)  # type: ignore[call-arg]
     with pytest.raises(ValueError, match="multi-rank collective runtime"):
-        PreparedPixtralVisionEncoder(
-            w1, s1_tiny, meta, session=None, runtime=type("RT", (), {"world_size": 2})()
-        )
+        PreparedPixtralVisionEncoder(w1, s1_tiny, meta, session=None, runtime=rt2)
     with pytest.raises(ValueError, match="runtime world_size"):
         PreparedPixtralVisionEncoder(
-            w2, s2_tiny, meta, session=None, runtime=type("RT", (), {"world_size": 4})()
+            w2, s2_tiny, meta, session=None, runtime=SimpleNamespace(world_size=4)
         )
+
+    # Verify TP>1 routes runtime + coordinator through PreparedAllReduce with scratch.projected/reduced.
+    sentinel_session = object()
+    sentinel_coord = object()
+    captured: dict[str, Any] = {}
+
+    class _StopAfterAllReduce(RuntimeError):
+        pass
+
+    def _recording_all_reduce(
+        source: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        runtime: Any = None,
+        coordinator: Any = None,
+        session: Any = None,
+        name: str = "",
+    ) -> Any:
+        captured.update(
+            source=source,
+            output=output,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=name,
+        )
+        raise _StopAfterAllReduce()
+
+    monkeypatch.setattr(vision_mod, "PreparedAllReduce", _recording_all_reduce)
+    with pytest.raises(_StopAfterAllReduce):
+        PreparedPixtralVisionEncoder(
+            w2,
+            s2_tiny,
+            meta,
+            session=sentinel_session,
+            name="vision_tp2_check",
+            runtime=rt2,
+            coordinator=sentinel_coord,
+        )
+    assert captured["source"] is s2_tiny.projected
+    assert captured["output"] is s2_tiny.reduced
+    assert captured["runtime"] is rt2
+    assert captured["coordinator"] is sentinel_coord
+    assert captured["session"] is sentinel_session
+    assert captured["name"] == "vision_tp2_check.reduce"
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +546,7 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize(("height", "width", "capacity"), [(224, 224, 256), (168, 224, 256)])
 def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
+    monkeypatch: pytest.MonkeyPatch,
     world_size: int,
     height: int,
     width: int,
@@ -505,8 +601,10 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
     torch.testing.assert_close(tp1_out, tp1_stages["output"], rtol=0, atol=0)
     assert torch.count_nonzero(tp1_out[n_merged:]) == 0
 
-    # Simulated TP{world_size}: load rank 0..W-1 shards and run all ranks in lockstep via summing all-reduce.
+    # Simulated TP{world_size}: load rank 0..W-1 shards and route through shipped runtime -> PreparedAllReduce wiring.
     lockstep = _LockstepSumCollective(world_size)
+    sentinel_coord = object()
+    monkeypatch.setattr(vision_mod, "PreparedAllReduce", _LockstepPreparedAllReduce)
     encoders: list[PreparedPixtralVisionEncoder] = []
     arenas: list[ScratchArena] = []
     sessions: list[PreparationSession] = []
@@ -519,6 +617,7 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
             ar_r = ScratchArena(device)
             sess_r = PreparationSession(device=device, autotune=False, compile_workers=0)
             sess_r.__enter__()
+            rank_rt = _LockstepRankRuntime(rank, lockstep)
             enc_r = PreparedPixtralVisionEncoder(
                 w_r,
                 s_r,
@@ -527,8 +626,16 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
                 name=f"vision_tp{world_size}_r{rank}",
                 attention_workspace=ar_r,
                 rotary_cache=rotary_cache,
-                collective=lockstep.rank_collective(rank),
+                runtime=rank_rt,
+                coordinator=sentinel_coord,
             ).functional(session=sess_r)
+            assert isinstance(enc_r.reduce, _LockstepPreparedAllReduce)
+            assert enc_r.reduce.source is s_r.projected
+            assert enc_r.reduce.runtime is rank_rt
+            assert enc_r.reduce.coordinator is sentinel_coord
+            assert enc_r.reduce.session is sess_r
+            assert enc_r.reduce.functional_session is sess_r
+            assert enc_r.reduce.name == f"vision_tp{world_size}_r{rank}.reduce"
             ar_r.finalize()
             sess_r.freeze()
             encoders.append(enc_r)
@@ -555,6 +662,9 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
         for t in threads:
             t.join()
         assert not errors, errors
+        for enc_r in encoders:
+            # Each forward (__call__ + forward_stages) runs 2 all-reduces per block (wo + mlp).
+            assert enc_r.reduce.call_count == 4 * spec.num_hidden_layers
     finally:
         for sess_r in sessions:
             sess_r.__exit__(None, None, None)
@@ -589,7 +699,10 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
 @CUDA
 @torch.no_grad()
 @pytest.mark.parametrize("world_size", [1, 2])
-def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(world_size: int) -> None:
+def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+) -> None:
     """Verify compiled/AOT CUDA graph capture, 0-alloc replay, NaN overwrite, and scratch poisoning for TP1 and TP2."""
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.paged_batch import BatchInputs
@@ -619,19 +732,41 @@ def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(world_siz
     scratch = VisionScratch.allocate(capacity, device, spec=spec, shard=shard)
     prep_meta = VisionMetadata.allocate(capacity, 1, device)
     arena = ScratchArena(device)
-    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-        collective = (
-            PreparedAllReduce(
-                scratch.projected,
-                scratch.reduced,
-                runtime=None,
-                coordinator=None,
-                session=session,
-                name="vision_tp2_capture.reduce",
-            )
-            if world_size > 1
-            else None
+    sentinel_rt = SimpleNamespace(world_size=world_size) if world_size > 1 else None
+    sentinel_coord = object() if world_size > 1 else None
+    recorded_reduces: list[dict[str, Any]] = []
+
+    def _adapter_all_reduce(
+        source: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        runtime: Any = None,
+        coordinator: Any = None,
+        session: Any = None,
+        name: str = "",
+    ) -> PreparedAllReduce:
+        recorded_reduces.append(
+            {
+                "source": source,
+                "output": output,
+                "runtime": runtime,
+                "coordinator": coordinator,
+                "session": session,
+                "name": name,
+            }
         )
+        return PreparedAllReduce(
+            source,
+            output,
+            runtime=None,
+            coordinator=None,
+            session=session,
+            name=name,
+        )
+
+    monkeypatch.setattr(vision_mod, "PreparedAllReduce", _adapter_all_reduce)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         encoder = PreparedPixtralVisionEncoder(
             weights,
             scratch,
@@ -640,9 +775,22 @@ def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(world_siz
             name=f"vision_cg_tp{world_size}",
             attention_workspace=arena,
             rotary_cache=rotary_cache,
-            collective=collective,
+            runtime=sentinel_rt,
+            coordinator=sentinel_coord,
         ).functional(session=session)
         assert (encoder.reduce is None) == (world_size == 1)
+        if world_size > 1:
+            assert len(recorded_reduces) == 1
+            assert recorded_reduces[0]["source"] is scratch.projected
+            assert recorded_reduces[0]["output"] is scratch.reduced
+            assert recorded_reduces[0]["runtime"] is sentinel_rt
+            assert recorded_reduces[0]["coordinator"] is sentinel_coord
+            assert recorded_reduces[0]["session"] is session
+            assert recorded_reduces[0]["name"] == f"vision_cg_tp{world_size}.reduce"
+            assert isinstance(encoder.reduce, PreparedAllReduce)
+            assert encoder.reduce.output is None
+        else:
+            assert not recorded_reduces
         arena.finalize()
         session.freeze()
 
@@ -717,18 +865,6 @@ def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(world_siz
     state.feature_slot.zero_()
 
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-        collective_gen = (
-            PreparedAllReduce(
-                scratch_gen.projected,
-                scratch_gen.reduced,
-                runtime=None,
-                coordinator=None,
-                session=session,
-                name="vision_gen_tp2.reduce",
-            )
-            if world_size > 1
-            else None
-        )
         encoder_gen = PreparedPixtralVisionEncoder(
             weights,
             scratch_gen,
@@ -737,8 +873,19 @@ def test_pixtral_vision_tp_cudagraph_capture_replay_and_poisoning_cuda(world_siz
             name=f"vision_gen_tp{world_size}",
             attention_workspace=arena_gen,
             rotary_cache=rotary_cache,
-            collective=collective_gen,
+            runtime=sentinel_rt,
+            coordinator=sentinel_coord,
         ).functional(session=session)
+        if world_size > 1:
+            assert len(recorded_reduces) == 2
+            assert recorded_reduces[1]["source"] is scratch_gen.projected
+            assert recorded_reduces[1]["output"] is scratch_gen.reduced
+            assert recorded_reduces[1]["runtime"] is sentinel_rt
+            assert recorded_reduces[1]["coordinator"] is sentinel_coord
+            assert recorded_reduces[1]["session"] is session
+            assert recorded_reduces[1]["name"] == f"vision_gen_tp{world_size}.reduce"
+            assert isinstance(encoder_gen.reduce, PreparedAllReduce)
+            assert encoder_gen.reduce.output is None
         arena_gen.finalize()
         session.freeze()
 
