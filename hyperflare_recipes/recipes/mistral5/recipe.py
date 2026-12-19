@@ -33,7 +33,6 @@ from hyperflare_recipes.parameters import (
 _VISION_REPLICATED_BYTES = 67_674_112
 # Tensor-parallel-sharded 30-layer Pixtral vision tower bytes across all ranks.
 _VISION_SHARDED_BYTES = 3_271_557_120
-_VISION_BYTES = _VISION_REPLICATED_BYTES + _VISION_SHARDED_BYTES
 # Per-request vision feature arena slot: 16,384 merged features * 3,072 hidden * BF16.
 _VISION_SLOT_BYTES = 16_384 * 3_072 * 2
 # Rough fixed overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).

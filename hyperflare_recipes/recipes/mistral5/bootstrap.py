@@ -247,7 +247,9 @@ def _vision_all_reduce_tokens(
     """Return the hidden-width row bound covering Pixtral vision reductions, or 0 when disabled."""
     if config.language_model_only:
         return 0
-    return -(-(max(PATCH_CAPACITIES) * VISION_HIDDEN_SIZE) // model_cfg.dim)
+    vision_cfg = getattr(model_cfg, "vision", None)
+    vision_hidden = VISION_HIDDEN_SIZE if vision_cfg is None else int(vision_cfg.hidden_size)
+    return -(-(max(PATCH_CAPACITIES) * vision_hidden) // model_cfg.dim)
 
 
 def _collective_runtimes(

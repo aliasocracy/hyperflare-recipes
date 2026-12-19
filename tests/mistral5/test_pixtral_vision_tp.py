@@ -180,6 +180,10 @@ class _LockstepSumCollective:
 
         return _reduce
 
+    def abort(self) -> None:
+        self._enter.abort()
+        self._exit.abort()
+
 
 @dataclass
 class _EncoderForward:
@@ -369,7 +373,7 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
 
     # TP2, TP4, and TP8 shard qkv, attention, and MLP scratch and allocate reduced buffer.
     for ws in (2, 4, 8):
-        s = VisionScratch.allocate(256, "cpu", spec=spec, world_size=ws)
+        s = VisionScratch.allocate(256, "cpu", spec=spec, shard=TensorParallelShard(0, ws))
         assert s.world_size == ws
         assert s.num_heads == 16 // ws
         assert s.qkv.shape == (256, 3 * (2048 // ws))
@@ -385,7 +389,7 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
 
     # Non-divisible head count or intermediate size raises ValueError.
     with pytest.raises(ValueError, match="num_attention_heads"):
-        VisionScratch.allocate(64, "cpu", spec=spec, world_size=3)
+        VisionScratch.allocate(64, "cpu", spec=spec, shard=TensorParallelShard(0, 3))
     bad_inter_spec = PixtralVisionSpec(
         hidden_size=64,
         intermediate_size=102,
@@ -398,9 +402,7 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
         max_image_size=8,
     )
     with pytest.raises(ValueError, match="intermediate_size"):
-        VisionScratch.allocate(16, "cpu", spec=bad_inter_spec, world_size=4)
-    with pytest.raises(ValueError, match="disagrees"):
-        VisionScratch.allocate(64, "cpu", spec=spec, shard=TensorParallelShard(0, 2), world_size=4)
+        VisionScratch.allocate(16, "cpu", spec=bad_inter_spec, shard=TensorParallelShard(0, 4))
 
     # Encoder validation checks (rejected before any CUDA operator declaration).
     tiny_spec = PixtralVisionSpec(
@@ -419,7 +421,7 @@ def test_pixtral_vision_tp_scratch_and_validation_errors_cpu() -> None:
     w2 = PixtralVisionWeights.from_reader(raw.__getitem__, "cpu", spec=tiny_spec, shard=TensorParallelShard(0, 2))
     meta = VisionMetadata.allocate(16, 1, "cpu")
     s1_tiny = VisionScratch.allocate(16, "cpu", spec=tiny_spec)
-    s2_tiny = VisionScratch.allocate(16, "cpu", spec=tiny_spec, world_size=2)
+    s2_tiny = VisionScratch.allocate(16, "cpu", spec=tiny_spec, shard=TensorParallelShard(0, 2))
 
     with pytest.raises(ValueError, match="requires runtime or collective"):
         PreparedPixtralVisionEncoder(w2, s2_tiny, meta, session=None)
@@ -545,6 +547,7 @@ def test_pixtral_vision_tp_exact_parity_vs_tp1_and_reference_cuda(
                     stages_out[r] = encoders[r].forward_stages(pix_buf, meta)
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+                lockstep.abort()
 
         threads = [threading.Thread(target=run_rank, args=(r,)) for r in range(world_size)]
         for t in threads:

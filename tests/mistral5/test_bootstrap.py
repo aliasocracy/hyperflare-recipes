@@ -3175,3 +3175,23 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
     assert ns_mx == {"gdp_quantization": "mxfp8"}
     assert t_bf != t_mx
     assert id_bf != id_mx
+
+
+def test_vision_all_reduce_tokens_uses_parsed_vision_hidden_size():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from ignition.parameters import VisionParameters
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig, _vision_all_reduce_tokens
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    cfg = PreparationConfig()
+    cfg_lm_only = PreparationConfig(
+        parameters=replace(RECIPE.parameters, vision=VisionParameters(language_model_only=True))
+    )
+    model_default = SimpleNamespace(dim=3072, vision=SimpleNamespace(hidden_size=2048))
+    model_wider = SimpleNamespace(dim=3072, vision=SimpleNamespace(hidden_size=4096))
+    model_fallback = SimpleNamespace(dim=3072, vision=None)
+    assert _vision_all_reduce_tokens(cfg, model_default) == 8067
+    assert _vision_all_reduce_tokens(cfg, model_wider) == 16134
+    assert _vision_all_reduce_tokens(cfg, model_fallback) == 8067
+    assert _vision_all_reduce_tokens(cfg_lm_only, model_wider) == 0

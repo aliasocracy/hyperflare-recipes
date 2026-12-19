@@ -391,19 +391,9 @@ class VisionScratch:
         *,
         spec: PixtralVisionSpec | None = None,
         shard: TensorParallelShard | None = None,
-        world_size: int | None = None,
     ) -> VisionScratch:
         cfg = PixtralVisionSpec() if spec is None else spec
-        if shard is not None and world_size is not None and shard.world_size != world_size:
-            raise ValueError(
-                f"Pixtral vision scratch shard.world_size ({shard.world_size}) disagrees with world_size ({world_size})"
-            )
-        if shard is not None:
-            active_shard = _resolve_vision_shard(cfg, shard)
-        elif world_size is not None:
-            active_shard = _resolve_vision_shard(cfg, TensorParallelShard(0, world_size))
-        else:
-            active_shard = TensorParallelShard(0, 1)
+        active_shard = _resolve_vision_shard(cfg, shard)
         ws = active_shard.world_size
         local_heads = cfg.num_attention_heads // ws
         local_hidden = local_heads * cfg.head_dim

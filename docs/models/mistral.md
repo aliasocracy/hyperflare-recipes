@@ -49,9 +49,11 @@
   and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere. On single-host tensor-parallel topologies, prefill
-  all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
-  while decode, speculative verification, validation, and smaller prefill chunks
-  use the right-sized one-shot PCIe all-reduce channel.
+  all-reduces at or above 1,024 tokens and TP-sharded Pixtral vision all-reduces
+  (sized to 8,067 hidden-width rows / 47.27 MiB max payload whenever vision is
+  enabled, including `prefill_chunk < 1024`) share the copy-engine PCIe DMA ring,
+  while decode, speculative verification, validation, and smaller text prefill
+  chunks use the right-sized one-shot PCIe all-reduce channel.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
