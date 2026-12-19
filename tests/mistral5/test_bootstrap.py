@@ -3141,11 +3141,14 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
     assert id_bf != id_mx
 
 
-def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing() -> None:
-    """Verify DSAIndexerScratch MXFP8 elision, DecoderScratch ffn_mx aliasing, and BF16/CPU gating."""
+def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DSAIndexerScratch MXFP8 elision, DecoderScratch ffn_mx aliasing, and all flag branches."""
     from types import SimpleNamespace
 
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
     from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components import sm103_projection
 
     from hyperflare_recipes.recipes.mistral5.attention import (
         DSAIndexerScratch,
@@ -3228,4 +3231,47 @@ def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing() -> None:
     ) == (False, True)
     assert decoder_indexer_q_scratch_flags(
         fake_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (False, True)
+
+    # Stubbed MXFP8LinearWeight exercises all six decoder_indexer_q_scratch_flags branches on CPU.
+    mx_w = MXFP8LinearWeight(weight=None, in_features=hidden, padded_in_features=hidden, out_features=512)
+    assert not wq_b_weight_supports_fused_mxfp8(mx_w, "cpu", hidden)
+    assert wq_b_weight_supports_fused_mxfp8(mx_w, "cuda", hidden)
+    assert not wq_b_weight_supports_fused_mxfp8(mx_w, "cuda", hidden + 128)
+
+    def _mqa_block(wq_b):
+        return SimpleNamespace(
+            spec=SimpleNamespace(is_gdp=False),
+            mixer=SimpleNamespace(indexer=SimpleNamespace(wq_b=wq_b)),
+        )
+
+    all_mx_weights = SimpleNamespace(config=cfg, blocks=(_mqa_block(mx_w), _mqa_block(mx_w)))
+    mixed_weights = SimpleNamespace(config=cfg, blocks=(_mqa_block(mx_w), _mqa_block(bf16_w)))
+
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: False)
+    # 1. shared_prefill_scratch (min=64, max=4096) -> fused MXFP8 only, elide BF16 q_normed.
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (True, False)
+    # 2. shared_verify_scratch (min=4, max=64) -> spans A16 (< 29) and fused MXFP8 (>= 29).
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 4, 64, activation_mode="auto", session=None, device="cuda"
+    ) == (True, True)
+    # 3. small-batch decode (min=1, max=16) -> A16 only, BF16 q_normed retained.
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 1, 16, activation_mode="auto", session=None, device="cuda"
+    ) == (False, True)
+    # 4. native_dense_activations=True -> quantized at all batch sizes, elide BF16 q_normed.
+    native_session = SimpleNamespace(native_dense_activations=True)
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 1, 16, activation_mode="auto", session=native_session, device="cuda"
+    ) == (True, False)
+    # 5. mixed BF16/MXFP8 blocks -> keep both q_mx and BF16 q_normed.
+    assert decoder_indexer_q_scratch_flags(
+        mixed_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (True, True)
+    # 6. SM103 -> disable fused MXFP8 emission and retain BF16 q_normed.
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
     ) == (False, True)

@@ -204,6 +204,47 @@ def _store_padded_mxfp8_row(
 
 
 @triton.jit
+def _quantize_store_mxfp8_row(
+    y,
+    q_ptr,
+    scale_rows_ptr,
+    scale_mma_ptr,
+    row,
+    groups,
+    offs,
+    HIDDEN_SIZE: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    """Quantize a ``[num_groups, 32]`` FP32 row to UE8M0/RTNE MXFP8 and store dense MMA planes."""
+    amax = tl.max(tl.abs(y), axis=1)
+    scaled_max = libdevice.div_rn(amax, 448.0)
+    bits = scaled_max.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
+    inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
+    inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
+    q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * HIDDEN_SIZE + offs,
+        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=offs < HIDDEN_SIZE,
+    )
+    sf_k: tl.constexpr = HIDDEN_SIZE // 32
+    e8m0_u8 = tl.where(groups < sf_k, e8m0, 127).to(tl.uint8)
+    tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
+    sf_offs = (
+        (row // 128) * (K_TILES * 512)
+        + (groups // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (groups % 4)
+    )
+    tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups < (K_TILES * 4))
+
+
+@triton.jit
 def _rms_norm_and_store(
     mix,
     weight_ptr,
@@ -234,32 +275,17 @@ def _rms_norm_and_store(
         groups = tl.arange(0, num_groups)
         offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
         y = tl.reshape(out.to(tl.float32), (num_groups, 32))
-        amax = tl.max(tl.abs(y), axis=1)
-        scaled_max = libdevice.div_rn(amax, 448.0)
-        bits = scaled_max.to(tl.int32, bitcast=True)
-        exponent = (bits >> 23) & 0xFF
-        mantissa = bits & 0x7FFFFF
-        round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
-        e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
-        inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
-        inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
-        q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
-        tl.store(
-            q_ptr + row * HIDDEN_SIZE + offs,
-            q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-            mask=offs < HIDDEN_SIZE,
+        _quantize_store_mxfp8_row(
+            y,
+            q_ptr,
+            scale_rows_ptr,
+            scale_mma_ptr,
+            row,
+            groups,
+            offs,
+            HIDDEN_SIZE,
+            K_TILES,
         )
-        sf_k: tl.constexpr = HIDDEN_SIZE // 32
-        e8m0_u8 = tl.where(groups < sf_k, e8m0, 127).to(tl.uint8)
-        tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
-        sf_offs = (
-            (row // 128) * (K_TILES * 512)
-            + (groups // 4) * 512
-            + (row % 32) * 16
-            + ((row % 128) // 32) * 4
-            + (groups % 4)
-        )
-        tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups < (K_TILES * 4))
 
 
 @triton.jit(do_not_specialize=["num_tokens"])

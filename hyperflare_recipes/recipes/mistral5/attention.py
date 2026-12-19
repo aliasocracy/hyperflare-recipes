@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 from b12x.attention import dsa_indexer
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
@@ -42,7 +41,12 @@ from ignition.preparation.tuning import declare
 from .config import DSAConfig, Mistral5Config
 from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
-from .wide_residual import MXFP8Activation, _store_padded_mxfp8_row, allocate_mxfp8_activation
+from .wide_residual import (
+    MXFP8Activation,
+    _quantize_store_mxfp8_row,
+    _store_padded_mxfp8_row,
+    allocate_mxfp8_activation,
+)
 
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
@@ -168,7 +172,7 @@ def _layer_norm_kernel(
     tl.store(out_ptr + row * out_row_stride + cols, y, mask=mask)
 
 
-def _ln_mxfp8_num_warps(block_size: int) -> int:
+def ln_mxfp8_num_warps(block_size: int) -> int:
     return min(max(block_size // 256, 4), 16)
 
 
@@ -188,7 +192,7 @@ def wq_b_weight_supports_fused_mxfp8(
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
-def _layer_norm_mxfp8_kernel(
+def layer_norm_mxfp8_kernel(
     x_ptr,
     weight_ptr,
     bias_ptr,
@@ -220,33 +224,87 @@ def _layer_norm_mxfp8_kernel(
     b = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     # Round after LayerNorm to BF16 before MXFP8 quantization to match reference precision.
     y = (centered * inv_std * w + b).to(tl.bfloat16).to(tl.float32)
+    _quantize_store_mxfp8_row(
+        y,
+        q_ptr,
+        scale_rows_ptr,
+        scale_mma_ptr,
+        row,
+        groups,
+        offs,
+        DIM,
+        K_TILES,
+    )
 
-    amax = tl.max(tl.abs(y), axis=1)
-    scaled_max = libdevice.div_rn(amax, 448.0)
-    bits = scaled_max.to(tl.int32, bitcast=True)
-    exponent = (bits >> 23) & 0xFF
-    mantissa = bits & 0x7FFFFF
-    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
-    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
-    inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
-    inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
-    q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
-    tl.store(
-        q_ptr + row * DIM + offs,
-        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-        mask=mask,
+
+def _layer_norm_mxfp8_args(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+) -> tuple:
+    return (
+        source,
+        weight,
+        bias,
+        q_mx.values,
+        q_mx.scale_rows,
+        q_mx.scale_mma,
+        tokens,
+        int(source.stride(0)),
     )
-    sf_k: tl.constexpr = DIM // 32
-    e8m0_u8 = tl.where(groups < sf_k, e8m0, 127).to(tl.uint8)
-    tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
-    sf_offs = (
-        (row // 128) * (K_TILES * 512)
-        + (groups // 4) * 512
-        + (row % 32) * 16
-        + ((row % 128) // 32) * 4
-        + (groups % 4)
+
+
+def prepare_layer_norm_mxfp8(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+    *,
+    eps: float,
+    dim_block: int | None = None,
+) -> tuple[object, tuple[int, int, int], dict[str, object]]:
+    """Compile ``layer_norm_mxfp8_kernel`` and return ``(compiled, grid, options)``."""
+    hidden = int(source.shape[1])
+    block = triton.next_power_of_2(hidden) if dim_block is None else dim_block
+    padded_rows = ((tokens + 127) // 128) * 128
+    grid = (padded_rows, 1, 1)
+    options: dict[str, object] = dict(
+        DIM=hidden,
+        EPS=eps,
+        BLOCK=block,
+        K_TILES=hidden // 128,
+        num_warps=ln_mxfp8_num_warps(block),
     )
-    tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups < (K_TILES * 4))
+    compiled = prepare_triton(
+        layer_norm_mxfp8_kernel,
+        _layer_norm_mxfp8_args(source, weight, bias, q_mx, tokens),
+        grid,
+        **options,
+    ).compiled
+    return compiled, grid, options
+
+
+def launch_layer_norm_mxfp8(
+    compiled,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+    grid: tuple[int, int, int],
+    options: dict[str, object],
+) -> None:
+    """Launch a prepared ``layer_norm_mxfp8_kernel`` onto ``q_mx``."""
+    launch_triton(
+        layer_norm_mxfp8_kernel,
+        compiled,
+        _layer_norm_mxfp8_args(source, weight, bias, q_mx, tokens),
+        grid,
+        **options,
+    )
 
 
 @triton.jit
@@ -557,7 +615,11 @@ class PreparedDSAIndexer:
         self._q_mx: MXFP8Activation | None = None
         self._ln_block = triton.next_power_of_2(self.hidden)
         if self._fuse_q_mxfp8:
-            if scratch.q_mx is not None and scratch.q_mx.values.shape == (self.tokens, self.hidden):
+            if (
+                scratch.q_mx is not None
+                and scratch.q_mx.values.shape == (self.tokens, self.hidden)
+                and scratch.q_mx.values.device == self.device
+            ):
                 self._q_mx = scratch.q_mx
             else:
                 self._q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, self.device)
@@ -571,30 +633,15 @@ class PreparedDSAIndexer:
                 activation_mode="quantized",
                 encoded=self._q_mx.as_mxfp8_rows(),
             )
-            padded_rows = ((self.tokens + 127) // 128) * 128
-            self._ln_grid = (padded_rows, 1, 1)
-            self._ln_options = dict(
-                DIM=self.hidden,
-                EPS=self.norm_eps,
-                BLOCK=self._ln_block,
-                K_TILES=self.hidden // 128,
-                num_warps=_ln_mxfp8_num_warps(self._ln_block),
+            self._ln_compiled, self._ln_grid, self._ln_options = prepare_layer_norm_mxfp8(
+                source,
+                weights.q_input_norm_weight,
+                weights.q_input_norm_bias,
+                self._q_mx,
+                self.tokens,
+                eps=self.norm_eps,
+                dim_block=self._ln_block,
             )
-            self._ln_compiled = prepare_triton(
-                _layer_norm_mxfp8_kernel,
-                (
-                    source,
-                    weights.q_input_norm_weight,
-                    weights.q_input_norm_bias,
-                    self._q_mx.values,
-                    self._q_mx.scale_rows,
-                    self._q_mx.scale_mma,
-                    self.tokens,
-                    int(source.stride(0)),
-                ),
-                self._ln_grid,
-                **self._ln_options,
-            ).compiled
         else:
             if scratch.q_normed is None:
                 raise ValueError(
@@ -729,6 +776,18 @@ class PreparedDSAIndexer:
             self._q_mx = None
         return self
 
+    def _launch_fused_q_ln(self, source: torch.Tensor, q_mx: MXFP8Activation) -> None:
+        launch_layer_norm_mxfp8(
+            self._ln_compiled,
+            source,
+            self.weights.q_input_norm_weight,
+            self.weights.q_input_norm_bias,
+            q_mx,
+            self.tokens,
+            self._ln_grid,
+            self._ln_options,
+        )
+
     def __call__(
         self,
         source: torch.Tensor,
@@ -739,22 +798,7 @@ class PreparedDSAIndexer:
         if self._functional_mode:
             if self._fuse_q_mxfp8:
                 q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, source.device)
-                launch_triton(
-                    _layer_norm_mxfp8_kernel,
-                    self._ln_compiled,
-                    (
-                        source,
-                        self.weights.q_input_norm_weight,
-                        self.weights.q_input_norm_bias,
-                        q_mx.values,
-                        q_mx.scale_rows,
-                        q_mx.scale_mma,
-                        self.tokens,
-                        int(source.stride(0)),
-                    ),
-                    self._ln_grid,
-                    **self._ln_options,
-                )
+                self._launch_fused_q_ln(source, q_mx)
                 q_raw = self.proj_q(source, encoded_bases=q_mx.bases, prequantized=True)
             else:
                 q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
@@ -804,22 +848,7 @@ class PreparedDSAIndexer:
         assert self.scratch is not None
         if self._fuse_q_mxfp8:
             assert self._q_mx is not None
-            launch_triton(
-                _layer_norm_mxfp8_kernel,
-                self._ln_compiled,
-                (
-                    source,
-                    self.weights.q_input_norm_weight,
-                    self.weights.q_input_norm_bias,
-                    self._q_mx.values,
-                    self._q_mx.scale_rows,
-                    self._q_mx.scale_mma,
-                    self.tokens,
-                    int(source.stride(0)),
-                ),
-                self._ln_grid,
-                **self._ln_options,
-            )
+            self._launch_fused_q_ln(source, self._q_mx)
             self.proj_q(source, encoded_bases=self._q_mx.bases, prequantized=True)
         else:
             assert self.scratch.q_normed is not None
@@ -1256,5 +1285,9 @@ __all__ = [
     "PreparedSparseMQA",
     "SparseMQAMetadata",
     "SparseMQAScratch",
+    "launch_layer_norm_mxfp8",
+    "layer_norm_mxfp8_kernel",
+    "ln_mxfp8_num_warps",
+    "prepare_layer_norm_mxfp8",
     "wq_b_weight_supports_fused_mxfp8",
 ]

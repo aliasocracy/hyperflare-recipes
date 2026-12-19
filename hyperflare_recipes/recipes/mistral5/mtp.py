@@ -57,7 +57,7 @@ from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .attention import _layer_norm_mxfp8_kernel, _ln_mxfp8_num_warps, wq_b_weight_supports_fused_mxfp8
+from .attention import launch_layer_norm_mxfp8, prepare_layer_norm_mxfp8, wq_b_weight_supports_fused_mxfp8
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
@@ -1637,30 +1637,15 @@ class _MTPLane(_MTPCacheWriteLane):
 
         if self._fuse_idx_wq_b_mxfp8:
             assert self.q_idx_mx is not None
-            padded_rows = ((rows + 127) // 128) * 128
-            self._ln_q_grid = (padded_rows, 1, 1)
-            self._ln_q_opts = dict(
-                DIM=dim,
-                EPS=dsa_cfg.norm_eps,
-                BLOCK=dim_block,
-                K_TILES=dim // 128,
-                num_warps=_ln_mxfp8_num_warps(dim_block),
+            self._ln_q_prog, self._ln_q_grid, self._ln_q_opts = prepare_layer_norm_mxfp8(
+                self.normed,
+                weights.attention.indexer.q_input_norm_weight,
+                weights.attention.indexer.q_input_norm_bias,
+                self.q_idx_mx,
+                rows,
+                eps=dsa_cfg.norm_eps,
+                dim_block=dim_block,
             )
-            self._ln_q_prog = prepare_triton(
-                _layer_norm_mxfp8_kernel,
-                (
-                    self.normed,
-                    weights.attention.indexer.q_input_norm_weight,
-                    weights.attention.indexer.q_input_norm_bias,
-                    self.q_idx_mx.values,
-                    self.q_idx_mx.scale_rows,
-                    self.q_idx_mx.scale_mma,
-                    rows,
-                    int(self.normed.stride(0)),
-                ),
-                self._ln_q_grid,
-                **self._ln_q_opts,
-            ).compiled
         else:
             assert self.q_idx_in is not None
             self._ln_q_grid = (rows, 1, 1)
@@ -1831,21 +1816,15 @@ class _MTPLane(_MTPCacheWriteLane):
         # DSA query preparation and FP8 top-2048 selection.
         if self._fuse_idx_wq_b_mxfp8:
             assert self.q_idx_mx is not None
-            launch_triton(
-                _layer_norm_mxfp8_kernel,
+            launch_layer_norm_mxfp8(
                 self._ln_q_prog,
-                (
-                    self.normed,
-                    self.weights.attention.indexer.q_input_norm_weight,
-                    self.weights.attention.indexer.q_input_norm_bias,
-                    self.q_idx_mx.values,
-                    self.q_idx_mx.scale_rows,
-                    self.q_idx_mx.scale_mma,
-                    self.rows,
-                    int(self.normed.stride(0)),
-                ),
+                self.normed,
+                self.weights.attention.indexer.q_input_norm_weight,
+                self.weights.attention.indexer.q_input_norm_bias,
+                self.q_idx_mx,
+                self.rows,
                 self._ln_q_grid,
-                **self._ln_q_opts,
+                self._ln_q_opts,
             )
             self.idx_wq_b(self.normed, encoded_bases=self.q_idx_mx.bases, prequantized=True)
         else:

@@ -1229,8 +1229,8 @@ def test_dsa_layer_norm_mxfp8_kernel_parity_cuda() -> None:
 
     from hyperflare_recipes.recipes.mistral5.attention import (
         _layer_norm_kernel,
-        _layer_norm_mxfp8_kernel,
-        _ln_mxfp8_num_warps,
+        layer_norm_mxfp8_kernel,
+        ln_mxfp8_num_warps,
     )
     from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
 
@@ -1269,12 +1269,12 @@ def test_dsa_layer_norm_mxfp8_kernel_parity_cuda() -> None:
         fused_mx.scale_rows.fill_(0xFF)
         fused_mx.scale_mma.fill_(0xFF)
         padded_rows = ((tokens + 127) // 128) * 128
-        _layer_norm_mxfp8_kernel[(padded_rows,)](
+        layer_norm_mxfp8_kernel[(padded_rows,)](
             x, w, bias,
             fused_mx.values, fused_mx.scale_rows, fused_mx.scale_mma,
             tokens, int(x.stride(0)),
             DIM=dim, EPS=eps, BLOCK=block, K_TILES=k_tiles,
-            num_warps=_ln_mxfp8_num_warps(block),
+            num_warps=ln_mxfp8_num_warps(block),
         )
 
         # Every scale byte (including padded 128-row MMA tail filled with 127) must match b12x bit-for-bit.
@@ -1463,3 +1463,400 @@ def test_prepared_dsa_indexer_fused_mxfp8_replay_and_a16_cuda() -> None:
         sel_f = op_f(src).clone()
         assert torch.equal(sel_g, sel_f)
         assert torch.equal(cache_g, cache_f)
+
+
+
+def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
+    """Verify PreparedMistral5Decoder with stream_overlap=True, shared .rows(16/64), and ffn_mx aliasing."""
+    from b12x.moe import fused_moe as b12x_moe
+    from hyperflare_recipes.components.weights import prepare_experts_weights, quantize_bf16_linear_as_mxfp8
+    from hyperflare_recipes.recipes.mistral5.decoder import (
+        DecoderScratch,
+        decoder_indexer_q_scratch_flags,
+    )
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        BlockWeights,
+        DSAIndexerWeights,
+        LatentMoEWeights,
+        SparseMQAWeights,
+        WideResidualWeights,
+    )
+
+    device = _cuda_device()
+    dim = 512
+    hidden_dim = 512
+    n_heads = 4
+    n_kv_heads = 1
+    head_dim = 256
+    q_size = n_heads * head_dim
+    kv_size = n_kv_heads * head_dim
+    num_experts = 8
+    top_k = 2
+    latent_dim = 256
+    moe_inter = 256
+    shared_inter = 256
+    vocab = 128
+    dsa_heads = 4
+    dsa_head_dim = 128
+
+    cfg = Mistral5Config.from_dict(
+        {
+            "dim": dim,
+            "n_layers": 4,
+            "head_dim": head_dim,
+            "hidden_dim": hidden_dim,
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "tied_embeddings": False,
+            "max_position_embeddings": 4096,
+            "nope": "nope",
+            "hybrid_layer_pattern": "*-*E",
+            "layer_naming_convention": "megatron",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": True,
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 3,
+            },
+            "dsa": {
+                "n_heads": dsa_heads,
+                "head_dim": dsa_head_dim,
+                "rope_head_dim": 0,
+                "topk": 2048,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": 1e-6,
+                "sharing": "full,off,full,off",
+                "fp8_kv_cache": True,
+                "fp8_indexer": True,
+            },
+            "moe": {
+                "num_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "routed_scale": 1.0,
+                "expert_hidden_dim": moe_inter,
+                "num_shared_experts": 1,
+                "expert_latent_dim": latent_dim,
+                "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": True,
+                "router_bias_space": "score",
+                "route_every_n": 1,
+                "first_k_dense_replace": 0,
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "wide_embedding": False,
+                    "write_init_scale": 0.01,
+                    "retention": {"init": 0.999, "max_forget": 0.1},
+                }
+            },
+        }
+    )
+
+    torch.manual_seed(20261219)
+    shard = TensorParallelShard(rank=0, world_size=1)
+    embedding = torch.randn((vocab, dim), dtype=torch.bfloat16, device=device) * 0.2
+    readout_logit = torch.randn((3,), dtype=torch.float32, device=device) * 0.1
+    final_norm = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+    lm_head = torch.randn((vocab, dim), dtype=torch.bfloat16, device=device) * 0.04
+
+    def _wide_conn() -> WideResidualWeights:
+        return WideResidualWeights(
+            read_logit=torch.randn((3,), dtype=torch.float32, device=device) * 0.1,
+            write_logit=torch.randn((3,), dtype=torch.float32, device=device) * 0.1,
+            retention_logit=torch.randn((3,), dtype=torch.float32, device=device) * 0.1,
+        )
+
+    def _make_mqa_pair() -> tuple[SparseMQAWeights, SparseMQAWeights]:
+        wq_b_bf = torch.randn((dsa_heads * dsa_head_dim, dim), dtype=torch.bfloat16, device=device) * 0.04
+        wq_b_mx = quantize_bf16_linear_as_mxfp8(wq_b_bf, allocate=None, rows_per_chunk=1024)
+        common_idx = dict(
+            wk_weights_proj=torch.randn((dsa_head_dim + dsa_heads, dim), dtype=torch.bfloat16, device=device) * 0.04,
+            q_input_norm_weight=torch.randn((dim,), dtype=torch.bfloat16, device=device) * 0.2 + 1.0,
+            q_input_norm_bias=torch.randn((dim,), dtype=torch.bfloat16, device=device) * 0.1,
+            k_norm_weight=torch.ones((dsa_head_dim,), dtype=torch.bfloat16, device=device),
+            k_norm_bias=torch.zeros((dsa_head_dim,), dtype=torch.bfloat16, device=device),
+            head_dim=dsa_head_dim,
+            n_heads=dsa_heads,
+        )
+        qkv_bf = torch.randn((q_size + 2 * kv_size, dim), dtype=torch.bfloat16, device=device) * 0.04
+        wo_bf = torch.randn((dim, q_size), dtype=torch.bfloat16, device=device) * 0.04
+        qkv_mx = quantize_bf16_linear_as_mxfp8(qkv_bf, allocate=None, rows_per_chunk=1024)
+        wo_mx = quantize_bf16_linear_as_mxfp8(wo_bf, allocate=None, rows_per_chunk=1024)
+        mqa_bf = SparseMQAWeights(
+            qkv_proj=qkv_mx,
+            wo=wo_mx,
+            indexer=DSAIndexerWeights(wq_b=wq_b_bf, **common_idx),
+            q_size=q_size,
+            kv_size=kv_size,
+            local_q_heads=n_heads,
+        )
+        mqa_mx = SparseMQAWeights(
+            qkv_proj=qkv_mx,
+            wo=wo_mx,
+            indexer=DSAIndexerWeights(wq_b=wq_b_mx, **common_idx),
+            q_size=q_size,
+            kv_size=kv_size,
+            local_q_heads=n_heads,
+        )
+        return mqa_bf, mqa_mx
+
+    mqa0_bf, mqa0_mx = _make_mqa_pair()
+    mqa1_bf, mqa1_mx = _make_mqa_pair()
+
+    # Quantize FFN w1/w2 to MXFP8 so mixer_write_ffn_read actively populates and consumes ffn_mx.
+    dense_w1 = quantize_bf16_linear_as_mxfp8(
+        torch.randn((hidden_dim, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        allocate=None,
+        rows_per_chunk=1024,
+    )
+    dense_w2 = quantize_bf16_linear_as_mxfp8(
+        torch.randn((dim, hidden_dim), dtype=torch.bfloat16, device=device) * 0.04,
+        allocate=None,
+        rows_per_chunk=1024,
+    )
+    dense_ffn = UngatedMLPWeights(w1=dense_w1, w2=dense_w2)
+
+    shared_w1 = quantize_bf16_linear_as_mxfp8(
+        torch.randn((shared_inter, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        allocate=None,
+        rows_per_chunk=1024,
+    )
+    shared_w2 = quantize_bf16_linear_as_mxfp8(
+        torch.randn((dim, shared_inter), dtype=torch.bfloat16, device=device) * 0.04,
+        allocate=None,
+        rows_per_chunk=1024,
+    )
+    moe_plan = b12x_moe.plan_weights(
+        source=b12x_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=b12x_moe.ActivationSpec(
+            mode="a8",
+            nonlinearity="clamped_relu2",
+            io_dtype=torch.bfloat16,
+            relu2_clamp_scale=cfg.squared_relu_tanh_clamp_scale,
+        ),
+        geometry=b12x_moe.MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=latent_dim,
+            intermediate_size=moe_inter,
+        ),
+    )
+    ones = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    routed_packed = b12x_moe.PackedWeights(
+        w13=torch.randint(0, 256, (num_experts, moe_inter, latent_dim // 2), dtype=torch.uint8, device=device),
+        w2=torch.randint(0, 256, (num_experts, latent_dim, moe_inter // 2), dtype=torch.uint8, device=device),
+        w13_block_scales=torch.full((num_experts, moe_inter, latent_dim // 32), 122, dtype=torch.uint8, device=device),
+        w2_block_scales=torch.full((num_experts, latent_dim, moe_inter // 32), 122, dtype=torch.uint8, device=device),
+        w13_global_scales=ones,
+        w2_global_scales=ones,
+    )
+    routed_prepared = prepare_experts_weights(plan=moe_plan, weights=routed_packed, allocate=None)
+    moe_ffn = LatentMoEWeights(
+        shortcut_read_logit=torch.randn((3,), dtype=torch.float32, device=device) * 0.1,
+        shortcut_norm=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+        gate=torch.randn((num_experts, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        router_biases=torch.zeros((num_experts,), dtype=torch.float32, device=device),
+        routed_expert_down_proj=torch.randn((latent_dim, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        routed_expert_norm=torch.ones((latent_dim,), dtype=torch.bfloat16, device=device),
+        routed_expert_up_proj=torch.randn((dim, latent_dim), dtype=torch.bfloat16, device=device) * 0.04,
+        experts=routed_prepared,
+        shared_experts=UngatedMLPWeights(w1=shared_w1, w2=shared_w2),
+    )
+
+    attn_norm0 = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+    attn_norm1 = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+    ffn_norm0 = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+    ffn_norm1 = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+    ac0, fc0 = _wide_conn(), _wide_conn()
+    ac1, fc1 = _wide_conn(), _wide_conn()
+
+    def _make_weights(mqa0: SparseMQAWeights, mqa1: SparseMQAWeights) -> Mistral5Weights:
+        return Mistral5Weights(
+            config=cfg,
+            shard=shard,
+            embedding=embedding,
+            readout_logit=readout_logit,
+            norm=final_norm,
+            lm_head=lm_head,
+            blocks=(
+                BlockWeights(
+                    spec=cfg.blocks[0],
+                    attention_norm=attn_norm0,
+                    attention_connection=ac0,
+                    mixer=mqa0,
+                    ffn_norm=ffn_norm0,
+                    ffn_connection=fc0,
+                    ffn=dense_ffn,
+                ),
+                BlockWeights(
+                    spec=cfg.blocks[1],
+                    attention_norm=attn_norm1,
+                    attention_connection=ac1,
+                    mixer=mqa1,
+                    ffn_norm=ffn_norm1,
+                    ffn_connection=fc1,
+                    ffn=moe_ffn,
+                ),
+            ),
+            mtp=None,
+            allocated_bytes=0,
+        )
+
+    w_bf = _make_weights(mqa0_bf, mqa1_bf)
+    w_mx = _make_weights(mqa0_mx, mqa1_mx)
+
+    caps = (16, 64)
+    pages = 2
+    pool_bf = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
+    pool_mx = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
+    ws_bf = DecoderWorkspaces.create(device, stream_overlap=True)
+    ws_mx = DecoderWorkspaces.create(device, stream_overlap=True)
+    for ws in (ws_bf, ws_mx):
+        ws.main.reserve(32 << 20)
+        ws.moe.reserve(32 << 20)
+
+    decoders_bf: dict[int, PreparedMistral5Decoder] = {}
+    decoders_mx: dict[int, PreparedMistral5Decoder] = {}
+    metas_bf: dict[int, Mistral5Metadata] = {}
+    metas_mx: dict[int, Mistral5Metadata] = {}
+
+    try:
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            inc_mx, inc_bf = decoder_indexer_q_scratch_flags(
+                w_mx, min(caps), max(caps), activation_mode="auto", session=session, device=device
+            )
+            assert (inc_mx, inc_bf) == (True, True)
+            shared_mx = DecoderScratch.allocate(
+                max(caps),
+                cfg,
+                device,
+                world_size=1,
+                compute_logits=False,
+                include_mxfp8_indexer_q=inc_mx,
+                include_bf16_indexer_q=inc_bf,
+            )
+            assert shared_mx.sparse_mqa.indexer is not None
+            assert shared_mx.sparse_mqa.indexer.q_mx is shared_mx.ffn_mx
+            assert shared_mx.sparse_mqa.indexer.q_normed is not None
+
+            shared_bf = DecoderScratch.allocate(
+                max(caps),
+                cfg,
+                device,
+                world_size=1,
+                compute_logits=False,
+                include_mxfp8_indexer_q=False,
+                include_bf16_indexer_q=True,
+            )
+
+            for cap in caps:
+                metas_bf[cap] = Mistral5Metadata.allocate(cap, 1, pages, device)
+                metas_mx[cap] = Mistral5Metadata.allocate(cap, 1, pages, device)
+                decoders_bf[cap] = PreparedMistral5Decoder(
+                    w_bf,
+                    pool_bf,
+                    metas_bf[cap],
+                    mode="verify",
+                    session=session,
+                    workspace=ws_bf.main,
+                    moe_workspace=ws_bf.moe,
+                    scratch=shared_bf.rows(cap),
+                    name=f"t.dec_bf.{cap}",
+                    stream_overlap=True,
+                    compute_logits=False,
+                    activation_mode="auto",
+                )
+                decoders_mx[cap] = PreparedMistral5Decoder(
+                    w_mx,
+                    pool_mx,
+                    metas_mx[cap],
+                    mode="verify",
+                    session=session,
+                    workspace=ws_mx.main,
+                    moe_workspace=ws_mx.moe,
+                    scratch=shared_mx.rows(cap),
+                    name=f"t.dec_mx.{cap}",
+                    stream_overlap=True,
+                    compute_logits=False,
+                    activation_mode="auto",
+                )
+
+            # Verify cap=16 (< 29) uses A16 BF16 q_normed while cap=64 (>= 29) fuses MXFP8 aliased to ffn_mx.
+            for block in decoders_mx[16].blocks:
+                assert block.mixer.indexer is not None
+                assert not block.mixer.indexer._fuse_q_mxfp8
+                assert block.routed_task is not None or not block.spec.is_moe
+            for block in decoders_mx[64].blocks:
+                assert block.mixer.indexer is not None
+                assert block.mixer.indexer._fuse_q_mxfp8
+                assert block.mixer.indexer._q_mx is not None
+                assert block.mixer.indexer._q_mx.values.data_ptr() == decoders_mx[64].scratch.ffn_mx.values.data_ptr()
+                assert block.mixer.indexer._q_mx.scale_mma.data_ptr() == decoders_mx[64].scratch.ffn_mx.scale_mma.data_ptr()
+                assert block.routed_task is not None or not block.spec.is_moe
+
+            session.freeze()
+            ws_bf.finalize()
+            ws_bf.freeze()
+            ws_mx.finalize()
+            ws_mx.freeze()
+
+            # Capture CUDA graphs for both capacities sharing one DecoderScratch, then poison ffn_mx and replay.
+            for cap in caps:
+                dec_bf = decoders_bf[cap]
+                dec_mx = decoders_mx[cap]
+                warm_ids = torch.arange(cap, dtype=torch.int32, device=device) % vocab
+                metas_bf[cap].populate_single_sequence(warm_ids, start_pos=0, state_slot=1)
+                metas_mx[cap].populate_single_sequence(warm_ids, start_pos=0, state_slot=1)
+                dec_mx()
+                torch.cuda.synchronize()
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    dec_mx()
+
+                live_ids = ((torch.arange(cap, dtype=torch.int32, device=device) * 7 + 3) % vocab).to(torch.int32)
+                metas_bf[cap].populate_single_sequence(live_ids, start_pos=0, state_slot=1)
+                metas_mx[cap].populate_single_sequence(live_ids, start_pos=0, state_slot=1)
+
+                # Reset KV/index caches and poison shared ffn_mx / final_hidden before replay.
+                for p in (pool_bf, pool_mx):
+                    for tensor in p.pages.values():
+                        tensor.zero_()
+                shared_mx.final_hidden.fill_(float("nan"))
+                shared_mx.ffn_mx.values.view(torch.uint8).fill_(0xA5)
+                shared_mx.ffn_mx.scale_rows.fill_(0xA5)
+                shared_mx.ffn_mx.scale_mma.fill_(0xA5)
+
+                _, ref_hidden = dec_bf()
+                graph.replay()
+                torch.cuda.synchronize()
+                mx_hidden = dec_mx.scratch.final_hidden
+
+                assert torch.isfinite(mx_hidden).all(), f"Non-finite final_hidden after replay at cap={cap}"
+                if cap >= 29:
+                    assert not (dec_mx.scratch.ffn_mx.scale_mma == 0xA5).any(), (
+                        f"Unwritten poison in shared ffn_mx.scale_mma at cap={cap}"
+                    )
+                cos = _cosine(ref_hidden, mx_hidden)
+                assert cos > 0.995, f"PreparedMistral5Decoder final_hidden cosine {cos:.6f} <= 0.995 at cap={cap}"
+    finally:
+        for dec in (*decoders_bf.values(), *decoders_mx.values()):
+            dec.close()
+        _cleanup_cuda()
