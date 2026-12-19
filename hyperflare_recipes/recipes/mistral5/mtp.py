@@ -57,11 +57,11 @@ from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .attention import launch_layer_norm_mxfp8, prepare_layer_norm_mxfp8, wq_b_weight_supports_fused_mxfp8
+from .attention import launch_layer_norm_mxfp8, prepare_layer_norm_mxfp8
 from .config import DSAConfig, Mistral5Config, MTPConfig
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
-from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation, weight_supports_fused_mxfp8
 
 if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
@@ -1350,7 +1350,7 @@ class _MTPLane(_MTPCacheWriteLane):
 
         self._fuse_idx_wq_b_mxfp8 = (
             workspace is not None
-            and wq_b_weight_supports_fused_mxfp8(weights.attention.indexer.wq_b, device, dim)
+            and weight_supports_fused_mxfp8(weights.attention.indexer.wq_b, device, dim)
             and uses_quantized_dense_activation(
                 rows,
                 activation_mode=activation_mode,
@@ -1404,7 +1404,7 @@ class _MTPLane(_MTPCacheWriteLane):
             device,
             allocate_w2_mx=(
                 workspace is not None
-                and w2_weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+                and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
                 and uses_quantized_dense_activation(
                     rows,
                     activation_mode=activation_mode,

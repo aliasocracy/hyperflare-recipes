@@ -31,7 +31,9 @@
   the DSA indexer. On quantized rows, the DSA indexer fuses `q_input_norm` into
   MXFP8 `wq_b` without storing BF16 `q_normed`, eliding the BF16 `q_normed`
   scratch buffer when every capacity in a shared scratch uses quantized
-  activations and aliasing `q_mx` onto `DecoderScratch.ffn_mx`. Passing
+  activations and aliasing `q_mx` onto `DecoderScratch.ffn_mx`; `_MTPLane`
+  applies the same LayerNorm+MXFP8 fusion to `idx_wq_b` on quantized rows,
+  eliding BF16 `q_idx_in`. Passing
   `--gdp-quantization mxfp8` dynamically quantizes
   the 32 GDP `wqkv_gate` and `wo` projections to packed MXFP8 at load time
   (keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and `o_norm` in

@@ -46,6 +46,7 @@ from .wide_residual import (
     _quantize_store_mxfp8_row,
     _store_padded_mxfp8_row,
     allocate_mxfp8_activation,
+    weight_supports_fused_mxfp8,
 )
 
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
@@ -176,19 +177,7 @@ def ln_mxfp8_num_warps(block_size: int) -> int:
     return min(max(block_size // 256, 4), 16)
 
 
-def wq_b_weight_supports_fused_mxfp8(
-    weight,
-    device: torch.device | str,
-    hidden: int,
-) -> bool:
-    """Return True when ``wq_b`` on ``device`` can consume fused MXFP8 activations."""
-    if torch.device(device).type != "cuda" or hidden <= 0 or hidden % 128 != 0:
-        return False
-    if isinstance(weight, torch.Tensor):
-        return False
-    from b12x.gemm.blockscaled import MXFP8LinearWeight
-
-    return isinstance(weight, MXFP8LinearWeight) and int(weight.padded_in_features) == hidden
+wq_b_weight_supports_fused_mxfp8 = weight_supports_fused_mxfp8
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -604,7 +593,7 @@ class PreparedDSAIndexer:
         self._fuse_q_mxfp8 = (
             workspace is not None
             and self.tokens > 0
-            and wq_b_weight_supports_fused_mxfp8(weights.wq_b, self.device, self.hidden)
+            and weight_supports_fused_mxfp8(weights.wq_b, self.device, self.hidden)
             and uses_quantized_dense_activation(
                 self.tokens,
                 activation_mode=activation_mode,

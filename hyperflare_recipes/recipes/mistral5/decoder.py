@@ -28,7 +28,6 @@ from .attention import (
     PreparedSparseMQA,
     SparseMQAMetadata,
     SparseMQAScratch,
-    wq_b_weight_supports_fused_mxfp8,
 )
 from .config import FusedBlockSpec, Mistral5Config
 from .gdp import (
@@ -38,7 +37,7 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -49,6 +48,7 @@ from .wide_residual import (
     _num_warps_for_block,
     allocate_mxfp8_activation,
     should_emit_fused_mxfp8 as _should_emit_fused_mxfp8,
+    weight_supports_fused_mxfp8,
 )
 
 
@@ -434,10 +434,10 @@ def decoder_weights_support_fused_w2_mxfp8(
     for block in weights.blocks:
         ffn = block.ffn
         if isinstance(ffn, UngatedMLPWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
+            if not weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
                 return False
         elif isinstance(ffn, LatentMoEWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
+            if not weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
                 return False
     return True
 
@@ -489,15 +489,15 @@ def decoder_indexer_q_scratch_flags(
     if not mqa_blocks or device is None:
         return False, True
     hidden = int(weights.config.dim)
-    any_mxfp8 = any(wq_b_weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
-    all_mxfp8 = all(wq_b_weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
-    include_mxfp8 = any_mxfp8 and uses_quantized_dense_activation(
+    any_mxfp8 = any(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    all_mxfp8 = all(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    include_mxfp8 = any_mxfp8 and _should_emit_fused_mxfp8(
         max_tokens,
         activation_mode=activation_mode,
         session=session,
         device=device,
     )
-    all_fused = all_mxfp8 and uses_quantized_dense_activation(
+    all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
         min_tokens,
         activation_mode=activation_mode,
         session=session,

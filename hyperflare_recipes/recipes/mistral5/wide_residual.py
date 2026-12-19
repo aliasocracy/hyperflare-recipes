@@ -89,6 +89,21 @@ def allocate_mxfp8_activation(
     )
 
 
+def weight_supports_fused_mxfp8(
+    weight,
+    device: torch.device | str,
+    in_features: int,
+) -> bool:
+    """Return True when ``weight`` on ``device`` can consume fused MXFP8 activations of width ``in_features``."""
+    if torch.device(device).type != "cuda" or in_features <= 0 or in_features % 128 != 0:
+        return False
+    if isinstance(weight, torch.Tensor):
+        return False
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight) and int(weight.padded_in_features) == in_features
+
+
 def should_emit_fused_mxfp8(
     tokens: int,
     *,

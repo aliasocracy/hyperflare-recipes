@@ -3154,6 +3154,11 @@ def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing(monkeypatch: pyt
         DSAIndexerScratch,
         wq_b_weight_supports_fused_mxfp8,
     )
+    from hyperflare_recipes.recipes.mistral5.mlp import w2_weight_supports_fused_mxfp8
+    from hyperflare_recipes.recipes.mistral5.wide_residual import weight_supports_fused_mxfp8
+
+    assert wq_b_weight_supports_fused_mxfp8 is weight_supports_fused_mxfp8
+    assert w2_weight_supports_fused_mxfp8 is weight_supports_fused_mxfp8
     from hyperflare_recipes.recipes.mistral5.decoder import (
         DecoderScratch,
         decoder_indexer_q_scratch_flags,
