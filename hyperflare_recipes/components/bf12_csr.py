@@ -44,7 +44,7 @@ class BF12CSRLinearWeight:
 
     @property
     def nnz(self) -> int:
-        return int(self.csr_col_val.numel())
+        return int(self.csr_row_ptr[-1].item()) if self.csr_row_ptr.numel() > 0 else 0
 
     @property
     def total_bytes(self) -> int:
@@ -89,24 +89,34 @@ def _require_cuda_support(device: torch.device, context: str) -> None:
 
 
 @torch.no_grad()
-def pack_bf12_csr_head(weight: torch.Tensor) -> BF12CSRLinearWeight:
+def pack_bf12_csr_head(
+    weight: torch.Tensor,
+    *,
+    group: torch.distributed.ProcessGroup | None = None,
+) -> BF12CSRLinearWeight:
     """Losslessly pack a contiguous BF16 ``[N, K]`` weight into persistent BF12 + CSR storage.
 
     Allocates persistent ``CoreStorage``-backed tensors and records numeric
-    metadata on every persistent tensor. When ``torch.distributed`` is active
-    with ``world_size > 1``, ``csr_col_val`` is zero-padded to the cross-rank
-    maximum ``nnz`` so all tensor-parallel ranks present identical tensor
-    shapes to AOT Inductor forward guards without changing any row range in
-    ``csr_row_ptr``.
+    metadata on every persistent tensor. When an explicit tensor-parallel
+    ``group`` with ``world_size > 1`` is supplied, ``csr_col_val`` is
+    zero-padded to the cross-rank maximum ``nnz`` so all ranks present
+    identical tensor shapes to AOT Inductor forward guards without changing any
+    row range in ``csr_row_ptr``.
     """
     _require_cuda_support(weight.device, "BF12 + CSR lm_head packing")
     packed = pack_bf12_csr_weight(weight)
     raw_col_val = packed.csr_col_val
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+    if (
+        group is not None
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(group) > 1
+    ):
         max_nnz_t = torch.tensor(
             [raw_col_val.numel()], dtype=torch.int64, device=raw_col_val.device
         )
-        torch.distributed.all_reduce(max_nnz_t, op=torch.distributed.ReduceOp.MAX)
+        torch.distributed.all_reduce(
+            max_nnz_t, op=torch.distributed.ReduceOp.MAX, group=group
+        )
         max_nnz = int(max_nnz_t.item())
         if max_nnz > raw_col_val.numel():
             padded = torch.zeros(

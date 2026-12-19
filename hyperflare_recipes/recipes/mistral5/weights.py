@@ -407,6 +407,7 @@ class Mistral5Weights:
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
         lm_head_quantization: str | None = None,
+        group: torch.distributed.ProcessGroup | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -441,7 +442,9 @@ class Mistral5Weights:
             if lm_head_quantization == "bf12":
                 from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
 
-                lm_head: torch.Tensor | object = pack_bf12_csr_head(raw_lm_head)
+                lm_head: torch.Tensor | object = pack_bf12_csr_head(
+                    raw_lm_head, group=group if shard.world_size > 1 else None
+                )
                 del raw_lm_head
                 if torch.device(device).type == "cuda":
                     gc.collect()

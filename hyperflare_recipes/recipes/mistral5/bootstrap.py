@@ -1999,6 +1999,7 @@ def prepare_rank(
             draft_head_quantization=config.draft_head_quantization,
             gdp_quantization=config.gdp_quantization,
             lm_head_quantization=config.lm_head_quantization,
+            group=group,
             progress=progress,
         )
         if config.language_model_only:

@@ -560,19 +560,26 @@ def test_pack_bf12_csr_head_pads_csr_col_val_across_tp_ranks(monkeypatch) -> Non
     assert local_nnz >= 2
     peer_max_nnz = local_nnz + 128
 
-    all_reduce_calls: list[tuple[int, object]] = []
+    fake_group = object()
+    all_reduce_calls: list[tuple[int, object, object]] = []
 
-    def _fake_all_reduce(tensor, op=None):
-        all_reduce_calls.append((int(tensor.item()), op))
+    def _fake_all_reduce(tensor, op=None, group=None):
+        all_reduce_calls.append((int(tensor.item()), op, group))
         tensor.fill_(peer_max_nnz)
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 2 if g is fake_group else 1)
     monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
 
-    padded = pack_bf12_csr_head(w)
-    assert all_reduce_calls == [(local_nnz, torch.distributed.ReduceOp.MAX)]
+    # Without an explicit group, packing never issues an ambient WORLD collective.
+    unpadded_in_pg = pack_bf12_csr_head(w)
+    assert all_reduce_calls == []
+    assert unpadded_in_pg.csr_col_val.shape == (local_nnz,)
+
+    padded = pack_bf12_csr_head(w, group=fake_group)
+    assert all_reduce_calls == [(local_nnz, torch.distributed.ReduceOp.MAX, fake_group)]
     assert padded.csr_col_val.shape == (peer_max_nnz,)
+    assert padded.nnz == local_nnz
     assert int(padded.csr_row_ptr[-1].item()) == local_nnz
     assert torch.all(padded.csr_col_val[local_nnz:] == 0)
 
