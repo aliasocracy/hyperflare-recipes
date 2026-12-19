@@ -109,6 +109,15 @@ def _mxfp8_gdp_weight_savings(world_size: int) -> int:
     return _GDP_LAYERS * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
 
 
+def _bf12_lm_head_weight_savings(world_size: int) -> int:
+    """Conservative per-rank device bytes saved by lossless BF12 + CSR lm_head packing."""
+    local_rows = _VOCAB_SIZE // world_size
+    bf16_bytes = local_rows * _HIDDEN_SIZE * 2
+    # 12-bit dense payload (1.5 B/weight) plus int32 row_ptr and conservative CSR headroom.
+    bf12_bytes = (local_rows * _HIDDEN_SIZE * 3) // 2 + (local_rows + 1) * 4 + (4 << 20) // world_size
+    return max(0, bf16_bytes - bf12_bytes)
+
+
 @dataclass(frozen=True)
 class GDPQuantizationParameters(ParameterGroup):
     """Optional MXFP8 quantization for Mistral 5 Gated DeltaProduct linear projections."""
@@ -128,6 +137,24 @@ class GDPQuantizationParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class LMHeadQuantizationParameters(ParameterGroup):
+    """Optional bit-exact BF12 + CSR packing for Mistral 5 vocabulary projection."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("bf12",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="losslessly pack lm_head into bit-exact BF12 + CSR storage;"
+        " saves ~380 MiB / world_size and accelerates decode, verify, and prefill logits",
+        status_label=lambda v: f"lm_head {v}" if v else None,
+    )
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5 (NemoChonk Nano)."""
 
@@ -141,6 +168,7 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -154,6 +182,8 @@ class Mistral5Parameters(RecipeParameters):
             weights_bytes += _draft_head_bytes(fmt, context.world_size)
         if self.gdp_quantization.gdp_quantization == "mxfp8" and context.world_size is not None:
             weights_bytes -= _mxfp8_gdp_weight_savings(context.world_size)
+        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
+            weights_bytes -= _bf12_lm_head_weight_savings(context.world_size)
         return weights_bytes
 
 
@@ -259,6 +289,8 @@ RECIPE = Recipe(
 )
 
 __all__ = [
+    "GDPQuantizationParameters",
+    "LMHeadQuantizationParameters",
     "Mistral5Parameters",
     "RECIPE",
     "prepare",

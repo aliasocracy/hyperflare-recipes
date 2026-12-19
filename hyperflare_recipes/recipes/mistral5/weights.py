@@ -389,7 +389,7 @@ class Mistral5Weights:
     embedding: torch.Tensor
     readout_logit: torch.Tensor
     norm: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: torch.Tensor | object
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
@@ -405,6 +405,7 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        lm_head_quantization: str | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -413,6 +414,10 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if lm_head_quantization not in (None, "bf12"):
+            raise ValueError(
+                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
+            )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -426,7 +431,24 @@ class Mistral5Weights:
         ) as loader:
             embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
-            lm_head = loader.load_lm_head()
+            if lm_head_quantization == "bf12":
+                from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                raw_lm_head = loader.load_lm_head(temporary=True)
+                draft_head = (
+                    _quantize_draft_head(raw_lm_head, draft_head_quantization)
+                    if load_mtp
+                    else None
+                )
+                lm_head: torch.Tensor | object = pack_bf12_csr_head(raw_lm_head)
+                del raw_lm_head
+            else:
+                lm_head = loader.load_lm_head()
+                draft_head = (
+                    _quantize_draft_head(lm_head, draft_head_quantization)
+                    if load_mtp
+                    else None
+                )
             blocks = tuple(
                 loader.load_block(
                     block.block_idx,
@@ -439,7 +461,7 @@ class Mistral5Weights:
                 loader.load_mtp(
                     0,
                     prepare_b12x=prepare_b12x_moe,
-                    draft_head=_quantize_draft_head(lm_head, draft_head_quantization),
+                    draft_head=draft_head,
                 )
                 if load_mtp
                 else None
