@@ -114,3 +114,63 @@ def test_prepared_region_selection(tokens, first_region):
         arena.finalize()
         arena.freeze()
         check_graph(operation, output, arena, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("gated", [False, True])
+def test_prepared_selected_attention_fp8_block128_direct_tactic(gated, functional):
+    torch.manual_seed(93)
+    device = torch.device("cuda:0")
+    tokens, q_heads, kv_heads, head_dim = 256, 16, 1, 256
+    num_pages, page_size, sel_width = 32, 64, 2048
+    seq_len = num_pages * page_size
+
+    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+    k_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+    v_bf16 = torch.randn_like(k_bf16)
+
+    def quant_block128(t):
+        blk = t.float().view(num_pages, page_size, kv_heads, head_dim // 128, 128)
+        sc = (blk.abs().amax(dim=-1) / 448.0).clamp(min=1e-6)
+        q_fp8 = (blk / sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view_as(t)
+        return q_fp8.contiguous(), sc.contiguous()
+
+    k_cache, k_scales = quant_block128(k_bf16)
+    v_cache, v_scales = quant_block128(v_bf16)
+    pages = torch.arange(num_pages, device=device, dtype=torch.int32)[None]
+
+    requests = torch.zeros(tokens, device=device, dtype=torch.int32)
+    positions = torch.full((tokens,), seq_len - 1, device=device, dtype=torch.int64)
+    positions[-1] = -1
+    selected = torch.arange(sel_width, device=device, dtype=torch.int32)[None].expand(tokens, sel_width).contiguous()
+    output = torch.empty_like(q)
+    gate = torch.randn(tokens, q_heads, device=device, dtype=torch.bfloat16) if gated else None
+
+    k_deq = (k_cache.float().view(seq_len, kv_heads, 2, 128) * k_scales.view(seq_len, kv_heads, 2, 1)).view(seq_len, head_dim)
+    v_deq = (v_cache.float().view(seq_len, kv_heads, 2, 128) * v_scales.view(seq_len, kv_heads, 2, 1)).view(seq_len, head_dim)
+    scores = torch.einsum("thd,kd->thk", q.float(), k_deq) * (head_dim ** -0.5)
+    expected = (torch.softmax(scores, -1) @ v_deq).to(torch.bfloat16)
+    expected[-1].zero_()
+    if gate is not None:
+        expected = (expected.float() * gate.float().sigmoid()[..., None]).to(torch.bfloat16)
+
+    arena = ScratchArena(device)
+    with PreparationSession(device=device, autotune=True, compile_workers=0) as session:
+        operation = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output,
+            output_gate=gate, key_scales=k_scales, value_scales=v_scales,
+            session=session, workspace=arena, name="selected_fp8_block128",
+        )
+        session.freeze()
+        arena.finalize()
+        arena.freeze()
+        assert operation.plan.selection is not None
+        assert operation.plan.selection.config.tactic in ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+        if functional:
+            attention = operation.functional(session=session)
+            arena.release_preparation()
+            def run_op():
+                return output.copy_(attention(q, pages, requests, positions, selected, output_gate=gate))
+        else:
+            run_op = operation
+        check_graph(run_op, output, arena, expected, rtol=0.04, atol=0.04)
