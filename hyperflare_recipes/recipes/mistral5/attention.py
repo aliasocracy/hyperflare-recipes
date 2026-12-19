@@ -25,7 +25,7 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import PreparedSparseIndexer, supports_fp8_request_ids
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
@@ -541,11 +541,28 @@ class PreparedDSAIndexer:
             page_size=PAGE_TOKENS,
             cache_format="fp8",
         )
+        # Use request-indexed page tables with request_ids on multi-query decode
+        # plans (tokens > max_seqs, such as speculative verification) so b12x
+        # selects the grouped planar-FP8 decode route under route="auto".
+        # Single-query decode plans (tokens <= max_seqs) keep token_page_table
+        # so paged_fused avoids extra grouping and merge launches without shared K.
+        self._use_grouped_request_ids = (
+            indexer_mode == "decode"
+            and not metadata.shared_page_table
+            and int(metadata.page_table.shape[0]) < self.tokens
+            and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])
+            and supports_fp8_request_ids(
+                caps,
+                query=scratch.q_fp8,
+                cache=index_k_cache,
+                shared_page_table=metadata.shared_page_table,
+            )
+        )
         self.selection = PreparedSparseIndexer(
             scratch.q_fp8,
             scratch.query_weights,
             index_k_cache,
-            metadata.token_page_table,
+            metadata.page_table if self._use_grouped_request_ids else metadata.token_page_table,
             metadata.cache_lengths,
             metadata.active_width,
             scratch.selected_positions,
@@ -553,6 +570,7 @@ class PreparedDSAIndexer:
             session=session,
             name=f"{name}.select",
             workspace=workspace,
+            request_ids=metadata.request_ids if self._use_grouped_request_ids else None,
         )
         self._functional_mode = False
 
@@ -612,9 +630,10 @@ class PreparedDSAIndexer:
             return self.selection(
                 q_fp8,
                 query_weights,
-                meta.token_page_table,
+                meta.page_table if self._use_grouped_request_ids else meta.token_page_table,
                 meta.cache_lengths,
                 meta.active_width,
+                request_ids=meta.request_ids if self._use_grouped_request_ids else None,
             )
 
         assert self.scratch is not None
