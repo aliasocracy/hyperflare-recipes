@@ -396,6 +396,17 @@
     serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
     live serving parity, and weight-reuse manifest checks.
 
+[ ] Qualify DeepSeek-V4.1 fused shared-expert steering addend
+    (`steer_shared_expert(..., addend=routed)` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE --steering-sidecar` across
+    non-pipelined (`split_mhc`), `pipelined_ffn`, and multi-GPU TP row-sharded
+    DMA/RoCE (`_run_ffn_gathered`) paths on SM121, SM120, and SM103 GPUs;
+    single-GPU GB10 CUDA parity, `aot_forward` lowering, and CUDA Graph replay
+    are verified. Close when exported-core serving with mixed 0.0, 0.5, and 1.0
+    request scales matches unfused `routed + steer_shared_expert(shared, ...)`
+    outputs across each topology.
+
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
     core with text and vision, ordinary decoding and five MTP draft tokens.

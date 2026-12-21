@@ -501,10 +501,10 @@ def _project_subspace_steering_torch(
     if fixed:
         if addend is None:
             return torch.where(scale != 0.0, steered, output, out=output if inplace else None)
-        result = torch.where(scale != 0.0, steered, output) + addend
-        if inplace:
-            return output.copy_(result)
-        return result
+        if inplace and addend is not output:
+            return torch.where(scale != 0.0, steered, output, out=output).add_(addend)
+        result = torch.where(scale != 0.0, steered, output).add_(addend)
+        return output.copy_(result) if inplace else result
     out = out.index_copy_(0, rows, steered)
     if saved_addend is None:
         return out
@@ -563,16 +563,8 @@ def project_subspace_steering(
         _check_strength(strength, rank, output.device)
     else:
         strength = float(strength)
-        if strength == 0.0 and gain_delta is None:
-            if addend is None:
-                return output
-            if inplace:
-                if addend is not output:
-                    check_projection_storage(
-                        output, (addend,), "in-place steering output must not overlap steering operands",
-                    )
-                return output.add_(addend)
-            return addend + output
+        if strength == 0.0 and gain_delta is None and addend is None:
+            return output
     if inplace:
         protected = [basis_2d, token_scale]
         if read_basis is not None:
@@ -585,6 +577,8 @@ def project_subspace_steering(
             protected.append(addend)
         check_projection_storage(output, tuple(protected),
                                  "in-place steering output must not overlap steering operands")
+    if not tensor_strength and strength == 0.0 and gain_delta is None:
+        return output.add_(addend) if inplace else addend + output
 
     fused_read = read_input is None or (
         read_input.stride(1) == 1 and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1

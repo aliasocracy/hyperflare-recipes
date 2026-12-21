@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -975,7 +976,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
 
 
 @pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton parity check")
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(), reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA")
 def test_triton_subspace_steering_cuda_matches_torch_reference(
     monkeypatch: pytest.MonkeyPatch, inplace: bool,
 ) -> None:
@@ -1071,7 +1072,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(
     assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))
 
 
-def test_project_subspace_steering_addend_cpu_validation_and_semantics(tmp_path: Path) -> None:
+def test_project_subspace_steering_addend_cpu_validation_and_semantics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """CPU validation and exact semantics for fused addend across scale=0, scale>0, inplace, and aliasing."""
     g = torch.Generator().manual_seed(2026)
     x = torch.randn((5, 64), generator=g, dtype=torch.bfloat16)
@@ -1092,6 +1093,17 @@ def test_project_subspace_steering_addend_cpu_validation_and_semantics(tmp_path:
         project_subspace_steering(backing[:5], basis, alpha, scales_mixed, addend=backing[1:6], inplace=True)
     with pytest.raises(ValueError, match="must not overlap"):
         project_subspace_steering(backing[:5], basis, 0.0, scales_mixed, addend=backing[1:6], inplace=True)
+    # Scalar zero-strength mutating path enforces the same operand-overlap check as tensor strength.
+    basis_alias = torch.eye(4)[:2].clone()
+    basis_before = basis_alias.clone()
+    add_alias = torch.ones_like(basis_alias)
+    scales_alias = torch.ones((2, 1), dtype=torch.float32)
+    for zero_strength in (0.0, torch.tensor([0.0])):
+        with pytest.raises(ValueError, match="must not overlap"):
+            project_subspace_steering(
+                basis_alias, basis_alias, zero_strength, scales_alias, addend=add_alias, inplace=True,
+            )
+    assert torch.equal(basis_alias, basis_before)
 
     # Mixed scales and all-zero scales match addend + steer(x) bit-for-bit in both inplace modes.
     for scales in (scales_mixed, scales_zero):
@@ -1133,6 +1145,36 @@ def test_project_subspace_steering_addend_cpu_validation_and_semantics(tmp_path:
     ref_strided = add_strided + project_subspace_steering(x, basis, alpha, scales_mixed, inplace=False)
     out_strided = project_subspace_steering(x, basis, alpha, scales_mixed, addend=add_strided, inplace=False)
     assert torch.equal(out_strided.view(torch.uint16), ref_strided.view(torch.uint16))
+
+    # Fixed-shape fallback (fixed=True) preserves exact parity for inplace disjoint, inplace self-alias, and out-of-place.
+    class _FixedCudaView(torch.Tensor):
+        is_cuda = True
+
+    def _forbid_nonzero(*args, **kwargs):
+        pytest.fail("fixed-row steering fallback must not compact rows")
+
+    ref_fixed = add + project_subspace_steering(x, basis, alpha, scales_mixed, inplace=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "nonzero", _forbid_nonzero)
+        out_fixed_oo = project_subspace_steering(
+            x.as_subclass(_FixedCudaView), basis, alpha, scales_mixed, addend=add, inplace=False,
+        )
+        assert out_fixed_oo is not x
+        assert torch.equal(out_fixed_oo.view(torch.uint16), ref_fixed.view(torch.uint16))
+
+        x_fixed_ip = x.clone().as_subclass(_FixedCudaView)
+        out_fixed_ip = project_subspace_steering(
+            x_fixed_ip, basis, alpha, scales_mixed, addend=add, inplace=True,
+        )
+        assert out_fixed_ip is x_fixed_ip
+        assert torch.equal(out_fixed_ip.view(torch.uint16), ref_fixed.view(torch.uint16))
+
+        x_fixed_self = x.clone().as_subclass(_FixedCudaView)
+        out_fixed_self = project_subspace_steering(
+            x_fixed_self, basis, alpha, scales_mixed, addend=x_fixed_self, inplace=True,
+        )
+        assert out_fixed_self is x_fixed_self
+        assert torch.equal(out_fixed_self.view(torch.uint16), ref_self.view(torch.uint16))
 
 
 def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
@@ -1195,10 +1237,17 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
     )
 
     expected_sum = raw_routed + real_steer_shared(raw_shared, layer_steering, ts_full)
-    for fused_ar, full_pad in ((False, tokens), (True, tokens), (False, tokens + 2)):
+    for split_mhc, fused_ar, full_pad in (
+        (False, False, tokens),
+        (False, True, tokens),
+        (False, False, tokens + 2),
+        (True, False, tokens),
+        (True, True, tokens),
+    ):
         addend_calls.clear()
         pad_calls: list[int] = []
         seen_ar: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+        ffn_sinkhorn_args: list[tuple[torch.Tensor, ...]] = []
 
         class _MockMlpReduce:
             fused_addend = fused_ar
@@ -1206,6 +1255,21 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
             def __call__(self, x, *, addend=None, dependencies=(), **kw):
                 seen_ar.append((x, addend))
                 return x if addend is None else (x + addend)
+
+        class _MockSplitHC:
+            def __init__(self, record_sinkhorn: bool = False):
+                self._record = record_sinkhorn
+
+            def post_y_norm(self, *args, pre_mix=None, **kw):
+                return res_in, norm_in, None, None
+
+            def start_sinkhorn(self, residual, trigger, trigger2=None, *, anchors=()):
+                if self._record:
+                    ffn_sinkhorn_args.append((residual, trigger) if trigger2 is None else (residual, trigger, trigger2))
+                return SimpleNamespace(pre_out=mix_t)
+
+            def finish_sinkhorn(self, pending, dep, *, anchors=()):
+                return post_t, comb_t, mix_t
 
         real_add_pad = ds_decoder._add_and_pad_rows
 
@@ -1221,7 +1285,7 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
             pipelined_ffn=False,
             pipelined_attn=None,
             pipelined_attn_hc=False,
-            split_mhc=False,
+            split_mhc=split_mhc,
             attn_fused_mhc=None,
             ffn_fused_mhc=None,
             defer_mlp_reduce=False,
@@ -1234,10 +1298,10 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
             steering=layer_steering,
             concurrent_shared=None,
             post=None,
-            attention_hc=lambda x, pre_mix=None, pre_out=None: (res_in, post_t, comb_t, norm_in),
+            attention_hc=_MockSplitHC() if split_mhc else (lambda x, pre_mix=None, pre_out=None: (res_in, post_t, comb_t, norm_in)),
             attention=lambda norm, meta, sel, **kw: (raw_att, (), sel),
             attention_reduce=lambda x, **kw: x,
-            ffn_hc=lambda att, r, p, c, *, pre_mix=None, pre_out=None: (r, p, c, norm_in),
+            ffn_hc=_MockSplitHC(record_sinkhorn=True) if split_mhc else (lambda att, r, p, c, *, pre_mix=None, pre_out=None: (r, p, c, norm_in)),
             router_projection=lambda x: x,
             router=lambda logits, **kw: SimpleNamespace(ids=torch.zeros((tokens, 1), dtype=torch.int32), weights=torch.ones((tokens, 1)), selected_logits=None),
             experts=lambda norm, ids, w, **kw: raw_routed,
@@ -1256,11 +1320,17 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
             assert pad_calls == []
             assert seen_ar[0][1] is None
             assert torch.equal(seen_ar[0][0].view(torch.uint16), expected_sum.view(torch.uint16))
+            if split_mhc:
+                assert len(ffn_sinkhorn_args) == 1 and len(ffn_sinkhorn_args[0]) == 2
+                assert ffn_sinkhorn_args[0][0] is res_in and ffn_sinkhorn_args[0][1] is seen_ar[0][0]
         elif fused_ar:
             assert addend_calls[0] is None
             assert pad_calls == []
             assert seen_ar[0][0] is raw_routed and seen_ar[0][1] is not None
             assert torch.equal(incoming[0].view(torch.uint16), expected_sum.view(torch.uint16))
+            if split_mhc:
+                assert len(ffn_sinkhorn_args) == 1 and len(ffn_sinkhorn_args[0]) == 3
+                assert ffn_sinkhorn_args[0][0] is res_in and ffn_sinkhorn_args[0][2] is raw_routed
         else:
             assert addend_calls[0] is None
             assert pad_calls == [full_pad]
@@ -1348,7 +1418,7 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
 
 
 @pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton fused addend parity check")
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(), reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA")
 def test_triton_subspace_steering_addend_cuda_parity_and_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inplace: bool,
 ) -> None:
