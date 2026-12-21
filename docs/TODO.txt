@@ -744,5 +744,7 @@
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
     and exported-core `ignition export` + `flare run` serving), and evaluate
     whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
-    analogous single-wave SM-relative stage-1 chunk schedule. Close once live
-    Green Context, SM103/SM120, TP2, and exported-core checks pass.
+    analogous single-wave SM-relative stage-1 chunk schedule; also promote
+    `get_active_sm_count` from `b12x._lib.utils.device` to `b12x.preparation`
+    in `flashinfer`. Close once live Green Context, SM103/SM120, TP2, and
+    exported-core checks pass.

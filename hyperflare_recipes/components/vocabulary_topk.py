@@ -107,12 +107,12 @@ def _plan_stage1(
     active_sms: int | None = None,
 ) -> tuple[int, int, int, int]:
     """Choose Stage 1 tiling: ``(tile, tiles_per_chunk, num_chunks, num_warps)``."""
-    if local_vocab <= 512:
-        return max(64, triton.next_power_of_2(local_vocab)), 1, 1, 1
     if active_sms is not None and (
         isinstance(active_sms, bool) or not isinstance(active_sms, int) or active_sms <= 0
     ):
         raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
+    if local_vocab <= 512:
+        return max(64, triton.next_power_of_2(local_vocab)), 1, 1, 1
     tile = 512
     tpc = 1
     while triton.cdiv(local_vocab, tile * tpc) * top_k > _MAX_STAGE2_CANDS:

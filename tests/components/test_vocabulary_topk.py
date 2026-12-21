@@ -224,8 +224,9 @@ def test_plan_stage1_scales_wave_target_with_active_sms():
     assert _plan_stage1(256, 124160, 32, active_sms=48) == _plan_stage1(256, 124160, 32, active_sms=170)
 
     for bad_sms in (0, -4, True, 48.0):
-        with pytest.raises(ValueError, match="positive integer"):
-            _plan_stage1(32, 248320, 32, active_sms=bad_sms)
+        for local_vocab in (256, 248320):
+            with pytest.raises(ValueError, match="positive integer"):
+                _plan_stage1(32, local_vocab, 32, active_sms=bad_sms)
 
 
 def test_prepared_vocabulary_topk_uses_active_sm_count_and_session_identity(monkeypatch):

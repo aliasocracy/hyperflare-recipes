@@ -194,7 +194,7 @@ class PreparedMegaAttention:
         nsub = (1 if 8 * rows <= sms else (2 if 4 * rows <= sms else 4)) if mode == -2 else 0
         q = MegaAttentionQuery(rows, mode, nsub, _f32(_f32(scale) * _f32(math.log2(math.e))),
                                token_interleaved=token_interleaved,
-                               max_ctas=sms if effective_sms > 0 else 0)
+                               max_ctas=sms)
         self.specs = tuple(_spec(value) for value in operands)
         self.workspace = workspace
         self.plan = native_plan(contract=CONTRACT, query=q, device=workspace.device,
@@ -241,7 +241,7 @@ class MegaAttentionDecoder:
         device_sms = int(get_active_sm_count(device))
         effective_sms = compute_sm_count if compute_sm_count > 0 else workspace.compute_sm_count
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
-        max_ctas = sms if effective_sms > 0 else 0
+        max_ctas = sms
         self.compute_sm_count = max_ctas
         max_rows = min(workspace.capacity, MEGA_ATTENTION_MAX_ROWS)
         self._plans = {}

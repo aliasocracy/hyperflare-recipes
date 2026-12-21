@@ -151,16 +151,27 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
         session=SimpleNamespace(), name="attn.gc48", token_interleaved=True,
     )
     assert captured_queries[-1].nsub == 2
-    assert captured_queries[-1].max_ctas == 0
+    assert captured_queries[-1].max_ctas == 48
 
-    # MegaAttentionDecoder (compressed=False requires rows > 32) clamps compute_sm_count=144 to active 48 SMs
-    # and selects nsub=4 for rows=36 (4 * 36 = 144 > 48, whereas physical 160 SMs would pick nsub=2).
-    decoder = mega_attention.MegaAttentionDecoder(
+    # MegaAttentionDecoder with default compute_sm_count=0 propagates active 48 SMs into max_ctas
+    # so native w1_attn launches stay within the Green Context partition instead of falling back to physical SMs.
+    decoder_default = mega_attention.MegaAttentionDecoder(
         [36], scale=0.125, workspace=ws, kernel_cache=Path("/tmp/unused"),
-        session=SimpleNamespace(), name="dec.gc48", compressed=False, compute_sm_count=144,
+        session=SimpleNamespace(), name="dec.gc48.default", compressed=False, compute_sm_count=0,
     )
-    assert decoder.compute_sm_count == 48
+    assert decoder_default.compute_sm_count == 48
     assert len(captured_queries) == 2
+    assert captured_queries[-1].rows == 36
+    assert captured_queries[-1].nsub == 4
+    assert captured_queries[-1].max_ctas == 48
+
+    # Explicit compute_sm_count=144 clamps to active 48 SMs as well.
+    decoder_clamped = mega_attention.MegaAttentionDecoder(
+        [36], scale=0.125, workspace=ws, kernel_cache=Path("/tmp/unused"),
+        session=SimpleNamespace(), name="dec.gc48.clamped", compressed=False, compute_sm_count=144,
+    )
+    assert decoder_clamped.compute_sm_count == 48
+    assert len(captured_queries) == 3
     assert captured_queries[-1].rows == 36
     assert captured_queries[-1].nsub == 4
     assert captured_queries[-1].max_ctas == 48
