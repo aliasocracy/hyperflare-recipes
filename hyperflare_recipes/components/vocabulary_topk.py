@@ -94,7 +94,7 @@ def _resolve_stage1_active_sms(device: torch.device, session=None) -> int | None
         return int(get_active_sm_count(device))
     identity = getattr(session, "device_identity", None)
     sm_count = getattr(identity, "sm_count", None)
-    if sm_count is not None:
+    if sm_count is not None and not isinstance(sm_count, bool) and int(sm_count) > 0:
         return int(sm_count)
     return None
 

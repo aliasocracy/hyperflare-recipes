@@ -274,3 +274,4 @@ def test_prepared_vocabulary_topk_uses_active_sm_count_and_session_identity(monk
     assert _resolve_stage1_active_sms(cuda_dev) == 32
     assert seen_devices == [cuda_dev]
     assert _resolve_stage1_active_sms(device, None) is None
+    assert _resolve_stage1_active_sms(device, SimpleNamespace(device_identity=SimpleNamespace(sm_count=0))) is None

@@ -117,9 +117,26 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
     from hyperflare_recipes.components import mega_attention
 
     captured_queries = []
+    materialized_states = []
+    prepare_calls = []
+    decode_max_ctas = []
+    lib_num_sms = [160]
+
+    class _FakeAttnLib:
+        def get_num_sms(self):
+            return lib_num_sms[0]
+
+        def w1_attn_decode(self, *args):
+            # max_ctas is positional arg index 21 (after *state=4 tensors, None, mode, nsub, True).
+            decode_max_ctas.append(args[21])
+
+    def fake_prepare(_cache, *, num_sms=0):
+        prepare_calls.append(num_sms)
+        return _FakeAttnLib()
 
     def fake_native_plan(*, contract, query, device, scratch_bytes, materialize):
         captured_queries.append(query)
+        materialized_states.append(materialize(None))
         return SimpleNamespace(
             query=query,
             handle=1,
@@ -128,6 +145,7 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
     monkeypatch.setattr(mega_attention, "get_active_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(mega_attention, "prepare", fake_prepare)
     monkeypatch.setattr(mega_attention, "native_plan", fake_native_plan)
     monkeypatch.setattr(mega_attention, "declare", lambda _sess, _reqs: None)
     monkeypatch.setattr(mega_attention, "register_finalizer", lambda _sess, _fn: None)
@@ -152,9 +170,19 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
     )
     assert captured_queries[-1].nsub == 2
     assert captured_queries[-1].max_ctas == 48
+    # Default compute_sm_count=0 must not mutate process-global g_num_sms_override via prepare().
+    assert prepare_calls == [0]
+
+    # _State.run enforces active max_ctas=48 under full lib SM count and honors smaller set_num_sms() overrides.
+    operands = (q, pos, cos_sin, sink, window, indices, lengths, None, None, None)
+    fake_state = [None, None, None, None]
+    materialized_states[-1].run(operands, None, None, fake_state)
+    lib_num_sms[0] = 32
+    materialized_states[-1].run(operands, None, None, fake_state)
+    assert decode_max_ctas == [48, 32]
 
     # MegaAttentionDecoder with default compute_sm_count=0 propagates active 48 SMs into max_ctas
-    # so native w1_attn launches stay within the Green Context partition instead of falling back to physical SMs.
+    # without mutating g_num_sms_override via prepare().
     decoder_default = mega_attention.MegaAttentionDecoder(
         [36], scale=0.125, workspace=ws, kernel_cache=Path("/tmp/unused"),
         session=SimpleNamespace(), name="dec.gc48.default", compressed=False, compute_sm_count=0,
@@ -164,8 +192,9 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
     assert captured_queries[-1].rows == 36
     assert captured_queries[-1].nsub == 4
     assert captured_queries[-1].max_ctas == 48
+    assert prepare_calls == [0, 0]
 
-    # Explicit compute_sm_count=144 clamps to active 48 SMs as well.
+    # Explicit compute_sm_count=144 clamps to active 48 SMs and passes 48 to prepare().
     decoder_clamped = mega_attention.MegaAttentionDecoder(
         [36], scale=0.125, workspace=ws, kernel_cache=Path("/tmp/unused"),
         session=SimpleNamespace(), name="dec.gc48.clamped", compressed=False, compute_sm_count=144,
@@ -175,6 +204,7 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
     assert captured_queries[-1].rows == 36
     assert captured_queries[-1].nsub == 4
     assert captured_queries[-1].max_ctas == 48
+    assert prepare_calls == [0, 0, 48]
 
 
 def test_gdn_recovery_commit_wave_ctas_uses_get_active_sm_count_on_cuda(monkeypatch):
