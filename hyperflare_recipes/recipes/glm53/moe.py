@@ -8,7 +8,17 @@ from dataclasses import dataclass
 
 import torch
 
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    default_shared_expert_schedule,
+    make_bf16_schedule_trial_buffers,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -74,18 +84,56 @@ class PreparedGlmMoe:
             a4_prefill=use_a4_prefill,
             a4_prefill_terms=2 if use_a4_prefill else None,
             reserve_sms=reserve_sms)
+        self._tokens = int(source.shape[0])
+        self._device = source.device
+        self._has_num_valid_tokens = num_valid_tokens is not None
+        self._prefill = bool(prefill)
+        self._overlap_owner = None
         self.concurrent_shared = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         if source.shape[0] <= 256 and workspace.overlap:
-            self.concurrent_shared = ConcurrentSharedExpert(self.shared,
+            default_schedule = default_shared_expert_schedule(
+                overlap=True,
+                defer_launch=source.shape[0] == 1,
+            )
+            self._overlap_owner = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.routing.plan, self.experts.plan),
                 session=session, workspace=workspace, defer_launch=source.shape[0] == 1)
+            self.concurrent_shared = self._overlap_owner
+            self.shared_expert_schedule = default_schedule
+            if session_autotune_enabled(session):
+                schedule_key = make_shared_expert_schedule_key(
+                    hidden=4096,
+                    sh_intermediate=int(scratch.shared.intermediate.shape[-1]),
+                    routed_signature={
+                        "recipe": "glm53",
+                        "num_experts": 288,
+                        "top_k": 8,
+                        "routed_intermediate": int(weights.experts.intermediate_size),
+                        "prefill": bool(prefill),
+                        "a4_prefill": bool(use_a4_prefill),
+                        "reserve_sms": int(reserve_sms),
+                        "has_num_valid_tokens": num_valid_tokens is not None,
+                    },
+                    rows=self._tokens,
+                    device=source.device,
+                )
+                register_shared_expert_schedule_target(
+                    session,
+                    key=schedule_key,
+                    default_schedule=default_schedule,
+                    make_trial=self._build_schedule_trial,
+                    apply_schedule=self.apply_shared_expert_schedule,
+                )
 
     def functional(self, *, session):
         self.router_projection.functional(session=session)
         self.routing.functional(session=session)
         self.shared.functional(session=session)
         self.experts.functional(session=session)
-        if self.concurrent_shared is not None:
+        if self._overlap_owner is not None:
+            self._overlap_owner.functional(session=session)
+        elif self.concurrent_shared is not None:
             self.concurrent_shared.functional(session=session)
         self.source = self.scratch = self.output = None
         return self
@@ -105,3 +153,101 @@ class PreparedGlmMoe:
         if not combine_output:
             return routed, shared
         return torch.add(routed, shared)
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the selected shared-expert schedule before forward compilation."""
+        if schedule == SHARED_EXPERT_SCHEDULE_SERIAL:
+            self.concurrent_shared = None
+            self.shared_expert_schedule = schedule
+            return
+        if self._overlap_owner is None:
+            raise ValueError(f"cannot apply overlap schedule {schedule!r} when overlap is disabled")
+        self._overlap_owner.set_schedule(schedule)
+        self.concurrent_shared = self._overlap_owner
+        self.shared_expert_schedule = schedule
+
+    def _run_schedule(self, source, *, schedule: str, num_valid_tokens=None, combine_output: bool = True):
+        logits = self.router_projection(source)
+        overlap = None if schedule == SHARED_EXPERT_SCHEDULE_SERIAL else self._overlap_owner
+        launch_order = None if overlap is None else schedule_launch_order(schedule)
+        pending = (
+            None
+            if overlap is None
+            else overlap.start(source, anchors=(logits,), launch_order=launch_order)
+        )
+        routes = (
+            self.routing(logits)
+            if num_valid_tokens is None
+            else self.routing(logits, num_valid_tokens=num_valid_tokens)
+        )
+        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+        if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
+            return self.shared(source, residual=routed)
+        shared = (
+            self.shared(source)
+            if pending is None
+            else overlap.finish(pending, routed, launch_order=launch_order)
+        )
+        if not combine_output:
+            return routed, shared
+        return torch.add(routed, shared)
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
+            make_bf16_schedule_trial_buffers(self._tokens, 4096, self._device)
+        )
+        num_valid = (
+            torch.tensor([self._tokens], dtype=torch.int32, device=self._device)
+            if self._has_num_valid_tokens
+            else None
+        )
+        trial_owners = (*owners, num_valid) if num_valid is not None else owners
+        plans = (
+            ("router_projection", self.router_projection.plan),
+            ("routing", self.routing.plan),
+            ("experts", self.experts.plan),
+            ("shared_up", self.shared.up_projection.plan),
+            ("shared_down", self.shared.down_projection.plan),
+            *(
+                (("shared_act", self.shared.activation_plan),)
+                if getattr(self.shared, "activation_plan", None) is not None
+                else ()
+            ),
+        )
+
+        def build_candidate_forward(schedule: str):
+            return _GlmScheduleForward(self, source_buf, output_buf, num_valid, schedule)
+
+        return SharedExpertScheduleTrial(
+            build_candidate_forward=build_candidate_forward,
+            plans=plans,
+            output_tensor=output_buf,
+            produce_inputs=bench_producers,
+            holdout_producers=holdout_producers,
+            resident_bytes=resident_bytes + (0 if num_valid is None else num_valid.nbytes),
+            signature_kind="prefill" if self._prefill else "decode",
+            owners=trial_owners,
+        )
+
+
+
+class _GlmScheduleForward:
+    """Picklable trial forward for ``PreparedGlmMoe`` composition-race compilation."""
+
+    def __init__(self, moe: PreparedGlmMoe, source_buf: torch.Tensor, output_buf: torch.Tensor,
+                 num_valid_tokens: torch.Tensor | None, schedule: str) -> None:
+        self.moe = moe
+        self.source_buf = source_buf
+        self.output_buf = output_buf
+        self.num_valid_tokens = num_valid_tokens
+        self.schedule = schedule
+
+    def __call__(self) -> None:
+        self.output_buf.copy_(
+            self.moe._run_schedule(
+                self.source_buf,
+                schedule=self.schedule,
+                num_valid_tokens=self.num_valid_tokens,
+                combine_output=True,
+            )
+        )

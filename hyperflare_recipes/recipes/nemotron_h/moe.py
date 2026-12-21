@@ -6,7 +6,17 @@
 import torch
 from b12x.moe import fused_moe
 
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    default_shared_expert_schedule,
+    make_bf16_schedule_trial_buffers,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import PreparedUngatedMLP
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
@@ -95,7 +105,12 @@ class PreparedLatentMoE:
             activation_mode=shared_mode,
             up_activation_scale=shared_up_scale if shared_quantized else None,
             down_activation_scale=shared_down_scale if shared_quantized else None)
+        self._tokens = int(tokens)
+        self._hidden = int(config.hidden)
+        self._device = source.device
+        self._overlap_owner = None
         self.concurrent_shared = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         self.fuse_up_add = (
             tokens >= _FUSED_UP_ADD_MIN_TOKENS
             and isinstance(weights["latent_up"], torch.Tensor)
@@ -110,12 +125,50 @@ class PreparedLatentMoE:
             self.up = prepare_projection(expert_output, weights["latent_up"], output,
                 session=session, name=name + ".latent_up", activation_mode="auto", workspace=workspace)
             self.up_weight = None
-            overlap_max_tokens = 16 if torch.cuda.get_device_capability(source.device) == (12, 1) else 64
-            if tokens <= overlap_max_tokens and isinstance(workspace, ScratchArena) and workspace.overlap:
-                self.concurrent_shared = ConcurrentSharedExpert(self.shared,
+            is_sm121 = (
+                source.device.type == "cuda"
+                and torch.cuda.get_device_capability(source.device) == (12, 1)
+            )
+            overlap_max_tokens = 16 if is_sm121 else 64
+            autotune_overlap = session_autotune_enabled(session)
+            overlap_eligible = (
+                isinstance(workspace, ScratchArena)
+                and workspace.overlap
+                and (tokens <= 64 if autotune_overlap else tokens <= overlap_max_tokens)
+            )
+            if overlap_eligible:
+                default_schedule = default_shared_expert_schedule(
+                    overlap=tokens <= overlap_max_tokens,
+                    defer_launch=1 < tokens <= 8,
+                )
+                self._overlap_owner = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.down.plan,
                                     self.experts.plan, self.up.plan),
                     session=session, workspace=workspace, defer_launch=1 < tokens <= 8)
+                self.apply_shared_expert_schedule(default_schedule)
+                if autotune_overlap:
+                    schedule_key = make_shared_expert_schedule_key(
+                        hidden=self._hidden,
+                        sh_intermediate=int(shared_width),
+                        routed_signature={
+                            "recipe": "nemotron_h",
+                            "num_experts": int(block["n_routed_experts"]),
+                            "top_k": int(block["num_experts_per_tok"]),
+                            "latent_size": int(c["moe_latent_size"]),
+                            "expert_activation_mode": str(effective_mode),
+                            "shared_activation_mode": str(shared_mode),
+                            "world_size": 1 if shard is None else int(shard.world_size),
+                        },
+                        rows=self._tokens,
+                        device=source.device,
+                    )
+                    register_shared_expert_schedule_target(
+                        session,
+                        key=schedule_key,
+                        default_schedule=default_schedule,
+                        make_trial=self._build_schedule_trial,
+                        apply_schedule=self.apply_shared_expert_schedule,
+                    )
 
     def functional(self, *, session):
         self.router_projection = self.router_projection.functional(session=session)
@@ -125,7 +178,9 @@ class PreparedLatentMoE:
         if self.up is not None:
             self.up.functional(session=session)
         self.shared.functional(session=session)
-        if self.concurrent_shared is not None:
+        if self._overlap_owner is not None:
+            self._overlap_owner.functional(session=session)
+        elif self.concurrent_shared is not None:
             self.concurrent_shared.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
@@ -147,3 +202,87 @@ class PreparedLatentMoE:
         if self.reduce is None:
             return (routed, shared) if self.return_pair else (routed + shared)
         return self.reduce(routed, addend=shared)
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the selected shared-expert schedule before forward compilation."""
+        if schedule == SHARED_EXPERT_SCHEDULE_SERIAL:
+            self.concurrent_shared = None
+            self.shared_expert_schedule = schedule
+            return
+        if self._overlap_owner is None:
+            raise ValueError(f"cannot apply overlap schedule {schedule!r} when overlap is disabled")
+        self._overlap_owner.set_schedule(schedule)
+        self.concurrent_shared = self._overlap_owner
+        self.shared_expert_schedule = schedule
+
+    def _run_schedule(self, source, *, schedule: str, live_tokens: torch.Tensor):
+        overlap = None if schedule == SHARED_EXPERT_SCHEDULE_SERIAL else self._overlap_owner
+        launch_order = None if overlap is None else schedule_launch_order(schedule)
+        pending = None if overlap is None else overlap.start(source, launch_order=launch_order)
+        logits = self.router_projection(source)
+        routes = self.router(logits, num_valid_tokens=live_tokens)
+        latent = self.down(source)
+        expert_output = self.experts(latent, routes.ids, routes.weights)
+        routed = self.up(expert_output)
+        shared = (
+            self.shared(source)
+            if pending is None
+            else overlap.finish(pending, routed, launch_order=launch_order)
+        )
+        return routed + shared
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
+            make_bf16_schedule_trial_buffers(self._tokens, self._hidden, self._device)
+        )
+        live_counts = torch.tensor([self._tokens], dtype=torch.int32, device=self._device)
+        trial_owners = (*owners, live_counts)
+        plans = (
+            ("router_projection", self.router_projection.plan),
+            ("router", self.router.plan),
+            ("down", self.down.plan),
+            ("experts", self.experts.plan),
+            ("up", self.up.plan),
+            ("shared_up", self.shared.up_projection.plan),
+            ("shared_down", self.shared.down_projection.plan),
+            *(
+                (("shared_act", self.shared.activation_plan),)
+                if getattr(self.shared, "activation_plan", None) is not None
+                else ()
+            ),
+        )
+
+        def build_candidate_forward(schedule: str):
+            return _LatentMoEScheduleForward(self, source_buf, output_buf, live_counts, schedule)
+
+        return SharedExpertScheduleTrial(
+            build_candidate_forward=build_candidate_forward,
+            plans=plans,
+            output_tensor=output_buf,
+            produce_inputs=bench_producers,
+            holdout_producers=holdout_producers,
+            resident_bytes=resident_bytes + live_counts.nbytes,
+            owners=trial_owners,
+        )
+
+
+
+class _LatentMoEScheduleForward:
+    """Picklable trial forward for ``PreparedLatentMoE`` composition-race compilation."""
+
+    def __init__(self, moe: PreparedLatentMoE, source_buf: torch.Tensor, output_buf: torch.Tensor,
+                 live_counts: torch.Tensor, schedule: str) -> None:
+        self.moe = moe
+        self.source_buf = source_buf
+        self.output_buf = output_buf
+        self.live_counts = live_counts
+        self.schedule = schedule
+
+    def __call__(self) -> None:
+        self.output_buf.copy_(
+            self.moe._run_schedule(
+                self.source_buf,
+                schedule=self.schedule,
+                live_tokens=self.live_counts,
+            )
+        )

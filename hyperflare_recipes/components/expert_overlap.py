@@ -6,10 +6,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
+import hashlib
+import json
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
+from weakref import WeakKeyDictionary
 
 import torch
+from b12x.preparation import PreparedCall, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -26,6 +32,14 @@ from hyperflare_recipes.components.linear import (
     ensure_persistent_flags,
     pack_persistent_flags,
 )
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
+from ignition.preparation.composition_tuning import (
+    PreparedComposition,
+    composition_race_session,
+    race_compositions,
+)
+from ignition.preparation.execution import GraphSignature
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -660,13 +674,14 @@ def _start_shared_expert_flags(
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
-    if not launch_order:
+    if launch_order in (0, 2):
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
                            encoded, encoding_offsets, quantizers,
                            streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
                            swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
-                           flags=flags, flag_indices=flag_indices)
+                           flags=flags, flag_indices=flag_indices,
+                           phase=1 if launch_order == 2 else 0)
 
 
 @_start_shared_expert_flags.register_fake
@@ -696,13 +711,14 @@ def _join_shared_expert_flags(
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
+    if launch_order in (1, 2):
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
                            encoded, encoding_offsets, quantizers,
                            streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
                            swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
-                           flags=flags, flag_indices=flag_indices)
+                           flags=flags, flag_indices=flag_indices,
+                           phase=2 if launch_order == 2 else 0)
     main.wait_stream(auxiliary)
 
 
@@ -931,6 +947,27 @@ class ConcurrentSharedExpert:
         self._defer_launch = bool(value)
         self.launch_order = int(self._defer_launch)
 
+    @property
+    def schedule(self) -> str:
+        order = int(getattr(self, "launch_order", 0))
+        if order == 0:
+            return SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE
+        if order == 1:
+            return SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED
+        if order == 2:
+            return SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
+        raise ValueError(f"unsupported ConcurrentSharedExpert launch_order: {order!r}")
+
+    def set_schedule(self, schedule: str) -> None:
+        """Bind an overlap launch schedule before forward compilation and capture."""
+        order = schedule_launch_order(schedule)
+        if order is None:
+            raise ValueError(
+                f"ConcurrentSharedExpert requires an overlap schedule, got {schedule!r}"
+            )
+        self._defer_launch = order == 1
+        self.launch_order = order
+
     def refresh(self, parallel_plans, arena):
         main_bytes = max(plan.memory_requirements().scratch_nbytes for plan in parallel_plans)
         shared_bytes = max(projection.plan.memory_requirements().scratch_nbytes for projection in self.projections)
@@ -970,7 +1007,16 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source, *, encoded_bases=None, anchors=(), out_projected=None):
+    def start(
+        self,
+        source,
+        *,
+        encoded_bases=None,
+        anchors=(),
+        out_projected=None,
+        launch_order: int | None = None,
+    ):
+        active_launch_order = int(getattr(self, "launch_order", 0)) if launch_order is None else int(launch_order)
         seen: set[int] = set()
         dep_list = [
             tensor for tensor in anchors
@@ -1035,7 +1081,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1062,7 +1108,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1087,7 +1133,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1125,7 +1171,7 @@ class ConcurrentSharedExpert:
                 self.limit,
                 self.round_silu,
                 self.stream_handle,
-                self.launch_order,
+                active_launch_order,
                 self.bound_encoded,
                 self.encoding_offsets,
                 self.quantizers,
@@ -1150,7 +1196,7 @@ class ConcurrentSharedExpert:
                 self.limit,
                 self.round_silu,
                 self.stream_handle,
-                self.launch_order,
+                active_launch_order,
                 self.bound_encoded,
                 self.encoding_offsets,
                 self.quantizers,
@@ -1164,8 +1210,10 @@ class ConcurrentSharedExpert:
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[2]])
 
-    def finish(self, source, routed):
+    def finish(self, source, routed, *, launch_order: int | None = None):
         from hyperflare_recipes.components.collectives import WeightedGroupSource
+
+        active_launch_order = int(getattr(self, "launch_order", 0)) if launch_order is None else int(launch_order)
 
         if isinstance(routed, WeightedGroupSource):
             routed = routed.values
@@ -1195,7 +1243,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     pending.encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1222,7 +1270,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     pending.encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1247,7 +1295,7 @@ class ConcurrentSharedExpert:
                     self.limit,
                     self.round_silu,
                     self.stream_handle,
-                    self.launch_order,
+                    active_launch_order,
                     pending.encoded,
                     self.encoding_offsets,
                     self.quantizers,
@@ -1275,7 +1323,7 @@ class ConcurrentSharedExpert:
                 self.limit,
                 self.round_silu,
                 self.stream_handle,
-                self.launch_order,
+                active_launch_order,
                 self.bound_encoded,
                 self.encoding_offsets,
                 self.quantizers,
@@ -1300,7 +1348,7 @@ class ConcurrentSharedExpert:
                 self.limit,
                 self.round_silu,
                 self.stream_handle,
-                self.launch_order,
+                active_launch_order,
                 self.bound_encoded,
                 self.encoding_offsets,
                 self.quantizers,
@@ -1331,3 +1379,773 @@ class ConcurrentSharedExpert:
             pending.encoded,
         )
         return routed
+
+
+
+SHARED_EXPERT_SCHEDULE_SERIAL = "serial"
+SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE = "overlap_immediate"
+SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED = "overlap_deferred"
+SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE = "split_down_pre_route"
+SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE = "split_down_post_route"
+
+BASE_SHARED_EXPERT_SCHEDULES: tuple[str, ...] = (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+    SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+)
+SPLIT_DOWN_SHARED_EXPERT_SCHEDULES: tuple[str, ...] = (
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE,
+)
+ALL_SHARED_EXPERT_SCHEDULES: tuple[str, ...] = (
+    *BASE_SHARED_EXPERT_SCHEDULES,
+    *SPLIT_DOWN_SHARED_EXPERT_SCHEDULES,
+)
+
+_SCHEDULE_LAUNCH_ORDERS: dict[str, int | None] = {
+    SHARED_EXPERT_SCHEDULE_SERIAL: None,
+    SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE: 0,
+    SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED: 1,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE: 2,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE: 2,
+}
+
+_SHARED_EXPERT_SCHEDULE_OPERATION = "shared-expert-overlap-schedule"
+_SHARED_EXPERT_WORKLOAD_VERSION = 1
+_FALLBACK_SESSION_CACHES: WeakKeyDictionary[object, dict[SharedExpertScheduleKey, dict[str, object]]] = (
+    WeakKeyDictionary()
+)
+_FALLBACK_SESSION_REGISTRIES: WeakKeyDictionary[object, SharedExpertScheduleTuning] = (
+    WeakKeyDictionary()
+)
+
+
+def candidate_shared_expert_schedules(*, split_down: bool = False) -> tuple[str, ...]:
+    """Return the candidate overlap schedules for a shared-expert composition race."""
+    if split_down:
+        return ALL_SHARED_EXPERT_SCHEDULES
+    return BASE_SHARED_EXPERT_SCHEDULES
+
+
+def schedule_launch_order(schedule: str) -> int | None:
+    """Return the ``ConcurrentSharedExpert.launch_order`` for ``schedule``, or ``None`` for serial."""
+    if schedule not in _SCHEDULE_LAUNCH_ORDERS:
+        raise ValueError(
+            f"unknown shared-expert schedule {schedule!r}; expected one of {ALL_SHARED_EXPERT_SCHEDULES!r}"
+        )
+    return _SCHEDULE_LAUNCH_ORDERS[schedule]
+
+
+def default_shared_expert_schedule(
+    *,
+    overlap: bool,
+    defer_launch: bool = False,
+    split_down: bool = False,
+    split_after_route: bool = False,
+) -> str:
+    """Translate conservative recipe overlap flags into a canonical schedule name."""
+    if not overlap:
+        return SHARED_EXPERT_SCHEDULE_SERIAL
+    if split_down:
+        if defer_launch:
+            raise ValueError("ConcurrentSharedExpert split_down and defer_launch are mutually exclusive")
+        return (
+            SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+            if split_after_route
+            else SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
+        )
+    if defer_launch:
+        return SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED
+    return SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE
+
+
+def active_sm_count_for_device(device) -> int:
+    """Return active SM count for ``device``, honoring CUDA Green Contexts without hardcoding SM counts."""
+    if device is None:
+        return 1
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return 1
+    from b12x._lib.utils.device import get_active_sm_count
+
+    return int(get_active_sm_count(dev))
+
+
+def session_autotune_enabled(session) -> bool:
+    """Return whether ``session`` has preparation-time autotuning enabled."""
+    if session is None:
+        return False
+    effort = getattr(session, "autotune_effort", None)
+    if effort is not None and str(effort).lower() == "off":
+        return False
+    return bool(getattr(session, "autotune", False))
+
+
+def _canonical_signature_value(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return tuple(
+            (str(k), _canonical_signature_value(v))
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        )
+    if isinstance(value, (tuple, list)):
+        return tuple(_canonical_signature_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_canonical_signature_value(v) for v in value), key=repr))
+    raise TypeError(f"unsupported routed_signature value type: {type(value).__name__}")
+
+
+def _geometry_value(value):
+    if isinstance(value, tuple) and value and all(
+        isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+        for item in value
+    ):
+        return {k: _geometry_value(v) for k, v in value}
+    if isinstance(value, tuple):
+        return tuple(_geometry_value(v) for v in value)
+    return value
+
+
+def _normalize_routed_signature(routed_signature) -> tuple[tuple[str, object], ...]:
+    if isinstance(routed_signature, str):
+        if not routed_signature:
+            raise ValueError("routed_signature must be non-empty")
+        return (("signature", routed_signature),)
+    if isinstance(routed_signature, Mapping):
+        if not routed_signature:
+            raise ValueError("routed_signature mapping must be non-empty")
+        return tuple(
+            (str(k), _canonical_signature_value(v))
+            for k, v in sorted(routed_signature.items(), key=lambda item: str(item[0]))
+        )
+    raise TypeError(
+        f"routed_signature must be a non-empty mapping or str, got {type(routed_signature).__name__}"
+    )
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class SharedExpertScheduleKey:
+    """Session-cache and race-geometry key for shared-expert overlap scheduling."""
+
+    hidden: int
+    sh_intermediate: int
+    routed_signature: tuple[tuple[str, object], ...]
+    rows: int
+    active_sms: int
+    split_down: bool = False
+
+    def __post_init__(self):
+        _require_positive_int("hidden", self.hidden)
+        _require_positive_int("sh_intermediate", self.sh_intermediate)
+        _require_positive_int("rows", self.rows)
+        _require_positive_int("active_sms", self.active_sms)
+        if not isinstance(self.split_down, bool):
+            raise TypeError("split_down must be a bool")
+        if not self.routed_signature:
+            raise ValueError("routed_signature must be non-empty")
+
+    def to_geometry(self) -> dict[str, object]:
+        return {
+            "hidden": self.hidden,
+            "sh_intermediate": self.sh_intermediate,
+            "routed_signature": _geometry_value(self.routed_signature),
+            "rows": self.rows,
+            "active_sms": self.active_sms,
+            "split_down": self.split_down,
+        }
+
+
+def make_shared_expert_schedule_key(
+    *,
+    hidden: int,
+    sh_intermediate: int,
+    routed_signature: Mapping[str, object] | str,
+    rows: int,
+    device=None,
+    active_sms: int | None = None,
+    split_down: bool = False,
+) -> SharedExpertScheduleKey:
+    """Build a normalized ``SharedExpertScheduleKey`` from MoE geometry and active SM budget."""
+    sms = active_sm_count_for_device(device) if active_sms is None else active_sms
+    return SharedExpertScheduleKey(
+        hidden=_require_positive_int("hidden", hidden),
+        sh_intermediate=_require_positive_int("sh_intermediate", sh_intermediate),
+        routed_signature=_normalize_routed_signature(routed_signature),
+        rows=_require_positive_int("rows", rows),
+        active_sms=_require_positive_int("active_sms", sms),
+        split_down=bool(split_down),
+    )
+
+
+@dataclass(frozen=True)
+class SharedExpertScheduleTrial:
+    """Representative trial fixture for racing shared-expert overlap schedules."""
+
+    build_candidate_forward: Callable[[str], Callable[[], None]]
+    plans: tuple[tuple[str, object], ...]
+    output_tensor: torch.Tensor
+    produce_inputs: tuple[Callable[[], None], ...]
+    holdout_producers: tuple[Callable[[], None], ...] = ()
+    validate_output: Callable[[], None] | None = None
+    reset_output: Callable[[], None] | None = None
+    resident_bytes: int = 0
+    signature_kind: str = "decode"
+    numerics: str = "bf16-shared-routed-overlap-v1"
+    workload: Mapping[str, object] | None = None
+    benchmark_repetitions: int = 8
+    owners: tuple[object, ...] = ()
+    rtol: float = 2e-2
+    atol: float = 2e-2
+
+
+class _SingleRankCoordinator:
+    """In-process single-rank coordinator for local ``race_compositions`` calls."""
+
+    ranks = (0,)
+
+    def barrier(self, key, ranks) -> None:
+        del key, ranks
+
+    def same_on_every_rank(self, value) -> bool:
+        del value
+        return True
+
+    def __call__(self, progress):
+        if progress.ready_collective_tuning is not None:
+            return (progress.ready_collective_tuning,)
+        if progress.ready_collectives:
+            return progress.ready_collectives[0].key
+        return None
+
+
+def _session_schedule_cache(session) -> dict[SharedExpertScheduleKey, dict[str, object]]:
+    cache = getattr(session, "_shared_expert_schedule_cache", None)
+    if cache is not None:
+        return cache
+    cache = {}
+    try:
+        session._shared_expert_schedule_cache = cache
+    except (AttributeError, TypeError):
+        cache = _FALLBACK_SESSION_CACHES.setdefault(session, {})
+    return cache
+
+
+def _identifiable_plans(plans: Sequence[tuple[str, object]]) -> tuple[tuple[str, object], ...]:
+    kept = []
+    for role, plan in plans:
+        if plan is None:
+            continue
+        if is_composite_plan(plan) or (
+            getattr(plan, "selection", None) is not None
+            and getattr(plan, "prepared", None) is not None
+        ):
+            kept.append((str(role), plan))
+    return tuple(kept)
+
+
+def _trial_stream(device: torch.device):
+    return torch.cuda.Stream(device=device) if device.type == "cuda" else None
+
+
+def _trial_pool(device: torch.device):
+    return torch.cuda.graph_pool_handle() if device.type == "cuda" else None
+
+
+def _sync_trial_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _trial_compile_options(device: torch.device):
+    return pdl_compile_options(device) if device.type == "cuda" else None
+
+
+def _validate_schedule_candidates(
+    key: SharedExpertScheduleKey,
+    default_schedule: str,
+    candidates: Sequence[str] | None,
+) -> tuple[str, ...]:
+    resolved = (
+        candidate_shared_expert_schedules(split_down=key.split_down)
+        if candidates is None
+        else tuple(candidates)
+    )
+    if not resolved or len(set(resolved)) != len(resolved):
+        raise ValueError(f"schedule candidates must be non-empty and unique, got {resolved!r}")
+    for schedule in resolved:
+        schedule_launch_order(schedule)
+        if not key.split_down and schedule in SPLIT_DOWN_SHARED_EXPERT_SCHEDULES:
+            raise ValueError(
+                f"schedule {schedule!r} requires SharedExpertScheduleKey(split_down=True)"
+            )
+    if default_schedule not in resolved:
+        raise ValueError(
+            f"default_schedule {default_schedule!r} must be present in candidates {resolved!r}"
+        )
+    return resolved
+
+
+def select_shared_expert_schedule(
+    *,
+    key: SharedExpertScheduleKey,
+    default_schedule: str,
+    session,
+    build_candidate_forward: Callable[[str], Callable[[], None]] | None = None,
+    plans: Sequence[tuple[str, object]] = (),
+    output_tensor: torch.Tensor | None = None,
+    produce_inputs: Sequence[Callable[[], None]] = (),
+    holdout_producers: Sequence[Callable[[], None]] = (),
+    validate_output: Callable[[], None] | None = None,
+    reset_output: Callable[[], None] | None = None,
+    coordinator=None,
+    cache_policy: str = "cold",
+    cache_root=None,
+    resident_bytes: int = 0,
+    race_session=None,
+    signature_kind: str = "decode",
+    numerics: str = "bf16-shared-routed-overlap-v1",
+    workload: Mapping[str, object] | None = None,
+    benchmark_repetitions: int = 8,
+    owners: tuple[object, ...] = (),
+    candidates: Sequence[str] | None = None,
+    rtol: float = 2e-2,
+    atol: float = 2e-2,
+) -> dict[str, object]:
+    """Select a ``ConcurrentSharedExpert`` overlap schedule via ``race_compositions``.
+
+    When ``session`` autotuning is disabled (including ``--autotune-effort off``),
+    returns ``default_schedule`` without compiling, capturing, or benchmarking any
+    candidate forwards. When autotuning is enabled, races the candidate set once per
+    unique ``SharedExpertScheduleKey`` and caches the winning record in the session.
+    """
+    schedule_candidates = _validate_schedule_candidates(key, default_schedule, candidates)
+    if not session_autotune_enabled(session):
+        return {
+            "implementation": default_schedule,
+            "source": "default",
+            "cache_hits": 0,
+            "benchmarked_candidates": 0,
+            "rejected_candidates": 0,
+            "coverage": {},
+            "session_cache_hit": False,
+        }
+
+    session_cache = _session_schedule_cache(session)
+    cached = session_cache.get(key)
+    if cached is not None:
+        return {**cached, "session_cache_hit": True}
+
+    if build_candidate_forward is None or output_tensor is None:
+        raise ValueError(
+            "enabled shared-expert schedule selection requires build_candidate_forward and output_tensor"
+        )
+    producers = tuple(produce_inputs)
+    if not producers:
+        raise ValueError("shared-expert schedule selection requires at least one input producer")
+    holdouts = tuple(holdout_producers)
+    device = output_tensor.device
+    child_plans = _identifiable_plans(plans)
+    race_coordinator = _SingleRankCoordinator() if coordinator is None else coordinator
+    capture_coordinator = coordinator
+
+    reset_fn = (
+        partial(output_tensor.fill_, float("nan"))
+        if reset_output is None
+        else reset_output
+    )
+    signature = (
+        GraphSignature("prefill", 1, key.rows)
+        if signature_kind == "prefill"
+        else GraphSignature(signature_kind, key.rows, 1)
+    )
+    key_digest = hashlib.sha256(
+        json.dumps(key.to_geometry(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    forward_names = {
+        schedule: f"shared-expert-{schedule}-{key.rows}-{key_digest}"
+        for schedule in schedule_candidates
+    }
+    forwards = {
+        forward_names[schedule]: build_candidate_forward(schedule)
+        for schedule in schedule_candidates
+    }
+    signatures = {forward_names[schedule]: signature for schedule in schedule_candidates}
+
+    graphs: dict[str, object] = {}
+    compiled: dict[str, object] = {}
+    expected_outputs: list[torch.Tensor] = []
+    active_step = [0]
+
+    def _run_producer(index: int, fn: Callable[[], None]) -> None:
+        active_step[0] = index
+        fn()
+
+    wrapped_producers = tuple(
+        partial(_run_producer, idx, fn) for idx, fn in enumerate(producers)
+    )
+    wrapped_holdouts = tuple(
+        partial(_run_producer, len(producers) + idx, fn) for idx, fn in enumerate(holdouts)
+    )
+
+    try:
+        wrapped_producers[0]()
+        reset_fn()
+        _sync_trial_device(device)
+        if capture_coordinator is not None:
+            capture_coordinator.barrier("shared-expert schedule trial inputs", capture_coordinator.ranks)
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=_trial_stream(device),
+            pool=_trial_pool(device),
+            coordinator=capture_coordinator,
+            report_catalog=False,
+            cache_root=cache_root,
+            retain_forwards=True,
+            compile_options=_trial_compile_options(device),
+        )
+
+        if validate_output is None:
+            reference_schedule = (
+                SHARED_EXPERT_SCHEDULE_SERIAL
+                if SHARED_EXPERT_SCHEDULE_SERIAL in schedule_candidates
+                else default_schedule
+            )
+            reference_forward = compiled[forward_names[reference_schedule]]
+            for idx, prod in enumerate((*wrapped_producers, *wrapped_holdouts)):
+                prod()
+                reset_fn()
+                _sync_trial_device(device)
+                if capture_coordinator is not None:
+                    capture_coordinator.barrier(
+                        f"shared-expert schedule reference {idx}",
+                        capture_coordinator.ranks,
+                    )
+                reference_forward()
+                _sync_trial_device(device)
+                if not torch.isfinite(output_tensor).all():
+                    raise AssertionError(
+                        f"reference schedule {reference_schedule!r} produced non-finite output"
+                    )
+                expected_outputs.append(output_tensor.clone())
+
+            def validate_fn() -> None:
+                if not torch.isfinite(output_tensor).all():
+                    raise AssertionError("shared-expert overlap schedule produced non-finite output")
+                torch.testing.assert_close(
+                    output_tensor,
+                    expected_outputs[active_step[0]],
+                    rtol=rtol,
+                    atol=atol,
+                )
+        else:
+            validate_fn = validate_output
+
+        prepared_candidates = {}
+        for schedule in schedule_candidates:
+            forward = compiled[forward_names[schedule]]
+            call = PreparedCall(
+                run=forward,
+                output=output_tensor,
+                produce=wrapped_producers[0],
+                benchmark_producers=wrapped_producers,
+                reset=reset_fn,
+                validate=validate_fn,
+                owners=owners,
+                capture_safe=True,
+                benchmark_repetitions=benchmark_repetitions,
+            )
+            prepared_candidates[schedule] = PreparedComposition(forward, child_plans, call)
+
+        race_workload = (
+            dict(workload)
+            if workload is not None
+            else {
+                "version": _SHARED_EXPERT_WORKLOAD_VERSION,
+                "rows": key.rows,
+                "patterns": len(producers),
+            }
+        )
+        clocks = (
+            getattr(session, "_tuning_clocks", nullcontext)
+            if race_session is None
+            else nullcontext
+        )
+        scope = (
+            composition_race_session(session, coordinator=race_coordinator, cache_policy=cache_policy)
+            if race_session is None
+            else nullcontext(race_session)
+        )
+        with clocks(), scope as active_race_session:
+            chosen = race_compositions(
+                prepared_candidates,
+                operation=_SHARED_EXPERT_SCHEDULE_OPERATION,
+                geometry=key.to_geometry(),
+                numerics=numerics,
+                workload=race_workload,
+                default=default_schedule,
+                session=session,
+                coordinator=race_coordinator,
+                cache_policy=cache_policy,
+                resident_bytes=resident_bytes,
+                race_session=active_race_session,
+            )
+        if coordinator is not None and hasattr(coordinator, "same_on_every_rank"):
+            if not coordinator.same_on_every_rank(chosen["implementation"]):
+                raise RuntimeError("ranks selected different shared-expert overlap schedules")
+        winner_forward = compiled[forward_names[chosen["implementation"]]]
+        for idx, holdout_prod in enumerate(wrapped_holdouts):
+            holdout_prod()
+            reset_fn()
+            _sync_trial_device(device)
+            if capture_coordinator is not None:
+                capture_coordinator.barrier(
+                    f"shared-expert schedule holdout {idx}",
+                    capture_coordinator.ranks,
+                )
+            winner_forward()
+            _sync_trial_device(device)
+            validate_fn()
+    finally:
+        if graphs:
+            reset_captured_graphs(graphs, drain_device=device)
+        for forward in compiled.values():
+            forward.retire_after_capture()
+        graphs.clear()
+        compiled.clear()
+        forwards.clear()
+        expected_outputs.clear()
+
+    record = dict(chosen)
+    session_cache[key] = record
+    return {**record, "session_cache_hit": False}
+
+
+@dataclass
+class _ScheduleTargetGroup:
+    key: SharedExpertScheduleKey
+    default_schedule: str
+    make_trial: Callable[[], SharedExpertScheduleTrial]
+    appliers: list[Callable[[str], None]]
+
+
+class SharedExpertScheduleTuning:
+    """Collect MoE blocks by geometry key, race once per key, and bind the winner."""
+
+    def __init__(self) -> None:
+        self._groups: dict[SharedExpertScheduleKey, _ScheduleTargetGroup] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._groups)
+
+    def register(
+        self,
+        *,
+        key: SharedExpertScheduleKey,
+        default_schedule: str,
+        make_trial: Callable[[], SharedExpertScheduleTrial],
+        apply_schedule: Callable[[str], None],
+    ) -> None:
+        _validate_schedule_candidates(key, default_schedule, None)
+        group = self._groups.get(key)
+        if group is None:
+            self._groups[key] = _ScheduleTargetGroup(
+                key=key,
+                default_schedule=default_schedule,
+                make_trial=make_trial,
+                appliers=[apply_schedule],
+            )
+            return
+        if group.default_schedule != default_schedule:
+            raise ValueError(
+                f"conflicting default shared-expert schedules for {key}: "
+                f"{group.default_schedule!r} vs {default_schedule!r}"
+            )
+        group.appliers.append(apply_schedule)
+
+    def tune(
+        self,
+        session,
+        *,
+        coordinator=None,
+        cache_policy: str = "cold",
+        cache_root=None,
+    ) -> list[dict[str, object]]:
+        if not self._groups:
+            return []
+        groups = tuple(self._groups.values())
+        self._groups.clear()
+        if not session_autotune_enabled(session):
+            report = []
+            for group in groups:
+                for apply_schedule in group.appliers:
+                    apply_schedule(group.default_schedule)
+                report.append(
+                    {
+                        "geometry": group.key.to_geometry(),
+                        "targets": len(group.appliers),
+                        "implementation": group.default_schedule,
+                        "source": "default",
+                        "cache_hits": 0,
+                        "benchmarked_candidates": 0,
+                        "rejected_candidates": 0,
+                        "coverage": {},
+                        "session_cache_hit": False,
+                    }
+                )
+            return report
+
+        race_coordinator = _SingleRankCoordinator() if coordinator is None else coordinator
+        clocks = getattr(session, "_tuning_clocks", nullcontext)
+        report: list[dict[str, object]] = []
+        with (
+            clocks(),
+            composition_race_session(
+                session, coordinator=race_coordinator, cache_policy=cache_policy
+            ) as race_session,
+        ):
+            for group in groups:
+                trial = group.make_trial()
+                chosen = select_shared_expert_schedule(
+                    key=group.key,
+                    default_schedule=group.default_schedule,
+                    session=session,
+                    build_candidate_forward=trial.build_candidate_forward,
+                    plans=trial.plans,
+                    output_tensor=trial.output_tensor,
+                    produce_inputs=trial.produce_inputs,
+                    holdout_producers=trial.holdout_producers,
+                    validate_output=trial.validate_output,
+                    reset_output=trial.reset_output,
+                    coordinator=coordinator,
+                    cache_policy=cache_policy,
+                    cache_root=cache_root,
+                    resident_bytes=trial.resident_bytes,
+                    race_session=race_session,
+                    signature_kind=trial.signature_kind,
+                    numerics=trial.numerics,
+                    workload=trial.workload,
+                    benchmark_repetitions=trial.benchmark_repetitions,
+                    owners=trial.owners,
+                    rtol=trial.rtol,
+                    atol=trial.atol,
+                )
+                for apply_schedule in group.appliers:
+                    apply_schedule(str(chosen["implementation"]))
+                report.append(
+                    {
+                        "geometry": group.key.to_geometry(),
+                        "targets": len(group.appliers),
+                        **chosen,
+                    }
+                )
+        return report
+
+
+def _session_schedule_registry(session, *, create: bool) -> SharedExpertScheduleTuning | None:
+    if session is None:
+        return None
+    registry = getattr(session, "_shared_expert_schedule_tuning", None)
+    if registry is not None:
+        return registry
+    if session in _FALLBACK_SESSION_REGISTRIES:
+        return _FALLBACK_SESSION_REGISTRIES[session]
+    if not create:
+        return None
+    registry = SharedExpertScheduleTuning()
+    try:
+        session._shared_expert_schedule_tuning = registry
+    except (AttributeError, TypeError):
+        _FALLBACK_SESSION_REGISTRIES[session] = registry
+    return registry
+
+
+def register_shared_expert_schedule_target(
+    session,
+    *,
+    key: SharedExpertScheduleKey,
+    default_schedule: str,
+    make_trial: Callable[[], SharedExpertScheduleTrial],
+    apply_schedule: Callable[[str], None],
+) -> bool:
+    """Register an MoE block for preparation-time overlap schedule racing when autotuning is enabled."""
+    _validate_schedule_candidates(key, default_schedule, None)
+    if not session_autotune_enabled(session):
+        return False
+    registry = _session_schedule_registry(session, create=True)
+    registry.register(
+        key=key,
+        default_schedule=default_schedule,
+        make_trial=make_trial,
+        apply_schedule=apply_schedule,
+    )
+    return True
+
+
+def has_shared_expert_schedule_targets(session) -> bool:
+    """Return whether ``session`` has queued shared-expert overlap schedule races."""
+    if not session_autotune_enabled(session):
+        return False
+    registry = _session_schedule_registry(session, create=False)
+    return bool(registry)
+
+
+def tune_shared_expert_schedules(
+    session,
+    *,
+    coordinator=None,
+    cache_policy: str = "cold",
+    cache_root=None,
+) -> list[dict[str, object]]:
+    """Race and bind all registered shared-expert overlap schedules on ``session``."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is None or not registry:
+        return []
+    return registry.tune(
+        session,
+        coordinator=coordinator,
+        cache_policy=cache_policy,
+        cache_root=cache_root,
+    )
+
+
+def make_bf16_schedule_trial_buffers(
+    rows: int,
+    hidden: int,
+    device: torch.device,
+    *,
+    seeds: tuple[int, ...] = (701, 702, 703),
+    holdout_seeds: tuple[int, ...] = (704,),
+    scale: float = 0.1,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    tuple[Callable[[], None], ...],
+    tuple[Callable[[], None], ...],
+    tuple[torch.Tensor, ...],
+    int,
+]:
+    """Allocate deterministic BF16 trial input/output buffers and pattern producers."""
+    source_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    output_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+
+    def _pattern(seed: int) -> torch.Tensor:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        return (torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16) * scale).to(device)
+
+    bench_patterns = tuple(_pattern(seed) for seed in seeds)
+    holdout_patterns = tuple(_pattern(seed) for seed in holdout_seeds)
+    bench_producers = tuple(partial(source_buf.copy_, pattern) for pattern in bench_patterns)
+    holdout_producers = tuple(partial(source_buf.copy_, pattern) for pattern in holdout_patterns)
+    owners = (source_buf, output_buf, *bench_patterns, *holdout_patterns)
+    resident_bytes = sum(tensor.nbytes for tensor in owners)
+    return source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes
