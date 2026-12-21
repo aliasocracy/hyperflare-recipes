@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 
 import torch
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -187,7 +188,7 @@ class PreparedMegaAttention:
         if type(compute_sm_count) is not int or compute_sm_count < 0:
             raise ValueError("attention compute_sm_count must be a non-negative integer")
         rows = query.shape[0]
-        device_sms = torch.cuda.get_device_properties(workspace.device).multi_processor_count
+        device_sms = int(get_active_sm_count(workspace.device))
         effective_sms = compute_sm_count if compute_sm_count > 0 else workspace.compute_sm_count
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
         nsub = (1 if 8 * rows <= sms else (2 if 4 * rows <= sms else 4)) if mode == -2 else 0
@@ -237,7 +238,7 @@ class MegaAttentionDecoder:
         self.token_interleaved = token_interleaved
         device = workspace.device
         scale_log2 = _f32(_f32(scale) * _f32(math.log2(math.e)))
-        device_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        device_sms = int(get_active_sm_count(device))
         effective_sms = compute_sm_count if compute_sm_count > 0 else workspace.compute_sm_count
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
         max_ctas = sms if effective_sms > 0 else 0
