@@ -816,7 +816,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         tune_shared_expert_schedules,
     )
 
-    if has_shared_expert_schedule_targets(session):
+    if config.compile_decoder and has_shared_expert_schedule_targets(session):
         with phase(progress, "Tune shared-expert overlap"), (
                 transient_storage_context(core_storage)):
             tuning["shared_expert_schedules"] = tune_shared_expert_schedules(

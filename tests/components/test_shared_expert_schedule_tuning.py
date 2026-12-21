@@ -255,7 +255,7 @@ def test_concurrent_shared_expert_set_schedule_override_and_flags_split_down(mon
 
     owner.set_schedule(SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE)
     assert owner.launch_order == 2 and owner.defer_launch is False
-    assert owner.schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
+    assert owner.schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
 
     owner.set_schedule(SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
     assert owner.launch_order == 0 and owner.defer_launch is False
@@ -282,6 +282,8 @@ def test_concurrent_shared_expert_set_schedule_override_and_flags_split_down(mon
     assert observed_orders == [("start", 2), ("join", 2)]
     # Explicit launch_order override must not mutate the bound schedule.
     assert owner.launch_order == 0
+    with pytest.raises(ValueError, match="launch_order override"):
+        owner.start(src, launch_order=9)
 
     # Verify _start_shared_expert_flags / _join_shared_expert_flags honor launch_order == 2 phases.
     flag_phases: list[tuple[str, int]] = []
@@ -961,3 +963,699 @@ def test_nemotron_h_sm121_tokens32_conservative_off_vs_autotune_on(monkeypatch):
     assert len(events["race_calls"]) == 1
     assert on_block.concurrent_shared is on_block._overlap_owner
     assert on_block.concurrent_shared.launch_order == 0
+
+
+def test_glm53_offloaded_experts_skip_schedule_registration(monkeypatch):
+    """Blocker 2: glm53 --enable-offload (OffloadedLayerScales / PreparedTieredRoutedExperts) must not register."""
+    from hyperflare_recipes.recipes.glm53 import moe
+
+    class _FakeOp:
+        def __init__(self, name, out):
+            self.plan = _FakePlan(name)
+            self.out = out
+
+        def __call__(self, *args, **kwargs):
+            return self.out
+
+    class _FakeMLP(_FakeOp):
+        def __init__(self, name, out):
+            super().__init__(name, out)
+            self.up_projection = SimpleNamespace(plan=_FakePlan(f"{name}.up"))
+            self.down_projection = SimpleNamespace(plan=_FakePlan(f"{name}.down"))
+            self.activation_plan = None
+
+    class PreparedTieredRoutedExperts(_FakeOp):
+        pass
+
+    class _FakeConcurrent:
+        def __init__(self, mlp, *, defer_launch=False, **kw):
+            del mlp, kw
+            self.launch_order = int(bool(defer_launch))
+
+    rows = 4
+    monkeypatch.setattr(moe, "UnquantizedProjection", lambda *a, **k: _FakeOp("router", torch.zeros((rows, 288))))
+    monkeypatch.setattr(moe, "PreparedRouter", lambda *a, **k: _FakeOp("route", SimpleNamespace(ids=None, weights=None)))
+    monkeypatch.setattr(moe, "PreparedMLP", lambda *a, **k: _FakeMLP("shared", torch.zeros((rows, 4096), dtype=torch.bfloat16)))
+    monkeypatch.setattr(moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    gate = SimpleNamespace(
+        num_group=1, topk_group=1, top_k=8, num_experts=288,
+        norm_topk_prob=True, routed_scaling_factor=2.5,
+    )
+    source = torch.zeros((rows, 4096), dtype=torch.bfloat16)
+
+    # Case A: weights.experts carries _is_offloaded_layer_scales = True.
+    monkeypatch.setattr(moe, "PreparedRoutedExperts", lambda *a, **k: _FakeOp("experts", torch.zeros((rows, 4096), dtype=torch.bfloat16)))
+    offload_weights = SimpleNamespace(
+        router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+        correction=torch.zeros(288),
+        shared=None,
+        experts_a4_prefill=False,
+        experts=SimpleNamespace(
+            num_experts=288, hidden_size=4096, intermediate_size=1024, _is_offloaded_layer_scales=True
+        ),
+    )
+    sess_a = SimpleNamespace(autotune=True, autotune_effort="default")
+    glm_a = moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, offload_weights, moe.MoeScratch.allocate(rows, 2, "cpu"),
+        session=sess_a, name="moe_offload", workspace=ScratchArena("cpu", overlap=True),
+    )
+    assert glm_a.concurrent_shared is not None
+    assert has_shared_expert_schedule_targets(sess_a) is False
+
+    # Case B: PreparedRoutedExperts factory returns PreparedTieredRoutedExperts.
+    monkeypatch.setattr(
+        moe,
+        "PreparedRoutedExperts",
+        lambda *a, **k: PreparedTieredRoutedExperts("tiered", torch.zeros((rows, 4096), dtype=torch.bfloat16)),
+    )
+    normal_weights = SimpleNamespace(
+        router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+        correction=torch.zeros(288),
+        shared=None,
+        experts_a4_prefill=False,
+        experts=SimpleNamespace(num_experts=288, hidden_size=4096, intermediate_size=1024),
+    )
+    sess_b = SimpleNamespace(autotune=True, autotune_effort="default")
+    moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, normal_weights, moe.MoeScratch.allocate(rows, 2, "cpu"),
+        session=sess_b, name="moe_tiered", workspace=ScratchArena("cpu", overlap=True),
+    )
+    assert has_shared_expert_schedule_targets(sess_b) is False
+
+
+def test_glm53_combine_output_false_eliminates_serial_residual_bias(monkeypatch):
+    """Blocker 3: TP2/TP4 combine_output=False must never invoke shared(..., residual=routed) during serial trials."""
+    from hyperflare_recipes.recipes.glm53 import moe
+
+    residual_calls: list[bool] = []
+
+    class _FakeOp:
+        def __init__(self, name, out):
+            self.plan = _FakePlan(name)
+            self.out = out
+
+        def __call__(self, *args, **kwargs):
+            return self.out
+
+    class _FakeResidualMLP(_FakeOp):
+        supports_residual = True
+
+        def __init__(self, name, out):
+            super().__init__(name, out)
+            self.up_projection = SimpleNamespace(plan=_FakePlan(f"{name}.up"))
+            self.down_projection = SimpleNamespace(plan=_FakePlan(f"{name}.down"))
+            self.activation_plan = None
+
+        def __call__(self, source, *, residual=None):
+            residual_calls.append(residual is not None)
+            return self.out if residual is None else torch.add(residual, self.out)
+
+    class _FakeConcurrent:
+        def __init__(self, mlp, *, defer_launch=False, **kw):
+            del kw
+            self.mlp = mlp
+            self.launch_order = int(bool(defer_launch))
+
+        def set_schedule(self, schedule: str):
+            order = schedule_launch_order(schedule)
+            assert order is not None
+            self.launch_order = order
+
+        def start(self, source, *, anchors=(), launch_order=None):
+            return SimpleNamespace(source=source)
+
+        def finish(self, pending, routed, *, launch_order=None):
+            return self.mlp.out
+
+    rows = 4
+    routed = torch.full((rows, 4096), 2.0, dtype=torch.bfloat16)
+    shared = torch.full((rows, 4096), 3.0, dtype=torch.bfloat16)
+    monkeypatch.setattr(moe, "UnquantizedProjection", lambda *a, **k: _FakeOp("router", torch.zeros((rows, 288))))
+    monkeypatch.setattr(moe, "PreparedRouter", lambda *a, **k: _FakeOp("route", SimpleNamespace(ids=None, weights=None)))
+    monkeypatch.setattr(moe, "PreparedMLP", lambda *a, **k: _FakeResidualMLP("shared", shared))
+    monkeypatch.setattr(moe, "PreparedRoutedExperts", lambda *a, **k: _FakeOp("experts", routed))
+    monkeypatch.setattr(moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    gate = SimpleNamespace(
+        num_group=1, topk_group=1, top_k=8, num_experts=288,
+        norm_topk_prob=True, routed_scaling_factor=2.5,
+    )
+    weights = SimpleNamespace(
+        router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+        correction=torch.zeros(288),
+        shared=None,
+        experts_a4_prefill=False,
+        experts=SimpleNamespace(num_experts=288, hidden_size=4096, intermediate_size=1024),
+    )
+    source = torch.zeros((rows, 4096), dtype=torch.bfloat16)
+    events = _install_fake_race_harness(monkeypatch, winner=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
+    session = SimpleNamespace(autotune=True, autotune_effort="default")
+
+    glm_tp2 = moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, weights, moe.MoeScratch.allocate(rows, 2, "cpu"),
+        session=session, name="moe_tp2", workspace=ScratchArena("cpu", overlap=True),
+    )
+    # Simulate decoder/mtp notifying PreparedGlmMoe that mlp_reduce.fused_addend=True -> combine_output=False.
+    glm_tp2.set_schedule_combine_output(session, combine_output=False)
+
+    glm_tp1 = moe.PreparedGlmMoe(
+        SimpleNamespace(gate=gate, config=SimpleNamespace(swiglu_limit=None)),
+        source, weights, moe.MoeScratch.allocate(rows, 2, "cpu"),
+        session=session, name="moe_tp1", workspace=ScratchArena("cpu", overlap=True),
+        combine_output=True,
+    )
+    report = tune_shared_expert_schedules(session)
+    # combine_output=False and combine_output=True must NOT coalesce into the same race.
+    assert len(report) == 2
+    assert len(events["race_calls"]) == 2
+    assert report[0]["geometry"]["routed_signature"]["combine_output"] is False
+    assert report[1]["geometry"]["routed_signature"]["combine_output"] is True
+
+    # Re-run the combine_output=False trial directly and verify residual=routed is NEVER passed on serial.
+    residual_calls.clear()
+    trial = glm_tp2._build_schedule_trial()
+    trial.produce_inputs[0]()
+    trial.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
+    assert residual_calls == [False]
+    assert torch.equal(trial.output_tensor, routed + shared)
+
+    # By contrast, combine_output=True DOES use residual=routed on serial when supports_residual=True.
+    residual_calls.clear()
+    trial_tp1 = glm_tp1._build_schedule_trial()
+    trial_tp1.produce_inputs[0]()
+    trial_tp1.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
+    assert residual_calls == [True]
+
+
+def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypatch):
+    """Blocker 1: different moe_intermediate_size, weight formats, or child plan identities race separately."""
+    from hyperflare_recipes.recipes.nemotron_h import moe
+
+    class _FakeOp:
+        def __init__(self, name, out, impl="k0"):
+            self.plan = _FakePlan(name)
+            self.plan.selection = SimpleNamespace(
+                query=FrozenMapping({"name": name}),
+                config=FrozenMapping({"impl": impl}),
+            )
+            self.out = out
+
+        def __call__(self, *args, **kwargs):
+            return self.out
+
+    class _FakeMLP(_FakeOp):
+        def __init__(self, name, out, impl="k0"):
+            super().__init__(name, out, impl=impl)
+            self.up_projection = SimpleNamespace(plan=_FakePlan(f"{name}.up"))
+            self.down_projection = SimpleNamespace(plan=_FakePlan(f"{name}.down"))
+            self.activation_plan = None
+
+    class _FakeConcurrent:
+        def __init__(self, mlp, *, defer_launch=False, **kw):
+            del kw
+            self.mlp = mlp
+            self.launch_order = int(bool(defer_launch))
+
+        def set_schedule(self, schedule: str):
+            self.launch_order = schedule_launch_order(schedule)
+
+        def start(self, source, *, anchors=(), launch_order=None):
+            return SimpleNamespace(source=source)
+
+        def finish(self, pending, routed, *, launch_order=None):
+            return self.mlp.out
+
+    tokens, hidden, latent = 4, 128, 64
+    routed = torch.full((tokens, hidden), 2.0, dtype=torch.bfloat16)
+    shared = torch.full((tokens, hidden), 3.0, dtype=torch.bfloat16)
+    monkeypatch.setattr(moe, "UnquantizedProjection", lambda *a, **k: _FakeOp("router", torch.zeros((tokens, 16))))
+    monkeypatch.setattr(moe, "PreparedRouter", lambda *a, **k: _FakeOp("route", SimpleNamespace(ids=None, weights=None)))
+    monkeypatch.setattr(
+        moe,
+        "prepare_projection",
+        lambda src, w, out, *, name, **k: _FakeOp(
+            "down" if name.endswith(".latent_down") else "up",
+            torch.zeros((tokens, latent), dtype=torch.bfloat16) if name.endswith(".latent_down") else routed,
+        ),
+    )
+    monkeypatch.setattr(moe, "PreparedUngatedMLP", lambda *a, **k: _FakeMLP("shared", shared))
+    monkeypatch.setattr(moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    impl_iter = iter(["k_a", "k_a", "k_b"])
+    monkeypatch.setattr(
+        moe,
+        "PreparedRoutedExperts",
+        lambda *a, **k: _FakeOp("experts", torch.zeros((tokens, latent), dtype=torch.bfloat16), impl=next(impl_iter)),
+    )
+
+    def _make(inter_size: int, shared_codec: str | None, session):
+        config = SimpleNamespace(
+            hidden=hidden,
+            text={"routed_scaling_factor": 1.0, "moe_latent_size": latent},
+            block_config=lambda idx: {
+                "n_routed_experts": 16,
+                "num_experts_per_tok": 4,
+                "moe_intermediate_size": inter_size,
+            },
+            local_shared_intermediate=lambda shard: 64,
+        )
+        experts_plan = SimpleNamespace(
+            activation=SimpleNamespace(a16_max_tokens=0, mode=SimpleNamespace(value="a16")),
+            source=SimpleNamespace(format=SimpleNamespace(value="nvfp4")),
+            geometry=SimpleNamespace(num_experts=16, hidden_size=latent, intermediate_size=inter_size),
+        )
+        shared_up = (
+            torch.zeros((64, hidden), dtype=torch.bfloat16)
+            if shared_codec is None
+            else SimpleNamespace(codec=shared_codec, group_size=128)
+        )
+        weights = {
+            "router": torch.zeros((16, hidden), dtype=torch.bfloat16),
+            "correction": torch.zeros(16, dtype=torch.float32),
+            "latent_down": torch.zeros((latent, hidden), dtype=torch.bfloat16),
+            "latent_up": torch.zeros((hidden, latent), dtype=torch.bfloat16),
+            "experts": SimpleNamespace(plan=experts_plan),
+            "shared_up": shared_up,
+            "shared_down": torch.zeros((hidden, 64), dtype=torch.bfloat16),
+        }
+        return moe.PreparedLatentMoE(
+            weights,
+            torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            config,
+            1,
+            session=session,
+            name="nh",
+            workspace=ScratchArena("cpu", overlap=True),
+        )
+
+    events = _install_fake_race_harness(
+        monkeypatch,
+        winner={
+            0: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+            1: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+            2: SHARED_EXPERT_SCHEDULE_SERIAL,
+        },
+    )
+    session = SimpleNamespace(autotune=True, autotune_effort="default")
+    # Layer A: inter=256, impl=k_a
+    layer_a = _make(256, None, session)
+    # Layer B: inter=512 (heterogeneous moe_intermediate_size), impl=k_a
+    layer_b = _make(512, None, session)
+    # Layer C: same static key as Layer A (inter=256), but DIFFERENT materialized child plan (impl=k_b)!
+    layer_c = _make(256, None, session)
+
+    report = tune_shared_expert_schedules(session)
+    assert len(report) == 3
+    assert len(events["race_calls"]) == 3
+    assert layer_a.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE
+    assert layer_b.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED
+    assert layer_c.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SERIAL
+    assert layer_c.concurrent_shared is None
+
+
+def test_registry_tune_passes_same_single_rank_coordinator_to_session_and_race(monkeypatch):
+    """Registry tune() must pass the same coordinator instance/barrier to composition_race_session and race_compositions."""
+    from contextlib import contextmanager
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    seen = {}
+
+    @contextmanager
+    def _fake_race_session(session, *, coordinator, cache_policy):
+        seen["session_coordinator"] = coordinator
+        yield SimpleNamespace(collective_barrier=coordinator.barrier, cache_policy=cache_policy)
+
+    def _fake_race(candidates, *, coordinator, race_session, **kwargs):
+        seen["race_coordinator"] = coordinator
+        assert race_session.collective_barrier == coordinator.barrier
+        return {
+            "implementation": "serial",
+            "source": "benchmarked",
+            "cache_hits": 0,
+            "benchmarked_candidates": len(candidates),
+            "rejected_candidates": 0,
+            "coverage": {},
+        }
+
+    class _FakeCompiled:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self):
+            out.zero_()
+
+        def retire_after_capture(self):
+            pass
+
+    def _fake_capture(forwards, signatures, **kwargs):
+        del signatures
+        seen["capture_coordinator"] = kwargs.get("coordinator")
+        graphs = {name: SimpleNamespace(replay=lambda: out.zero_(), reset=lambda: None) for name in forwards}
+        compiled = {name: _FakeCompiled(name) for name in forwards}
+        return graphs, compiled
+
+    monkeypatch.setattr(eo, "composition_race_session", _fake_race_session)
+    monkeypatch.setattr(eo, "race_compositions", _fake_race)
+    monkeypatch.setattr(eo, "capture_forwards", _fake_capture)
+
+    session = SimpleNamespace(autotune=True, autotune_effort="default", _tuning_finalizers=[])
+    out = torch.zeros(2, 16)
+    applied = []
+    key = eo.SharedExpertScheduleKey(
+        hidden=16, sh_intermediate=32, routed_signature="coord-test", rows=2, active_sms=48
+    )
+
+    def _make_trial():
+        return eo.SharedExpertScheduleTrial(
+            build_candidate_forward=lambda schedule: (lambda: out.zero_()),
+            plans=(("p", SimpleNamespace(plan_id="id0")),),
+            output_tensor=out,
+            produce_inputs=(lambda: None,),
+        )
+
+    eo.register_shared_expert_schedule_target(
+        session,
+        key=key,
+        default_schedule="serial",
+        apply_schedule=applied.append,
+        make_trial=_make_trial,
+    )
+    report = eo.tune_shared_expert_schedules(session)
+    assert len(report) == 1
+    assert applied == ["serial"]
+    assert seen["session_coordinator"] is seen["race_coordinator"]
+    assert seen["capture_coordinator"] is None
+
+
+def test_measured_repeatability_validation_tolerates_atomic_jitter_but_rejects_drift(monkeypatch):
+    """Measured repeatability allows atomicAdd jitter matching serial self-variance while rejecting systematic drift."""
+    from contextlib import contextmanager
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    out = torch.zeros((4, 64), dtype=torch.float32)
+    base = torch.ones((4, 64), dtype=torch.float32) * 2.0
+    serial_calls = [0]
+
+    class _FakeCompiled:
+        def __init__(self, schedule):
+            self.schedule = schedule
+
+        def __call__(self):
+            out.copy_(base)
+            if self.schedule == "serial":
+                # Simulate 1-element non-deterministic atomicAdd jitter of 0.04.
+                serial_calls[0] += 1
+                if serial_calls[0] == 2:
+                    out[0, 0] += 0.04
+            elif self.schedule == "overlap_immediate":
+                # Same scale jitter on one element -> must pass.
+                out[0, 1] += 0.04
+            elif self.schedule == "overlap_deferred":
+                # Systematic drift of +0.07 across all elements -> passes elementwise 2*0.04=0.08,
+                # MUST FAIL relative L2 repeatability bound!
+                out.add_(0.07)
+
+        def retire_after_capture(self):
+            pass
+
+    @contextmanager
+    def _fake_race_session(session, *, coordinator, cache_policy):
+        yield SimpleNamespace(collective_barrier=coordinator.barrier, cache_policy=cache_policy)
+
+    def _fake_capture(forwards, signatures, **kwargs):
+        del signatures, kwargs
+        graphs = {name: SimpleNamespace(reset=lambda: None) for name in forwards}
+        compiled = {}
+        for name in forwards:
+            for sched in ("serial", "overlap_immediate", "overlap_deferred"):
+                if f"-{sched}-" in name:
+                    compiled[name] = _FakeCompiled(sched)
+                    break
+        return graphs, compiled
+
+    verdicts = {}
+
+    def _fake_race(candidates, **kwargs):
+        del kwargs
+        for name, comp in candidates.items():
+            comp.call.produce()
+            comp.call.reset()
+            comp.call.run()
+            try:
+                comp.call.validate()
+                verdicts[name] = "ok"
+            except AssertionError as exc:
+                verdicts[name] = str(exc)
+        return {
+            "implementation": "overlap_immediate",
+            "source": "benchmarked",
+            "cache_hits": 0,
+            "benchmarked_candidates": len(candidates),
+            "rejected_candidates": 1,
+            "coverage": {},
+        }
+
+    monkeypatch.setattr(eo, "composition_race_session", _fake_race_session)
+    monkeypatch.setattr(eo, "capture_forwards", _fake_capture)
+    monkeypatch.setattr(eo, "race_compositions", _fake_race)
+
+    session = SimpleNamespace(autotune=True, autotune_effort="default")
+    key = eo.SharedExpertScheduleKey(
+        hidden=64, sh_intermediate=128, routed_signature="rep-test", rows=4, active_sms=48
+    )
+    res = eo.select_shared_expert_schedule(
+        key=key,
+        default_schedule="serial",
+        session=session,
+        build_candidate_forward=lambda s: (lambda: None),
+        plans=(("p", SimpleNamespace(plan_id="id0")),),
+        output_tensor=out,
+        produce_inputs=(lambda: None,),
+    )
+    assert res["implementation"] == "overlap_immediate"
+    assert verdicts["serial"] == "ok"
+    assert verdicts["overlap_immediate"] == "ok"
+    assert "rel_l2" in verdicts["overlap_deferred"]
+
+
+def test_registry_tune_batches_capture_forwards_outside_race_session_and_clocks(monkeypatch):
+    """SharedExpertScheduleTuning.tune() must batch capture_forwards once across groups before entering clocks/race_session."""
+    from contextlib import contextmanager
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    events: list[str] = []
+    capture_calls: list[list[str]] = []
+    seen_workloads: list[dict[str, object]] = []
+
+    class _FakeCompiled:
+        def __init__(self, out_t):
+            self.out_t = out_t
+            self.retired = False
+
+        def __call__(self):
+            self.out_t.zero_()
+
+        def retire_after_capture(self):
+            self.retired = True
+
+    @contextmanager
+    def _fake_clocks():
+        events.append("enter_clocks")
+        try:
+            yield
+        finally:
+            events.append("exit_clocks")
+
+    @contextmanager
+    def _fake_race_session(session, *, coordinator, cache_policy):
+        events.append("enter_race_session")
+        try:
+            yield SimpleNamespace(collective_barrier=coordinator.barrier, cache_policy=cache_policy)
+        finally:
+            events.append("exit_race_session")
+
+    out_by_prefix: dict[str, torch.Tensor] = {}
+
+    def _fake_capture(forwards, signatures, **kwargs):
+        del signatures, kwargs
+        events.append("capture_forwards")
+        capture_calls.append(sorted(forwards.keys()))
+        graphs = {name: SimpleNamespace(reset=lambda: None) for name in forwards}
+        compiled = {}
+        for name in forwards:
+            out_t = out_by_prefix["rows2"] if "-2-" in name else out_by_prefix["rows8"]
+            compiled[name] = _FakeCompiled(out_t)
+        return graphs, compiled
+
+    def _fake_race(candidates, *, workload, **kwargs):
+        del kwargs
+        events.append("race_compositions")
+        seen_workloads.append(dict(workload))
+        return {
+            "implementation": "serial",
+            "source": "benchmarked",
+            "cache_hits": 0,
+            "benchmarked_candidates": len(candidates),
+            "rejected_candidates": 0,
+            "coverage": {},
+        }
+
+    monkeypatch.setattr(eo, "composition_race_session", _fake_race_session)
+    monkeypatch.setattr(eo, "capture_forwards", _fake_capture)
+    monkeypatch.setattr(eo, "race_compositions", _fake_race)
+
+    session = SimpleNamespace(autotune=True, autotune_effort="default", _tuning_clocks=_fake_clocks)
+    out2 = torch.zeros(2, 16)
+    out8 = torch.zeros(8, 16)
+    out_by_prefix["rows2"] = out2
+    out_by_prefix["rows8"] = out8
+    applied: list[tuple[int, str]] = []
+
+    for rows, out_t in ((2, out2), (8, out8)):
+        key = eo.SharedExpertScheduleKey(
+            hidden=16, sh_intermediate=32, routed_signature="batch-test", rows=rows, active_sms=48
+        )
+        eo.register_shared_expert_schedule_target(
+            session,
+            key=key,
+            default_schedule="serial",
+            apply_schedule=lambda sched, r=rows: applied.append((r, sched)),
+            make_trial=lambda o=out_t: eo.SharedExpertScheduleTrial(
+                build_candidate_forward=lambda s: (lambda: o.zero_()),
+                plans=(("p", SimpleNamespace(plan_id="id0")),),
+                output_tensor=o,
+                produce_inputs=(lambda: None,),
+            ),
+        )
+
+    report = eo.tune_shared_expert_schedules(session)
+    assert len(report) == 2
+    assert len(capture_calls) == 1
+    assert len(capture_calls[0]) == 6
+    assert events == [
+        "capture_forwards",
+        "enter_clocks",
+        "enter_race_session",
+        "race_compositions",
+        "race_compositions",
+        "exit_race_session",
+        "exit_clocks",
+    ]
+    assert all(
+        wl["candidates"] == ["serial", "overlap_immediate", "overlap_deferred"]
+        for wl in seen_workloads
+    )
+    assert applied == [(2, "serial"), (8, "serial")]
+
+
+def test_nemotron_h_standalone_num_valid_tokens_none_and_serial_releases_overlap_owner(monkeypatch):
+    """PreparedLatentMoE(num_valid_tokens=None) must omit num_valid_tokens in trial forward, and serial must release _overlap_owner."""
+    import hyperflare_recipes.recipes.nemotron_h.moe as nh_moe
+
+    router_calls: list[dict[str, object]] = []
+
+    class _FakePlan:
+        def __init__(self, pid):
+            self.plan_id = pid
+
+    class _FakeOp:
+        def __init__(self, out):
+            self.out = out
+            self.plan = _FakePlan("p")
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, *args, **kwargs):
+            return self.out
+
+    class _FakeRouter:
+        def __init__(self):
+            self.plan = _FakePlan("r")
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, logits, **kwargs):
+            router_calls.append(dict(kwargs))
+            if kwargs.get("num_valid_tokens") is not None:
+                raise ValueError("router was prepared without num_valid_tokens")
+            return SimpleNamespace(ids=None, weights=None)
+
+    class _FakeMLP(_FakeOp):
+        def __init__(self, out):
+            super().__init__(out)
+            self.up_projection = SimpleNamespace(plan=_FakePlan("up"))
+            self.down_projection = SimpleNamespace(plan=_FakePlan("down"))
+            self.activation_plan = None
+
+    class _FakeConcurrent:
+        def __init__(self, mlp, **kw):
+            del kw
+            self.mlp = mlp
+
+        def functional(self, *, session):
+            return self
+
+        def set_schedule(self, schedule):
+            self.schedule = schedule
+
+        def start(self, source, *, launch_order=None):
+            return SimpleNamespace(source=source)
+
+        def finish(self, pending, routed, *, launch_order=None):
+            return self.mlp.out
+
+    tokens, hidden, latent = 4, 128, 64
+    monkeypatch.setattr(nh_moe, "UnquantizedProjection", lambda *a, **k: _FakeOp(torch.zeros((tokens, 16))))
+    monkeypatch.setattr(nh_moe, "PreparedRouter", lambda *a, **k: _FakeRouter())
+    monkeypatch.setattr(nh_moe, "prepare_projection", lambda *a, **k: _FakeOp(torch.zeros((tokens, hidden), dtype=torch.bfloat16)))
+    monkeypatch.setattr(nh_moe, "PreparedRoutedExperts", lambda *a, **k: _FakeOp(torch.zeros((tokens, latent), dtype=torch.bfloat16)))
+    monkeypatch.setattr(nh_moe, "PreparedUngatedMLP", lambda *a, **k: _FakeMLP(torch.zeros((tokens, hidden), dtype=torch.bfloat16)))
+    monkeypatch.setattr(nh_moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    config = SimpleNamespace(
+        hidden=hidden,
+        text={"routed_scaling_factor": 1.0, "moe_latent_size": latent},
+        block_config=lambda idx: {"n_routed_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 64},
+        local_shared_intermediate=lambda shard: 64,
+    )
+    weights = {
+        "router": torch.zeros((16, hidden), dtype=torch.bfloat16),
+        "correction": torch.zeros(16, dtype=torch.float32),
+        "latent_down": torch.zeros((latent, hidden), dtype=torch.bfloat16),
+        "latent_up": torch.zeros((hidden, latent), dtype=torch.bfloat16),
+        "experts": SimpleNamespace(
+            plan=SimpleNamespace(
+                source=SimpleNamespace(format=SimpleNamespace(value="fp4_e8m0_k32")),
+                activation=SimpleNamespace(a16_max_tokens=0, mode=SimpleNamespace(value="a16")),
+            )
+        ),
+        "shared_up": torch.zeros((64, hidden), dtype=torch.bfloat16),
+        "shared_down": torch.zeros((hidden, 64), dtype=torch.bfloat16),
+    }
+    session = SimpleNamespace(autotune=True, autotune_effort="default")
+    workspace = ScratchArena("cpu", overlap=True)
+    moe = nh_moe.PreparedLatentMoE(
+        weights,
+        torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        config,
+        0,
+        session=session,
+        name="nh_standalone",
+        workspace=workspace,
+        num_valid_tokens=None,
+    )
+    assert moe._has_num_valid_tokens is False
+    trial = moe._build_schedule_trial()
+    fwd = trial.build_candidate_forward("serial")
+    fwd()
+    assert router_calls == [{}]
+    assert moe._overlap_owner is not None
+    moe.apply_shared_expert_schedule("serial")
+    assert moe.concurrent_shared is None
+    assert moe._overlap_owner is None
