@@ -736,3 +736,11 @@
     resident deltas for both Mini checkpoints (`inkling-2-mini` and
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
+
+[ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
+    `kv_splits` tuning in `hyperflare_recipes/components/tether.py` through Layer-3
+    `ignition export` and live `flare run CORE` (Qwen4-35B-A3B Tether checkpoint,
+    matching `--autotune-effort off` vs `--autotune-effort default`), and verify
+    `tests/components/test_tether_cuda.py` plus split-selection parity on discrete
+    SM120 and SM103 GPUs (and reduced-SM / Green Context SM121 partitions). Close
+    once Qwen4 Tether exported-core serving and SM120/SM103 CUDA runs pass.
