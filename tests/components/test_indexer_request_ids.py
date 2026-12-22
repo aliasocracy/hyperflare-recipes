@@ -472,8 +472,24 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     with pytest.raises(ValueError, match="unshared page_table"):
         op_verify(src_verify, metadata=meta_shared_bad)
     meta_width_bad = SparseMQAMetadata.allocate(8, 2, 32, "cpu", shared_page_table=False)
-    with pytest.raises(ValueError, match="width 16"):
+    with pytest.raises(ValueError, match=r"shape \(2, 16\)"):
         op_verify(src_verify, metadata=meta_width_bad)
+    meta_rows_bad = SparseMQAMetadata.allocate(8, 8, 16, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match=r"page_table=\(8, 16\)"):
+        op_verify(src_verify, metadata=meta_rows_bad)
+    meta_req_ids_bad = SparseMQAMetadata.allocate(8, 2, 16, "cpu", shared_page_table=False)
+    meta_req_ids_bad = SimpleNamespace(
+        shared_page_table=False,
+        page_table=meta_req_ids_bad.page_table,
+        token_page_table=meta_req_ids_bad.token_page_table,
+        request_ids=torch.zeros((4,), dtype=torch.int32),
+        positions=meta_req_ids_bad.positions,
+        slots=meta_req_ids_bad.slots,
+        cache_lengths=meta_req_ids_bad.cache_lengths,
+        active_width=meta_req_ids_bad.active_width,
+    )
+    with pytest.raises(ValueError, match=r"request_ids=\(4,\)"):
+        op_verify(src_verify, metadata=meta_req_ids_bad)
     assert len(functional_calls) == calls_before_reject
 
     # 2. Single-query decode (tokens=4 == max_seqs=4): stays on token_page_table (no W=1 regression).
@@ -497,3 +513,208 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     op_fallback(src_fb)
     assert functional_calls[-1]["page_table"] is meta_fallback.token_page_table
     assert functional_calls[-1]["request_ids"] is None
+
+
+def test_mistral5_prepared_dsa_indexer_grouped_dcp_contract(monkeypatch) -> None:
+    """Grouped multi-query decode with DCP forwards both scores and request_ids in bound and functional modes."""
+    init_calls: list[dict] = []
+    bound_runs: list[str] = []
+    functional_runs: list[dict] = []
+    pack_calls: list[dict] = []
+    gather_calls: list[dict] = []
+    merge_calls: list[dict] = []
+
+    class _FakeProj:
+        def __init__(self, source, weight, output, **kwargs):
+            self.output = output
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, x):
+            return torch.zeros((x.shape[0], self.output.shape[1]), dtype=self.output.dtype, device=x.device)
+
+    class _FakeSparseIndexer:
+        def __init__(
+            self,
+            q,
+            w,
+            cache,
+            page_table,
+            lengths,
+            active_width,
+            output,
+            *,
+            caps,
+            session,
+            name,
+            workspace,
+            scores=None,
+            request_ids=None,
+        ):
+            self.output = output
+            self.scores = scores
+            self._functional = False
+            self._topk = int(caps.topk)
+            init_calls.append({
+                "name": name,
+                "page_table": page_table,
+                "scores": scores,
+                "request_ids": request_ids,
+            })
+
+        def functional(self, *, session):
+            self._functional = True
+            return self
+
+        def __call__(
+            self,
+            q=None,
+            w=None,
+            page_table=None,
+            lengths=None,
+            active_width=None,
+            *,
+            cache=None,
+            request_ids=None,
+        ):
+            if not self._functional:
+                assert q is None and page_table is None and request_ids is None
+                bound_runs.append("bound")
+                self.output.fill_(11)
+                assert self.scores is not None
+                self.scores.fill_(1.5)
+                return None
+            functional_runs.append({"page_table": page_table, "request_ids": request_ids})
+            local_selected = torch.full((q.shape[0], self._topk), 23, dtype=torch.int32, device=q.device)
+            local_scores = torch.full((q.shape[0], self._topk), 2.5, dtype=torch.float32, device=q.device)
+            return local_selected, local_scores
+
+    class _FakeAllGather:
+        def __init__(self, source, output, *, runtime, session, coordinator, name, has_gate=False):
+            self.output = output
+            self.gated = False
+            self._functional = False
+            self._world = int(output.shape[1] // source.shape[1])
+
+        def functional(self, *, session):
+            self._functional = True
+            return self
+
+        def __call__(self, x, *, gate=None):
+            gather_calls.append({"functional": self._functional, "shape": tuple(x.shape), "gate": gate})
+            if not self._functional:
+                return None
+            return torch.zeros((x.shape[0], x.shape[1] * self._world), dtype=x.dtype, device=x.device)
+
+    def _fake_pack_scores(selected, scores, lengths, packed, *, gate=None, compiled=None, options=None):
+        pack_calls.append({"selected": selected, "scores": scores, "lengths": lengths, "packed": packed})
+        packed.copy_(scores)
+
+    def _fake_merge_owned_topk(gathered, local_selected, lengths, output, shards, *, gate=None, compiled=None, options=None):
+        merge_calls.append({
+            "gathered_shape": tuple(gathered.shape),
+            "local_selected": local_selected,
+            "lengths": lengths,
+            "output": output,
+            "shards": shards,
+        })
+        output.fill_(77)
+
+    monkeypatch.setattr(mistral5_attn, "UnquantizedProjection", _FakeProj)
+    monkeypatch.setattr(mistral5_attn, "PreparedSparseIndexer", _FakeSparseIndexer)
+    monkeypatch.setattr(mistral5_attn, "PreparedAllGather", _FakeAllGather)
+    monkeypatch.setattr(mistral5_attn, "prepare_triton", lambda *a, **kw: SimpleNamespace(compiled=object()))
+    monkeypatch.setattr(mistral5_attn, "launch_triton", lambda *a, **kw: None)
+    monkeypatch.setattr(mistral5_attn, "prepare_pack_scores", lambda *a, **kw: (object(), {}))
+    monkeypatch.setattr(mistral5_attn, "prepare_merge_owned_topk", lambda *a, **kw: (object(), {}))
+    monkeypatch.setattr(mistral5_attn, "pack_scores", _fake_pack_scores)
+    monkeypatch.setattr(mistral5_attn, "merge_owned_topk", _fake_merge_owned_topk)
+    monkeypatch.setattr(mistral5_attn, "supports_fp8_request_ids", lambda *a, **kw: True)
+
+    hidden = 128
+    tokens = 8
+    max_seqs = 2
+    world = 2
+    dsa_cfg = DSAConfig(
+        topk=512,
+        n_heads=4,
+        head_dim=128,
+        rope_head_dim=64,
+        match_nope=False,
+        ssmax_scaling=False,
+        norm_eps=1e-5,
+        sharing=None,
+        fp8_indexer=True,
+        fp8_kv_cache=True,
+    )
+    weights = DSAIndexerWeights(
+        q_input_norm_weight=torch.ones((hidden,), dtype=torch.bfloat16),
+        q_input_norm_bias=torch.zeros((hidden,), dtype=torch.bfloat16),
+        wq_b=torch.zeros((dsa_cfg.n_heads * dsa_cfg.head_dim, hidden), dtype=torch.bfloat16),
+        wk_weights_proj=torch.zeros((dsa_cfg.head_dim + dsa_cfg.n_heads, hidden), dtype=torch.bfloat16),
+        k_norm_weight=torch.ones((dsa_cfg.head_dim,), dtype=torch.bfloat16),
+        k_norm_bias=torch.zeros((dsa_cfg.head_dim,), dtype=torch.bfloat16),
+        head_dim=dsa_cfg.head_dim,
+        n_heads=dsa_cfg.n_heads,
+    )
+    index_k_cache = torch.empty((4, 64 * 128 + 64 * 4), dtype=torch.uint8)
+    context = SimpleNamespace(
+        shards=SimpleNamespace(world=world, rank=0),
+        slices=lambda n: ((0, n),),
+        candidates=object(),
+        coordinator=object(),
+    )
+    session = SimpleNamespace()
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    meta = SparseMQAMetadata.allocate(tokens, max_seqs, 16, "cpu", shared_page_table=False)
+
+    # Missing DCP scratch buffers must fail closed.
+    scratch_no_dcp = DSAIndexerScratch.allocate(tokens, hidden, dsa_cfg, "cpu", context_world=1)
+    with pytest.raises(ValueError, match="context_world > 1"):
+        PreparedDSAIndexer(
+            weights, dsa_cfg, source, scratch_no_dcp, index_k_cache, meta,
+            mode="decode", session=session, name="dcp_bad", workspace=None, context=context,
+        )
+
+    # Bound DCP grouped decode forwards both scores and request_ids and executes pack -> gather -> merge.
+    scratch = DSAIndexerScratch.allocate(tokens, hidden, dsa_cfg, "cpu", context_world=world)
+    op = PreparedDSAIndexer(
+        weights, dsa_cfg, source, scratch, index_k_cache, meta,
+        mode="decode", session=session, name="dcp_verify", workspace=None, context=context,
+    )
+    assert op._use_grouped_request_ids is True
+    assert init_calls[-1]["page_table"] is meta.page_table
+    assert init_calls[-1]["request_ids"] is meta.request_ids
+    assert init_calls[-1]["scores"] is scratch.selected_scores
+
+    bound_out = op(source)
+    assert bound_out is scratch.selected_positions
+    assert bound_runs == ["bound"]
+    assert len(pack_calls) == 1
+    assert torch.equal(pack_calls[-1]["scores"], torch.full((tokens, dsa_cfg.topk), 1.5))
+    assert gather_calls[-1] == {"functional": False, "shape": (tokens, 2 * dsa_cfg.topk), "gate": None}
+    assert merge_calls[-1]["gathered_shape"] == (tokens, world * dsa_cfg.topk)
+    assert torch.equal(bound_out, torch.full((tokens, dsa_cfg.topk), 77, dtype=torch.int32))
+
+    # Functional DCP grouped decode forwards override page_table + request_ids and unpacks (local_selected, local_scores).
+    op.functional(session=session)
+    meta2 = SparseMQAMetadata.allocate(tokens, max_seqs, 16, "cpu", shared_page_table=False)
+    func_out = op(source, metadata=meta2)
+    assert functional_runs[-1]["page_table"] is meta2.page_table
+    assert functional_runs[-1]["request_ids"] is meta2.request_ids
+    assert len(pack_calls) == 2
+    assert torch.equal(pack_calls[-1]["selected"], torch.full((tokens, dsa_cfg.topk), 23, dtype=torch.int32))
+    assert torch.equal(pack_calls[-1]["scores"], torch.full((tokens, dsa_cfg.topk), 2.5))
+    assert gather_calls[-1] == {"functional": True, "shape": (tokens, 2 * dsa_cfg.topk), "gate": None}
+    assert merge_calls[-1]["gathered_shape"] == (tokens, world * dsa_cfg.topk)
+    assert torch.equal(func_out, torch.full((tokens, dsa_cfg.topk), 77, dtype=torch.int32))
+
+    # Mismatched row-count override on functional DCP grouped indexer fails before selection or gather.
+    runs_before = len(functional_runs)
+    gathers_before = len(gather_calls)
+    meta_bad = SparseMQAMetadata.allocate(tokens, max_seqs + 1, 16, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match=r"page_table=\(3, 16\)"):
+        op(source, metadata=meta_bad)
+    assert len(functional_runs) == runs_before
+    assert len(gather_calls) == gathers_before

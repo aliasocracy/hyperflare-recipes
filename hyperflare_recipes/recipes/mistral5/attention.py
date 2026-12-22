@@ -752,12 +752,15 @@ class PreparedDSAIndexer:
         meta = self.metadata if metadata is None else metadata
         if self._use_grouped_request_ids and (
             meta.shared_page_table
-            or int(meta.page_table.shape[1]) != int(self.metadata.page_table.shape[1])
+            or tuple(meta.page_table.shape) != tuple(self.metadata.page_table.shape)
+            or tuple(meta.request_ids.shape) != (self.tokens,)
         ):
             raise ValueError(
                 "Grouped PreparedDSAIndexer metadata override requires an unshared page_table "
-                f"of width {int(self.metadata.page_table.shape[1])}, got "
-                f"shared_page_table={meta.shared_page_table} and width {int(meta.page_table.shape[1])}"
+                f"of shape {tuple(self.metadata.page_table.shape)} and request_ids of shape "
+                f"{(self.tokens,)}, got shared_page_table={meta.shared_page_table}, "
+                f"page_table={tuple(meta.page_table.shape)}, and "
+                f"request_ids={tuple(meta.request_ids.shape)}"
             )
         if self._functional_mode:
             q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
