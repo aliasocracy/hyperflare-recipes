@@ -32,6 +32,8 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -1961,6 +1963,7 @@ class DecodeCombineMixPdlBenchmarkInputs:
     def _produce(self) -> None:
         self.combined.zero_()
         self.block_input.zero_()
+        self.next_injection.zero_()
 
 
 @torch.library.custom_op(
@@ -1994,6 +1997,9 @@ def _mhc_decode_combine_mix_pdl(
     down_warps: int,
     gate_warps: int,
 ) -> None:
+    _check_cuda_operands_aligned(
+        (residual, block_out, norm_gain, w_down, w_up, *((shared_projected,) if fuse_mlp else ()))
+    )
     rows = int(residual.shape[0])
     k_cn, k_dn, k_gt = _get_compiled(
         device=residual.device,
@@ -2084,7 +2090,14 @@ def _mhc_decode_combine_mix_pdl_plan(
     block_input: torch.Tensor,
     plan_handle: int,
 ) -> None:
-    state: DecodeCombineMixPdlState = require_prepared(plan_from_handle(plan_handle), DECODE_COMBINE_MIX_PDL_CONTRACT.component_id, residual.device)
+    state: DecodeCombineMixPdlState = require_prepared(
+        plan_from_handle(plan_handle),
+        DECODE_COMBINE_MIX_PDL_CONTRACT.component_id,
+        residual.device,
+    )
+    _check_cuda_operands_aligned(
+        (residual, block_out, norm_gain, w_down, w_up, *((shared_projected,) if state.spec.fuse_mlp else ()))
+    )
     _launch_compiled_trio(
         state.k_cn,
         state.k_dn,
@@ -2194,6 +2207,22 @@ def warmup_decode_combine_mix_pdl(
     return spec
 
 
+def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
+    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
+    return (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not isinstance(tensor, FakeTensor)
+        and not getattr(tensor, "is_meta", False)
+    )
+
+
+def _check_cuda_operands_aligned(tensors: tuple[torch.Tensor, ...]) -> None:
+    for tensor in tensors:
+        if _is_concrete_tensor(tensor) and tensor.device.type == "cuda" and (tensor.data_ptr() % 16) != 0:
+            raise ValueError("decode PDL combine_mix requires 16-byte aligned CUDA operands")
+
+
 def _validate_launch_tensors(
     residual: torch.Tensor,
     block_out: torch.Tensor,
@@ -2202,25 +2231,27 @@ def _validate_launch_tensors(
     w_down: torch.Tensor,
     w_up: torch.Tensor,
     *,
-    spec: DecodeCombineMixPdlSpec,
+    tokens: int,
+    hidden_size: int,
+    fuse_mlp: bool,
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
 ) -> None:
     rows = int(residual.shape[0])
-    residual_width = 4 * spec.hidden_size
-    if residual.shape != (spec.tokens, residual_width) or residual.dtype != torch.bfloat16 or not residual.is_contiguous():
+    residual_width = 4 * hidden_size
+    if residual.shape != (tokens, residual_width) or residual.dtype != torch.bfloat16 or not residual.is_contiguous():
         raise ValueError(
-            f"decode PDL combine_mix requires contiguous BF16 [{spec.tokens}, {residual_width}] residual, "
+            f"decode PDL combine_mix requires contiguous BF16 [{tokens}, {residual_width}] residual, "
             f"got {tuple(residual.shape)} {residual.dtype}"
         )
-    if block_out.shape != (spec.tokens, spec.hidden_size) or block_out.dtype != torch.bfloat16 or not block_out.is_contiguous():
+    if block_out.shape != (tokens, hidden_size) or block_out.dtype != torch.bfloat16 or not block_out.is_contiguous():
         raise ValueError(
-            f"decode PDL combine_mix requires contiguous BF16 [{spec.tokens}, {spec.hidden_size}] block_out, "
+            f"decode PDL combine_mix requires contiguous BF16 [{tokens}, {hidden_size}] block_out, "
             f"got {tuple(block_out.shape)} {block_out.dtype}"
         )
-    if injection.ndim != 2 or injection.shape != (spec.tokens, 4) or injection.dtype != torch.bfloat16 or injection.stride(1) != 1:
+    if injection.ndim != 2 or injection.shape != (tokens, 4) or injection.dtype != torch.bfloat16 or injection.stride(1) != 1:
         raise ValueError(
-            f"decode PDL combine_mix requires row-contiguous BF16 [{spec.tokens}, 4] injection, "
+            f"decode PDL combine_mix requires row-contiguous BF16 [{tokens}, 4] injection, "
             f"got {tuple(injection.shape)} {injection.dtype}"
         )
     if norm_gain.shape != (residual_width,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
@@ -2228,36 +2259,42 @@ def _validate_launch_tensors(
             f"decode PDL combine_mix requires contiguous FP32 [{residual_width}] norm_gain, "
             f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
         )
-    if spec.fuse_mlp:
+    if fuse_mlp:
         if shared_projected is None or shared_gate is None:
             raise ValueError("fused MLP decode PDL combine_mix requires shared_projected and shared_gate")
         if shared_projected.shape != block_out.shape or shared_projected.dtype != torch.bfloat16 or not shared_projected.is_contiguous():
             raise ValueError("fused MLP decode PDL combine_mix requires contiguous BF16 shared_projected")
         if shared_gate.ndim != 2 or shared_gate.shape != (rows, 1) or shared_gate.dtype != torch.bfloat16:
             raise ValueError("fused MLP decode PDL combine_mix requires BF16 [tokens, 1] shared_gate")
-    aligned_tensors = [residual, block_out, norm_gain, w_down, w_up]
-    if spec.fuse_mlp and shared_projected is not None:
-        aligned_tensors.append(shared_projected)
-    for tensor in aligned_tensors:
-        if not torch.compiler.is_compiling() and tensor.device.type == "cuda" and (tensor.data_ptr() % 16) != 0:
-            raise ValueError("decode PDL combine_mix requires 16-byte aligned CUDA operands")
+    aligned = (
+        residual,
+        block_out,
+        norm_gain,
+        w_down,
+        w_up,
+        *((shared_projected,) if fuse_mlp and shared_projected is not None else ()),
+    )
+    _check_cuda_operands_aligned(aligned)
 
 
 def _allocate_launch_outputs(
     residual: torch.Tensor,
-    spec: DecodeCombineMixPdlSpec,
+    *,
+    hidden_size: int,
+    lowrank: int,
+    has_next_injection: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = int(residual.shape[0])
     device = residual.device
     combined = torch.empty_like(residual)
     normalized = torch.empty_like(residual)
-    bottleneck = torch.empty((rows, spec.lowrank), dtype=torch.bfloat16, device=device)
+    bottleneck = torch.empty((rows, lowrank), dtype=torch.bfloat16, device=device)
     next_inj = (
         torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
-        if spec.has_next_injection
+        if has_next_injection
         else torch.empty((1,), dtype=torch.bfloat16, device=device)
     )
-    block_input = torch.empty((rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
+    block_input = torch.empty((rows, hidden_size), dtype=torch.bfloat16, device=device)
     return combined, normalized, bottleneck, next_inj, block_input
 
 
@@ -2275,9 +2312,15 @@ def launch_decode_combine_mix_pdl(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     _validate_launch_tensors(
         residual, block_out, injection, norm_gain, w_down, w_up,
-        spec=spec, shared_projected=shared_projected, shared_gate=shared_gate,
+        tokens=spec.tokens, hidden_size=spec.hidden_size, fuse_mlp=spec.fuse_mlp,
+        shared_projected=shared_projected, shared_gate=shared_gate,
     )
-    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(residual, spec)
+    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+        residual,
+        hidden_size=spec.hidden_size,
+        lowrank=spec.lowrank,
+        has_next_injection=spec.has_next_injection,
+    )
     sp = block_out if shared_projected is None else shared_projected
     sg = injection if shared_gate is None else shared_gate
     cfg = spec.resolved_config()
@@ -2304,18 +2347,35 @@ def launch_decode_combine_mix_pdl_plan(
     shared_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Launch a session-prepared ``plan_decode_combine_mix_pdl`` plan (CUDA-graph & Inductor safe)."""
-    state: DecodeCombineMixPdlState = require_prepared(plan, DECODE_COMBINE_MIX_PDL_CONTRACT.component_id, residual.device)
-    spec = state.spec
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"{DECODE_COMBINE_MIX_PDL_CONTRACT.component_id} requires a Plan, got {type(plan).__name__}"
+        )
+    if plan.component_id != DECODE_COMBINE_MIX_PDL_CONTRACT.component_id:
+        raise ValueError(
+            f"plan belongs to {plan.component_id}, not {DECODE_COMBINE_MIX_PDL_CONTRACT.component_id}"
+        )
+    query = plan.query
+    if not isinstance(query, DecodeCombineMixPdlQuery):
+        raise TypeError(
+            f"{DECODE_COMBINE_MIX_PDL_CONTRACT.component_id} plan query must be DecodeCombineMixPdlQuery"
+        )
     _validate_launch_tensors(
         residual, block_out, injection, norm_gain, w_down, w_up,
-        spec=spec, shared_projected=shared_projected, shared_gate=shared_gate,
+        tokens=query.tokens, hidden_size=query.hidden_size, fuse_mlp=query.fuse_mlp,
+        shared_projected=shared_projected, shared_gate=shared_gate,
     )
-    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(residual, spec)
+    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+        residual,
+        hidden_size=query.hidden_size,
+        lowrank=query.lowrank,
+        has_next_injection=query.has_next_injection,
+    )
     sp = block_out if shared_projected is None else shared_projected
     sg = injection if shared_gate is None else shared_gate
     _mhc_decode_combine_mix_pdl_plan(
         residual, block_out, sp, sg, injection, norm_gain, w_down, w_up,
         combined, normalized, bottleneck, next_inj, block_input,
-        int(plan.handle),
+        plan.handle,
     )
-    return combined, block_input, (next_inj if spec.has_next_injection else None)
+    return combined, block_input, (next_inj if query.has_next_injection else None)

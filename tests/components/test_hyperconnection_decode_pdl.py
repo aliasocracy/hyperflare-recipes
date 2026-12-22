@@ -795,19 +795,8 @@ def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkey
     )
     object.__setattr__(plan, "_prepared", fake_prepared)
 
-    # CPU tensor fails closed in real require_prepared with device mismatch.
-    z_res = torch.zeros((4, 10240), dtype=torch.bfloat16)
-    z_blk = torch.zeros((4, 2560), dtype=torch.bfloat16)
-    z_inj = torch.zeros((4, 4), dtype=torch.bfloat16)
-    z_gain = torch.ones((10240,), dtype=torch.float32)
-    z_wd = torch.zeros((324, 10240), dtype=torch.bfloat16)
-    z_wu = torch.zeros((10240, 320), dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="plan and tensor device differ"):
-        pdl.launch_decode_combine_mix_pdl_plan(
-            z_res, z_blk, z_inj, z_gain, z_wd, z_wu, plan=plan
-        )
-
-    # Custom op entrypoint also forwards residual.device to require_prepared.
+    # Concrete launch_decode_combine_mix_pdl_plan dispatches into _mhc_decode_combine_mix_pdl_plan,
+    # where require_prepared enforces operand device (while leaving the traced wrapper free of _prepared).
     seen_devices: list[torch.device] = []
     orig_require = pdl.require_prepared
 
@@ -816,16 +805,16 @@ def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkey
         return orig_require(target_plan, component_id, device)
 
     monkeypatch.setattr(pdl, "require_prepared", _spy_require)
+    z_res = torch.zeros((4, 10240), dtype=torch.bfloat16)
+    z_blk = torch.zeros((4, 2560), dtype=torch.bfloat16)
+    z_inj = torch.zeros((4, 4), dtype=torch.bfloat16)
+    z_gain = torch.ones((10240,), dtype=torch.float32)
+    z_wd = torch.zeros((324, 10240), dtype=torch.bfloat16)
+    z_wu = torch.zeros((10240, 320), dtype=torch.bfloat16)
     assert plan_from_handle(int(plan.handle)) is plan
     with pytest.raises(ValueError, match="plan and tensor device differ"):
-        pdl._mhc_decode_combine_mix_pdl_plan(
-            z_res, z_blk, z_blk, z_inj, z_inj, z_gain, z_wd, z_wu,
-            torch.empty_like(z_res),
-            torch.empty_like(z_res),
-            torch.empty((4, 320), dtype=torch.bfloat16),
-            torch.empty((4, 4), dtype=torch.bfloat16),
-            torch.empty((4, 2560), dtype=torch.bfloat16),
-            int(plan.handle),
+        pdl.launch_decode_combine_mix_pdl_plan(
+            z_res, z_blk, z_inj, z_gain, z_wd, z_wu, plan=plan
         )
     assert seen_devices == [torch.device("cpu")]
 
@@ -862,3 +851,153 @@ def test_decode_pdl_enforces_use_m1_and_down_variant_consistency(monkeypatch):
                 use_pdl=bad.use_pdl,
                 down_variant=bad.down_variant,
             )
+
+
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+def test_decode_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr(fuse_mlp):
+    """FakeTensorMode and make_fx trace both launchers with intermediate CUDA FakeTensors without calling data_ptr()."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    tokens, hidden_size, lowrank = 16, 2560, 320
+    k = 4 * hidden_size
+    spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=fuse_mlp, eps=1e-6, use_m1=False, use_pdl=True,
+    )
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=fuse_mlp, use_pdl=True,
+    )
+    plan = pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0"))
+    fake_dev = torch.device("cuda:0")
+
+    with FakeTensorMode():
+        res = torch.empty((tokens, k), dtype=torch.bfloat16, device=fake_dev)
+        blk = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev)
+        inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=fake_dev)
+        gain = torch.empty((k,), dtype=torch.float32, device=fake_dev)
+        wd = torch.empty((336, k), dtype=torch.bfloat16, device=fake_dev)
+        wu = torch.empty((k, lowrank), dtype=torch.bfloat16, device=fake_dev)
+        sp = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev) if fuse_mlp else None
+        sg = torch.empty((tokens, 1), dtype=torch.bfloat16, device=fake_dev) if fuse_mlp else None
+
+        # Standalone FakeTensorMode (no proxy) with intermediate tensors.
+        c1, b1, ni1 = pdl.launch_decode_combine_mix_pdl(
+            res + 0.0, blk + 0.0, inj, gain, wd, wu, spec=spec,
+            shared_projected=(sp + 0.0 if sp is not None else None),
+            shared_gate=sg,
+        )
+        c2, b2, ni2 = pdl.launch_decode_combine_mix_pdl_plan(
+            res + 0.0, blk + 0.0, inj, gain, wd, wu, plan=plan,
+            shared_projected=(sp + 0.0 if sp is not None else None),
+            shared_gate=sg,
+        )
+        assert c1.shape == c2.shape == (tokens, k)
+        assert b1.shape == b2.shape == (tokens, hidden_size)
+        assert ni1 is not None and ni2 is not None and ni1.shape == ni2.shape == (tokens, 4)
+
+        # make_fx ProxyTorchDispatchMode tracing with intermediate tensors.
+        gm_spec = make_fx(
+            lambda r, b, s: pdl.launch_decode_combine_mix_pdl(
+                r + 0.0, b + 0.0, inj, gain, wd, wu, spec=spec,
+                shared_projected=(s + 0.0 if fuse_mlp else None),
+                shared_gate=sg,
+            )
+        )(res, blk, blk if sp is None else sp)
+        gm_plan = make_fx(
+            lambda r, b, s: pdl.launch_decode_combine_mix_pdl_plan(
+                r + 0.0, b + 0.0, inj, gain, wd, wu, plan=plan,
+                shared_projected=(s + 0.0 if fuse_mlp else None),
+                shared_gate=sg,
+            )
+        )(res, blk, blk if sp is None else sp)
+        assert any(
+            n.target is torch.ops.flare.mhc_decode_combine_mix_pdl.default
+            for n in gm_spec.graph.nodes
+        )
+        assert any(
+            n.target is torch.ops.flare.mhc_decode_combine_mix_pdl_plan.default
+            for n in gm_plan.graph.nodes
+        )
+
+
+def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
+    """torch.compile preserves plan.handle as a SymInt placeholder and rebinds to a fresh Plan without recompiling."""
+    from dataclasses import replace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    graphs = []
+    handles = []
+
+    def backend(module, examples):
+        del examples
+        graphs.append(module)
+
+        def run(*arguments):
+            handles.extend(value for value in arguments if type(value) is int)
+            return module.forward(*arguments)
+
+        return run
+
+    tokens, hidden_size, lowrank = 16, 2560, 320
+    k = 4 * hidden_size
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=True, use_pdl=True,
+    )
+    holder = SimpleNamespace(plan=pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0")))
+    expected_handles = [holder.plan.handle]
+
+    with FakeTensorMode(), torch.compiler.config.patch(unbacked_sources=r".*\._?handle$"):
+        fake_dev = torch.device("cuda:0")
+        res = torch.empty((tokens, k), dtype=torch.bfloat16, device=fake_dev)
+        blk = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev)
+        sp = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev)
+        sg = torch.empty((tokens, 1), dtype=torch.bfloat16, device=fake_dev)
+        inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=fake_dev)
+        gain = torch.empty((k,), dtype=torch.float32, device=fake_dev)
+        wd = torch.empty((336, k), dtype=torch.bfloat16, device=fake_dev)
+        wu = torch.empty((k, lowrank), dtype=torch.bfloat16, device=fake_dev)
+
+        compiled = torch.compile(
+            lambda r, b: pdl.launch_decode_combine_mix_pdl_plan(
+                r, b, inj, gain, wd, wu, plan=holder.plan, shared_projected=sp, shared_gate=sg
+            ),
+            backend=backend,
+            fullgraph=True,
+            dynamic=False,
+        )
+        c1, b1, ni1 = compiled(res, blk)
+        holder.plan = replace(holder.plan)
+        expected_handles.append(holder.plan.handle)
+        c2, b2, ni2 = compiled(res, blk)
+
+    assert c1.shape == c2.shape == (tokens, k)
+    assert b1.shape == b2.shape == (tokens, hidden_size)
+    assert ni1 is not None and ni2 is not None and ni1.shape == ni2.shape == (tokens, 4)
+    assert len(graphs) == 1
+    assert handles == expected_handles
+    calls = [
+        node for node in graphs[0].graph.nodes
+        if node.target is torch.ops.flare.mhc_decode_combine_mix_pdl_plan.default
+    ]
+    assert len(calls) == 1
+    handle_node = calls[0].args[-1]
+    assert handle_node.op == "placeholder"
+    assert isinstance(handle_node.meta["example_value"], torch.SymInt)
+
+
+def test_decode_pdl_benchmark_inputs_produce_zeroes_all_outputs():
+    """DecodeCombineMixPdlBenchmarkInputs._produce zeroes combined, block_input, and next_injection."""
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=4, hidden_size=2560, lowrank=320, has_next_injection=True, fuse_mlp=False
+    )
+    inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"))
+    inputs.combined.fill_(1.0)
+    inputs.block_input.fill_(2.0)
+    inputs.next_injection.fill_(3.0)
+    inputs._produce()
+    assert torch.count_nonzero(inputs.combined).item() == 0
+    assert torch.count_nonzero(inputs.block_input).item() == 0
+    assert torch.count_nonzero(inputs.next_injection).item() == 0

@@ -650,12 +650,13 @@
     (1, 2, 4)`), verify SM103 rejection, wire the contract into
     `PreparedHyperconnection.prepare_combine_norm` in
     `hyperflare_recipes/recipes/qwen38/hyperconnection.py` once the sibling
-    prefill hyperconnection contract wiring merges, and run Layer-3 exported-core
-    `ignition export` and live `flare run` qualification under both
-    `--autotune-effort off` and `--autotune-effort default` (isolated GB10 SM121
-    parity, `CUDAGraph` replay, active-SM 40/44/48-SM budgets, and cold-DRAM
-    A/B/B/A timings are verified). Close once SM120/SM103 hardware runs and
-    exported-core serving checks pass.
+    prefill hyperconnection contract wiring merges, and run Layer-2
+    `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
+    exported-core `ignition export` and live `flare run` qualification under
+    both `--autotune-effort off` and `--autotune-effort default` (isolated GB10
+    SM121 parity, `CUDAGraph` replay, active-SM 40/44/48-SM budgets, and
+    cold-DRAM A/B/B/A timings are verified). Close once SM120/SM103 hardware
+    runs, Layer-2 compiled replay, and Layer-3 exported-core serving checks pass.
 
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
