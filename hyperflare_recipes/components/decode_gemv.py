@@ -25,12 +25,13 @@ two Triton kernels paired with a preparation-time ``TuningContract``
 
 The route is bounded to single-row (``rows == 1``), short-inner
 (``256 <= K <= 512``, multiple of 128), wide-output (``16384 <= N <= 1048576``),
-contiguous BF16 projections with a contiguous BF16 bias on compute capabilities
-``(12, 0)`` (SM120) and ``(12, 1)`` (SM121). When autotuning is disabled
-(``--autotune-effort off``), SM120 keeps the fixed ``(BN=64, BK=128,
-num_warps=4, num_stages=3)`` ``_decode_gemv`` configuration and SM121 stays on
-``b12x.gemm.bf16_gemv``. Every unbiased projection, multi-row projection,
-large-K head, and SM103 or other architecture keeps ``b12x``'s plan unchanged.
+contiguous 16-byte-aligned BF16 projections with a contiguous 16-byte-aligned
+BF16 bias on compute capabilities ``(12, 0)`` (SM120) and ``(12, 1)`` (SM121).
+When autotuning is disabled (``--autotune-effort off``), SM120 keeps the fixed
+``(BN=64, BK=128, num_warps=4, num_stages=3)`` ``_decode_gemv`` configuration
+and SM121 stays on ``b12x.gemm.bf16_gemv``. Every unbiased projection,
+multi-row projection, large-K head, and SM103 or other architecture keeps
+``b12x``'s plan unchanged.
 
 All backends accumulate in FP32 and add the bias in FP32 before BF16 output
 rounding, matching ``b12x``'s order. Because the reduction order differs from
@@ -48,7 +49,6 @@ import triton
 import triton.language as tl
 
 from b12x.preparation import (
-    AutotuneEffort,
     CompileJob,
     FrozenMapping,
     Knob,
@@ -62,7 +62,6 @@ from b12x.preparation import (
     load_programs,
     program_cache,
 )
-from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import DeviceIdentity
 
 from .native_operator import NativeConfig, _tactic
@@ -70,6 +69,7 @@ from .native_operator import NativeConfig, _tactic
 # Bounded to the single-row, short-inner, biased proposal vocabulary correction
 # geometry on SM120 and SM121.
 SUPPORTED_CAPABILITIES = frozenset({(12, 0), (12, 1)})
+POINTER_ALIGNMENT = 16
 MAX_ROWS = 1
 WIDE_INNER = 256
 MAX_INNER = 512
@@ -113,18 +113,17 @@ def _wide_inner_supported(inner: int, columns: int) -> bool:
 
 
 def session_autotune_enabled(session) -> bool:
-    """Whether ``session`` permits preparation-time autotuning."""
-    if session is not None:
-        autotune = getattr(session, "autotune", None)
-        if isinstance(autotune, bool) and not autotune:
-            return False
-        for attr in ("autotune_effort", "_autotune_effort"):
-            effort = getattr(session, attr, None)
-            if effort is not None:
-                return getattr(effort, "value", str(effort)) != "off"
-        if isinstance(autotune, bool):
-            return autotune
-    return capture_autotune_effort() is not AutotuneEffort.OFF
+    """Whether ``session`` permits preparation-time autotuning (fails closed when absent)."""
+    if session is None:
+        return False
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return False
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return getattr(effort, "value", str(effort)) != "off"
+    return autotune if isinstance(autotune, bool) else False
 
 
 def decode_gemv_supported(
@@ -145,7 +144,10 @@ def decode_gemv_supported(
         return False
     if torch.cuda.get_device_capability(source.device) not in SUPPORTED_CAPABILITIES:
         return False
-    if any(not tensor.is_contiguous() for tensor in (source, weight, output, bias)):
+    if any(
+        not tensor.is_contiguous() or tensor.data_ptr() % POINTER_ALIGNMENT != 0
+        for tensor in (source, weight, output, bias)
+    ):
         return False
     if source.ndim != 2 or weight.ndim != 2 or output.ndim != 2:
         return False
@@ -170,7 +172,10 @@ def decode_gemv_route_enabled(device: torch.device, session=None) -> bool:
     preparation-time autotuning is active so ``--autotune-effort off`` remains
     on ``b12x.gemm.bf16_gemv``.
     """
-    capability = torch.cuda.get_device_capability(device)
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        return False
+    capability = torch.cuda.get_device_capability(resolved)
     if capability == (12, 0):
         return True
     if capability == (12, 1):
@@ -182,16 +187,14 @@ def decode_gemv_options(
     rows: int,
     inner: int,
     columns: int,
-    bias: torch.Tensor | None = None,
+    bias: object = None,
     *,
-    has_bias: bool | None = None,
     bn: int = TILE_COLUMNS,
     bk: int = TILE_INNER,
     num_warps: int = NUM_WARPS,
     num_stages: int = NUM_STAGES,
 ) -> dict:
     """The compile-time geometry and launch schedule of one tensor-core decode GEMV."""
-    resolved_has_bias = (bias is not None) if has_bias is None else bool(has_bias)
     return dict(
         ROWS=rows,
         K=inner,
@@ -199,7 +202,7 @@ def decode_gemv_options(
         BN=bn,
         BK=bk,
         TILE=TILE_ROWS,
-        HAS_BIAS=resolved_has_bias,
+        HAS_BIAS=bias is not None,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -208,21 +211,18 @@ def decode_gemv_options(
 def decode_gemv_vec_options(
     inner: int,
     columns: int,
-    bias: torch.Tensor | None = None,
     *,
-    has_bias: bool | None = None,
     bn: int = 8,
     bk: int = 256,
     num_warps: int = 8,
 ) -> dict:
     """The compile-time geometry and launch schedule of one streaming vectorized decode GEMV."""
-    resolved_has_bias = (bias is not None) if has_bias is None else bool(has_bias)
     return dict(
         K=inner,
         N=columns,
         BN=bn,
         BK=bk,
-        HAS_BIAS=resolved_has_bias,
+        HAS_BIAS=True,
         num_warps=num_warps,
     )
 
@@ -328,7 +328,7 @@ def decode_gemv_kernel_and_schedule(query: DecodeGemvQuery, tactic: tuple):
                 query.rows,
                 query.in_features,
                 query.out_features,
-                has_bias=query.has_bias,
+                bias=True,
                 bn=bn,
                 bk=bk,
                 num_warps=num_warps,
@@ -343,7 +343,6 @@ def decode_gemv_kernel_and_schedule(query: DecodeGemvQuery, tactic: tuple):
             decode_gemv_vec_options(
                 query.in_features,
                 query.out_features,
-                has_bias=query.has_bias,
                 bn=bn,
                 bk=bk,
                 num_warps=num_warps,
@@ -429,14 +428,13 @@ def compile_decode_gemv(payload, tactic, ordinal):
     kernel, grid, options = decode_gemv_kernel_and_schedule(query, resolved)
     if kernel is None:
         return {}
+    # Meta tensors carry data_ptr == 0 (16-byte aligned); decode_gemv_supported
+    # and UnquantizedProjection.run_into enforce POINTER_ALIGNMENT == 16 on all
+    # runtime operands to match Triton's divisibility=16 specialization.
     source = torch.empty((query.rows, query.in_features), dtype=torch.bfloat16, device="meta")
     weight = torch.empty((query.out_features, query.in_features), dtype=torch.bfloat16, device="meta")
     output = torch.empty((query.rows, query.out_features), dtype=torch.bfloat16, device="meta")
-    bias = (
-        torch.empty((query.out_features,), dtype=torch.bfloat16, device="meta")
-        if query.has_bias
-        else output
-    )
+    bias = torch.empty((query.out_features,), dtype=torch.bfloat16, device="meta")
     with torch.cuda.device(ordinal), compile_only_launches():
         program = b12x_launch_triton(
             kernel,
@@ -467,12 +465,12 @@ class DecodeGemvState:
         source: torch.Tensor,
         weight: torch.Tensor,
         output: torch.Tensor,
-        bias: torch.Tensor | None,
+        bias: torch.Tensor,
     ) -> torch.Tensor:
         if self.backend == "torch":
             torch.addmm(bias, source, weight.T, beta=1.0, alpha=1.0, out=output)
             return output
-        self.program[self.grid](source, weight, output, output if bias is None else bias)
+        self.program[self.grid](source, weight, output, bias)
         return output
 
 
@@ -495,7 +493,7 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
             ),
         )
 
-    def materialize(tactic):
+    def materialize(tactic, ordinal: int):
         resolved = _tactic(tactic)
         kernel, grid, options = decode_gemv_kernel_and_schedule(query, resolved)
         if kernel is None:
@@ -506,7 +504,6 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
                 options=None,
                 program=None,
             )
-        ordinal = torch.cuda.current_device() if device.index is None else device.index
         programs = compile_decode_gemv(payload, resolved, ordinal)
         load_programs(programs)
         return attach_programs(
@@ -525,6 +522,6 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
         query=query,
         compile_jobs=lambda config, detected: compile_jobs(config.tactic, detected),
         memory_requirements=lambda config, detected: MemoryRequirements(),
-        materialize=lambda selection, detected: materialize(selection.config.tactic),
+        materialize=lambda selection, detected: materialize(selection.config.tactic, detected.ordinal),
         device=device,
     )

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.preparation import AutotuneEffort, autotune_effort as b12x_autotune_effort
+from b12x.preparation import AutotuneEffort
 from b12x.preparation.types import DeviceIdentity
 from hyperflare_recipes.components import linear
 from hyperflare_recipes.components.decode_gemv import (
@@ -47,15 +47,24 @@ class _FakeCudaTensor:
         dtype: torch.dtype = torch.bfloat16,
         device: str | torch.device = "cuda:0",
         contiguous: bool = True,
+        ptr: int = 0,
     ) -> None:
         self.shape = tuple(shape)
         self.ndim = len(self.shape)
         self.dtype = dtype
         self.device = torch.device(device)
         self._contiguous = contiguous
+        self._ptr = int(ptr)
+
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
 
     def is_contiguous(self) -> bool:
         return self._contiguous
+
+    def data_ptr(self) -> int:
+        return self._ptr
 
     def numel(self) -> int:
         out = 1
@@ -143,7 +152,6 @@ def test_decode_gemv_contract_defaults_choices_and_smem_bounds(device, inner, co
             assert (kernel, grid, options) == (None, None, None)
 
     assert backends == {"triton", "triton_vec", "torch"}
-    # BK=512 schedules appear only when K % 512 == 0.
     has_bk512 = any(cfg.tactic[0] == "triton_vec" and cfg.tactic[2] == 512 for cfg in choices)
     assert has_bk512 is (inner % 512 == 0)
 
@@ -160,7 +168,6 @@ def test_decode_gemv_contract_json_roundtrip_and_validation():
         assert DECODE_GEMV_CONTRACT.decode_config(encoded_c) == cfg
         DECODE_GEMV_CONTRACT.validate_config(query_512, cfg, None)
 
-    # K=256 rejects BK=512 triton_vec tactics.
     with pytest.raises(ValueError):
         DECODE_GEMV_CONTRACT.validate_config(query_256, NativeConfig(("triton_vec", 1, 512, 1)), None)
 
@@ -188,7 +195,7 @@ def test_decode_gemv_contract_json_roundtrip_and_validation():
             DECODE_GEMV_CONTRACT.validate_config(query_256, bad_cfg, None)
 
 
-def test_decode_gemv_supported_and_route_enabled_matrix(monkeypatch):
+def test_decode_gemv_supported_alignment_and_route_enabled_matrix(monkeypatch):
     for cap, expected in (
         ((12, 0), True),
         ((12, 1), True),
@@ -213,15 +220,26 @@ def test_decode_gemv_supported_and_route_enabled_matrix(monkeypatch):
     assert not decode_gemv_supported(src, _FakeCudaTensor(wt.shape, contiguous=False), out, bias)
     assert not decode_gemv_supported(src, wt, out, _FakeCudaTensor((16383,)))
     assert not decode_gemv_supported(src, wt, out, _FakeCudaTensor(bias.shape, dtype=torch.float32))
+    # 16-byte pointer alignment is required on all four operands.
+    assert not decode_gemv_supported(_FakeCudaTensor(src.shape, ptr=2), wt, out, bias)
+    assert not decode_gemv_supported(src, _FakeCudaTensor(wt.shape, ptr=2), out, bias)
+    assert not decode_gemv_supported(src, wt, _FakeCudaTensor(out.shape, ptr=2), bias)
+    assert not decode_gemv_supported(src, wt, out, _FakeCudaTensor(bias.shape, ptr=2))
+
+    # Non-CUDA devices fail closed cleanly in decode_gemv_route_enabled.
+    assert decode_gemv_route_enabled(torch.device("cpu"), SimpleNamespace(autotune=True)) is False
 
     dev = torch.device("cuda", 0)
     sessions = [
+        ("none-fails-closed", None, False),
+        ("empty-fails-closed", SimpleNamespace(), False),
         ("recorded-off", SimpleNamespace(autotune=False, autotune_effort="off"), False),
         ("recorded-default", SimpleNamespace(autotune=True, autotune_effort="default"), True),
         ("recorded-audit", SimpleNamespace(autotune=True, autotune_effort="audit"), True),
         ("standalone-autotune-false", SimpleNamespace(autotune=False, _autotune_effort=AutotuneEffort.DEFAULT), False),
         ("standalone-effort-off", SimpleNamespace(autotune=True, _autotune_effort=AutotuneEffort.OFF), False),
         ("standalone-autotune-true", SimpleNamespace(autotune=True, _autotune_effort=AutotuneEffort.DEFAULT), True),
+        ("bool-only-true", SimpleNamespace(autotune=True), True),
     ]
     for label, session, expected_autotune in sessions:
         assert session_autotune_enabled(session) is expected_autotune, label
@@ -235,18 +253,15 @@ def test_decode_gemv_supported_and_route_enabled_matrix(monkeypatch):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
         assert decode_gemv_route_enabled(dev, session) is False, label
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
-    with b12x_autotune_effort("off"):
-        assert decode_gemv_route_enabled(dev, SimpleNamespace()) is False
-    with b12x_autotune_effort("default"):
-        assert decode_gemv_route_enabled(dev, SimpleNamespace()) is True
 
+def test_decode_gemv_plan_compile_jobs_materialize_ordinal_and_distinct_cache_keys(monkeypatch):
+    from hyperflare_recipes.components import decode_gemv as dg_mod
 
-def test_decode_gemv_plan_compile_jobs_and_distinct_cache_keys():
     query = DecodeGemvQuery(rows=1, in_features=512, out_features=201024, has_bias=True)
-    plan = decode_gemv_plan(query, torch.device("cuda", 0))
+    # Unindexed "cuda" device verifies materialize uses detected.ordinal directly.
+    plan = decode_gemv_plan(query, torch.device("cuda"))
     assert plan.component_id == "flare.decode_gemv"
-    detected = SimpleNamespace(ordinal=0)
+    detected = SimpleNamespace(ordinal=3)
 
     seen_jobs = set()
     for tactic in DECODE_GEMV_TACTICS:
@@ -260,9 +275,23 @@ def test_decode_gemv_plan_compile_jobs_and_distinct_cache_keys():
             assert len(jobs) == 1
             job = jobs[0]
             assert job.factory == "hyperflare_recipes.components.decode_gemv:compile_decode_gemv"
+            assert job.args[-1] == 3
             assert job not in seen_jobs
             seen_jobs.add(job)
     assert len(seen_jobs) == len(DECODE_GEMV_TACTICS) - 1
+
+    captured_ordinals = []
+    monkeypatch.setattr(
+        dg_mod,
+        "compile_decode_gemv",
+        lambda payload, tactic, ordinal: (captured_ordinals.append(ordinal), {"gemv": object()})[1],
+    )
+    monkeypatch.setattr(dg_mod, "load_programs", lambda programs: programs)
+    monkeypatch.setattr(dg_mod, "attach_programs", lambda state, *_deps: state)
+    selection = SimpleNamespace(config=NativeConfig(DEFAULT_TRITON_TACTIC))
+    state = plan._materialize(selection, detected)
+    assert captured_ordinals == [3]
+    assert state.tactic == DEFAULT_TRITON_TACTIC
 
 
 def test_decode_gemv_options_and_grid_backward_compat():
@@ -281,7 +310,7 @@ def test_decode_gemv_options_and_grid_backward_compat():
         "num_warps": 4,
         "num_stages": 3,
     }
-    assert decode_gemv_vec_options(256, 201024, bias, bn=8, bk=256, num_warps=8) == {
+    assert decode_gemv_vec_options(256, 201024, bn=8, bk=256, num_warps=8) == {
         "K": 256,
         "N": 201024,
         "BN": 8,
@@ -345,13 +374,12 @@ def test_unquantized_projection_wiring_sm120_sm121_and_finalizer(monkeypatch):
         query=proj_sm121_default.query,
         tactic=vec_tactic,
         grid=decode_gemv_grid(201024, bn=8),
-        options=decode_gemv_vec_options(256, 201024, has_bias=True, bn=8, bk=256, num_warps=8),
+        options=decode_gemv_vec_options(256, 201024, bn=8, bk=256, num_warps=8),
         program=sentinel_prog,
     )
     object.__setattr__(proj_sm121_default.plan, "_prepared", SimpleNamespace(state=state_vec))
     finalizers[0]()
     assert proj_sm121_default.tactic == vec_tactic
-    assert proj_sm121_default._backend == "triton_vec"
     assert proj_sm121_default.grid == (25128, 1, 1)
     assert proj_sm121_default.options["BN"] == 8
     assert proj_sm121_default.options["BK"] == 256
@@ -365,7 +393,6 @@ def test_unquantized_projection_wiring_sm120_sm121_and_finalizer(monkeypatch):
     assert "_program" not in restored.__dict__
     assert restored.plan is None
     assert restored.tactic == vec_tactic
-    assert restored._backend == "triton_vec"
     assert restored.grid == (25128, 1, 1)
     assert restored.options["BN"] == 8
 
@@ -380,7 +407,6 @@ def test_unquantized_projection_wiring_sm120_sm121_and_finalizer(monkeypatch):
     object.__setattr__(proj_sm121_default.plan, "_prepared", SimpleNamespace(state=state_torch))
     finalizers[0]()
     assert proj_sm121_default.tactic == TORCH_TACTIC
-    assert proj_sm121_default._backend == "torch"
     assert proj_sm121_default.grid is None
     assert proj_sm121_default.options is None
 
@@ -404,13 +430,13 @@ def test_unquantized_projection_wiring_sm120_sm121_and_finalizer(monkeypatch):
     assert proj_sm103.plan.component_id == "gemm.bf16_gemv"
 
 
-def test_decode_gemv_torch_backend_and_input_validation_on_cpu():
-    """Exercise run_into validation and torch.addmm fallback directly on CPU tensors."""
+def test_decode_gemv_torch_backend_alignment_and_capture_guard_on_cpu(monkeypatch):
+    """Exercise run_into validation (including 16B alignment), torch.addmm, and capture fail-closed."""
     gen = torch.Generator().manual_seed(13)
     source = (torch.randn((1, 256), generator=gen, dtype=torch.bfloat16) / 4).contiguous()
-    weight = (torch.randn((16384, 256), generator=gen, dtype=torch.bfloat16) / 8).contiguous()
-    bias = (torch.randn((16384,), generator=gen, dtype=torch.bfloat16) / 4).contiguous()
-    output = torch.full((1, 16384), float("nan"), dtype=torch.bfloat16)
+    weight = (torch.randn((16385, 256), generator=gen, dtype=torch.bfloat16) / 8).contiguous()
+    bias = (torch.randn((16385,), generator=gen, dtype=torch.bfloat16) / 4).contiguous()
+    output = torch.full((1, 16385), float("nan"), dtype=torch.bfloat16)
 
     proj = object.__new__(linear.UnquantizedProjection)
     proj.dense = False
@@ -418,9 +444,10 @@ def test_decode_gemv_torch_backend_and_input_validation_on_cpu():
     proj.weight = weight
     proj.bias = bias
     proj.output = output
-    proj.query = DecodeGemvQuery(rows=1, in_features=256, out_features=16384, has_bias=True)
+    proj.query = DecodeGemvQuery(rows=1, in_features=256, out_features=16385, has_bias=True)
     proj._apply_decode_gemv_tactic(TORCH_TACTIC, program=None)
 
+    # Bad source / output / weight shapes raise ValueError before launching.
     with pytest.raises(ValueError, match="decode_gemv expected"):
         proj.run_into(torch.zeros((2, 256), dtype=torch.bfloat16), output)
     with pytest.raises(ValueError, match="decode_gemv expected"):
@@ -428,7 +455,32 @@ def test_decode_gemv_torch_backend_and_input_validation_on_cpu():
     with pytest.raises(ValueError, match="decode_gemv expected"):
         proj.run_into(source, output, weight=torch.zeros((8192, 256), dtype=torch.bfloat16))
 
+    # Misaligned 16-byte slices (e.g., row 1 of (2, 16385) BF16 has data_ptr % 16 == 2) are rejected.
+    misaligned_out = torch.empty((2, 16385), dtype=torch.bfloat16)[1:2]
+    assert misaligned_out.is_contiguous() and misaligned_out.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        proj.run_into(source, misaligned_out)
+
+    misaligned_bias = torch.empty((16386,), dtype=torch.bfloat16)[1:]
+    assert misaligned_bias.is_contiguous() and misaligned_bias.data_ptr() % 16 != 0
+    proj.bias = misaligned_bias
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        proj.run_into(source, output)
+    proj.bias = bias
+
+    # Torch fallback computes addmm(bias, source, weight.T) into output.
     res = proj.run_into(source, output)
     assert res is output
     expected = torch.addmm(bias, source, weight.T, beta=1.0, alpha=1.0)
     assert torch.equal(output, expected)
+
+    # Unfinalized Triton projection fails closed during CUDA graph capture without calling prepare_triton.
+    proj._apply_decode_gemv_tactic(DEFAULT_TRITON_TACTIC, program=None)
+    fake_src, fake_wt, fake_out, fake_bias = _fake_tensors(1, 256, 16385)
+    proj.weight, proj.bias = fake_wt, fake_bias
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    prepare_called = []
+    monkeypatch.setattr(linear, "prepare_triton", lambda *a, **kw: prepare_called.append(1))
+    with pytest.raises(RuntimeError, match="cannot lazily compile during CUDA graph capture"):
+        proj.run_into(fake_src, fake_out)
+    assert prepare_called == []

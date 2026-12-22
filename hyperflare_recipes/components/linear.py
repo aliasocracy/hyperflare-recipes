@@ -237,7 +237,6 @@ class UnquantizedProjection:
     # class default keeps hand-built projections (tests, partial preparation)
     # on the b12x path.
     fused = False
-    _backend = "triton"
 
     def __init__(
         self,
@@ -397,7 +396,6 @@ class UnquantizedProjection:
 
     def _apply_decode_gemv_tactic(self, tactic: tuple, *, program=None) -> None:
         self.tactic = tactic
-        self._backend = str(tactic[0])
         kernel, grid, options = decode_gemv.decode_gemv_kernel_and_schedule(self.query, tactic)
         if kernel is None:
             self.grid = None
@@ -438,49 +436,65 @@ class UnquantizedProjection:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         if self.fused:
-            query = getattr(self, "query", None)
-            if query is not None:
-                expected_source = (query.rows, query.in_features)
-                expected_output = (query.rows, query.out_features)
-                expected_weight = (query.out_features, query.in_features)
-            else:
-                expected_source = (self.options["ROWS"], self.options["K"])
-                expected_output = (self.options["ROWS"], self.options["N"])
-                expected_weight = (self.options["N"], self.options["K"])
+            tracing = torch.compiler.is_compiling() or get_proxy_mode() is not None
+            align = decode_gemv.POINTER_ALIGNMENT
+            expected_source = (self.query.rows, self.query.in_features)
+            expected_output = (self.query.rows, self.query.out_features)
+            expected_weight = (self.query.out_features, self.query.in_features)
             if (source.shape != expected_source or source.dtype is not torch.bfloat16
-                    or source.device != output.device or not source.is_contiguous()):
+                    or source.device != output.device or not source.is_contiguous()
+                    or (not tracing and source.data_ptr() % align != 0)):
                 raise ValueError(
-                    f"decode_gemv expected contiguous bf16 source of shape {expected_source} "
-                    f"on {output.device}, got {tuple(source.shape)} {source.dtype} on {source.device}"
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 source of shape "
+                    f"{expected_source} on {output.device}, got {tuple(source.shape)} "
+                    f"{source.dtype} on {source.device}"
                 )
             if (output.shape != expected_output or output.dtype is not torch.bfloat16
-                    or not output.is_contiguous()):
+                    or not output.is_contiguous()
+                    or (not tracing and output.data_ptr() % align != 0)):
                 raise ValueError(
-                    f"decode_gemv expected contiguous bf16 output of shape {expected_output} "
-                    f"on {output.device}, got {tuple(output.shape)} {output.dtype} on {output.device}"
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 output of shape "
+                    f"{expected_output} on {output.device}, got {tuple(output.shape)} "
+                    f"{output.dtype} on {output.device}"
+                )
+            if (self.bias is None or self.bias.shape != (self.query.out_features,)
+                    or self.bias.dtype is not torch.bfloat16
+                    or self.bias.device != output.device or not self.bias.is_contiguous()
+                    or (not tracing and self.bias.data_ptr() % align != 0)):
+                raise ValueError(
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 bias of shape "
+                    f"{(self.query.out_features,)} on {output.device}"
                 )
             if weight is not None:
                 if (rhs.shape != expected_weight or rhs.dtype is not torch.bfloat16
-                        or rhs.device != output.device or not rhs.is_contiguous()):
+                        or rhs.device != output.device or not rhs.is_contiguous()
+                        or (not tracing and rhs.data_ptr() % align != 0)):
                     raise ValueError(
-                        f"decode_gemv expected contiguous bf16 weight of shape {expected_weight} "
-                        f"on {output.device}, got {tuple(rhs.shape)} {rhs.dtype} on {rhs.device}"
+                        f"decode_gemv expected contiguous {align}-byte aligned bf16 weight of shape "
+                        f"{expected_weight} on {output.device}, got {tuple(rhs.shape)} "
+                        f"{rhs.dtype} on {rhs.device}"
                     )
-            if self._backend == "torch":
+            backend = str(self.tactic[0])
+            if backend == "torch":
                 torch.addmm(self.bias, source, rhs.T, beta=1.0, alpha=1.0, out=output)
                 return output
             kernel = (
                 decode_gemv._decode_gemv_vec
-                if self._backend == "triton_vec"
+                if backend == "triton_vec"
                 else decode_gemv._decode_gemv
             )
-            args = (source, rhs, output, output if self.bias is None else self.bias)
+            args = (source, rhs, output, self.bias)
             # Compiled forwards trace the kernel, never the process-local handle.
-            if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            if tracing:
                 launch_triton(kernel, None, args, self.grid, **self.options)
             else:
                 program = getattr(self, "_program", None)
                 if program is None:
+                    if source.is_cuda and torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "decode_gemv cannot lazily compile during CUDA graph capture; "
+                            "tune and finalize the preparation session before capture"
+                        )
                     program = prepare_triton(
                         kernel, args, self.grid, **self.options
                     ).compiled

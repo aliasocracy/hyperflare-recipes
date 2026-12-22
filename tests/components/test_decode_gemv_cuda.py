@@ -82,14 +82,20 @@ def test_supported_bounds_only_match_sm120_and_sm121_single_row_short_inner_bias
     assert not decode_gemv_supported(*_tensors(1, 128, 201024, with_bias=True))
 
 
-def test_supported_rejects_bad_bias_and_non_contiguous():
+def test_supported_rejects_bad_bias_non_contiguous_and_misaligned():
     if not _is_supported_cap():
         pytest.skip("route is SM120/SM121-only")
-    source, weight, output, bias = _tensors(1, 256, 16384, with_bias=True)
+    source, weight, output, bias = _tensors(1, 256, 16385, with_bias=True)
     assert not decode_gemv_supported(source, weight, output, bias.float())
     assert not decode_gemv_supported(source, weight, output, bias[:-1])
     assert not decode_gemv_supported(source, weight, output, bias[::2])
     assert not decode_gemv_supported(source, weight.t().contiguous().t(), output, bias)
+    misaligned_out = torch.empty((2, 16385), device="cuda", dtype=torch.bfloat16)[1:2]
+    assert misaligned_out.is_contiguous() and misaligned_out.data_ptr() % 16 != 0
+    assert not decode_gemv_supported(source, weight, misaligned_out, bias)
+    misaligned_bias = torch.empty((16386,), device="cuda", dtype=torch.bfloat16)[1:]
+    assert misaligned_bias.is_contiguous() and misaligned_bias.data_ptr() % 16 != 0
+    assert not decode_gemv_supported(source, weight, output, misaligned_bias)
 
 
 @pytest.mark.parametrize(("inner", "columns"), [(256, 16480), (256, 201024), (384, 16480), (512, 16480)])
@@ -163,14 +169,21 @@ def test_prepared_functional_projection_replays_and_validates_inputs():
         proj = UnquantizedProjection(source, weight, output, session=session, name="vocab_corr", bias=bias)
         assert proj.fused
         proj.functional(session=session)
-        if effort != "off":
-            session.tune()
-            assert proj.tactic in DECODE_GEMV_TACTICS
-        # Validate call-time guards against wrong shape / non-contiguous inputs.
+        session.tune()
+        assert proj.tactic in DECODE_GEMV_TACTICS
+        if proj.tactic[0] in ("triton", "triton_vec"):
+            assert proj._program is not None
+
+        # Validate call-time guards against wrong shape / misaligned / non-contiguous inputs.
         with pytest.raises(ValueError, match="decode_gemv expected"):
             proj(torch.zeros((2, 256), device="cuda", dtype=torch.bfloat16))
         with pytest.raises(ValueError, match="decode_gemv expected"):
             proj(source, weight=torch.zeros((16384, 256), device="cuda", dtype=torch.bfloat16))
+        misaligned_out = torch.empty((201025,), device="cuda", dtype=torch.bfloat16)[1:].view(1, 201024)
+        assert misaligned_out.is_contiguous() and misaligned_out.data_ptr() % 16 != 0
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            proj(source, misaligned_out)
+
         direct = proj(source).clone()
 
         exact = source.double() @ weight.double().t() + bias.double()
@@ -179,9 +192,10 @@ def test_prepared_functional_projection_replays_and_validates_inputs():
 
         captured_out = torch.full_like(direct, float("nan"))
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with session.capture(), torch.cuda.graph(graph):
             proj(source, captured_out)
         torch.cuda.synchronize()
+        session.freeze()
 
         captured_out.fill_(float("nan"))
         allocated = torch.cuda.memory_allocated(source.device)
@@ -189,6 +203,26 @@ def test_prepared_functional_projection_replays_and_validates_inputs():
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(source.device) == allocated
         assert torch.equal(captured_out, direct)
+
+
+def test_unfinalized_triton_projection_fails_closed_during_graph_capture():
+    if not _is_supported_cap():
+        pytest.skip("route is SM120/SM121-only")
+    source, weight, output, bias = _tensors(1, 256, 16384, with_bias=True, seed=35)
+    effort = "off" if _capability() == (12, 0) else "default"
+    with RecordedPreparationSession(
+        device=source.device,
+        checkpoint="synthetic-decode-gemv-capture-guard",
+        workload_schema="decode",
+        numerical_policy="bf16",
+        autotune_effort=effort,
+    ) as session:
+        proj = UnquantizedProjection(source, weight, output, session=session, name="vocab_corr", bias=bias)
+        assert proj.fused and proj._program is None
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="cannot lazily compile during CUDA graph capture"):
+            with torch.cuda.graph(graph):
+                proj(source, output)
 
 
 def test_sm121_effort_off_stays_on_b12x():
@@ -243,8 +277,9 @@ def test_fused_projection_pickles_and_compiles_with_aot_forward(tmp_path, forced
     ) as session:
         proj = UnquantizedProjection(source, weight, output, session=session, name="vocab_corr", bias=bias)
         assert proj.fused
-        if effort != "off":
-            session.tune()
+        session.tune()
+        if proj.tactic[0] in ("triton", "triton_vec"):
+            assert proj._program is not None
         if forced_tactic is not None:
             proj._apply_decode_gemv_tactic(forced_tactic, program=None)
         direct = proj(source).clone()
@@ -254,7 +289,7 @@ def test_fused_projection_pickles_and_compiles_with_aot_forward(tmp_path, forced
         assert "_program" not in restored.__dict__
         assert restored.plan is None
         assert torch.equal(restored(source), direct)
-        if restored._backend in ("triton", "triton_vec"):
+        if restored.tactic[0] in ("triton", "triton_vec"):
             assert restored._program is not None
 
         # AOT forward compilation + guard serialization succeeds with no CompiledKernel in guards.
