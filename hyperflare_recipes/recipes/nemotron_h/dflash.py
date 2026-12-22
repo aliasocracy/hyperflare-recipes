@@ -534,6 +534,7 @@ class DraftMLP:
                         numerics="bf16-draft-mlp-up-overlap-v1",
                         estimated_trial_bytes=estimated_trial_bytes,
                         workspace=workspace,
+                        coordinator=coordinator,
                     )
                 else:
                     self.concurrent_up = overlap_owner

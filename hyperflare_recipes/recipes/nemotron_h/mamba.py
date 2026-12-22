@@ -209,6 +209,11 @@ class PreparedMamba:
                         "mode": str(mode),
                         "tree_mode": self.tree_mode,
                         "verification_width": self.verification_width,
+                        "ring_length": (
+                            int(records[0].shape[2])
+                            if (mode == "verify" and records is not None)
+                            else 0
+                        ),
                         "sequences": int(sequences),
                         "heads": int(heads),
                         "dim": int(dim),
@@ -257,6 +262,7 @@ class PreparedMamba:
                     numerics="bf16-mamba-gate-overlap-v1",
                     estimated_trial_bytes=estimated_trial_bytes,
                     workspace=workspace,
+                    coordinator=coordinator,
                 )
             else:
                 self.concurrent_gate = overlap_owner

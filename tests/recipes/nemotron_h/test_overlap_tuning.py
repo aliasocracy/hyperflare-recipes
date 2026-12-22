@@ -512,8 +512,6 @@ def test_projection_overlap_tuning_coalesces_and_respects_finalizer_order(monkey
     transient_entered = []
 
     class _FakeStorage:
-        _retention_scope = False
-
         @contextmanager
         def transient(self, *, allow_pinned=False):
             transient_entered.append(allow_pinned)
@@ -529,7 +527,7 @@ def test_projection_overlap_tuning_coalesces_and_respects_finalizer_order(monkey
     assert last_chain < first_bind
     # Coalesced: 4 targets -> 3 unique (key, plan_digest) races!
     assert len(calls) == 3
-    assert transient_entered == [True]
+    assert transient_entered == [False]
     assert bound == {
         "layer0_r16": OVERLAP_SCHEDULE_OVERLAPPED,
         "layer1_r16": OVERLAP_SCHEDULE_OVERLAPPED,
@@ -1849,3 +1847,91 @@ def test_multi_group_catalog_bounded_batching_and_pre_trial_cache_hit(monkeypatc
     assert capture_calls[before_caps:] == [4, 4, 4]
     assert small_max_live == 2
     assert small_live == 0
+
+
+def test_explicit_coordinator_forwarding_and_mamba_verify_ring_length_key(monkeypatch):
+    # 1. Explicit coordinator passed to DraftMLP is forwarded into registry.tune().
+    _patch_draft_mlp_cpu(monkeypatch, sm121=True, active_sms=48)
+    _patch_race_harness(
+        monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_OVERLAPPED
+    )
+    seen_coordinators = []
+    orig_tune = overlap_tuning.ProjectionOverlapTuning.tune
+
+    def spy_tune(self, session, *, coordinator=None, **kwargs):
+        seen_coordinators.append(coordinator)
+        return orig_tune(self, session, coordinator=None, **kwargs)
+
+    monkeypatch.setattr(overlap_tuning.ProjectionOverlapTuning, "tune", spy_tune)
+    explicit_coord = object()
+    hidden, inter, tokens = 16, 32, 32
+    weights = (
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((hidden, inter), dtype=torch.bfloat16) * 0.1,
+    )
+    arena = ScratchArena("cpu", overlap=True)
+    session = _FakeRecordedSession(autotune_effort="default")
+    mlp = dflash.DraftMLP(
+        weights,
+        torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        session=session,
+        name="coord_mlp",
+        workspace=arena,
+        coordinator=explicit_coord,
+    )
+    mlp.functional(session=session)
+    session.run_finalizers()
+    assert seen_coordinators == [explicit_coord]
+
+    # 2. PreparedMamba verify overlap_key includes ring_length and distinguishes ring lengths.
+    _patch_mamba_cpu(monkeypatch, sm121=True, active_sms=48)
+    cfg, mw, state, meta, replay, records_short = _make_mamba_fixtures(
+        16, 2, mode="verify"
+    )
+    records_long = tuple(
+        torch.zeros(
+            (r.shape[0], r.shape[1], r.shape[2] + 4, *r.shape[3:]), dtype=r.dtype
+        )
+        for r in records_short
+    )
+    session_m = _FakeRecordedSession(autotune_effort="default")
+    arena_m = ScratchArena("cpu", overlap=True)
+    m_short = mamba.PreparedMamba(
+        mw,
+        torch.zeros((16, cfg.hidden), dtype=torch.bfloat16),
+        state,
+        meta,
+        cfg,
+        mode="verify",
+        session=session_m,
+        name="m_short",
+        workspace=arena_m,
+        coordinator=explicit_coord,
+        replay=replay,
+        records=records_short,
+        verification_width=8,
+    )
+    m_long = mamba.PreparedMamba(
+        mw,
+        torch.zeros((16, cfg.hidden), dtype=torch.bfloat16),
+        state,
+        meta,
+        cfg,
+        mode="verify",
+        session=session_m,
+        name="m_long",
+        workspace=arena_m,
+        coordinator=explicit_coord,
+        replay=replay,
+        records=records_long,
+        verification_width=8,
+    )
+    assert m_short._overlap_handle is not None and m_long._overlap_handle is not None
+    import json
+
+    sig_short = json.loads(m_short._overlap_handle.key.signature)
+    sig_long = json.loads(m_long._overlap_handle.key.signature)
+    assert sig_short["ring_length"] == int(records_short[0].shape[2])
+    assert sig_long["ring_length"] == int(records_long[0].shape[2])
+    assert m_short._overlap_handle.key != m_long._overlap_handle.key
