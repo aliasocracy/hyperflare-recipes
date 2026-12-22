@@ -799,7 +799,8 @@
     and two-source vectorized residual-mix (`hyperflare_recipes/components/inkling2_vec_residual.py`)
     paths end to end through Layer-3 `ignition export` and live `flare run CORE`
     with `tests/server/test_inkling2_mini.py` on GB10 (SM121) once an Inkling 2
-    Mini checkpoint snapshot is available on the test host, and confirm
+    Mini checkpoint snapshot is available on the test host, confirm
     `tests/recipes/test_inkling2_sm120_cuda.py` non-regression on discrete SM120
-    hardware. Close once SM121 exported-core serving and discrete SM120 CUDA
-    runs pass.
+    hardware, and update `docs/models/inkling2.md` with the qualification
+    result. Close once SM121 exported-core serving and discrete SM120 CUDA runs
+    pass.
