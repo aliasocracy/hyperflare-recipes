@@ -42,6 +42,7 @@ from .config import PAGE_TOKENS
 from .decoder import PreparedDecoder, Scratch
 from .lilicorr import PreparedLatticeSelector
 from .overlap_tuning import (
+    DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS,
     OVERLAP_SCHEDULE_OVERLAPPED,
     OVERLAP_SCHEDULE_SERIAL,
     OVERLAP_SCHEDULES,
@@ -452,6 +453,7 @@ class DraftMLP:
         self._device = source.device
         self._overlap_owner = None
         self._overlap_handle = None
+        self._overlap_workspace = None
         self.concurrent_up = None
         self.overlap_schedule = OVERLAP_SCHEDULE_SERIAL
         if isinstance(weights, MLPWeights):
@@ -486,7 +488,9 @@ class DraftMLP:
                 and getattr(self.gate, "plan", None) is not None
             )
             overlap_eligible = base_eligible and (
-                autotune_overlap or default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+                self._tokens <= DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS
+                if autotune_overlap
+                else default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
             )
             if overlap_eligible:
                 overlap_owner = ConcurrentProjectionChain(
@@ -494,6 +498,7 @@ class DraftMLP:
                 )
                 if autotune_overlap:
                     self._overlap_owner = overlap_owner
+                    self._overlap_workspace = workspace
                     self.overlap_schedule = default_schedule
                     self.concurrent_up = (
                         overlap_owner if default_schedule == OVERLAP_SCHEDULE_OVERLAPPED else None
@@ -538,7 +543,9 @@ class DraftMLP:
         if self.reduce is not None:
             self.reduce.functional(session=session)
         if self._overlap_handle is not None:
-            mark_projection_overlap_functional(session, self._overlap_handle)
+            mark_projection_overlap_functional(
+                session, self._overlap_handle, workspace=self._overlap_workspace
+            )
         return self
 
     def apply_overlap_schedule(self, schedule: str) -> None:
@@ -555,6 +562,7 @@ class DraftMLP:
         self.overlap_schedule = schedule
         self._overlap_owner = None
         self._overlap_handle = None
+        self._overlap_workspace = None
 
     def _overlap_plans(self) -> tuple[tuple[str, object], ...]:
         return collect_projection_plans(("gate", self.gate), ("up", self.up))

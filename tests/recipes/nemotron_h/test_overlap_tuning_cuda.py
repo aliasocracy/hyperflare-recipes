@@ -122,7 +122,7 @@ def test_draft_mlp_overlap_tuning_cuda_parity_graph_and_zero_leak(tokens, tmp_pa
         OVERLAP_SCHEDULE_OVERLAPPED,
         OVERLAP_SCHEDULE_SERIAL,
         default_draft_mlp_overlap_schedule,
-        projection_overlap_report,
+        _projection_overlap_report,
     )
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.scratch import ScratchArena
@@ -159,7 +159,7 @@ def test_draft_mlp_overlap_tuning_cuda_parity_graph_and_zero_leak(tokens, tmp_pa
         assert (mlp_off.concurrent_up is not None) is (
             expected_default == OVERLAP_SCHEDULE_OVERLAPPED
         )
-        assert projection_overlap_report(off_session) == []
+        assert _projection_overlap_report(off_session) == []
 
     # 2. effort="default" races serial vs overlapped via race_compositions, cleans up, and matches FP32 ref.
     with RecordedPreparationSession(
@@ -181,7 +181,7 @@ def test_draft_mlp_overlap_tuning_cuda_parity_graph_and_zero_leak(tokens, tmp_pa
         session.tune()
         arena.release_preparation()
 
-        report = projection_overlap_report(session)
+        report = _projection_overlap_report(session)
         assert len(report) == 1
         assert report[0]["implementation"] in (
             OVERLAP_SCHEDULE_SERIAL,
@@ -246,7 +246,7 @@ def test_prepared_mamba_overlap_tuning_cuda_parity_graph_and_state_restore(
         OVERLAP_SCHEDULE_OVERLAPPED,
         OVERLAP_SCHEDULE_SERIAL,
         default_mamba_overlap_schedule,
-        projection_overlap_report,
+        _projection_overlap_report,
     )
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.scratch import ScratchArena
@@ -316,7 +316,7 @@ def test_prepared_mamba_overlap_tuning_cuda_parity_graph_and_state_restore(
         ref_session.tune()
         ref_arena.release_preparation()
         assert ref_blk.concurrent_gate is None
-        assert projection_overlap_report(ref_session) == []
+        assert _projection_overlap_report(ref_session) == []
         ref_fwd = compile_forward(lambda: ref_blk(source, meta, state))
         state.convolution.copy_(orig_conv)
         state.recurrent.copy_(orig_ssm)
@@ -356,7 +356,7 @@ def test_prepared_mamba_overlap_tuning_cuda_parity_graph_and_state_restore(
         assert (off_blk.concurrent_gate is not None) is (
             exp_default == OVERLAP_SCHEDULE_OVERLAPPED
         )
-        assert projection_overlap_report(off_session) == []
+        assert _projection_overlap_report(off_session) == []
 
     # 3. effort="default" races serial vs overlapped, restores state byte-for-byte, and matches serial ref
     state.convolution.copy_(orig_conv)
@@ -392,7 +392,7 @@ def test_prepared_mamba_overlap_tuning_cuda_parity_graph_and_state_restore(
         assert torch.equal(state.convolution, orig_conv)
         assert torch.equal(state.recurrent, orig_ssm)
 
-        report = projection_overlap_report(session)
+        report = _projection_overlap_report(session)
         assert len(report) == 1
         assert report[0]["implementation"] in (
             OVERLAP_SCHEDULE_SERIAL,
@@ -455,7 +455,7 @@ def test_prepared_mamba_verify_overlap_tuning_cuda(batch, width, tmp_path):
     from hyperflare_recipes.recipes.nemotron_h.overlap_tuning import (
         OVERLAP_SCHEDULE_OVERLAPPED,
         OVERLAP_SCHEDULE_SERIAL,
-        projection_overlap_report,
+        _projection_overlap_report,
     )
     from hyperflare_recipes.recipes.nemotron_h.pool import REPLAY_RING, ContinuationPool
     from ignition.preparation.compilation import compile_forward
@@ -556,7 +556,7 @@ def test_prepared_mamba_verify_overlap_tuning_cuda(batch, width, tmp_path):
         arena.release_preparation()
 
         assert torch.equal(pool.backing, orig_backing)
-        report = projection_overlap_report(session)
+        report = _projection_overlap_report(session)
         assert len(report) == 1
         assert report[0]["implementation"] in (
             OVERLAP_SCHEDULE_SERIAL,
@@ -592,7 +592,7 @@ def test_prepared_mamba_verify_overlap_tuning_cuda(batch, width, tmp_path):
 def test_overlap_tuning_core_storage_transient_no_retained_leak_cuda(tmp_path):
     from hyperflare_recipes.recipes.nemotron_h.dflash import DraftMLP
     from hyperflare_recipes.recipes.nemotron_h.overlap_tuning import (
-        projection_overlap_report,
+        _projection_overlap_report,
     )
     from ignition.preparation.core_storage import CoreStorage
     from ignition.preparation.scratch import ScratchArena
@@ -627,7 +627,7 @@ def test_overlap_tuning_core_storage_transient_no_retained_leak_cuda(tmp_path):
             with core_storage.transient():
                 session.tune()
             arena.release_preparation()
-            report = projection_overlap_report(session)
+            report = _projection_overlap_report(session)
             assert len(report) == 1
             assert mlp._overlap_owner is None
             out = mlp(source)

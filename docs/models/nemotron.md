@@ -46,10 +46,16 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
   grammar-constrained chain execution, and device Markov bigram tables
   (~20 MiB per concurrency slot at 131,072 vocabulary, zero-exported on disk
   and reported in `memory_report["markov_state_bytes"]`). Routing excludes
-  padded target rows via valid-token counts. Shared experts and split Mamba
-  gates overlap through 64 rows on SM120 and through 16 rows on SM121 (serial
-  above those thresholds, with deferred shared-expert launch through 8 tokens),
-  and draft separately scaled gate/up projections overlap unconditionally on
+  padded target rows via valid-token counts. Shared experts overlap through 64
+  rows on SM120 and through 16 rows on SM121 (serial above those thresholds,
+  with deferred shared-expert launch through 8 tokens). Under
+  `--autotune-effort default` and `--autotune-effort audit`, split Mamba gates
+  and unfused separately scaled draft gate/up projections race `serial` against
+  `overlapped` at preparation time through 64 rows via `race_compositions`
+  (`cache_policy="cold"`, keyed by active compute SM count and materialized
+  child plans) and stay serial above 64 rows; under `--autotune-effort off`,
+  split Mamba gates overlap through 64 rows on SM120 and 16 rows on SM121, and
+  unfused separately scaled draft gate/up projections overlap unconditionally on
   SM120 and through 16 rows on SM121 (`--no-stream-overlap` serializes all).
 - **Flags (`NemotronHParameters`):** `--kv-cache-dtype fp8|nvfp4` (default
   `fp8`; `nvfp4` stores paged attention K/V in SM120/SM121 block-16

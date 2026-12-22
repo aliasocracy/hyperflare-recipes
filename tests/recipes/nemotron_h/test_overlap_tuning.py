@@ -20,6 +20,7 @@ from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.recipes.nemotron_h import dflash, mamba, overlap_tuning
 from hyperflare_recipes.recipes.nemotron_h.overlap_tuning import (
+    DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS,
     MAMBA_OVERLAP_RACE_MAX_TOKENS,
     OVERLAP_SCHEDULE_OVERLAPPED,
     OVERLAP_SCHEDULE_SERIAL,
@@ -28,10 +29,10 @@ from hyperflare_recipes.recipes.nemotron_h.overlap_tuning import (
     default_mamba_overlap_schedule,
     make_projection_overlap_key,
     measure_reference_repeatability,
-    projection_overlap_report,
+    _projection_overlap_report,
     select_projection_overlap,
     session_autotune_enabled,
-    tune_projection_overlaps,
+    _tune_projection_overlaps,
     validate_overlap_output_close,
 )
 from ignition.preparation.scratch import ScratchArena
@@ -535,7 +536,7 @@ def test_projection_overlap_tuning_coalesces_and_respects_finalizer_order(monkey
         "layer2_r16_diff": OVERLAP_SCHEDULE_OVERLAPPED,
         "layer0_r32": OVERLAP_SCHEDULE_SERIAL,
     }
-    report = projection_overlap_report(session)
+    report = _projection_overlap_report(session)
     assert len(report) == 3
     assert sum(item["targets"] for item in report) == 4
 
@@ -1179,7 +1180,7 @@ def test_plain_preparation_session_tunes_on_arena_finalize(monkeypatch):
     assert mlp.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
     assert isinstance(mlp.concurrent_up, _FakeConcurrentChain)
     # Explicit tune call after finalize is an idempotent no-op.
-    assert tune_projection_overlaps(plain_session) == []
+    assert _tune_projection_overlaps(plain_session) == []
 
 
 def test_select_projection_overlap_cleans_up_on_race_failure_and_rank_mismatch(
@@ -1358,3 +1359,294 @@ def test_prepared_mamba_unsplit_input_and_shared_state_lifo_restore(monkeypatch)
     assert len(calls) == 2
     assert torch.equal(state.convolution, orig_conv)
     assert torch.equal(state.recurrent, orig_ssm)
+
+
+def test_schedule_callback_rejects_invalid_target_without_incrementing():
+    registry = overlap_tuning.ProjectionOverlapTuning()
+    plain = _FakeSession(autotune=True)
+    assert registry._total_callbacks == 0
+    with pytest.raises(TypeError, match="RecordedPreparationSession or ScratchArena"):
+        registry.schedule_callback(plain, workspace=None)
+    assert registry._total_callbacks == 0
+
+
+def test_validate_overlap_output_close_unconditional_l2_and_nonzero_jitter_caps():
+    # 1. ref_max_jitter == 0.0 still enforces relative-L2 bound unconditionally even when atol is loose.
+    ref_small = torch.full((4, 8), 0.1, dtype=torch.bfloat16)
+    stats_zero = measure_reference_repeatability(
+        [ref_small, ref_small.clone()],
+        reference_schedule=OVERLAP_SCHEDULE_SERIAL,
+        rtol=1e-2,
+        atol=0.5,
+    )
+    cand_drift = torch.full(
+        (4, 8), 0.11, dtype=torch.bfloat16
+    )  # max_abs=0.01 < atol=0.5, rel_l2=0.10 > 0.02
+    with pytest.raises(AssertionError, match="rel_l2"):
+        validate_overlap_output_close(cand_drift, stats_zero, rtol=1e-2, atol=0.5)
+
+    # 2. ref_max_jitter > 0.0 widens acceptance up to hard caps and rejects beyond cand_l2_cap / cand_atol_cap.
+    ref0 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    ref1 = ref0.clone()
+    ref1[0, 0] = 2.03125  # max_abs=0.03125 <= max(0.04, 0.04), rel_l2 ~ 0.0027 <= 0.02
+    stats_jitter = measure_reference_repeatability(
+        [ref0, ref1],
+        reference_schedule=OVERLAP_SCHEDULE_SERIAL,
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    assert stats_jitter[1] > 0.0
+    # Candidate matching jitter magnitude passes.
+    ok_cand = ref0.clone()
+    ok_cand[0, 0] = 2.03125
+    validate_overlap_output_close(ok_cand, stats_jitter, rtol=2e-2, atol=2e-2)
+    # Candidate exceeding cand_l2_cap (= max(rtol, 0.02) = 0.02) fails even when within elementwise eff_atol.
+    bad_l2 = torch.full(
+        (4, 8), 2.046875, dtype=torch.bfloat16
+    )  # rel_l2 ~ 0.0234 > 0.02
+    with pytest.raises(AssertionError, match="rel_l2"):
+        validate_overlap_output_close(bad_l2, stats_jitter, rtol=2e-2, atol=2e-2)
+    # Candidate exceeding cand_atol_cap fails elementwise check.
+    bad_atol = ref0.clone()
+    bad_atol[0, 0] = 2.25
+    with pytest.raises(AssertionError):
+        validate_overlap_output_close(bad_atol, stats_jitter, rtol=2e-2, atol=2e-2)
+
+
+def test_select_projection_overlap_repeats_every_pattern_including_holdout(monkeypatch):
+    _patch_race_harness(
+        monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_SERIAL
+    )
+    session = _FakeSession(autotune=True, autotune_effort="default")
+    key = make_projection_overlap_key(
+        kind="draft_mlp_up",
+        rows=4,
+        hidden=8,
+        signature={"intermediate": 8},
+        active_sms=48,
+    )
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    out = torch.zeros((4, 8), dtype=torch.bfloat16)
+    ref_calls_per_pattern = [0, 0, 0]
+    current_pat = [0]
+
+    def make_prod(idx):
+        pat = torch.full((4, 8), 0.1 * (idx + 1), dtype=torch.bfloat16)
+
+        def _prod():
+            current_pat[0] = idx
+            src.copy_(pat)
+
+        return _prod
+
+    def build(schedule):
+        def run():
+            if schedule == OVERLAP_SCHEDULE_SERIAL:
+                ref_calls_per_pattern[current_pat[0]] += 1
+            out.copy_(src)
+
+        return run
+
+    trial = ProjectionOverlapTrial(
+        build_candidate_forward=build,
+        plans=(),
+        output_tensor=out,
+        produce_inputs=(make_prod(0), make_prod(1)),
+        holdout_producers=(make_prod(2),),
+    )
+    select_projection_overlap(
+        key=key, default_schedule=OVERLAP_SCHEDULE_SERIAL, session=session, trial=trial
+    )
+    # Every pattern (2 bench + 1 holdout) is sampled twice during reference repeatability collection
+    # plus 1 validation run in fake_race (bench) or winner holdout validation (holdout) -> >= 3 each.
+    assert all(c >= 3 for c in ref_calls_per_pattern), ref_calls_per_pattern
+
+
+def test_draft_mlp_above_race_max_tokens_stays_serial_under_autotune(monkeypatch):
+    hidden, inter, big_tokens = 16, 32, DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS + 64
+    weights = (
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((hidden, inter), dtype=torch.bfloat16) * 0.1,
+    )
+    arena = ScratchArena("cpu", overlap=True)
+
+    # Under autotune effort="default", tokens > DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS stays serial without racing.
+    _patch_draft_mlp_cpu(monkeypatch, sm121=False, active_sms=170)
+    default_session = _FakeRecordedSession(autotune_effort="default")
+    mlp_big = dflash.DraftMLP(
+        weights,
+        torch.zeros((big_tokens, hidden), dtype=torch.bfloat16),
+        session=default_session,
+        name="big_default",
+        workspace=arena,
+    )
+    mlp_big.functional(session=default_session)
+    assert mlp_big.concurrent_up is None
+    assert mlp_big._overlap_owner is None
+    assert mlp_big.overlap_schedule == OVERLAP_SCHEDULE_SERIAL
+    assert default_session._finalizers == []
+
+    # Under effort="off" on SM120, prior unconditional overlap default is preserved.
+    off_session = _FakeRecordedSession(autotune_effort="off")
+    mlp_off = dflash.DraftMLP(
+        weights,
+        torch.zeros((big_tokens, hidden), dtype=torch.bfloat16),
+        session=off_session,
+        name="big_off",
+        workspace=arena,
+    )
+    assert isinstance(mlp_off.concurrent_up, _FakeConcurrentChain)
+    assert mlp_off.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+
+
+@pytest.mark.parametrize("num_blocks", [1, 2])
+def test_plain_preparation_session_quantized_projection_finalizer_order(
+    monkeypatch, num_blocks
+):
+    """Standalone PreparationSession + QuantizedProjection must finalize all projections before tuning."""
+    from hyperflare_recipes.components.linear import QuantizedProjection
+
+    class _DeferredQuantizedProjection(QuantizedProjection):
+        def __init__(
+            self, source, weight, output, *, session=None, name=None, workspace=None
+        ):
+            del source, session, name
+            self.weight = weight
+            self.output = output
+            self.bias = None
+            self.plan = SimpleNamespace(handle=id(self), selection=None, prepared=None)
+            self.quantizer_plan = None
+            self.preparation_arena = workspace
+            self.workspace_nbytes = None
+            self.finalized = False
+
+        def functional(self, *, session, release_weight=False):
+            del session, release_weight
+            self.output = None
+            self.workspace_nbytes = None
+            # Mirrors real QuantizedProjection.functional(): registers _finalize_functional on ScratchArena!
+            self.preparation_arena.register_finalizer(self._finalize_functional)
+            return self
+
+        def _finalize_functional(self):
+            self.workspace_nbytes = 64
+            self.finalized = True
+
+        def __call__(self, source, output=None, *, weight=None):
+            if self.output is None and self.workspace_nbytes is None:
+                raise RuntimeError(
+                    "functional projection requires preparation before execution"
+                )
+            w = self.weight if weight is None else weight
+            res = F.linear(source, w)
+            if output is not None:
+                output.copy_(res)
+                return output
+            return res
+
+    # Exercise BOTH DraftMLP and PreparedMamba with deferred QuantizedProjection on a plain PreparationSession!
+    monkeypatch.setattr(dflash, "UnquantizedProjection", _DeferredQuantizedProjection)
+    monkeypatch.setattr(dflash, "QuantizedProjection", _DeferredQuantizedProjection)
+    monkeypatch.setattr(
+        dflash,
+        "_draft_projection",
+        lambda src,
+        w,
+        out,
+        *,
+        session,
+        name,
+        workspace,
+        examples=None,
+        example_role=None: _DeferredQuantizedProjection(
+            src, w, out, session=session, name=name, workspace=workspace
+        ),
+    )
+    monkeypatch.setattr(dflash, "ConcurrentProjectionChain", _FakeConcurrentChain)
+    monkeypatch.setattr(overlap_tuning, "is_sm121_device", lambda dev: True)
+    monkeypatch.setattr(overlap_tuning, "active_sm_count_for_device", lambda dev: 48)
+    calls, _, _ = _patch_race_harness(
+        monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_OVERLAPPED
+    )
+
+    hidden, inter, tokens = 16, 32, 32
+    weights = (
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((hidden, inter), dtype=torch.bfloat16) * 0.1,
+    )
+    arena = ScratchArena("cpu", overlap=True)
+    plain_session = _FakeSession(autotune=True)
+    mlps = []
+    for idx in range(num_blocks):
+        mlp = dflash.DraftMLP(
+            weights,
+            torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            session=plain_session,
+            name=f"q_mlp_{idx}",
+            workspace=arena,
+        )
+        mlps.append(mlp)
+    for mlp in mlps:
+        mlp.functional(session=plain_session)
+    assert len(calls) == 0
+
+    # Must NOT raise RuntimeError("functional projection requires preparation before execution")!
+    arena.finalize()
+    assert len(calls) == 1  # Coalesced across num_blocks!
+    for mlp in mlps:
+        assert mlp.gate.finalized is True
+        assert mlp.up.finalized is True
+        assert mlp.down.finalized is True
+        assert mlp.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+        assert mlp._overlap_workspace is None
+        assert mlp._overlap_owner is None
+        assert mlp._overlap_handle is None
+
+    # Repeat for PreparedMamba on a plain PreparationSession with deferred QuantizedProjection.
+    _patch_mamba_cpu(monkeypatch, sm121=True, active_sms=48)
+    monkeypatch.setattr(mamba, "QuantizedProjection", _DeferredQuantizedProjection)
+    monkeypatch.setattr(
+        mamba,
+        "prepare_projection",
+        lambda src,
+        w,
+        out,
+        *,
+        session,
+        name,
+        activation_mode,
+        workspace: _DeferredQuantizedProjection(
+            src, w, out, session=session, name=name, workspace=workspace
+        ),
+    )
+    arena_m = ScratchArena("cpu", overlap=True)
+    plain_m = _FakeSession(autotune=True)
+    cfg, mw, state, meta, _, _ = _make_mamba_fixtures(16, 16, mode="decode")
+    blks = []
+    for idx in range(num_blocks):
+        blk = mamba.PreparedMamba(
+            mw,
+            torch.zeros((16, cfg.hidden), dtype=torch.bfloat16),
+            state,
+            meta,
+            cfg,
+            mode="decode",
+            session=plain_m,
+            name=f"q_mamba_{idx}",
+            workspace=arena_m,
+        )
+        blks.append(blk)
+    for blk in blks:
+        blk.functional(session=plain_m)
+    arena_m.finalize()
+    assert len(calls) == 2
+    for blk in blks:
+        assert blk.input_gate.finalized is True
+        assert blk.input_xbc_dt.finalized is True
+        assert blk.output.finalized is True
+        assert blk.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+        assert blk._overlap_workspace is None
+        assert blk._overlap_owner is None
+        assert blk._overlap_handle is None

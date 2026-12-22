@@ -35,6 +35,7 @@ OVERLAP_SCHEDULE_OVERLAPPED = "overlapped"
 OVERLAP_SCHEDULES = (OVERLAP_SCHEDULE_SERIAL, OVERLAP_SCHEDULE_OVERLAPPED)
 
 MAMBA_OVERLAP_RACE_MAX_TOKENS = 64
+DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS = 64
 
 _OVERLAP_OPERATION = "nemotron_h.projection_overlap"
 _OVERLAP_WORKLOAD_VERSION = 1
@@ -375,15 +376,20 @@ def validate_overlap_output_close(
     if not torch.isfinite(output).all():
         raise AssertionError("projection overlap candidate produced non-finite output")
     ref0, ref_max_jitter, ref_l2_jitter, ref_scale = reference_stats
-    if ref_max_jitter == 0.0:
-        torch.testing.assert_close(output, ref0, rtol=rtol, atol=atol)
-        return
     cand_atol_cap = max(2.0 * float(atol), 2.0 * float(rtol) * ref_scale)
     cand_l2_cap = max(float(rtol), 0.02)
-    eff_atol = min(max(float(atol), 2.0 * ref_max_jitter), cand_atol_cap)
+    eff_atol = (
+        float(atol)
+        if ref_max_jitter == 0.0
+        else min(max(float(atol), 2.0 * ref_max_jitter), cand_atol_cap)
+    )
     torch.testing.assert_close(output, ref0, rtol=rtol, atol=eff_atol)
     cand_l2 = _relative_l2(output, ref0)
-    max_l2 = min(max(float(rtol), 3.0 * ref_l2_jitter), cand_l2_cap)
+    max_l2 = (
+        cand_l2_cap
+        if ref_max_jitter == 0.0
+        else min(max(float(rtol), 3.0 * ref_l2_jitter), cand_l2_cap)
+    )
     if cand_l2 > max_l2:
         raise AssertionError(
             f"projection overlap candidate rel_l2={cand_l2:.6f} exceeds "
@@ -562,7 +568,7 @@ def select_projection_overlap(
             all_producers = (*wrapped_producers, *wrapped_holdouts)
             for idx, prod in enumerate(all_producers):
                 samples = []
-                repeat = 2 if idx == 0 else 1
+                repeat = 2
                 for sample_idx in range(repeat):
                     prod()
                     reset_fn()
@@ -726,7 +732,6 @@ class ProjectionOverlapTuning:
 
     def schedule_callback(self, session, *, workspace=None) -> None:
         """Schedule a counted finalizer so tuning executes once after every binding finalizes."""
-        self._total_callbacks += 1
 
         def _on_finalized() -> None:
             self._seen_callbacks += 1
@@ -734,9 +739,15 @@ class ProjectionOverlapTuning:
                 self.tune(session, coordinator=getattr(session, "_coordinator", None))
 
         if isinstance(session, RecordedPreparationSession):
+            self._total_callbacks += 1
             session.register_finalizer(_on_finalized)
         elif isinstance(workspace, ScratchArena):
+            self._total_callbacks += 1
             workspace.register_finalizer(_on_finalized)
+        else:
+            raise TypeError(
+                "projection overlap scheduling requires RecordedPreparationSession or ScratchArena"
+            )
 
     def _grouped_entries(
         self,
@@ -1069,11 +1080,11 @@ def mark_projection_overlap_functional(session, handle, *, workspace=None) -> No
     if handle is None or not session_autotune_enabled(session):
         return
     registry = _session_overlap_registry(session, create=False)
-    if registry is not None and isinstance(session, RecordedPreparationSession):
+    if registry is not None:
         registry.schedule_callback(session, workspace=workspace)
 
 
-def tune_projection_overlaps(
+def _tune_projection_overlaps(
     session,
     *,
     coordinator=None,
@@ -1092,7 +1103,7 @@ def tune_projection_overlaps(
     )
 
 
-def projection_overlap_report(session) -> list[dict[str, object]]:
+def _projection_overlap_report(session) -> list[dict[str, object]]:
     """Return the recorded overlap-tuning selections for ``session``."""
     registry = _session_overlap_registry(session, create=False)
     return [] if registry is None else registry.report

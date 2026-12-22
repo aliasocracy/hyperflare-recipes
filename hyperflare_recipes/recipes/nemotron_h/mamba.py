@@ -160,6 +160,7 @@ class PreparedMamba:
         self._conv_slot_dtype = metadata.convolution_slots.dtype
         self._overlap_owner = None
         self._overlap_handle = None
+        self._overlap_workspace = None
         self._trial_state = None
         self._trial_records = None
         self.concurrent_gate = None
@@ -190,6 +191,7 @@ class PreparedMamba:
             )
             if autotune_overlap:
                 self._overlap_owner = overlap_owner
+                self._overlap_workspace = workspace
                 self._trial_state = state
                 self._trial_records = records
                 self.overlap_schedule = default_schedule
@@ -251,7 +253,9 @@ class PreparedMamba:
             self.reduce.functional(session=session)
         self.norm.functional(session=session, dynamic_live=True)
         if self._overlap_handle is not None:
-            mark_projection_overlap_functional(session, self._overlap_handle)
+            mark_projection_overlap_functional(
+                session, self._overlap_handle, workspace=self._overlap_workspace
+            )
         return self
 
     def apply_overlap_schedule(self, schedule: str) -> None:
@@ -268,6 +272,7 @@ class PreparedMamba:
         self.overlap_schedule = schedule
         self._overlap_owner = None
         self._overlap_handle = None
+        self._overlap_workspace = None
         self._trial_state = None
         self._trial_records = None
 
