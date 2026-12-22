@@ -1687,7 +1687,7 @@ class _SingleRankCoordinator:
 _SINGLE_RANK_COORDINATOR = _SingleRankCoordinator()
 
 
-def _session_schedule_cache(session) -> dict[SharedExpertScheduleKey, dict[str, object]]:
+def _session_schedule_cache(session) -> dict[tuple[object, ...], dict[str, object]]:
     cache = getattr(session, "_shared_expert_schedule_cache", None)
     if cache is None:
         cache = {}
@@ -1768,7 +1768,8 @@ def collect_shared_expert_schedule_plans(
         if act_plan is not None:
             plans.append(("shared_act", act_plan))
         act_quant = getattr(down_proj, "act_plan", None) if down_proj is not None else None
-        if act_quant is not None:
+        down_qplan = getattr(down_proj, "quantizer_plan", None) if down_proj is not None else None
+        if act_quant is not None and act_quant is not down_qplan:
             plans.append(("shared_act_quant", act_quant))
     return tuple(plans)
 
@@ -1949,11 +1950,36 @@ def _schedule_signature(key: SharedExpertScheduleKey, signature_kind: str) -> Gr
     )
 
 
+def _schedule_session_cache_key(
+    key: SharedExpertScheduleKey,
+    schedule_candidates: tuple[str, ...],
+    *,
+    cache_policy: str,
+    numerics: str,
+    rtol: float,
+    atol: float,
+    plan_digest: str,
+) -> tuple[object, ...]:
+    return (
+        key,
+        schedule_candidates,
+        str(cache_policy),
+        str(numerics),
+        float(rtol),
+        float(atol),
+        str(plan_digest),
+    )
+
+
 def _schedule_forward_names(
-    key: SharedExpertScheduleKey, schedule_candidates: Sequence[str]
+    key: SharedExpertScheduleKey,
+    schedule_candidates: Sequence[str],
+    *,
+    plan_digest: str = "",
 ) -> dict[str, str]:
+    payload = {"geometry": key.to_geometry(), "plan_digest": str(plan_digest)}
     key_digest = hashlib.sha256(
-        json.dumps(key.to_geometry(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
     return {
         schedule: f"shared-expert-{schedule}-{key.rows}-{key_digest}"
@@ -2012,6 +2038,7 @@ def select_shared_expert_schedule(
     rtol: float = 2e-2,
     atol: float = 2e-2,
     _precompiled: tuple[dict[str, object], dict[str, object]] | None = None,
+    _plan_digest: str | None = None,
 ) -> dict[str, object]:
     """Select a ``ConcurrentSharedExpert`` overlap schedule via ``race_compositions``.
 
@@ -2032,9 +2059,22 @@ def select_shared_expert_schedule(
             "session_cache_hit": False,
         }
 
+    eff_plan_digest = child_plans_digest(plans) if _plan_digest is None else str(_plan_digest)
+    cache_key = _schedule_session_cache_key(
+        key,
+        schedule_candidates,
+        cache_policy=cache_policy,
+        numerics=numerics,
+        rtol=rtol,
+        atol=atol,
+        plan_digest=eff_plan_digest,
+    )
     session_cache = _session_schedule_cache(session)
-    cached = session_cache.get(key)
+    cached = session_cache.get(cache_key)
     if cached is not None:
+        assert cached["implementation"] in schedule_candidates, (
+            f"cached schedule {cached['implementation']!r} not in {schedule_candidates!r}"
+        )
         return {**cached, "session_cache_hit": True}
 
     if build_candidate_forward is None or output_tensor is None:
@@ -2053,7 +2093,7 @@ def select_shared_expert_schedule(
 
     reset_fn = partial(output_tensor.fill_, float("nan")) if reset_output is None else reset_output
     signature = _schedule_signature(key, signature_kind)
-    forward_names = _schedule_forward_names(key, schedule_candidates)
+    forward_names = _schedule_forward_names(key, schedule_candidates, plan_digest=eff_plan_digest)
     owns_compiled = _precompiled is None
     forwards = (
         {
@@ -2220,7 +2260,7 @@ def select_shared_expert_schedule(
         expected_outputs.clear()
 
     record = dict(chosen)
-    session_cache[key] = record
+    session_cache[cache_key] = record
     return {**record, "session_cache_hit": False}
 
 
@@ -2266,7 +2306,9 @@ class SharedExpertScheduleTuning:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
 
-    def _grouped_entries(self) -> list[tuple[SharedExpertScheduleKey, list[_ScheduleTargetEntry]]]:
+    def _grouped_entries(
+        self,
+    ) -> list[tuple[SharedExpertScheduleKey, str, list[_ScheduleTargetEntry]]]:
         groups: dict[tuple[SharedExpertScheduleKey, str], list[_ScheduleTargetEntry]] = {}
         for entry in self._entries:
             plan_sig = "" if entry.plan_signature is None else str(entry.plan_signature())
@@ -2281,26 +2323,10 @@ class SharedExpertScheduleTuning:
                         f"{bucket[0].default_schedule!r} vs {entry.default_schedule!r}"
                     )
                 bucket.append(entry)
-        by_static: dict[SharedExpertScheduleKey, int] = {}
-        for static_key, _ in groups:
-            by_static[static_key] = by_static.get(static_key, 0) + 1
-        resolved: list[tuple[SharedExpertScheduleKey, list[_ScheduleTargetEntry]]] = []
-        for (static_key, plan_sig), entries in groups.items():
-            if by_static[static_key] > 1 and plan_sig:
-                sig_dict = dict(static_key.routed_signature)
-                sig_dict["child_plans_digest"] = plan_sig
-                eff_key = SharedExpertScheduleKey(
-                    hidden=static_key.hidden,
-                    sh_intermediate=static_key.sh_intermediate,
-                    routed_signature=_normalize_routed_signature(sig_dict),
-                    rows=static_key.rows,
-                    active_sms=static_key.active_sms,
-                    split_down=static_key.split_down,
-                )
-            else:
-                eff_key = static_key
-            resolved.append((eff_key, entries))
-        return resolved
+        return [
+            (static_key, plan_sig, entries)
+            for (static_key, plan_sig), entries in groups.items()
+        ]
 
     def tune(
         self,
@@ -2316,7 +2342,7 @@ class SharedExpertScheduleTuning:
         self._entries.clear()
         if not session_autotune_enabled(session):
             report = []
-            for key, entries in grouped:
+            for key, _plan_sig, entries in grouped:
                 default_schedule = entries[0].default_schedule
                 for entry in entries:
                     entry.apply_schedule(default_schedule)
@@ -2347,21 +2373,39 @@ class SharedExpertScheduleTuning:
                 list[_ScheduleTargetEntry],
                 SharedExpertScheduleTrial | None,
                 dict[str, str],
+                str,
+                tuple[object, ...],
+                tuple[str, ...],
             ]
         ] = []
         by_device_forwards: dict[torch.device, dict[str, Callable[[], None]]] = {}
         by_device_signatures: dict[torch.device, dict[str, GraphSignature]] = {}
+        by_device_resident_bytes: dict[torch.device, int] = {}
         captured_by_device: dict[torch.device, tuple[dict[str, object], dict[str, object]]] = {}
 
         try:
-            for key, entries in grouped:
-                if key in session_cache:
-                    prepared_groups.append((key, entries, None, {}))
-                    continue
+            for key, plan_sig, entries in grouped:
                 rep = entries[0]
-                trial = rep.make_trial()
                 schedule_candidates = _validate_schedule_candidates(key, rep.default_schedule, None)
-                forward_names = _schedule_forward_names(key, schedule_candidates)
+                trial = rep.make_trial()
+                eff_plan_digest = plan_sig if plan_sig else child_plans_digest(trial.plans)
+                cache_key = _schedule_session_cache_key(
+                    key,
+                    schedule_candidates,
+                    cache_policy=cache_policy,
+                    numerics=trial.numerics,
+                    rtol=trial.rtol,
+                    atol=trial.atol,
+                    plan_digest=eff_plan_digest,
+                )
+                if cache_key in session_cache:
+                    prepared_groups.append(
+                        (key, entries, None, {}, eff_plan_digest, cache_key, schedule_candidates)
+                    )
+                    continue
+                forward_names = _schedule_forward_names(
+                    key, schedule_candidates, plan_digest=eff_plan_digest
+                )
                 signature = _schedule_signature(key, trial.signature_kind)
                 device = trial.output_tensor.device
                 is_cuda = device.type == "cuda"
@@ -2381,11 +2425,16 @@ class SharedExpertScheduleTuning:
                     torch.cuda.synchronize(device)
                 dev_forwards = by_device_forwards.setdefault(device, {})
                 dev_signatures = by_device_signatures.setdefault(device, {})
+                by_device_resident_bytes[device] = (
+                    by_device_resident_bytes.get(device, 0) + int(trial.resident_bytes)
+                )
                 for schedule in schedule_candidates:
                     name = forward_names[schedule]
                     dev_forwards[name] = trial.build_candidate_forward(schedule)
                     dev_signatures[name] = signature
-                prepared_groups.append((key, entries, trial, forward_names))
+                prepared_groups.append(
+                    (key, entries, trial, forward_names, eff_plan_digest, cache_key, schedule_candidates)
+                )
 
             # Batch AOT forward compilation across groups outside _tuning_clocks() and
             # composition_race_session() so CompilePool runs once and clock locks are not held.
@@ -2416,10 +2465,14 @@ class SharedExpertScheduleTuning:
                     session, coordinator=race_coordinator, cache_policy=cache_policy
                 ) as race_session,
             ):
-                for key, entries, trial, forward_names in prepared_groups:
+                for key, entries, trial, forward_names, eff_plan_digest, cache_key, schedule_candidates in prepared_groups:
                     rep = entries[0]
                     if trial is None:
-                        chosen = {**session_cache[key], "session_cache_hit": True}
+                        cached = session_cache[cache_key]
+                        assert cached["implementation"] in schedule_candidates, (
+                            f"cached schedule {cached['implementation']!r} not in {schedule_candidates!r}"
+                        )
+                        chosen = {**cached, "session_cache_hit": True}
                     else:
                         dev_graphs, dev_compiled = captured_by_device[trial.output_tensor.device]
                         group_graphs = {
@@ -2442,7 +2495,7 @@ class SharedExpertScheduleTuning:
                             coordinator=coordinator,
                             cache_policy=cache_policy,
                             cache_root=cache_root,
-                            resident_bytes=trial.resident_bytes,
+                            resident_bytes=by_device_resident_bytes[trial.output_tensor.device],
                             race_session=race_session,
                             signature_kind=trial.signature_kind,
                             numerics=trial.numerics,
@@ -2452,6 +2505,7 @@ class SharedExpertScheduleTuning:
                             rtol=trial.rtol,
                             atol=trial.atol,
                             _precompiled=(group_graphs, group_compiled),
+                            _plan_digest=eff_plan_digest,
                         )
                     for entry in entries:
                         entry.apply_schedule(str(chosen["implementation"]))

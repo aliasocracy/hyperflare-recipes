@@ -457,6 +457,7 @@ def test_select_shared_expert_schedule_races_caches_and_cleans_up(monkeypatch, s
         default_schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
         session=session,
         build_candidate_forward=lambda name: (_ for _ in ()).throw(AssertionError("cache hit expected")),
+        plans=plans,
         output_tensor=output_buf,
         produce_inputs=producers,
     )
@@ -1800,3 +1801,212 @@ def test_to_geometry_value_preserves_duplicate_pair_keys():
     assert eo._to_geometry_value(unique_pairs) == {"a": 1, "b": 2}
     dup_pairs = (("a", 1), ("a", 2))
     assert eo._to_geometry_value(dup_pairs) == (("a", 1), ("a", 2))
+
+
+def test_session_cache_key_respects_candidates_params_and_plans(monkeypatch):
+    """Round-3 Should Fix 1: narrowed candidates or changed cache_policy/numerics/rtol/atol/plans must miss session cache."""
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    key = eo.SharedExpertScheduleKey(
+        hidden=16, sh_intermediate=32, routed_signature="cache-param-test", rows=4, active_sms=48
+    )
+    out = torch.zeros((4, 16), dtype=torch.bfloat16)
+    plans_a = (("p", _FakePlan("plan_a")),)
+    plans_b = (("p", _FakePlan("plan_b")),)
+    events = _install_fake_race_harness(
+        monkeypatch,
+        winner={
+            0: SHARED_EXPERT_SCHEDULE_SERIAL,
+            1: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+            2: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+            3: SHARED_EXPERT_SCHEDULE_SERIAL,
+            4: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+            5: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+            6: SHARED_EXPERT_SCHEDULE_SERIAL,
+        },
+    )
+    session = SimpleNamespace(autotune=True, autotune_effort="default")
+
+    def _run(**overrides):
+        kwargs = dict(
+            key=key,
+            default_schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+            session=session,
+            build_candidate_forward=lambda s: (lambda: out.fill_(1.0)),
+            plans=plans_a,
+            output_tensor=out,
+            produce_inputs=(lambda: None,),
+        )
+        kwargs.update(overrides)
+        return select_shared_expert_schedule(**kwargs)
+
+    # 1. Full candidate set caches "serial".
+    r1 = _run()
+    assert r1["implementation"] == SHARED_EXPERT_SCHEDULE_SERIAL
+    assert r1["session_cache_hit"] is False
+
+    # 2. Narrowed candidates excluding "serial" MUST miss cache and NEVER return "serial".
+    r2 = _run(
+        candidates=(
+            SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+            SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+        )
+    )
+    assert r2["session_cache_hit"] is False
+    assert r2["implementation"] == SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE
+
+    # 3. Changing cache_policy, numerics, rtol, atol, or plans MUST each miss session cache.
+    for diff_kwargs in (
+        {"cache_policy": "warm"},
+        {"numerics": "custom-numerics-v2"},
+        {"rtol": 1e-2},
+        {"atol": 1e-2},
+        {"plans": plans_b},
+    ):
+        res = _run(**diff_kwargs)
+        assert res["session_cache_hit"] is False, f"expected cache miss for {diff_kwargs}"
+
+    assert len(events["race_calls"]) == 7
+
+    # 4. Repeating the exact first call hits the session cache.
+    r_hit = _run(build_candidate_forward=lambda s: (_ for _ in ()).throw(AssertionError("hit expected")))
+    assert r_hit["session_cache_hit"] is True
+    assert r_hit["implementation"] == SHARED_EXPERT_SCHEDULE_SERIAL
+
+
+def test_registry_geometry_is_catalog_independent_and_aggregates_resident_bytes(monkeypatch):
+    """Round-3 Should Fix 1 & Nit 1: geometry stays pure across single vs multi-cohort tune(), forward names/cache separate by plan_digest, and resident_bytes aggregates per device."""
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    static_key = eo.SharedExpertScheduleKey(
+        hidden=16, sh_intermediate=32, routed_signature="catalog-indep", rows=4, active_sms=48
+    )
+    plan_a = (("p", _FakePlan("plan_a")),)
+    plan_b = (("p", _FakePlan("plan_b")),)
+    digest_a = eo.child_plans_digest(plan_a)
+    digest_b = eo.child_plans_digest(plan_b)
+    assert digest_a != digest_b
+
+    # Pass 1: single cohort (plan_a only).
+    events_single = _install_fake_race_harness(monkeypatch, winner=SHARED_EXPERT_SCHEDULE_SERIAL)
+    sess1 = SimpleNamespace(autotune=True, autotune_effort="default")
+    out1 = torch.zeros((4, 16), dtype=torch.bfloat16)
+    eo.register_shared_expert_schedule_target(
+        sess1,
+        key=static_key,
+        default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+        apply_schedule=lambda s: None,
+        make_trial=lambda: eo.SharedExpertScheduleTrial(
+            build_candidate_forward=lambda s: (lambda: out1.fill_(1.0)),
+            plans=plan_a,
+            output_tensor=out1,
+            produce_inputs=(lambda: None,),
+            resident_bytes=1024,
+        ),
+        plan_signature=lambda: digest_a,
+    )
+    rep1 = eo.tune_shared_expert_schedules(sess1)
+    assert len(rep1) == 1
+    geom_single = events_single["race_calls"][0][1]["geometry"]
+    names_single = set(events_single["capture_calls"][0][0])
+    assert "child_plans_digest" not in geom_single["routed_signature"]
+
+    # Pass 2: two cohorts sharing static_key (plan_a and plan_b) in one tune() pass.
+    events_multi = _install_fake_race_harness(
+        monkeypatch,
+        winner={0: SHARED_EXPERT_SCHEDULE_SERIAL, 1: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE},
+    )
+    sess2 = SimpleNamespace(autotune=True, autotune_effort="default")
+    out2a = torch.zeros((4, 16), dtype=torch.bfloat16)
+    out2b = torch.zeros((4, 16), dtype=torch.bfloat16)
+    applied_a, applied_b = [], []
+    eo.register_shared_expert_schedule_target(
+        sess2,
+        key=static_key,
+        default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+        apply_schedule=applied_a.append,
+        make_trial=lambda: eo.SharedExpertScheduleTrial(
+            build_candidate_forward=lambda s: (lambda: out2a.fill_(1.0)),
+            plans=plan_a,
+            output_tensor=out2a,
+            produce_inputs=(lambda: None,),
+            resident_bytes=1024,
+        ),
+        plan_signature=lambda: digest_a,
+    )
+    eo.register_shared_expert_schedule_target(
+        sess2,
+        key=static_key,
+        default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+        apply_schedule=applied_b.append,
+        make_trial=lambda: eo.SharedExpertScheduleTrial(
+            build_candidate_forward=lambda s: (lambda: out2b.fill_(1.0)),
+            plans=plan_b,
+            output_tensor=out2b,
+            produce_inputs=(lambda: None,),
+            resident_bytes=2048,
+        ),
+        plan_signature=lambda: digest_b,
+    )
+    rep2 = eo.tune_shared_expert_schedules(sess2)
+    assert len(rep2) == 2
+    assert applied_a == [SHARED_EXPERT_SCHEDULE_SERIAL]
+    assert applied_b == [SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE]
+    # Geometry is identical and catalog-independent across single-cohort and multi-cohort runs!
+    assert events_multi["race_calls"][0][1]["geometry"] == geom_single
+    assert events_multi["race_calls"][1][1]["geometry"] == geom_single
+    # ForwardCache names for plan_a match Pass 1 exactly, and plan_b gets 3 distinct names (6 total).
+    names_multi = set(events_multi["capture_calls"][0][0])
+    assert len(names_multi) == 6
+    assert names_single.issubset(names_multi)
+    # Aggregate per-device resident_bytes (1024 + 2048 = 3072) reported to race_compositions.
+    assert events_multi["race_calls"][0][1]["resident_bytes"] == 3072
+    assert events_multi["race_calls"][1][1]["resident_bytes"] == 3072
+
+    # Pass 3 in sess2: registering plan_a again hits sess2's session cache with ZERO new races.
+    applied_a2 = []
+    eo.register_shared_expert_schedule_target(
+        sess2,
+        key=static_key,
+        default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+        apply_schedule=applied_a2.append,
+        make_trial=lambda: eo.SharedExpertScheduleTrial(
+            build_candidate_forward=lambda s: (_ for _ in ()).throw(AssertionError("hit expected")),
+            plans=plan_a,
+            output_tensor=out2a,
+            produce_inputs=(lambda: None,),
+            resident_bytes=1024,
+        ),
+        plan_signature=lambda: digest_a,
+    )
+    rep3 = eo.tune_shared_expert_schedules(sess2)
+    assert rep3[0]["session_cache_hit"] is True
+    assert applied_a2 == [SHARED_EXPERT_SCHEDULE_SERIAL]
+    assert len(events_multi["race_calls"]) == 2
+
+
+def test_collect_shared_expert_schedule_plans_dedups_aliased_act_plan():
+    """Round-3 Nit 2: when down_projection.quantizer_plan is down_projection.act_plan, do not append duplicate entry."""
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    shared_act_q = _FakePlan("fused_act_down_q")
+    down_proj = SimpleNamespace(
+        plan=_FakePlan("down"),
+        quantizer_plan=shared_act_q,
+        act_plan=shared_act_q,
+    )
+    shared = SimpleNamespace(
+        up_projection=SimpleNamespace(plan=_FakePlan("up")),
+        down_projection=down_proj,
+        activation_plan=None,
+    )
+    plans = eo.collect_shared_expert_schedule_plans(
+        router_projection=SimpleNamespace(plan=_FakePlan("rproj")),
+        router_role="routing",
+        router=SimpleNamespace(plan=_FakePlan("route")),
+        experts=SimpleNamespace(plan=_FakePlan("exp")),
+        shared=shared,
+    )
+    roles = [role for role, _ in plans]
+    assert "shared_down_quantizer" in roles
+    assert "shared_act_quant" not in roles

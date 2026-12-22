@@ -272,6 +272,7 @@ def test_select_shared_expert_schedule_live_race_compositions_cuda(split_down, t
             build_candidate_forward=lambda _s: (_ for _ in ()).throw(
                 AssertionError("session cache miss")
             ),
+            plans=block.plans,
             output_tensor=output_buf,
             produce_inputs=producers,
         )
