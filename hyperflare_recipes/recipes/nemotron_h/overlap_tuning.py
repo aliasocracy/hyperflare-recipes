@@ -303,13 +303,18 @@ def _overlap_session_cache_key(
 
 
 def _forward_names(
-    key: ProjectionOverlapKey, candidates: tuple[str, ...], *, plan_digest: str
+    key: ProjectionOverlapKey,
+    candidates: tuple[str, ...],
+    *,
+    plan_digest: str,
+    group_identity: str | None = None,
 ) -> dict[str, str]:
-    sig_hash = hashlib.sha256(
-        f"{key.kind}:{key.rows}:{key.hidden}:{key.active_sms}:{key.signature}:{plan_digest}".encode(
-            "utf-8"
-        )
-    ).hexdigest()[:12]
+    payload = (
+        group_identity
+        if group_identity is not None
+        else f"{key.kind}:{key.rows}:{key.hidden}:{key.active_sms}:{key.signature}:{plan_digest}"
+    )
+    sig_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
     return {
         schedule: f"overlap_{key.kind}_{key.rows}_{sig_hash}_{schedule}"
         for schedule in candidates
@@ -437,6 +442,8 @@ def select_projection_overlap(
     _precompiled: tuple[dict[str, object], dict[str, object]] | None = None,
     _plan_digest: str | None = None,
     _resident_bytes: int | None = None,
+    _forward_names_override: dict[str, str] | None = None,
+    _skip_session_cache: bool = False,
 ) -> dict[str, object]:
     """Select ``serial`` vs ``overlapped`` via ``race_compositions`` under cold-L2 timing."""
     schedule_candidates = _validate_candidates(default_schedule, candidates)
@@ -468,7 +475,7 @@ def select_projection_overlap(
         plan_digest=eff_plan_digest,
     )
     session_cache = _session_overlap_cache(session)
-    cached = session_cache.get(cache_key)
+    cached = None if _skip_session_cache else session_cache.get(cache_key)
     if cached is not None:
         assert cached["implementation"] in schedule_candidates, (
             f"cached schedule {cached['implementation']!r} not in {schedule_candidates!r}"
@@ -498,8 +505,10 @@ def select_projection_overlap(
         if trial.reset_output is None
         else trial.reset_output
     )
-    forward_names = _forward_names(
-        key, schedule_candidates, plan_digest=eff_plan_digest
+    forward_names = (
+        _forward_names(key, schedule_candidates, plan_digest=eff_plan_digest)
+        if _forward_names_override is None
+        else _forward_names_override
     )
     owns_compiled = _precompiled is None
     graphs: dict[str, object] = {} if owns_compiled else _precompiled[0]
@@ -712,21 +721,29 @@ def _estimate_group_trial_bytes(
     return max(1, int(key.rows) * int(key.hidden) * 12)
 
 
+@dataclass(frozen=True)
+class _OverlapGroup:
+    key: ProjectionOverlapKey
+    plan_sig: str
+    entries: tuple[_OverlapTargetEntry, ...]
+    group_identity: str | None
+    all_ranks_cached: bool
+    estimated_bytes: int
+
+
 def _batch_overlap_groups(
-    items: list[tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]],
+    items: list[tuple[int, _OverlapGroup]],
     *,
     budget_bytes: int = _OVERLAP_TUNING_BATCH_BYTES,
-) -> list[list[tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]]]:
+) -> list[list[tuple[int, _OverlapGroup]]]:
     """Partition cache-miss overlap groups into deterministic memory-bounded capture batches."""
     limit = max(1, int(budget_bytes))
-    batches: list[
-        list[tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]]
-    ] = []
-    current: list[tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]] = []
+    batches: list[list[tuple[int, _OverlapGroup]]] = []
+    current: list[tuple[int, _OverlapGroup]] = []
     used = 0
     for item in items:
-        _, key, _, entries = item
-        size = _estimate_group_trial_bytes(key, entries[0])
+        _, group = item
+        size = max(1, int(group.estimated_bytes))
         if current and used + size > limit:
             batches.append(current)
             current, used = [], 0
@@ -805,6 +822,12 @@ class ProjectionOverlapTuning:
 
     def schedule_callback(self, session, *, workspace=None, coordinator=None) -> None:
         """Schedule a counted finalizer so tuning executes once after every binding finalizes."""
+        is_recorded = isinstance(session, RecordedPreparationSession)
+        is_arena = not is_recorded and isinstance(workspace, ScratchArena)
+        if not is_recorded and not is_arena:
+            raise TypeError(
+                "projection overlap scheduling requires RecordedPreparationSession or ScratchArena"
+            )
         if coordinator is not None:
             if self._coordinator is not None and self._coordinator is not coordinator:
                 raise ValueError(
@@ -822,40 +845,147 @@ class ProjectionOverlapTuning:
                 )
                 self.tune(session, coordinator=eff_coordinator)
 
-        if isinstance(session, RecordedPreparationSession):
-            self._total_callbacks += 1
+        self._total_callbacks += 1
+        if is_recorded:
             session.register_finalizer(_on_finalized)
-        elif isinstance(workspace, ScratchArena):
-            self._total_callbacks += 1
-            workspace.register_finalizer(_on_finalized)
         else:
-            raise TypeError(
-                "projection overlap scheduling requires RecordedPreparationSession or ScratchArena"
-            )
+            workspace.register_finalizer(_on_finalized)
 
     def _grouped_entries(
         self,
-    ) -> list[tuple[ProjectionOverlapKey, str, list[_OverlapTargetEntry]]]:
-        groups: dict[tuple[ProjectionOverlapKey, str], list[_OverlapTargetEntry]] = {}
-        for entry in self._entries:
+        *,
+        dist_coordinator=None,
+        session_cache: dict[tuple[object, ...], dict[str, object]] | None = None,
+        cache_policy: str = "cold",
+    ) -> list[_OverlapGroup]:
+        entries_list = list(self._entries)
+        local_plan_sigs: list[str] = []
+        local_cache_hits: list[bool] = []
+        local_bytes: list[int] = []
+        local_static_geoms: list[tuple[str, int, int, str]] = []
+        for entry in entries_list:
             plan_sig = (
                 "" if entry.plan_signature is None else str(entry.plan_signature())
             )
-            bucket_key = (entry.key, plan_sig)
-            bucket = groups.get(bucket_key)
+            schedule_candidates = _validate_candidates(entry.default_schedule, None)
+            pre_key = (
+                None
+                if session_cache is None
+                else _static_session_cache_key(
+                    entry.key,
+                    plan_sig,
+                    entry,
+                    schedule_candidates,
+                    cache_policy=cache_policy,
+                )
+            )
+            local_plan_sigs.append(plan_sig)
+            local_cache_hits.append(
+                pre_key is not None
+                and session_cache is not None
+                and pre_key in session_cache
+            )
+            local_bytes.append(_estimate_group_trial_bytes(entry.key, entry))
+            local_static_geoms.append(
+                (entry.key.kind, entry.key.rows, entry.key.hidden, entry.key.signature)
+            )
+
+        if dist_coordinator is None:
+            groups: dict[tuple[ProjectionOverlapKey, str], list[int]] = {}
+            for i, entry in enumerate(entries_list):
+                bucket_key = (entry.key, local_plan_sigs[i])
+                bucket = groups.get(bucket_key)
+                if bucket is None:
+                    groups[bucket_key] = [i]
+                else:
+                    if (
+                        entries_list[bucket[0]].default_schedule
+                        != entry.default_schedule
+                    ):
+                        raise ValueError(
+                            f"conflicting default overlap schedules for {entry.key}: "
+                            f"{entries_list[bucket[0]].default_schedule!r} vs {entry.default_schedule!r}"
+                        )
+                    bucket.append(i)
+            return [
+                _OverlapGroup(
+                    key=static_key,
+                    plan_sig=plan_sig,
+                    entries=tuple(entries_list[i] for i in idxs),
+                    group_identity=None,
+                    all_ranks_cached=all(local_cache_hits[i] for i in idxs),
+                    estimated_bytes=max(local_bytes[i] for i in idxs),
+                )
+                for (static_key, plan_sig), idxs in groups.items()
+            ]
+
+        import torch.distributed as dist
+
+        local_meta = [
+            (
+                local_static_geoms[i],
+                entries_list[i].key.active_sms,
+                local_plan_sigs[i],
+                local_cache_hits[i],
+                local_bytes[i],
+                entries_list[i].default_schedule,
+            )
+            for i in range(len(entries_list))
+        ]
+        ranks = [None] * len(dist_coordinator.ranks)
+        dist.all_gather_object(ranks, local_meta, group=dist_coordinator.group)
+        expected_order = [(item[0], item[5]) for item in local_meta]
+        if any(
+            [(item[0], item[5]) for item in rank_meta] != expected_order
+            for rank_meta in ranks
+        ):
+            raise ValueError(
+                "ranks declared different projection overlap geometries or default schedules"
+            )
+
+        cross_groups: dict[
+            tuple[tuple[str, int, int, str], tuple[int, ...], tuple[str, ...]],
+            list[int],
+        ] = {}
+        for i, entry in enumerate(entries_list):
+            cross_sms = tuple(int(rank_meta[i][1]) for rank_meta in ranks)
+            cross_plans = tuple(str(rank_meta[i][2]) for rank_meta in ranks)
+            bucket_key = (local_static_geoms[i], cross_sms, cross_plans)
+            bucket = cross_groups.get(bucket_key)
             if bucket is None:
-                groups[bucket_key] = [entry]
+                cross_groups[bucket_key] = [i]
             else:
-                if bucket[0].default_schedule != entry.default_schedule:
+                if entries_list[bucket[0]].default_schedule != entry.default_schedule:
                     raise ValueError(
                         f"conflicting default overlap schedules for {entry.key}: "
-                        f"{bucket[0].default_schedule!r} vs {entry.default_schedule!r}"
+                        f"{entries_list[bucket[0]].default_schedule!r} vs {entry.default_schedule!r}"
                     )
-                bucket.append(entry)
-        return [
-            (static_key, plan_sig, entries)
-            for (static_key, plan_sig), entries in groups.items()
-        ]
+                bucket.append(i)
+
+        result: list[_OverlapGroup] = []
+        for (static_geom, cross_sms, cross_plans), idxs in cross_groups.items():
+            first = idxs[0]
+            group_identity = json.dumps(
+                {
+                    "geom": list(static_geom),
+                    "active_sms": list(cross_sms),
+                    "plans": list(cross_plans),
+                },
+                sort_keys=True,
+            )
+            all_cached = all(bool(rank_meta[i][3]) for rank_meta in ranks for i in idxs)
+            max_bytes = max(int(rank_meta[i][4]) for rank_meta in ranks for i in idxs)
+            result.append(
+                _OverlapGroup(
+                    key=entries_list[first].key,
+                    plan_sig=local_plan_sigs[first],
+                    entries=tuple(entries_list[i] for i in idxs),
+                    group_identity=group_identity,
+                    all_ranks_cached=all_cached,
+                    estimated_bytes=max_bytes,
+                )
+            )
+        return result
 
     def tune(
         self,
@@ -868,21 +998,21 @@ class ProjectionOverlapTuning:
     ) -> list[dict[str, object]]:
         if not self._entries:
             return []
-        grouped = self._grouped_entries()
-        self._entries.clear()
 
         replica = getattr(session, "tuning_replica", None)
         skip_replica = replica is not None and getattr(replica, "index", 0) != 0
         if not session_autotune_enabled(session) or skip_replica:
+            grouped = self._grouped_entries()
+            self._entries.clear()
             report = []
-            for key, _plan_sig, entries in grouped:
-                default_schedule = entries[0].default_schedule
-                for entry in entries:
+            for group in grouped:
+                default_schedule = group.entries[0].default_schedule
+                for entry in group.entries:
                     entry.apply_schedule(default_schedule)
                 report.append(
                     {
-                        "geometry": key.to_geometry(),
-                        "targets": len(entries),
+                        "geometry": group.key.to_geometry(),
+                        "targets": len(group.entries),
                         "implementation": default_schedule,
                         "source": "default",
                         "cache_hits": 0,
@@ -904,32 +1034,40 @@ class ProjectionOverlapTuning:
             _SINGLE_RANK_COORDINATOR if dist_coordinator is None else dist_coordinator
         )
         session_cache = _session_overlap_cache(session)
+        grouped = self._grouped_entries(
+            dist_coordinator=dist_coordinator,
+            session_cache=session_cache,
+            cache_policy=cache_policy,
+        )
+        self._entries.clear()
 
         ordered_report: list[dict[str, object] | None] = [None] * len(grouped)
-        miss_items: list[
-            tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]
-        ] = []
-        for idx, (key, plan_sig, entries) in enumerate(grouped):
-            rep = entries[0]
+        miss_items: list[tuple[int, _OverlapGroup]] = []
+        for idx, group in enumerate(grouped):
+            rep = group.entries[0]
             schedule_candidates = _validate_candidates(rep.default_schedule, None)
             pre_cache_key = _static_session_cache_key(
-                key,
-                plan_sig,
+                group.key,
+                group.plan_sig,
                 rep,
                 schedule_candidates,
                 cache_policy=cache_policy,
             )
-            if pre_cache_key is not None and pre_cache_key in session_cache:
+            if (
+                group.all_ranks_cached
+                and pre_cache_key is not None
+                and pre_cache_key in session_cache
+            ):
                 chosen = {**session_cache[pre_cache_key], "session_cache_hit": True}
-                for entry in entries:
+                for entry in group.entries:
                     entry.apply_schedule(str(chosen["implementation"]))
                 ordered_report[idx] = {
-                    "geometry": key.to_geometry(),
-                    "targets": len(entries),
+                    "geometry": group.key.to_geometry(),
+                    "targets": len(group.entries),
                     **chosen,
                 }
             else:
-                miss_items.append((idx, key, plan_sig, entries))
+                miss_items.append((idx, group))
 
         if miss_items:
             storage = active_core_storage()
@@ -963,13 +1101,14 @@ class ProjectionOverlapTuning:
                     gc.collect()
                     if any_cuda:
                         torch.cuda.empty_cache()
+
         report = [item for item in ordered_report if item is not None]
         self._report.extend(report)
         return report
 
     def _tune_batch(
         self,
-        batch: list[tuple[int, ProjectionOverlapKey, str, list[_OverlapTargetEntry]]],
+        batch: list[tuple[int, _OverlapGroup]],
         *,
         session,
         session_cache: dict[tuple[object, ...], dict[str, object]],
@@ -983,8 +1122,7 @@ class ProjectionOverlapTuning:
         prepared_groups: list[
             tuple[
                 int,
-                ProjectionOverlapKey,
-                list[_OverlapTargetEntry],
+                _OverlapGroup,
                 ProjectionOverlapTrial | None,
                 dict[str, str],
                 str,
@@ -1001,36 +1139,38 @@ class ProjectionOverlapTuning:
         prepared_trials: list[ProjectionOverlapTrial] = []
         used_cuda = False
         try:
-            for idx, key, plan_sig, entries in batch:
-                rep = entries[0]
+            for idx, group in batch:
+                rep = group.entries[0]
                 schedule_candidates = _validate_candidates(rep.default_schedule, None)
-                pre_cache_key = _static_session_cache_key(
-                    key,
-                    plan_sig,
-                    rep,
-                    schedule_candidates,
-                    cache_policy=cache_policy,
-                )
-                if pre_cache_key is not None and pre_cache_key in session_cache:
-                    prepared_groups.append(
-                        (
-                            idx,
-                            key,
-                            entries,
-                            None,
-                            {},
-                            plan_sig,
-                            pre_cache_key,
-                            schedule_candidates,
-                        )
+                if dist_coordinator is None:
+                    pre_cache_key = _static_session_cache_key(
+                        group.key,
+                        group.plan_sig,
+                        rep,
+                        schedule_candidates,
+                        cache_policy=cache_policy,
                     )
-                    continue
+                    if pre_cache_key is not None and pre_cache_key in session_cache:
+                        prepared_groups.append(
+                            (
+                                idx,
+                                group,
+                                None,
+                                {},
+                                group.plan_sig,
+                                pre_cache_key,
+                                schedule_candidates,
+                            )
+                        )
+                        continue
                 trial = rep.make_trial()
                 eff_plan_digest = (
-                    plan_sig if plan_sig else child_plans_digest(trial.plans)
+                    group.plan_sig
+                    if group.plan_sig
+                    else child_plans_digest(trial.plans)
                 )
                 cache_key = _overlap_session_cache_key(
-                    key,
+                    group.key,
                     schedule_candidates,
                     cache_policy=cache_policy,
                     numerics=trial.numerics,
@@ -1038,13 +1178,12 @@ class ProjectionOverlapTuning:
                     atol=trial.atol,
                     plan_digest=eff_plan_digest,
                 )
-                if cache_key in session_cache:
+                if dist_coordinator is None and cache_key in session_cache:
                     del trial
                     prepared_groups.append(
                         (
                             idx,
-                            key,
-                            entries,
+                            group,
                             None,
                             {},
                             eff_plan_digest,
@@ -1057,9 +1196,12 @@ class ProjectionOverlapTuning:
                     trial.prepare_state()
                     prepared_trials.append(trial)
                 forward_names = _forward_names(
-                    key, schedule_candidates, plan_digest=eff_plan_digest
+                    group.key,
+                    schedule_candidates,
+                    plan_digest=eff_plan_digest,
+                    group_identity=group.group_identity,
                 )
-                signature = _overlap_signature(key, trial.signature_kind)
+                signature = _overlap_signature(group.key, trial.signature_kind)
                 device = trial.output_tensor.device
                 is_cuda = device.type == "cuda"
                 producers = tuple(trial.produce_inputs)
@@ -1088,8 +1230,7 @@ class ProjectionOverlapTuning:
                 prepared_groups.append(
                     (
                         idx,
-                        key,
-                        entries,
+                        group,
                         trial,
                         forward_names,
                         eff_plan_digest,
@@ -1118,15 +1259,14 @@ class ProjectionOverlapTuning:
 
             for (
                 idx,
-                key,
-                entries,
+                group,
                 trial,
                 forward_names,
                 eff_plan_digest,
                 cache_key,
                 schedule_candidates,
             ) in prepared_groups:
-                rep = entries[0]
+                rep = group.entries[0]
                 if trial is None:
                     cached = session_cache[cache_key]
                     chosen = {**cached, "session_cache_hit": True}
@@ -1143,7 +1283,7 @@ class ProjectionOverlapTuning:
                         name: dev_compiled[name] for name in forward_names.values()
                     }
                     chosen = select_projection_overlap(
-                        key=key,
+                        key=group.key,
                         default_schedule=rep.default_schedule,
                         session=session,
                         trial=trial,
@@ -1157,12 +1297,14 @@ class ProjectionOverlapTuning:
                         _resident_bytes=by_device_resident_bytes[
                             trial.output_tensor.device
                         ],
+                        _forward_names_override=forward_names,
+                        _skip_session_cache=(dist_coordinator is not None),
                     )
-                for entry in entries:
+                for entry in group.entries:
                     entry.apply_schedule(str(chosen["implementation"]))
                 ordered_report[idx] = {
-                    "geometry": key.to_geometry(),
-                    "targets": len(entries),
+                    "geometry": group.key.to_geometry(),
+                    "targets": len(group.entries),
                     **chosen,
                 }
         finally:

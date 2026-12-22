@@ -1935,3 +1935,238 @@ def test_explicit_coordinator_forwarding_and_mamba_verify_ring_length_key(monkey
     assert sig_short["ring_length"] == int(records_short[0].shape[2])
     assert sig_long["ring_length"] == int(records_long[0].shape[2])
     assert m_short._overlap_handle.key != m_long._overlap_handle.key
+
+
+def test_schedule_callback_validates_target_before_setting_coordinator_and_rejects_conflict():
+    registry = overlap_tuning.ProjectionOverlapTuning()
+    coord_a = object()
+    coord_b = object()
+    plain_session = _FakeSession(autotune=True)
+
+    # Invalid target (plain session + workspace=None) must raise TypeError WITHOUT mutating _coordinator.
+    with pytest.raises(TypeError, match="RecordedPreparationSession or ScratchArena"):
+        registry.schedule_callback(plain_session, workspace=None, coordinator=coord_a)
+    assert registry._coordinator is None
+    assert registry._total_callbacks == 0
+
+    # Valid registration sets _coordinator; conflicting coordinator raises ValueError without incrementing.
+    rec_session = _FakeRecordedSession(autotune_effort="default")
+    registry.schedule_callback(rec_session, coordinator=coord_a)
+    assert registry._coordinator is coord_a
+    assert registry._total_callbacks == 1
+    with pytest.raises(ValueError, match="conflicting coordinators"):
+        registry.schedule_callback(rec_session, coordinator=coord_b)
+    assert registry._coordinator is coord_a
+    assert registry._total_callbacks == 1
+
+
+def test_draft_mlp_overlap_key_includes_world_size(monkeypatch):
+    import json
+
+    _patch_draft_mlp_cpu(monkeypatch, sm121=True, active_sms=48)
+    hidden, inter, tokens = 16, 32, 32
+    weights = (
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
+        torch.randn((hidden, inter), dtype=torch.bfloat16) * 0.1,
+    )
+    arena = ScratchArena("cpu", overlap=True)
+    s1 = _FakeRecordedSession(autotune_effort="default")
+    mlp1 = dflash.DraftMLP(
+        weights,
+        torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        session=s1,
+        name="ws1",
+        workspace=arena,
+    )
+    s2 = _FakeRecordedSession(autotune_effort="default")
+    coord2 = SimpleNamespace(ranks=(0, 1))
+    mlp2 = dflash.DraftMLP(
+        weights,
+        torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        session=s2,
+        name="ws2",
+        workspace=arena,
+        coordinator=coord2,
+    )
+    assert mlp1._overlap_handle is not None and mlp2._overlap_handle is not None
+    assert json.loads(mlp1._overlap_handle.key.signature)["world_size"] == 1
+    assert json.loads(mlp2._overlap_handle.key.signature)["world_size"] == 2
+    assert mlp1._overlap_handle.key != mlp2._overlap_handle.key
+
+
+def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monkeypatch):
+    import threading
+    import torch.distributed as dist
+
+    gather_lock = threading.Lock()
+    gather_ready = threading.Barrier(2)
+    gather_slot: list[object] = [None, None]
+    same_slot: list[object] = [None, None]
+
+    def fake_all_gather_object(output_list, obj, group=None):
+        rank = group["rank"]
+        with gather_lock:
+            gather_slot[rank] = obj
+        gather_ready.wait()
+        output_list[0] = gather_slot[0]
+        output_list[1] = gather_slot[1]
+        gather_ready.wait()
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_object)
+
+    class _TwoRankCoordinator:
+        def __init__(self, rank: int, trace: list[tuple[str, object]]):
+            self.rank = rank
+            self.ranks = (0, 1)
+            self.group = {"rank": rank}
+            self.trace = trace
+
+        def barrier(self, name: str, ranks) -> None:
+            self.trace.append(("barrier", name))
+            gather_ready.wait()
+
+        def same_on_every_rank(self, value) -> bool:
+            self.trace.append(("same", value))
+            with gather_lock:
+                same_slot[self.rank] = value
+            gather_ready.wait()
+            ok = same_slot[0] == same_slot[1]
+            gather_ready.wait()
+            return ok
+
+    _patch_race_harness(
+        monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_OVERLAPPED
+    )
+    orig_capture = overlap_tuning.capture_forwards
+    per_rank_captures: dict[int, list[tuple[str, ...]]] = {0: [], 1: []}
+
+    def spy_capture(forwards, signatures, *, coordinator=None, **kwargs):
+        if coordinator is not None:
+            per_rank_captures[coordinator.rank].append(tuple(sorted(forwards.keys())))
+        return orig_capture(forwards, signatures, coordinator=coordinator, **kwargs)
+
+    monkeypatch.setattr(overlap_tuning, "capture_forwards", spy_capture)
+
+    traces: dict[int, list[tuple[str, object]]] = {0: [], 1: []}
+    make_counts: dict[int, int] = {0: 0, 1: 0}
+    bound_w1: dict[int, dict[int, str]] = {0: {}, 1: {}}
+    bound_w2: dict[int, dict[int, str]] = {0: {}, 1: {}}
+    errors: list[BaseException] = []
+
+    def run_rank(rank: int) -> None:
+        try:
+            session = _FakeRecordedSession(autotune_effort="default")
+            coord = _TwoRankCoordinator(rank, traces[rank])
+            registry = overlap_tuning._session_overlap_registry(session, create=True)
+            assert registry is not None
+
+            active_sms = 48 if rank == 0 else 44
+            plan_sigs = ("p0", "p0") if rank == 0 else ("p0", "p1")
+
+            def register_wave(bound_map: dict[int, str]) -> None:
+                for idx in range(2):
+                    key = make_projection_overlap_key(
+                        kind="mamba_input_gate",
+                        rows=16,
+                        hidden=16,
+                        signature={"mode": "decode", "layer_kind": "split"},
+                        active_sms=active_sms,
+                    )
+
+                    def make_trial_fn(i=idx):
+                        make_counts[rank] += 1
+                        src = torch.zeros((4, 16), dtype=torch.bfloat16)
+                        out = torch.zeros((4, 16), dtype=torch.bfloat16)
+                        pat = torch.full((4, 16), 0.1 * (i + 1), dtype=torch.bfloat16)
+                        return ProjectionOverlapTrial(
+                            build_candidate_forward=lambda _s: (lambda: out.copy_(src)),
+                            plans=(),
+                            output_tensor=out,
+                            produce_inputs=(lambda p=pat, s=src: s.copy_(p),),
+                            resident_bytes=285 << 20,
+                            numerics="bf16-mamba-gate-overlap-v1",
+                        )
+
+                    registry.register(
+                        key=key,
+                        default_schedule=OVERLAP_SCHEDULE_SERIAL,
+                        make_trial=make_trial_fn,
+                        apply_schedule=lambda sched, i=idx: bound_map.__setitem__(
+                            i, sched
+                        ),
+                        plan_signature=lambda ps=plan_sigs[idx]: ps,
+                        numerics="bf16-mamba-gate-overlap-v1",
+                        estimated_trial_bytes=285 << 20,
+                    )
+
+            # Pre-seed rank 0 session_cache for entry 0 ONLY (divergent cache state!).
+            if rank == 0:
+                key0 = make_projection_overlap_key(
+                    kind="mamba_input_gate",
+                    rows=16,
+                    hidden=16,
+                    signature={"mode": "decode", "layer_kind": "split"},
+                    active_sms=48,
+                )
+                pre_key0 = overlap_tuning._overlap_session_cache_key(
+                    key0,
+                    overlap_tuning.OVERLAP_SCHEDULES,
+                    cache_policy="cold",
+                    numerics="bf16-mamba-gate-overlap-v1",
+                    rtol=overlap_tuning.DEFAULT_OVERLAP_RTOL,
+                    atol=overlap_tuning.DEFAULT_OVERLAP_ATOL,
+                    plan_digest="p0",
+                )
+                overlap_tuning._session_overlap_cache(session)[pre_key0] = {
+                    "implementation": OVERLAP_SCHEDULE_SERIAL,
+                    "source": "cached",
+                    "cache_hits": 1,
+                    "benchmarked_candidates": 0,
+                    "rejected_candidates": 0,
+                    "coverage": {},
+                }
+
+            # Wave 1: divergent active_sms, plan_sig, and session_cache -> both ranks race 2 batches identically!
+            register_wave(bound_w1[rank])
+            rep1 = registry.tune(session, coordinator=coord)
+            assert len(rep1) == 2
+
+            # Wave 2: both ranks now hit session_cache -> 0 make_trial() calls and 0 new collectives!
+            before_makes = make_counts[rank]
+            register_wave(bound_w2[rank])
+            rep2 = registry.tune(session, coordinator=coord)
+            assert len(rep2) == 2
+            assert make_counts[rank] == before_makes
+            assert all(item["session_cache_hit"] is True for item in rep2)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_rank, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+        assert not t.is_alive(), "multi-rank alignment test deadlocked!"
+    assert not errors, errors
+
+    assert len(per_rank_captures[0]) == 2
+    assert per_rank_captures[0] == per_rank_captures[1]
+    assert traces[0] == traces[1]
+    assert make_counts == {0: 2, 1: 2}
+    assert (
+        bound_w1[0]
+        == bound_w1[1]
+        == {
+            0: OVERLAP_SCHEDULE_OVERLAPPED,
+            1: OVERLAP_SCHEDULE_OVERLAPPED,
+        }
+    )
+    assert (
+        bound_w2[0]
+        == bound_w2[1]
+        == {
+            0: OVERLAP_SCHEDULE_OVERLAPPED,
+            1: OVERLAP_SCHEDULE_OVERLAPPED,
+        }
+    )

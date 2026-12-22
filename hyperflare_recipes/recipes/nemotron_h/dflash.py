@@ -517,6 +517,15 @@ class DraftMLP:
                             "recipe": "nemotron_h",
                             "cls": "DraftMLP",
                             "intermediate": self._intermediate,
+                            "world_size": (
+                                int(len(coordinator.ranks))
+                                if (coordinator is not None and hasattr(coordinator, "ranks"))
+                                else (
+                                    int(getattr(runtime, "world_size", 1))
+                                    if runtime is not None
+                                    else 1
+                                )
+                            ),
                             "gate_format": weight_format_signature(gate),
                             "up_format": weight_format_signature(up),
                         },
