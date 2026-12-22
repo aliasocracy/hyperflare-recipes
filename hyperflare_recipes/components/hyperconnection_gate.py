@@ -507,6 +507,13 @@ def supports_triton_gate(
     *,
     allow_triton_gate: bool = True,
 ) -> bool:
+    """Default-heuristic Triton gate eligibility (``--autotune-effort off``).
+
+    On SM121 this caps default Triton selection at ``rank <= 320``. When
+    preparation-time tuning is enabled, ``HYPERCONNECTION_GATE_CONTRACT`` opens
+    larger ``rank % 32 == 0`` shapes (such as ``H=3072, R=384`` and ``H=4096,
+    R=512``) through ``_supports_tunable_triton_gate_geometry``.
+    """
     return (
         allow_triton_gate
         and rows >= 64

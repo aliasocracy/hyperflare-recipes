@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import gc
 import os
+import weakref
 
 import pytest
 import torch
@@ -172,7 +175,7 @@ def test_combine_norm_contract_cuda_parity_inplace_and_aot(
         session.declare((
             plan.request(
                 name="cn",
-                prepare_call=lambda st: bench.call(st, gain),
+                prepare_call=lambda st: replace(bench.call(st, gain), owners=()),
                 benchmark_call=lambda st: bench.call(st, gain),
             ),
         ))
@@ -273,7 +276,7 @@ def test_tiled_combine_down_contract_cuda_parity_aot_and_cudagraph(
         session.declare((
             plan.request(
                 name="tiled",
-                prepare_call=lambda st: bench.call(st, gain, down_w),
+                prepare_call=lambda st: replace(bench.call(st, gain, down_w), owners=()),
                 benchmark_call=lambda st: bench.call(st, gain, down_w),
             ),
         ))
@@ -373,7 +376,7 @@ def test_tiled_combine_down_pc_40sm_portability_cuda():
             session.declare((
                 plan.request(
                     name="tiled_40sm",
-                    prepare_call=lambda st: bench.call(st, gain, down_w),
+                    prepare_call=lambda st: replace(bench.call(st, gain, down_w), owners=()),
                     benchmark_call=lambda st: bench.call(st, gain, down_w),
                 ),
             ))
@@ -417,3 +420,99 @@ def test_tiled_combine_down_pc_40sm_portability_cuda():
                 torch.testing.assert_close(cg_bot, out_bot, rtol=0.0, atol=0.0)
                 assert sm_tr["min_compute_sms"] == 1 + int(tactic[3])
                 assert "clamp_largest_axis" in pol_tr.values()
+
+
+def test_combine_norm_fuse_mlp_b12x_winner_runtime_and_owner_release_cuda(monkeypatch):
+    """Verify COMBINE_NORM_CONTRACT(fuse_mlp=True) with a ('b12x',) winner and owner-free priming on GB10."""
+    device = _require_sm12x()
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+    from hyperflare_recipes.components.native_operator import NativeConfig
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    rows, hidden, lowrank = 1024, 2048, 256
+    res_w = 4 * hidden
+    gen = torch.Generator(device="cpu").manual_seed(7701)
+    priming_state = torch.zeros((rows, res_w), dtype=torch.bfloat16, device=device)
+    state = (torch.randn((rows, res_w), generator=gen) * 0.2).bfloat16().to(device).contiguous()
+    block = (torch.randn((rows, hidden), generator=gen) * 0.2).bfloat16().to(device).contiguous()
+    inj = (torch.randn((rows, 4), generator=gen) * 0.5).bfloat16().to(device).contiguous()
+    gain = (1.0 + torch.randn((res_w,), generator=gen) * 0.05).float().to(device).contiguous()
+
+    ref_c, ref_n, _ = _ref_combine_norm_fp32(state, block, inj, gain, hidden=hidden, eps=1e-6)
+
+    def _make_pair():
+        s0 = hc_mod.HyperconnectionScratch.allocate(rows, device, lowrank=lowrank, hidden_size=hidden)
+        s1 = hc_mod.HyperconnectionScratch.allocate(rows, device, lowrank=lowrank, hidden_size=hidden)
+        first = hc_mod.PreparedHyperconnection.__new__(hc_mod.PreparedHyperconnection)
+        first.tokens = rows
+        first.hidden_size = hidden
+        first.lowrank = lowrank
+        first.injection = s0.injection_logits
+        first.plans = {}
+        first.scratch = s0
+        fol = hc_mod.PreparedHyperconnection.__new__(hc_mod.PreparedHyperconnection)
+        fol.tokens = rows
+        fol.hidden_size = hidden
+        fol.lowrank = lowrank
+        fol.eps = 1e-6
+        fol.injection = s1.injection_logits
+        fol.norm_gain = gain
+        fol.down = type("Down", (), {"weight": torch.zeros((lowrank + 16, res_w), dtype=torch.bfloat16, device=device)})()
+        fol.gate = type("Gate", (), {"supports_from_combined": False})()
+        fol.scratch = s1
+        return first, fol
+
+    refs = []
+    orig_ctor = hc_mod.CombineNormBenchmarkInputs
+
+    def _tracked_ctor(*args, **kwargs):
+        obj = orig_ctor(*args, **kwargs)
+        refs.append(weakref.ref(obj))
+        return obj
+
+    monkeypatch.setattr(hc_mod, "CombineNormBenchmarkInputs", _tracked_ctor)
+    orig_tactics = hc_comb._combine_norm_tactics
+    monkeypatch.setattr(hc_comb, "_combine_norm_tactics", lambda q, d: (("b12x",),))
+    try:
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="test-hc-cn-fuse-mlp-b12x-winner",
+            workload_schema="test-hc-cn-fuse-mlp-b12x-winner",
+            numerical_policy="bf16",
+            autotune_effort="default",
+        ) as session:
+            first, fol = _make_pair()
+            first.prepare_combine_norm(
+                fol,
+                priming_state=priming_state,
+                session=session,
+                name="cn_b12x_win",
+                fuse_mlp=True,
+                allow_triton_combine_norm=True,
+                allow_combine_mix=False,
+            )
+            session.tune(show_progress=False)
+            gc.collect()
+            plan = first._combine_norm_mlp_tuned["plan"]
+            assert not getattr(plan.prepared, "owners", ())
+            assert all(r() is None for r in refs)
+            assert first._triton_combine_norm_mlp is None
+            assert "combine_norm" not in first.plans
+            assert first._combine_norm_mlp_tuned["plan"].prepared.selection.config == NativeConfig(("b12x",))
+
+            seen_scratch = []
+            orig_exec = hc_comb._execute_combine_norm_tuned
+
+            def _spy_exec(*args):
+                seen_scratch.append((tuple(args[8].shape), args[9]))
+                return orig_exec(*args)
+
+            monkeypatch.setattr(hc_comb, "_execute_combine_norm_tuned", _spy_exec)
+            out_c, out_n = first.combine_norm_runtime(state, block, inj)
+            torch.cuda.synchronize(device)
+            assert seen_scratch == [((1,), False)]
+            torch.testing.assert_close(out_c, ref_c, rtol=1e-2, atol=2e-2)
+            torch.testing.assert_close(out_n, ref_n, rtol=2e-2, atol=2e-2)
+    finally:
+        monkeypatch.setattr(hc_comb, "_combine_norm_tactics", orig_tactics)

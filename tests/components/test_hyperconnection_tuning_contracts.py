@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import ast
+import gc
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +50,10 @@ class _FakeCudaTensor:
             start, stop, step = item.indices(self.shape[0])
             rows = len(range(start, stop, step))
             return _FakeCudaTensor((rows, *self.shape[1:]), dtype=self.dtype)
+        if isinstance(item, tuple) and all(isinstance(s, slice) for s in item):
+            dims = [len(range(*s.indices(dim))) for s, dim in zip(item, self.shape)]
+            dims.extend(self.shape[len(item):])
+            return _FakeCudaTensor(tuple(dims), dtype=self.dtype)
         raise TypeError(f"unsupported fake slice {item!r}")
 
 
@@ -251,9 +257,13 @@ def test_tiled_combine_down_materialize_rejects_infeasible_non_default_pc_and_fa
 
     monkeypatch.setattr(
         hc_comb,
-        "compile_tiled_combine_down_triton",
-        lambda payload, tactic, ordinal: {
-            "pc": fake_pc,
+        "compile_tiled_combine_down_pc_triton",
+        lambda payload, tactic, ordinal: {"pc": fake_pc},
+    )
+    monkeypatch.setattr(
+        hc_comb,
+        "compile_tiled_combine_down_pc_shared_triton",
+        lambda payload, ordinal: {
             "lockstep": fake_lockstep,
             "reduce": fake_red,
             "reduce_fallback": fake_red_fb,
@@ -406,15 +416,43 @@ def test_prepare_combine_norm_effort_off_vs_default_wiring(monkeypatch):
     assert first_off._triton_combine_norm is not None
     assert "combine_norm" not in first_off.plans
 
-    # Case 2: Same shape with effort="default" unlocks TILED_COMBINE_DOWN_CONTRACT (racing lockstep vs b12x).
+    # Case 2a: Same mid-size SM121 shape (tokens=2048 < 4096) with effort="default" stays on
+    # COMBINE_NORM_CONTRACT instead of hijacking into TILED_COMBINE_DOWN_CONTRACT(write_normalized=True),
+    # keeping Triton _combine_norm_512 + UnquantizedProjection + staged in_place_carry available.
     first_def, fol_def, prim_def = _make_pair(2048, 2048, 256)
     first_def.prepare_combine_norm(
         fol_def, priming_state=prim_def, session=SimpleNamespace(autotune_effort="default"),
         name="cn_def", fuse_mlp=False, allow_triton_combine_norm=True, allow_combine_mix=True,
     )
-    assert first_def.has_combine_mix is True
-    assert first_def._tiled_combine_down_tuned is not None
-    assert first_def._tiled_combine_down_tuned["plan"].contract is hc_comb.TILED_COMBINE_DOWN_CONTRACT
+    assert first_def.has_combine_mix is False
+    assert first_def._combine_norm_tuned is not None
+    assert first_def._combine_norm_tuned["plan"].contract is hc_comb.COMBINE_NORM_CONTRACT
+    assert "combine_norm" not in first_def.plans
+
+    # Case 2b: SM121 tokens=4096, lowrank=320 with supports_from_combined=True enters
+    # TILED_COMBINE_DOWN_CONTRACT(write_normalized=False) under both effort="off" and "default".
+    tiled_def, fol_tiled, prim_tiled = _make_pair(4096, 2560, 320, supports_fc=True)
+    tiled_def.prepare_combine_norm(
+        fol_tiled, priming_state=prim_tiled, session=SimpleNamespace(autotune_effort="default"),
+        name="tiled_4096_def", fuse_mlp=False, allow_triton_combine_norm=True, allow_combine_mix=True,
+    )
+    assert tiled_def.has_combine_mix is True
+    assert tiled_def._triton_tiled_combine_down_no_norm is not None
+    assert tiled_def._triton_tiled_combine_down_no_norm["plan"].contract is hc_comb.TILED_COMBINE_DOWN_CONTRACT
+    assert tiled_def._triton_tiled_combine_down_no_norm["query"].write_normalized is False
+    assert not hasattr(tiled_def, "_tiled_combine_down_tuned")
+
+    # Case 2c: SM120 tokens=4096 (below supports_tiled_combine_down 4097 floor) stays on COMBINE_NORM_CONTRACT.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    sm120_cn, fol_120, prim_120 = _make_pair(4096, 2560, 320)
+    sm120_cn.prepare_combine_norm(
+        fol_120, priming_state=prim_120, session=SimpleNamespace(autotune_effort="default"),
+        name="cn_sm120_4096", fuse_mlp=False, allow_triton_combine_norm=True, allow_combine_mix=True,
+    )
+    assert sm120_cn.has_combine_mix is False
+    assert sm120_cn._combine_norm_tuned is not None
+    assert sm120_cn._combine_norm_tuned["plan"].contract is hc_comb.COMBINE_NORM_CONTRACT
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
 
     # Case 3: SM121 tokens=1024, H=2048, fuse_mlp=True, allow_combine_mix=False:
     # effort="off" stays on b12x hc.plan; effort="default" declares COMBINE_NORM_CONTRACT.
@@ -447,6 +485,21 @@ def test_prepare_combine_norm_effort_off_vs_default_wiring(monkeypatch):
     )
     finalizers[-1]()
     assert cn_def._triton_combine_norm_mlp is cn_def._combine_norm_mlp_tuned
+    assert "combine_norm" not in cn_def.plans
+
+    # Simulate autotuner choosing ("b12x",) on fuse_mlp=True: clears _triton_combine_norm_mlp
+    # without putting a COMBINE_NORM_CONTRACT Plan into self.plans["combine_norm"].
+    object.__setattr__(
+        plan_obj,
+        "_prepared",
+        SimpleNamespace(
+            closed=False,
+            selection=SimpleNamespace(config=NativeConfig(("b12x",))),
+            scratch=(),
+        ),
+    )
+    finalizers[-1]()
+    assert cn_def._triton_combine_norm_mlp is None
     assert "combine_norm" not in cn_def.plans
 
 
@@ -487,3 +540,298 @@ def test_hyperconnection_contracts_have_distinct_compile_keys():
             for dev in (sm121, sm120):
                 keys = [ck for ck, _cfg in hc_comb.TILED_COMBINE_DOWN_CONTRACT.choices(q, dev)]
                 assert len(keys) == len(set(keys))
+
+
+def test_tiled_combine_down_sm120_excludes_pc_and_pc_jobs_dedup_shared_kernels():
+    sm120 = _dev((12, 0), 170)
+    sm121 = _dev((12, 1), 48)
+    q = hc_comb.TiledCombineDownQuery(
+        tokens=4096, hidden=2560, lowrank=320, down_rows=336,
+        has_next_injection=True, write_normalized=False,
+    )
+    sm120_tactics = [cfg.tactic for _, cfg in hc_comb.TILED_COMBINE_DOWN_CONTRACT.choices(q, sm120)]
+    assert sm120_tactics == [("lockstep", 32, 128)]
+
+    sm121_pc_configs = [
+        cfg for _, cfg in hc_comb.TILED_COMBINE_DOWN_CONTRACT.choices(q, sm121)
+        if cfg.tactic[0] == "pc"
+    ]
+    assert len(sm121_pc_configs) == 3
+    plan = hc_comb.plan_tiled_combine_down(q, device=torch.device("cuda:0"))
+    detected = SimpleNamespace(ordinal=0, identity=sm121)
+    shared_jobs = set()
+    pc_jobs = set()
+    for cfg in sm121_pc_configs:
+        jobs = plan._compile_jobs(cfg, detected)
+        assert len(jobs) == 2
+        pc_jobs.add((jobs[0].factory, jobs[0].args[1:]))
+        shared_jobs.add((jobs[1].factory, jobs[1].args[1:]))
+    assert len(pc_jobs) == 3
+    assert len(shared_jobs) == 1
+
+
+def test_launch_combine_norm_plan_skips_mlp_scratch_when_apply_mlp_fuse_false(monkeypatch):
+    seen_scratch_shapes = []
+
+    def fake_exec(
+        state, block, proj, gate, inj, gain, combined, normalized, scratch, apply_mlp_fuse, handle
+    ):
+        del state, block, proj, gate, inj, gain, combined, normalized, handle
+        seen_scratch_shapes.append((tuple(scratch.shape), apply_mlp_fuse))
+
+    monkeypatch.setattr(hc_comb, "_execute_combine_norm_tuned", fake_exec)
+    query = hc_comb.CombineNormQuery(tokens=8, hidden=512, streams=4, fuse_mlp=True)
+    fake_plan = SimpleNamespace(
+        handle=7,
+        prepared=SimpleNamespace(selection=SimpleNamespace(config=NativeConfig(("b12x",)))),
+    )
+    state = torch.zeros((8, 4 * 512), dtype=torch.bfloat16)
+    block = torch.zeros((8, 512), dtype=torch.bfloat16)
+    inj = torch.zeros((8, 4), dtype=torch.bfloat16)
+    gain = torch.ones((4 * 512,), dtype=torch.float32)
+    scratch_layout = (((16384,), torch.uint8),)
+
+    hc_comb.launch_combine_norm_plan(
+        state, block, inj, gain,
+        plan=fake_plan, query=query, scratch_layout=scratch_layout,
+    )
+    hc_comb.launch_combine_norm_plan(
+        state, block, inj, gain,
+        plan=fake_plan, query=query, scratch_layout=scratch_layout,
+        shared_projected=block, shared_gate=torch.zeros((8, 1), dtype=torch.bfloat16),
+    )
+    assert seen_scratch_shapes == [((1,), False), ((16384,), True)]
+
+
+def test_prepare_combine_norm_priming_has_empty_owners_and_releases_benchmark_fixtures(monkeypatch):
+    """Modeled on tests/preparation/test_tuning.py: verify owners=() and weakref release after session.tune()."""
+    from dataclasses import dataclass
+    from threading import Event
+    from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    @dataclass
+    class _FakeRequest:
+        plan: object
+        name: str
+        prepare_call: object = None
+        benchmark_call: object = None
+        retain_benchmark_call: bool = False
+
+    def _init_session(self, *, device, namespace, **kwargs):
+        self.autotune = kwargs["autotune"]
+        self.prime = kwargs.get("prime", True)
+        self.device = SimpleNamespace(ordinal=0)
+        self.namespace = FrozenMapping(namespace)
+        self._stop = Event()
+        self.compile_workers = 0
+        self.race_budget = kwargs.get("race_budget")
+        self._scratch_limit = kwargs.get("scratch_limit")
+        self._published_owners = {}
+
+    from contextlib import nullcontext
+    from b12x.preparation import MemoryRequirements
+
+    def _prepare_session(self, requests, *, autotune, **kwargs):
+        for request in requests:
+            if autotune and request.benchmark_call is not None:
+                trial = request.benchmark_call(request.plan)
+                if trial.produce is not None:
+                    trial.produce()
+                trial.invoke()
+            request.plan.selection = SimpleNamespace(
+                source="tuned" if autotune else "default",
+                config={"tactic": request.plan.tactic},
+            )
+            call = request.prepare_call(request.plan)
+            if call is not None and self.prime:
+                if call.produce is not None:
+                    call.produce()
+                call.invoke()
+            # Matches b12x PreparationJob._publish retaining prepare_call.owners until plan release.
+            self._published_owners[request.name] = () if call is None else tuple(call.owners)
+        return SimpleNamespace(
+            coverage={}, cache_hits=0, benchmarked_candidates=0, restored_candidates=0,
+            rejected_candidates=0, elapsed_seconds=0.0,
+            parent_cute_compilations=0, parent_triton_compilations=0,
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(PreparationSession, "__init__", _init_session)
+    monkeypatch.setattr(PreparationSession, "prepare", _prepare_session)
+    monkeypatch.setattr(
+        PreparationSession,
+        "candidate_memory_envelope",
+        lambda self, reqs: MemoryRequirements(scratch=(), persistent=()),
+    )
+    monkeypatch.setattr(PreparationSession, "configure_compile_workers", lambda self, count: None)
+    monkeypatch.setattr(PreparationSession, "configure_scratch_limit", lambda self, limit: None)
+    monkeypatch.setattr(PreparationSession, "_check_thread", lambda self: None)
+    monkeypatch.setattr(PreparationSession, "_synchronize", lambda self: None)
+    monkeypatch.setattr(PreparationSession, "close", lambda self: self._published_owners.clear())
+    monkeypatch.setattr("ignition.preparation.host_memory.available_bytes", lambda: 128 << 30)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (24 << 30, 32 << 30))
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    prime_calls = []
+
+    def _make_fake_plan(tactic: tuple, label: str):
+        plan = SimpleNamespace(
+            component_id=f"flare.test_{label}",
+            contract=SimpleNamespace(config_payload=lambda cfg: FrozenMapping(cfg)),
+            tactic=tactic,
+            prepared=SimpleNamespace(selection=SimpleNamespace(config=NativeConfig(tactic))),
+            scratch_specs=lambda: (),
+            run=lambda *a: prime_calls.append(label),
+        )
+        plan.request = lambda **kw: _FakeRequest(plan=plan, **kw)
+        return plan
+
+    class _TrackableCNInputs:
+        def __init__(self, query, dev):
+            self.query = query
+            self.buf = torch.zeros((4,), dtype=torch.bfloat16)
+
+        def call(self, state, norm_gain):
+            return PreparedCall(
+                run=lambda: state.run(
+                    self.buf, self.buf, self.buf, self.buf, self.buf, norm_gain,
+                    self.buf, self.buf, self.buf, self.query.fuse_mlp,
+                ),
+                produce=lambda: None,
+                output=self.buf,
+                owners=(self, norm_gain),
+            )
+
+    class _TrackableTiledInputs:
+        def __init__(self, query, dev):
+            self.query = query
+            self.buf = torch.zeros((4,), dtype=torch.bfloat16)
+
+        def call(self, state, norm_gain, down_weight):
+            return PreparedCall(
+                run=lambda: state.run(
+                    self.buf, self.buf, self.buf, self.buf, self.buf, norm_gain,
+                    down_weight, self.buf, self.buf, self.buf, self.buf, self.buf, self.buf,
+                ),
+                produce=lambda: None,
+                output=self.buf,
+                owners=(self, norm_gain, down_weight),
+            )
+
+    cn_refs = []
+    tiled_refs = []
+
+    def _cn_ctor(q, d):
+        obj = _TrackableCNInputs(q, d)
+        cn_refs.append(weakref.ref(obj))
+        return obj
+
+    def _tiled_ctor(q, d):
+        obj = _TrackableTiledInputs(q, d)
+        tiled_refs.append(weakref.ref(obj))
+        return obj
+
+    monkeypatch.setattr(qwen_hc, "CombineNormBenchmarkInputs", _cn_ctor)
+    monkeypatch.setattr(qwen_hc, "TiledCombineDownBenchmarkInputs", _tiled_ctor)
+    monkeypatch.setattr(qwen_hc, "supports_tiled_combine_down", lambda *a, **kw: kw.get("hidden") == 2560)
+    monkeypatch.setattr(qwen_hc, "supports_tunable_combine_norm", lambda *a, **kw: True)
+    monkeypatch.setattr(qwen_hc, "_device_identity_for_combine", lambda _d: _dev((12, 1), 48))
+    monkeypatch.setattr(qwen_hc, "_combine_norm_default_tactic", lambda q, d: ("triton", False))
+    monkeypatch.setattr(qwen_hc, "_tiled_combine_down_default_tactic", lambda q, d: ("lockstep", 32, 128))
+    monkeypatch.setattr(qwen_hc, "_combine_norm_scratch_bytes", lambda q, t: 0)
+    monkeypatch.setattr(qwen_hc, "_tiled_combine_down_scratch_bytes", lambda q, t: 0)
+    monkeypatch.setattr(
+        qwen_hc,
+        "plan_combine_norm",
+        lambda q, *, device: _make_fake_plan(("triton", False), "cn"),
+    )
+    monkeypatch.setattr(
+        qwen_hc,
+        "plan_tiled_combine_down",
+        lambda q, *, device: _make_fake_plan(("lockstep", 32, 128), "tiled"),
+    )
+
+    def _make_pair(tokens: int, hidden: int, lowrank: int):
+        res_w = 4 * hidden
+        first = object.__new__(qwen_hc.PreparedHyperconnection)
+        first.tokens = tokens
+        first.hidden_size = hidden
+        first.lowrank = lowrank
+        first.injection = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+        first.plans = {}
+        first.scratch = SimpleNamespace(
+            normalized=torch.zeros((tokens, res_w), dtype=torch.bfloat16),
+            block_input=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            injection_logits=torch.zeros((tokens, 4), dtype=torch.bfloat16),
+            gate_workspace=torch.zeros((tokens, res_w), dtype=torch.bfloat16),
+            bottleneck=torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+        )
+        fol = object.__new__(qwen_hc.PreparedHyperconnection)
+        fol.tokens = tokens
+        fol.hidden_size = hidden
+        fol.lowrank = lowrank
+        fol.eps = 1e-6
+        fol.injection = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+        fol.norm_gain = torch.ones((res_w,), dtype=torch.float32)
+        fol.down = SimpleNamespace(weight=torch.zeros((lowrank + 16, res_w), dtype=torch.bfloat16))
+        fol.gate = SimpleNamespace(supports_from_combined=False)
+        fol.scratch = SimpleNamespace(
+            normalized=torch.zeros((tokens, res_w), dtype=torch.bfloat16),
+            bottleneck=torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+        )
+        priming = torch.zeros((tokens, res_w), dtype=torch.bfloat16)
+        return first, fol, priming
+
+    # 1. Under autotune_effort="off": benchmark fixtures must NEVER be allocated, and _published_owners is empty.
+    sess_off = RecordedPreparationSession(
+        device=0,
+        checkpoint="test-hc-owners-off",
+        workload_schema="test-hc-owners",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    )
+    cn_hc, cn_fol, cn_prim = _make_pair(8, 512, 64)
+    cn_hc.prepare_combine_norm(
+        cn_fol, priming_state=cn_prim, session=sess_off,
+        name="cn_off", fuse_mlp=True, allow_triton_combine_norm=True, allow_combine_mix=False,
+    )
+    td_hc, td_fol, td_prim = _make_pair(8, 2560, 320)
+    td_hc.prepare_combine_norm(
+        td_fol, priming_state=td_prim, session=sess_off,
+        name="td_off", fuse_mlp=True, allow_triton_combine_norm=True, allow_combine_mix=True,
+    )
+    sess_off.tune()
+    assert not cn_refs, "effort=off must not allocate CombineNormBenchmarkInputs"
+    assert not tiled_refs, "effort=off must not allocate TiledCombineDownBenchmarkInputs"
+    assert not sess_off._published_owners["cn_off"]
+    assert not sess_off._published_owners["td_off"]
+    sess_off.close()
+
+    # 2. Under autotune_effort="default": benchmark fixtures are created during tuning and freed on tune() exit.
+    sess_def = RecordedPreparationSession(
+        device=0,
+        checkpoint="test-hc-owners-default",
+        workload_schema="test-hc-owners",
+        numerical_policy="bf16",
+        autotune_effort="default",
+    )
+    cn_hc, cn_fol, cn_prim = _make_pair(8, 512, 64)
+    cn_hc.prepare_combine_norm(
+        cn_fol, priming_state=cn_prim, session=sess_def,
+        name="cn_def", fuse_mlp=True, allow_triton_combine_norm=True, allow_combine_mix=False,
+    )
+    td_hc, td_fol, td_prim = _make_pair(8, 2560, 320)
+    td_hc.prepare_combine_norm(
+        td_fol, priming_state=td_prim, session=sess_def,
+        name="td_def", fuse_mlp=True, allow_triton_combine_norm=True, allow_combine_mix=True,
+    )
+    sess_def.tune()
+    gc.collect()
+    assert cn_refs and all(ref() is None for ref in cn_refs), "CombineNormBenchmarkInputs leaked past tune()"
+    assert tiled_refs and all(ref() is None for ref in tiled_refs), "TiledCombineDownBenchmarkInputs leaked past tune()"
+    assert not sess_def._published_owners["cn_def"]
+    assert not sess_def._published_owners["td_def"]
+    sess_def.close()

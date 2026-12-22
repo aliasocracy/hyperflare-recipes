@@ -2844,7 +2844,7 @@ def launch_combine_norm_plan(
     normalized = torch.empty_like(state) if out_normalized is None else out_normalized
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
-    if scratch_layout:
+    if apply_mlp_fuse and scratch_layout:
         scratch_shape, scratch_dtype = scratch_layout[0]
         scratch = torch.empty(scratch_shape, dtype=scratch_dtype, device=state.device)
     else:
@@ -2863,42 +2863,6 @@ def launch_combine_norm_plan(
         plan.handle,
     )
     return combined, normalized
-
-
-def supports_tunable_tiled_combine_down(
-    tokens: int,
-    following_tokens: int,
-    following_lowrank: int,
-    down_weight: torch.Tensor,
-    device: torch.device,
-    *,
-    has_next_injection: bool = False,
-    hidden: int | None = None,
-    streams: int = 4,
-) -> bool:
-    if streams != 4 or down_weight.ndim != 2 or device.type != "cuda":
-        return False
-    cap = torch.cuda.get_device_capability(device)
-    if cap not in ((12, 0), (12, 1)):
-        return False
-    if hidden is None:
-        if down_weight.shape[1] <= 0 or down_weight.shape[1] % streams != 0:
-            return False
-        hidden = down_weight.shape[1] // streams
-    residual_width = streams * hidden
-    min_down_rows = following_lowrank + (streams if has_next_injection else 0)
-    return (
-        tokens >= _SM121_PC_MIN_TOKENS
-        and following_tokens == tokens
-        and hidden > 0
-        and hidden % 512 == 0
-        and following_lowrank >= 64
-        and following_lowrank % 64 == 0
-        and down_weight.dtype == torch.bfloat16
-        and down_weight.is_contiguous()
-        and down_weight.shape[1] == residual_width
-        and down_weight.shape[0] >= min_down_rows
-    )
 
 
 def _pc_n_split_for_out_rows(out_rows: int) -> int | None:
@@ -2966,7 +2930,10 @@ def _tiled_combine_down_legal_tactics(
         bn0 = 128 if query.lowrank >= 128 else 64
         tactics: list[tuple] = [("lockstep", 32, bn0)]
         n_split = _pc_n_split_for_out_rows(query.out_rows) if query.lowrank >= 128 else None
-        if n_split is not None and (device is None or device.sm_count >= 1 + n_split):
+        if n_split is not None and (
+            device is None
+            or (device.compute_capability == (12, 1) and device.sm_count >= 1 + n_split)
+        ):
             tactics.extend(
                 (
                     ("pc", 3, 16, n_split, 36),
@@ -3115,9 +3082,7 @@ def _b12x_tiled_queries_and_configs(query: TiledCombineDownQuery, device: Device
     return (cn_query, cn_config, cn_prog_query), (silu_query, silu_config, silu_prog_query)
 
 
-@program_cache(scope="preparation")
-def compile_tiled_combine_down_triton(payload, tactic, ordinal):
-    query = TiledCombineDownQuery(**dict(payload))
+def _tiled_combine_down_meta_args(query: TiledCombineDownQuery):
     state = torch.empty((query.tokens, query.streams * query.hidden), dtype=torch.bfloat16, device="meta")
     block = torch.empty((query.tokens, query.hidden), dtype=torch.bfloat16, device="meta")
     shared_gate = torch.empty((query.tokens, 1), dtype=torch.bfloat16, device="meta")
@@ -3135,59 +3100,68 @@ def compile_tiled_combine_down_triton(payload, tactic, ordinal):
     inj_out = torch.empty((query.tokens, query.streams), dtype=torch.bfloat16, device="meta")
     cn_head_args = (state, block, block, shared_gate, inj, gain, down_w, combined, aux_out, partial)
     cn_tail_args = (query.tokens, query.streams, 1)
+    return cn_head_args, cn_tail_args, partial, bottleneck, inj_out
+
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_triton(payload, tactic, ordinal):
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, partial, bottleneck, inj_out = _tiled_combine_down_meta_args(query)
     cn_cfg = _TILED_DOWN_CONFIG if query.write_normalized else _TILED_DOWN_NO_NORM_CONFIG
+    _, bm, bn0 = tactic
+    cn_options = _tiled_combine_down_triton_options(query, bm=int(bm), bn0=int(bn0))
+    cn_grid = (triton.cdiv(query.tokens, int(bm)) * query.streams, 1, 1)
+    kernel = (
+        _combine_norm_down_tiled_split4
+        if query.write_normalized
+        else _combine_norm_down_tiled_split4_no_norm
+    )
+    red_options = _tiled_combine_down_reduce_options(query, red_bm=8)
+    red_grid = (triton.cdiv(query.tokens, 8), 1, 1)
 
     with torch.cuda.device(ordinal), compile_only_launches():
-        if tactic[0] == "lockstep":
-            _, bm, bn0 = tactic
-            cn_options = _tiled_combine_down_triton_options(query, bm=int(bm), bn0=int(bn0))
-            cn_grid = (triton.cdiv(query.tokens, int(bm)) * query.streams, 1, 1)
-            kernel = (
-                _combine_norm_down_tiled_split4
-                if query.write_normalized
-                else _combine_norm_down_tiled_split4_no_norm
+        try:
+            cn_prog = launch_triton(
+                kernel.fn,
+                cn_grid,
+                *cn_head_args,
+                *cn_tail_args,
+                num_warps=cn_cfg.num_warps,
+                num_stages=cn_cfg.num_stages,
+                **cn_options,
             )
-            red_options = _tiled_combine_down_reduce_options(query, red_bm=8)
-            red_grid = (triton.cdiv(query.tokens, 8), 1, 1)
-            try:
-                cn_prog = launch_triton(
-                    kernel.fn,
-                    cn_grid,
-                    *cn_head_args,
-                    *cn_tail_args,
-                    num_warps=cn_cfg.num_warps,
-                    num_stages=cn_cfg.num_stages,
-                    **cn_options,
-                )
-            except _TritonOutOfResources:
-                return {"combine_down": None, "reduce": None}
-            red_prog = launch_triton(
-                _reduce_down_partial_silu.fn,
-                red_grid,
-                partial,
-                bottleneck,
-                inj_out,
-                query.tokens,
-                num_warps=_TILED_REDUCE_CONFIG.num_warps,
-                num_stages=_TILED_REDUCE_CONFIG.num_stages,
-                **red_options,
-            )
-            return {"combine_down": cn_prog, "reduce": red_prog}
+        except _TritonOutOfResources:
+            return {"combine_down": None, "reduce": None}
+        red_prog = launch_triton(
+            _reduce_down_partial_silu.fn,
+            red_grid,
+            partial,
+            bottleneck,
+            inj_out,
+            query.tokens,
+            num_warps=_TILED_REDUCE_CONFIG.num_warps,
+            num_stages=_TILED_REDUCE_CONFIG.num_stages,
+            **red_options,
+        )
+        return {"combine_down": cn_prog, "reduce": red_prog}
 
-        _, prod_num, prod_den, n_split, window = tactic
-        bm, bn0 = 32, 128
-        lockstep_options = _tiled_combine_down_triton_options(query, bm=bm, bn0=bn0)
-        lockstep_grid = (triton.cdiv(query.tokens, bm) * query.streams, 1, 1)
-        pc_options = {
-            **lockstep_options,
-            "PROD_NUM": int(prod_num),
-            "PROD_DEN": int(prod_den),
-            "N_SPLIT": int(n_split),
-            "WINDOW": int(window),
-            "launch_cooperative_grid": True,
-        }
-        flags = torch.empty((int(window),), dtype=torch.int32, device="meta")
-        min_ctas = 1 + int(n_split)
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_pc_triton(payload, tactic, ordinal):
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, _partial, _bottleneck, _inj_out = _tiled_combine_down_meta_args(query)
+    _, prod_num, prod_den, n_split, window = tactic
+    pc_options = {
+        **_tiled_combine_down_triton_options(query, bm=32, bn0=128),
+        "PROD_NUM": int(prod_num),
+        "PROD_DEN": int(prod_den),
+        "N_SPLIT": int(n_split),
+        "WINDOW": int(window),
+        "launch_cooperative_grid": True,
+    }
+    flags = torch.empty((int(window),), dtype=torch.int32, device="meta")
+    min_ctas = 1 + int(n_split)
+    with torch.cuda.device(ordinal), compile_only_launches():
         try:
             pc_prog = launch_triton(
                 _combine_norm_down_pc_splitn_no_norm.fn,
@@ -3195,19 +3169,30 @@ def compile_tiled_combine_down_triton(payload, tactic, ordinal):
                 *cn_head_args,
                 flags,
                 *cn_tail_args,
-                num_warps=cn_cfg.num_warps,
-                num_stages=cn_cfg.num_stages,
+                num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+                num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
                 **pc_options,
             )
         except (_TritonOutOfResources, RuntimeError, KeyError):
             pc_prog = None
+    return {"pc": pc_prog}
+
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_pc_shared_triton(payload, ordinal):
+    """Compile lockstep fallback and partial-reduction kernels shared by all PC tactics for one query."""
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, partial, bottleneck, inj_out = _tiled_combine_down_meta_args(query)
+    lockstep_options = _tiled_combine_down_triton_options(query, bm=32, bn0=128)
+    lockstep_grid = (triton.cdiv(query.tokens, 32) * query.streams, 1, 1)
+    with torch.cuda.device(ordinal), compile_only_launches():
         lockstep_prog = launch_triton(
             _combine_norm_down_tiled_split4_no_norm.fn,
             lockstep_grid,
             *cn_head_args,
             *cn_tail_args,
-            num_warps=cn_cfg.num_warps,
-            num_stages=cn_cfg.num_stages,
+            num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+            num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
             **lockstep_options,
         )
         red_pc_prog = launch_triton(
@@ -3232,12 +3217,11 @@ def compile_tiled_combine_down_triton(payload, tactic, ordinal):
             num_stages=_TILED_REDUCE_CONFIG.num_stages,
             **_tiled_combine_down_reduce_options(query, red_bm=8),
         )
-        return {
-            "pc": pc_prog,
-            "lockstep": lockstep_prog,
-            "reduce": red_pc_prog,
-            "reduce_fallback": red_fb_prog,
-        }
+    return {
+        "lockstep": lockstep_prog,
+        "reduce": red_pc_prog,
+        "reduce_fallback": red_fb_prog,
+    }
 
 
 @dataclass(frozen=True)
@@ -3358,6 +3342,20 @@ def plan_tiled_combine_down(query: TiledCombineDownQuery, *, device: torch.devic
                     CompileJob.DEVICE_ORDINAL,
                 ),
             )
+        if tactic[0] == "pc":
+            return (
+                CompileJob.create(
+                    f"{__name__}:compile_tiled_combine_down_pc_triton",
+                    payload,
+                    tactic,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+                CompileJob.create(
+                    f"{__name__}:compile_tiled_combine_down_pc_shared_triton",
+                    payload,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
         return (
             CompileJob.create(
                 f"{__name__}:compile_tiled_combine_down_triton",
@@ -3401,7 +3399,13 @@ def plan_tiled_combine_down(query: TiledCombineDownQuery, *, device: torch.devic
             )
             return attach_programs(state, cn_compiled, silu_compiled)
 
-        programs = compile_tiled_combine_down_triton(payload, tactic, detected.ordinal)
+        if tactic[0] == "pc":
+            programs = {
+                **compile_tiled_combine_down_pc_triton(payload, tactic, detected.ordinal),
+                **compile_tiled_combine_down_pc_shared_triton(payload, detected.ordinal),
+            }
+        else:
+            programs = compile_tiled_combine_down_triton(payload, tactic, detected.ordinal)
         live_programs = {k: v for k, v in programs.items() if v is not None}
         if tactic[0] == "lockstep":
             if programs.get("combine_down") is None:

@@ -19,8 +19,10 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     TiledCombineDownBenchmarkInputs,
     TiledCombineDownQuery,
     _combine_norm_default_tactic,
+    _combine_norm_scratch_bytes,
     _device_identity_for_combine,
     _tiled_combine_down_default_tactic,
+    _tiled_combine_down_scratch_bytes,
     launch_combine_norm,
     launch_combine_norm_plan,
     launch_combine_only_mlp,
@@ -33,7 +35,6 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     supports_tunable_combine_norm,
-    supports_tunable_tiled_combine_down,
     warmup_combine_norm,
     warmup_combine_only_mlp,
     warmup_embed_broadcast_down_weff,
@@ -300,6 +301,43 @@ class PreparedHyperconnection:
             return effort != "off"
         return bool(getattr(session, "autotune", False))
 
+    @staticmethod
+    def _declare_combine_contract(
+        session: PreparationSession,
+        plan,
+        *,
+        name: str,
+        entry: dict,
+        default_tactic: tuple,
+        prepare_run_factory,
+        benchmark_call,
+        on_finalize=None,
+    ) -> None:
+        """Register a hyperconnection combine TuningContract with owner-free priming."""
+        # Priming drains before publication; never retain private benchmark fixtures as plan owners.
+        declare(
+            session,
+            (
+                plan.request(
+                    name=name,
+                    prepare_call=lambda state: PreparedCall(run=prepare_run_factory(state), owners=()),
+                    benchmark_call=benchmark_call,
+                ),
+            ),
+        )
+
+        def finalize() -> None:
+            prepared = getattr(plan, "prepared", None)
+            tactic = default_tactic if prepared is None else prepared.selection.config.tactic
+            entry["tactic"] = tactic
+            entry["scratch_layout"] = tuple(
+                (tuple(spec.shape), spec.dtype) for spec in plan.scratch_specs()
+            )
+            if on_finalize is not None:
+                on_finalize(tactic)
+
+        register_finalizer(session, finalize)
+
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
                              name: str, fuse_mlp: bool = False,
@@ -318,8 +356,6 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_mlp = None
         self._triton_tiled_combine_down_no_norm = None
         self._triton_tiled_combine_down_no_norm_mlp = None
-        self._tiled_combine_down_tuned = None
-        self._tiled_combine_down_mlp_tuned = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
         if (
@@ -351,10 +387,16 @@ class PreparedHyperconnection:
                 self._pdl_decode_combine_mix = spec
             return
         autotune_active = self._session_autotunes(session)
-        tiled_check = supports_tunable_tiled_combine_down if autotune_active else supports_tiled_combine_down
+        state_arg = priming_state[:combine_tokens]
+        block_arg = self.scratch.block_input[:combine_tokens]
+        inj_arg = self.scratch.injection_logits[:combine_tokens]
+        combined_arg = self.scratch.gate_workspace[:combine_tokens]
+        normalized_arg = following.scratch.normalized[:combine_tokens]
+        norm_gain = following.norm_gain
+
         if (
             allow_combine_mix
-            and tiled_check(
+            and supports_tiled_combine_down(
                 self.tokens,
                 following.tokens,
                 following.lowrank,
@@ -374,12 +416,12 @@ class PreparedHyperconnection:
             if session is None:
                 if no_norm:
                     spec = warmup_tiled_combine_down_no_norm(
-                        priming_state[:combine_tokens],
-                        self.scratch.block_input[:combine_tokens],
-                        self.scratch.injection_logits[:combine_tokens],
-                        following.norm_gain,
+                        state_arg,
+                        block_arg,
+                        inj_arg,
+                        norm_gain,
                         following.down.weight,
-                        self.scratch.gate_workspace[:combine_tokens],
+                        combined_arg,
                         following.scratch.bottleneck[:combine_tokens],
                         eps=following.eps,
                         has_next_injection=following.injection is not None,
@@ -391,13 +433,13 @@ class PreparedHyperconnection:
                         self._triton_tiled_combine_down_no_norm = spec
                     return
                 spec = warmup_tiled_combine_down(
-                    priming_state[:combine_tokens],
-                    self.scratch.block_input[:combine_tokens],
-                    self.scratch.injection_logits[:combine_tokens],
-                    following.norm_gain,
+                    state_arg,
+                    block_arg,
+                    inj_arg,
+                    norm_gain,
                     following.down.weight,
-                    self.scratch.gate_workspace[:combine_tokens],
-                    following.scratch.normalized[:combine_tokens],
+                    combined_arg,
+                    normalized_arg,
                     following.scratch.bottleneck[:combine_tokens],
                     eps=following.eps,
                     has_next_injection=following.injection is not None,
@@ -421,8 +463,7 @@ class PreparedHyperconnection:
                 eps=float(following.eps),
             )
             plan = plan_tiled_combine_down(query, device=device)
-            dev_id = _device_identity_for_combine(device)
-            default_tactic = _tiled_combine_down_default_tactic(query, dev_id)
+            default_tactic = _tiled_combine_down_default_tactic(query, _device_identity_for_combine(device))
             entry = {
                 "plan": plan,
                 "query": query,
@@ -440,13 +481,9 @@ class PreparedHyperconnection:
                     self._triton_tiled_combine_down_mlp = entry
                 else:
                     self._triton_tiled_combine_down = entry
-            if fuse_mlp:
-                self._tiled_combine_down_mlp_tuned = entry
-            else:
-                self._tiled_combine_down_tuned = entry
 
             down_weight = following.down.weight
-            norm_gain = following.norm_gain
+            bottleneck_arg = following.scratch.bottleneck[:combine_tokens]
 
             def benchmark_tiled(state):
                 inputs = benchmark_resource(
@@ -466,26 +503,54 @@ class PreparedHyperconnection:
                 )
                 return inputs.call(state, norm_gain, down_weight)
 
-            prepare_tiled = benchmark_tiled
+            def prepare_tiled_run(state):
+                def run() -> None:
+                    is_pc = state.tactic[0] == "pc"
+                    scratch_bytes = max(1, _tiled_combine_down_scratch_bytes(query, state.tactic))
+                    scratch_buf = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+                    aux_arg = (
+                        normalized_arg
+                        if query.write_normalized
+                        else torch.zeros((combine_tokens, query.streams), dtype=torch.float32, device=device)
+                    )
+                    next_inj_arg = (
+                        torch.empty((combine_tokens, query.streams), dtype=torch.bfloat16, device=device)
+                        if query.has_next_injection
+                        else torch.empty((1,), dtype=torch.bfloat16, device=device)
+                    )
+                    flags_buf = torch.zeros(
+                        (int(state.tactic[4]) if is_pc else 1,),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    shared_gate_arg = inj_arg[:, :1] if fuse_mlp else inj_arg
+                    state.run(
+                        state_arg,
+                        block_arg,
+                        block_arg,
+                        shared_gate_arg,
+                        inj_arg,
+                        norm_gain,
+                        down_weight,
+                        combined_arg,
+                        aux_arg,
+                        bottleneck_arg,
+                        next_inj_arg,
+                        scratch_buf,
+                        flags_buf,
+                    )
 
-            declare(
+                return run
+
+            self._declare_combine_contract(
                 session,
-                (
-                    plan.request(
-                        name=name,
-                        prepare_call=prepare_tiled,
-                        benchmark_call=benchmark_tiled,
-                    ),
-                ),
+                plan,
+                name=name,
+                entry=entry,
+                default_tactic=default_tactic,
+                prepare_run_factory=prepare_tiled_run,
+                benchmark_call=benchmark_tiled,
             )
-
-            def finalize_tiled():
-                prepared = getattr(plan, "prepared", None)
-                if prepared is not None:
-                    entry["tactic"] = prepared.selection.config.tactic
-                entry["scratch_layout"] = tuple((tuple(spec.shape), spec.dtype) for spec in plan.scratch_specs())
-
-            register_finalizer(session, finalize_tiled)
             return
 
         if session is None:
@@ -493,12 +558,12 @@ class PreparedHyperconnection:
                 combine_tokens, device, hidden=self.hidden_size, fuse_mlp=fuse_mlp
             ):
                 spec = warmup_combine_norm(
-                    priming_state[:combine_tokens],
-                    self.scratch.block_input[:combine_tokens],
-                    self.scratch.injection_logits[:combine_tokens],
-                    following.norm_gain,
-                    self.scratch.gate_workspace[:combine_tokens],
-                    following.scratch.normalized[:combine_tokens],
+                    state_arg,
+                    block_arg,
+                    inj_arg,
+                    norm_gain,
+                    combined_arg,
+                    normalized_arg,
                     eps=following.eps,
                     fuse_mlp=fuse_mlp,
                 )
@@ -535,10 +600,6 @@ class PreparedHyperconnection:
                         self._triton_combine_norm_mlp = entry
                     else:
                         self._triton_combine_norm = entry
-                else:
-                    self.plans["combine_norm"] = plan
-
-                norm_gain = following.norm_gain
 
                 def benchmark_cn(state):
                     inputs = benchmark_resource(
@@ -554,40 +615,43 @@ class PreparedHyperconnection:
                     )
                     return inputs.call(state, norm_gain)
 
-                prepare_cn = benchmark_cn
+                def prepare_cn_run(state):
+                    def run() -> None:
+                        scratch_bytes = max(1, _combine_norm_scratch_bytes(query, state.tactic))
+                        scratch_buf = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+                        shared_gate_arg = inj_arg[:, :1] if fuse_mlp else inj_arg
+                        state.run(
+                            state_arg,
+                            block_arg,
+                            block_arg,
+                            shared_gate_arg,
+                            inj_arg,
+                            norm_gain,
+                            combined_arg,
+                            normalized_arg,
+                            scratch_buf,
+                            query.fuse_mlp,
+                        )
 
-                declare(
-                    session,
-                    (
-                        plan.request(
-                            name=name,
-                            prepare_call=prepare_cn,
-                            benchmark_call=benchmark_cn,
-                        ),
-                    ),
-                )
+                    return run
 
-                def finalize_cn():
-                    prepared = getattr(plan, "prepared", None)
-                    tactic = default_tactic if prepared is None else prepared.selection.config.tactic
-                    entry["tactic"] = tactic
-                    entry["scratch_layout"] = tuple(
-                        (tuple(spec.shape), spec.dtype) for spec in plan.scratch_specs()
-                    )
-                    if tactic[0] == "triton":
-                        if fuse_mlp:
-                            self._triton_combine_norm_mlp = entry
-                        else:
-                            self._triton_combine_norm = entry
-                        self.plans.pop("combine_norm", None)
+                def on_finalize_cn(tactic: tuple) -> None:
+                    triton_entry = entry if tactic[0] == "triton" else None
+                    if fuse_mlp:
+                        self._triton_combine_norm_mlp = triton_entry
                     else:
-                        if fuse_mlp:
-                            self._triton_combine_norm_mlp = None
-                        else:
-                            self._triton_combine_norm = None
-                        self.plans["combine_norm"] = plan
+                        self._triton_combine_norm = triton_entry
 
-                register_finalizer(session, finalize_cn)
+                self._declare_combine_contract(
+                    session,
+                    plan,
+                    name=name,
+                    entry=entry,
+                    default_tactic=default_tactic,
+                    prepare_run_factory=prepare_cn_run,
+                    benchmark_call=benchmark_cn,
+                    on_finalize=on_finalize_cn,
+                )
                 return
 
         caps = hc.Caps(device=device, max_tokens=combine_tokens,
