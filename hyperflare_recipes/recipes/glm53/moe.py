@@ -13,9 +13,10 @@ from hyperflare_recipes.components.expert_overlap import (
     ConcurrentSharedExpert,
     SharedExpertScheduleTrial,
     bind_shared_expert_schedule,
+    build_moe_schedule_trial,
     child_plans_digest,
+    collect_shared_expert_schedule_plans,
     default_shared_expert_schedule,
-    make_bf16_schedule_trial_buffers,
     make_shared_expert_schedule_key,
     register_shared_expert_schedule_target,
     schedule_launch_order,
@@ -104,7 +105,6 @@ class PreparedGlmMoe:
             getattr(weights.experts, "_is_offloaded_layer_scales", False)
             or getattr(self.experts, "_is_offloaded_layer_scales", False)
             or getattr(self.experts, "_is_tiered_routed_experts", False)
-            or type(self.experts).__name__ == "PreparedTieredRoutedExperts"
         )
         if source.shape[0] <= 256 and workspace.overlap:
             default_schedule = default_shared_expert_schedule(
@@ -149,7 +149,7 @@ class PreparedGlmMoe:
                     default_schedule=default_schedule,
                     make_trial=self._build_schedule_trial,
                     apply_schedule=self.apply_shared_expert_schedule,
-                    plan_signature=lambda: child_plans_digest(self._schedule_plans()),
+                    plan_signature=self._schedule_plan_digest,
                 )
 
     def _make_schedule_key(self, *, combine_output: bool):
@@ -232,79 +232,26 @@ class PreparedGlmMoe:
         return torch.add(routed, shared)
 
     def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
-        plans = [
-            ("router_projection", self.router_projection.plan),
-            ("routing", self.routing.plan),
-            ("experts", self.experts.plan),
-            ("shared_up", self.shared.up_projection.plan),
-            ("shared_down", self.shared.down_projection.plan),
-        ]
-        act_plan = getattr(self.shared, "activation_plan", None)
-        if act_plan is not None:
-            plans.append(("shared_act", act_plan))
-        act_quant = getattr(self.shared.down_projection, "act_plan", None)
-        if act_quant is not None:
-            plans.append(("shared_act_quant", act_quant))
-        return tuple(plans)
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="routing",
+            router=self.routing,
+            experts=self.experts,
+            shared=self.shared,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
 
     def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
-        source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
-            make_bf16_schedule_trial_buffers(self._tokens, 4096, self._device)
-        )
-        num_valid = (
-            torch.tensor([self._tokens], dtype=torch.int32, device=self._device)
-            if self._has_num_valid_tokens
-            else None
-        )
-        trial_owners = (*owners, num_valid) if num_valid is not None else owners
-        combine_output = self._trial_combine_output
-
-        def build_candidate_forward(schedule: str):
-            return _GlmScheduleForward(
-                self, source_buf, output_buf, num_valid, schedule, combine_output=combine_output
-            )
-
-        return SharedExpertScheduleTrial(
-            build_candidate_forward=build_candidate_forward,
+        return build_moe_schedule_trial(
+            self,
+            tokens=self._tokens,
+            hidden=4096,
+            device=self._device,
             plans=self._schedule_plans(),
-            output_tensor=output_buf,
-            produce_inputs=bench_producers,
-            holdout_producers=holdout_producers,
-            resident_bytes=resident_bytes + (0 if num_valid is None else num_valid.nbytes),
+            has_num_valid_tokens=self._has_num_valid_tokens,
+            live_arg_name="num_valid_tokens",
             signature_kind="prefill" if self._prefill else "decode",
-            owners=trial_owners,
+            run_kwargs={"combine_output": self._trial_combine_output},
         )
-
-
-class _GlmScheduleForward:
-    """Picklable trial forward for ``PreparedGlmMoe`` composition-race compilation."""
-
-    def __init__(
-        self,
-        moe: PreparedGlmMoe,
-        source_buf: torch.Tensor,
-        output_buf: torch.Tensor,
-        num_valid_tokens: torch.Tensor | None,
-        schedule: str,
-        *,
-        combine_output: bool = True,
-    ) -> None:
-        self.moe = moe
-        self.source_buf = source_buf
-        self.output_buf = output_buf
-        self.num_valid_tokens = num_valid_tokens
-        self.schedule = schedule
-        self.combine_output = bool(combine_output)
-
-    def __call__(self) -> None:
-        result = self.moe._run_schedule(
-            self.source_buf,
-            schedule=self.schedule,
-            num_valid_tokens=self.num_valid_tokens,
-            combine_output=self.combine_output,
-        )
-        if not self.combine_output:
-            routed, shared = result
-            self.output_buf.copy_(torch.add(routed, shared))
-        else:
-            self.output_buf.copy_(result)

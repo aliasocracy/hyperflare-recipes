@@ -1552,9 +1552,14 @@ def _canonical_value(value):
 
 
 def _to_geometry_value(value):
-    if isinstance(value, tuple) and value and all(
-        isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
-        for item in value
+    if (
+        isinstance(value, tuple)
+        and value
+        and all(
+            isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+            for item in value
+        )
+        and len({item[0] for item in value}) == len(value)
     ):
         return {k: _to_geometry_value(v) for k, v in value}
     if isinstance(value, tuple):
@@ -1714,10 +1719,213 @@ def child_plans_digest(plans: Sequence[tuple[str, object]]) -> str:
     return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()[:16]
 
 
+def _append_projection_plans(
+    plans: list[tuple[str, object]], role: str, projection
+) -> None:
+    if projection is None:
+        return
+    multi = getattr(projection, "plans", None)
+    if multi is not None:
+        for idx, sub in enumerate(multi):
+            if sub is not None:
+                plans.append((f"{role}.{idx}", sub))
+    else:
+        plan = getattr(projection, "plan", None)
+        if plan is not None:
+            plans.append((role, plan))
+    qplan = getattr(projection, "quantizer_plan", None)
+    if qplan is not None:
+        plans.append((f"{role}_quantizer", qplan))
+
+
+def collect_shared_expert_schedule_plans(
+    *,
+    router_projection,
+    router_role: str,
+    router,
+    experts,
+    shared,
+    extra_projections: Sequence[tuple[str, object]] = (),
+) -> tuple[tuple[str, object], ...]:
+    """Collect child plans (including optional ``scale_plan`` and ``quantizer_plan``) for schedule identity."""
+    plans: list[tuple[str, object]] = []
+    _append_projection_plans(plans, "router_projection", router_projection)
+    if router is not None and getattr(router, "plan", None) is not None:
+        plans.append((router_role, router.plan))
+    if experts is not None:
+        if getattr(experts, "plan", None) is not None:
+            plans.append(("experts", experts.plan))
+        scale_plan = getattr(experts, "scale_plan", None)
+        if scale_plan is not None:
+            plans.append(("experts_scale", scale_plan))
+    for role, proj in extra_projections:
+        _append_projection_plans(plans, role, proj)
+    if shared is not None:
+        _append_projection_plans(plans, "shared_up", getattr(shared, "up_projection", None))
+        down_proj = getattr(shared, "down_projection", None)
+        _append_projection_plans(plans, "shared_down", down_proj)
+        act_plan = getattr(shared, "activation_plan", None)
+        if act_plan is not None:
+            plans.append(("shared_act", act_plan))
+        act_quant = getattr(down_proj, "act_plan", None) if down_proj is not None else None
+        if act_quant is not None:
+            plans.append(("shared_act_quant", act_quant))
+    return tuple(plans)
+
+
+class _MoEScheduleForward:
+    """Picklable trial forward for MoE ``ConcurrentSharedExpert`` composition-race compilation."""
+
+    def __init__(
+        self,
+        moe,
+        source_buf: torch.Tensor,
+        output_buf: torch.Tensor,
+        live_counts: torch.Tensor | None,
+        schedule: str,
+        *,
+        live_arg_name: str = "num_valid_tokens",
+        run_kwargs: Mapping[str, object] | None = None,
+    ) -> None:
+        self.moe = moe
+        self.source_buf = source_buf
+        self.output_buf = output_buf
+        self.live_counts = live_counts
+        self.schedule = schedule
+        self.live_arg_name = str(live_arg_name)
+        self.run_kwargs = dict(run_kwargs) if run_kwargs else {}
+
+    def __call__(self) -> None:
+        kwargs = dict(self.run_kwargs)
+        kwargs[self.live_arg_name] = self.live_counts
+        result = self.moe._run_schedule(self.source_buf, schedule=self.schedule, **kwargs)
+        if isinstance(result, tuple):
+            routed, shared = result
+            self.output_buf.copy_(torch.add(routed, shared))
+        else:
+            self.output_buf.copy_(result)
+
+
+def build_moe_schedule_trial(
+    moe,
+    *,
+    tokens: int,
+    hidden: int,
+    device: torch.device,
+    plans: Sequence[tuple[str, object]],
+    has_num_valid_tokens: bool,
+    live_arg_name: str = "num_valid_tokens",
+    signature_kind: str = "decode",
+    run_kwargs: Mapping[str, object] | None = None,
+) -> SharedExpertScheduleTrial:
+    """Build a standard BF16 MoE trial for ``SharedExpertScheduleTuning``."""
+    source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
+        make_bf16_schedule_trial_buffers(tokens, hidden, device)
+    )
+    live_counts = (
+        torch.tensor([tokens], dtype=torch.int32, device=device)
+        if has_num_valid_tokens
+        else None
+    )
+    trial_owners = (*owners, live_counts) if live_counts is not None else owners
+    frozen_kwargs = dict(run_kwargs) if run_kwargs else {}
+
+    def build_candidate_forward(schedule: str):
+        return _MoEScheduleForward(
+            moe,
+            source_buf,
+            output_buf,
+            live_counts,
+            schedule,
+            live_arg_name=live_arg_name,
+            run_kwargs=frozen_kwargs,
+        )
+
+    return SharedExpertScheduleTrial(
+        build_candidate_forward=build_candidate_forward,
+        plans=tuple(plans),
+        output_tensor=output_buf,
+        produce_inputs=bench_producers,
+        holdout_producers=holdout_producers,
+        resident_bytes=resident_bytes + (0 if live_counts is None else live_counts.nbytes),
+        signature_kind=signature_kind,
+        owners=trial_owners,
+    )
+
+
+def _relative_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+    af, bf = a.float(), b.float()
+    return float((af - bf).norm().item() / (bf.norm().item() + 1e-6))
+
+
+def measure_reference_repeatability(
+    samples: Sequence[torch.Tensor],
+    *,
+    reference_schedule: str,
+    rtol: float,
+    atol: float,
+) -> tuple[torch.Tensor, float, float, float]:
+    """Measure non-deterministic reference repeatability and enforce hard safety ceilings.
+
+    Returns ``(ref0, ref_max_jitter, ref_l2_jitter, ref_scale)``. Fails closed if reference
+    self-variance exceeds hard absolute or relative-L2 bounds so noisy references cannot
+    widen candidate acceptance gates arbitrarily.
+    """
+    ref0 = samples[0]
+    ref_scale = max(1.0, float(ref0.float().abs().max().item()))
+    ref_max_jitter = max(
+        (float((ref0.float() - sample.float()).abs().max().item()) for sample in samples[1:]),
+        default=0.0,
+    )
+    ref_l2_jitter = max((_relative_l2(ref0, sample) for sample in samples[1:]), default=0.0)
+    ref_l2_cap = min(float(rtol), 0.02)
+    ref_max_cap = max(2.0 * float(atol), float(rtol) * ref_scale)
+    if ref_l2_jitter > ref_l2_cap:
+        raise AssertionError(
+            f"reference schedule {reference_schedule!r} self-repeatability rel_l2="
+            f"{ref_l2_jitter:.6f} exceeds hard cap {ref_l2_cap:.6f}"
+        )
+    if ref_max_jitter > ref_max_cap:
+        raise AssertionError(
+            f"reference schedule {reference_schedule!r} self-repeatability max_abs="
+            f"{ref_max_jitter:.6f} exceeds hard cap {ref_max_cap:.6f}"
+        )
+    return ref0, ref_max_jitter, ref_l2_jitter, ref_scale
+
+
+def validate_schedule_output_close(
+    output: torch.Tensor,
+    reference_stats: tuple[torch.Tensor, float, float, float],
+    *,
+    rtol: float,
+    atol: float,
+) -> None:
+    """Validate candidate output against reference repeatability with hard upper caps."""
+    if not torch.isfinite(output).all():
+        raise AssertionError("shared-expert overlap schedule produced non-finite output")
+    ref0, ref_max_jitter, ref_l2_jitter, ref_scale = reference_stats
+    if ref_max_jitter == 0.0:
+        torch.testing.assert_close(output, ref0, rtol=rtol, atol=atol)
+        return
+    cand_atol_cap = max(2.0 * float(atol), 2.0 * float(rtol) * ref_scale)
+    cand_l2_cap = max(float(rtol), 0.02)
+    eff_atol = min(max(float(atol), 2.0 * ref_max_jitter), cand_atol_cap)
+    torch.testing.assert_close(output, ref0, rtol=rtol, atol=eff_atol)
+    cand_l2 = _relative_l2(output, ref0)
+    max_l2 = min(max(float(rtol), 3.0 * ref_l2_jitter), cand_l2_cap)
+    if cand_l2 > max_l2:
+        raise AssertionError(
+            f"shared-expert overlap schedule rel_l2={cand_l2:.6f} exceeds "
+            f"repeatability bound {max_l2:.6f}"
+        )
+
+
 def bind_shared_expert_schedule(
     owner_holder, schedule: str, *, release_unused_owner: bool = True
 ) -> None:
-    """Bind ``schedule`` onto a prepared MoE block and optionally release dead overlap state for ``serial``."""
+    """Bind ``schedule`` onto a prepared MoE block and clean up tuning references once bound."""
+    if release_unused_owner and hasattr(owner_holder, "_schedule_handle"):
+        owner_holder._schedule_handle = None
     if schedule == SHARED_EXPERT_SCHEDULE_SERIAL:
         owner_holder.concurrent_shared = None
         if release_unused_owner:
@@ -1863,7 +2071,7 @@ def select_shared_expert_schedule(
 
     graphs: dict[str, object] = {} if owns_compiled else _precompiled[0]
     compiled: dict[str, object] = {} if owns_compiled else _precompiled[1]
-    expected_outputs: list[tuple[torch.Tensor, float, float]] = []
+    expected_outputs: list[tuple[torch.Tensor, float, float, float]] = []
     active_step = [0]
 
     def _run_producer(index: int, fn: Callable[[], None]) -> None:
@@ -1897,10 +2105,6 @@ def select_shared_expert_schedule(
                 compile_options=pdl_compile_options(device) if is_cuda else None,
             )
 
-        def _relative_l2(a: torch.Tensor, b: torch.Tensor) -> float:
-            af, bf = a.float(), b.float()
-            return float((af - bf).norm().item() / (bf.norm().item() + 1e-6))
-
         if validate_output is None:
             reference_schedule = (
                 SHARED_EXPERT_SCHEDULE_SERIAL
@@ -1928,35 +2132,22 @@ def select_shared_expert_schedule(
                             f"reference schedule {reference_schedule!r} produced non-finite output"
                         )
                     samples.append(output_tensor.clone())
-                ref0, ref1, ref2 = samples
-                ref_max_jitter = max(
-                    float((ref0.float() - ref1.float()).abs().max().item()),
-                    float((ref0.float() - ref2.float()).abs().max().item()),
-                )
-                ref_l2_jitter = max(_relative_l2(ref0, ref1), _relative_l2(ref0, ref2))
-                if ref_l2_jitter > max(rtol, 0.05):
-                    raise AssertionError(
-                        f"reference schedule {reference_schedule!r} self-repeatability rel_l2="
-                        f"{ref_l2_jitter:.4f} exceeds safety limit"
+                expected_outputs.append(
+                    measure_reference_repeatability(
+                        samples,
+                        reference_schedule=reference_schedule,
+                        rtol=rtol,
+                        atol=atol,
                     )
-                expected_outputs.append((ref0, ref_max_jitter, ref_l2_jitter))
+                )
 
             def validate_fn() -> None:
-                if not torch.isfinite(output_tensor).all():
-                    raise AssertionError("shared-expert overlap schedule produced non-finite output")
-                ref0, ref_max_jitter, ref_l2_jitter = expected_outputs[active_step[0]]
-                if ref_max_jitter == 0.0:
-                    torch.testing.assert_close(output_tensor, ref0, rtol=rtol, atol=atol)
-                    return
-                eff_atol = max(atol, 2.0 * ref_max_jitter)
-                torch.testing.assert_close(output_tensor, ref0, rtol=rtol, atol=eff_atol)
-                cand_l2 = _relative_l2(output_tensor, ref0)
-                max_l2 = max(rtol, 3.0 * ref_l2_jitter)
-                if cand_l2 > max_l2:
-                    raise AssertionError(
-                        f"shared-expert overlap schedule rel_l2={cand_l2:.6f} exceeds "
-                        f"repeatability bound {max_l2:.6f}"
-                    )
+                validate_schedule_output_close(
+                    output_tensor,
+                    expected_outputs[active_step[0]],
+                    rtol=rtol,
+                    atol=atol,
+                )
         else:
             validate_fn = validate_output
 

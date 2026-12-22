@@ -797,6 +797,6 @@
     `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
     SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
     (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
-    `split_down=True` once open PRs `#598`/`#599` settle). Close once
+    `split_down=True` once open PR `#598` settles). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.

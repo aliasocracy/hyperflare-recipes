@@ -11,9 +11,10 @@ from hyperflare_recipes.components.expert_overlap import (
     ConcurrentSharedExpert,
     SharedExpertScheduleTrial,
     bind_shared_expert_schedule,
+    build_moe_schedule_trial,
     child_plans_digest,
+    collect_shared_expert_schedule_plans,
     default_shared_expert_schedule,
-    make_bf16_schedule_trial_buffers,
     make_shared_expert_schedule_key,
     register_shared_expert_schedule_target,
     schedule_launch_order,
@@ -188,7 +189,7 @@ class PreparedLatentMoE:
                         default_schedule=default_schedule,
                         make_trial=self._build_schedule_trial,
                         apply_schedule=self.apply_shared_expert_schedule,
-                        plan_signature=lambda: child_plans_digest(self._schedule_plans()),
+                        plan_signature=self._schedule_plan_digest,
                     )
 
     def functional(self, *, session):
@@ -249,70 +250,27 @@ class PreparedLatentMoE:
         return routed + shared
 
     def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
-        plans = [
-            ("router_projection", self.router_projection.plan),
-            ("router", self.router.plan),
-            ("down", self.down.plan),
-            ("experts", self.experts.plan),
-            ("up", self.up.plan),
-            ("shared_up", self.shared.up_projection.plan),
-            ("shared_down", self.shared.down_projection.plan),
-        ]
-        act_plan = getattr(self.shared, "activation_plan", None)
-        if act_plan is not None:
-            plans.append(("shared_act", act_plan))
-        act_quant = getattr(self.shared.down_projection, "act_plan", None)
-        if act_quant is not None:
-            plans.append(("shared_act_quant", act_quant))
-        return tuple(plans)
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="router",
+            router=self.router,
+            experts=self.experts,
+            shared=self.shared,
+            extra_projections=(("down", self.down), ("up", self.up)),
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
 
     def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
-        source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
-            make_bf16_schedule_trial_buffers(self._tokens, self._hidden, self._device)
-        )
-        live_counts = (
-            torch.tensor([self._tokens], dtype=torch.int32, device=self._device)
-            if self._has_num_valid_tokens
-            else None
-        )
-        trial_owners = (*owners, live_counts) if live_counts is not None else owners
-        plans = self._schedule_plans()
-
-        def build_candidate_forward(schedule: str):
-            return _LatentMoEScheduleForward(self, source_buf, output_buf, live_counts, schedule)
-
-        return SharedExpertScheduleTrial(
-            build_candidate_forward=build_candidate_forward,
-            plans=plans,
-            output_tensor=output_buf,
-            produce_inputs=bench_producers,
-            holdout_producers=holdout_producers,
-            resident_bytes=resident_bytes + (0 if live_counts is None else live_counts.nbytes),
-            owners=trial_owners,
-        )
-
-
-class _LatentMoEScheduleForward:
-    """Picklable local MoE trial forward for ``PreparedLatentMoE`` composition-race compilation.
-
-    Benchmarks the local routed + shared MoE block under the shard geometry without
-    cross-rank ``self.reduce`` collectives; both ``serial`` and overlapped schedules run the
-    same ``routed + shared`` epilogue so selection has no residual-fusion bias.
-    """
-
-    def __init__(self, moe: PreparedLatentMoE, source_buf: torch.Tensor, output_buf: torch.Tensor,
-                 live_counts: torch.Tensor | None, schedule: str) -> None:
-        self.moe = moe
-        self.source_buf = source_buf
-        self.output_buf = output_buf
-        self.live_counts = live_counts
-        self.schedule = schedule
-
-    def __call__(self) -> None:
-        self.output_buf.copy_(
-            self.moe._run_schedule(
-                self.source_buf,
-                schedule=self.schedule,
-                live_tokens=self.live_counts,
-            )
+        # Benchmarks the local routed + shared MoE block under the shard geometry without
+        # cross-rank self.reduce collectives; all candidates run the same routed + shared epilogue.
+        return build_moe_schedule_trial(
+            self,
+            tokens=self._tokens,
+            hidden=self._hidden,
+            device=self._device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=self._has_num_valid_tokens,
+            live_arg_name="live_tokens",
         )

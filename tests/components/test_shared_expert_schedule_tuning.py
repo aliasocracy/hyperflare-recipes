@@ -925,10 +925,11 @@ def test_nemotron_h_sm121_tokens32_conservative_off_vs_autotune_on(monkeypatch):
         classmethod(lambda cls, t, dev, **kw: SimpleNamespace(ids=None, weights=None)),
     )
     monkeypatch.setattr(expert_overlap, "active_sm_count_for_device", lambda dev: 44)
+    orig_make_buffers = expert_overlap.make_bf16_schedule_trial_buffers
     monkeypatch.setattr(
-        moe,
+        expert_overlap,
         "make_bf16_schedule_trial_buffers",
-        lambda r, h, dev, **kw: expert_overlap.make_bf16_schedule_trial_buffers(r, h, orig_device_type("cpu"), **kw),
+        lambda r, h, dev, **kw: orig_make_buffers(r, h, orig_device_type("cpu"), **kw),
     )
 
     # 1. --autotune-effort off on SM121 at tokens=32 (>16): stays serial with no overlap owner.
@@ -985,7 +986,7 @@ def test_glm53_offloaded_experts_skip_schedule_registration(monkeypatch):
             self.activation_plan = None
 
     class PreparedTieredRoutedExperts(_FakeOp):
-        pass
+        _is_tiered_routed_experts = True
 
     class _FakeConcurrent:
         def __init__(self, mlp, *, defer_launch=False, **kw):
@@ -1659,3 +1660,143 @@ def test_nemotron_h_standalone_num_valid_tokens_none_and_serial_releases_overlap
     moe.apply_shared_expert_schedule("serial")
     assert moe.concurrent_shared is None
     assert moe._overlap_owner is None
+
+
+def test_repeatability_hard_ceilings_fail_closed_on_outlier_and_clamp_candidate_l2():
+    """Blocker 1: reference outlier / 5% L2 jitter fail closed, and candidate max_l2 stays hard-capped at 0.02."""
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    base = torch.ones((4, 64), dtype=torch.float32) * 2.0
+
+    # 1. Single-element reference outlier (+0.5 on base=2.0 -> ref_l2 ~ 0.0156 < 0.02, but ref_max=0.5 > 0.04) MUST fail closed.
+    outlier = base.clone()
+    outlier[0, 0] += 0.5
+    with pytest.raises(AssertionError, match="max_abs"):
+        eo.measure_reference_repeatability(
+            [base, outlier, base.clone()],
+            reference_schedule="serial",
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+    # 2. 5% reference L2 jitter MUST fail closed against the 2% hard ceiling.
+    noisy_5pct = base * 1.05
+    with pytest.raises(AssertionError, match="rel_l2"):
+        eo.measure_reference_repeatability(
+            [base, noisy_5pct, base.clone()],
+            reference_schedule="serial",
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+    # 3. Valid 1.5% reference L2 jitter (3 * 0.015 = 0.045 would exceed 0.02 if uncapped) MUST clamp candidate max_l2 to 0.02.
+    jitter_15 = base * 1.015
+    ref_stats = eo.measure_reference_repeatability(
+        [base, jitter_15, base.clone()],
+        reference_schedule="serial",
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    cand_within = base * 1.018
+    eo.validate_schedule_output_close(cand_within, ref_stats, rtol=2e-2, atol=2e-2)
+    cand_over_cap = base * 1.028
+    with pytest.raises(AssertionError, match="0.020000"):
+        eo.validate_schedule_output_close(cand_over_cap, ref_stats, rtol=2e-2, atol=2e-2)
+
+
+def test_schedule_plans_include_experts_scale_plan_and_projection_quantizer_plans(monkeypatch):
+    """Should Fix 1 & Simplify 2: _schedule_plans collects scale_plan & quantizer_plan, uses bound method, clears _schedule_handle."""
+    import hyperflare_recipes.components.expert_overlap as eo
+    from hyperflare_recipes.recipes.glm53 import moe as glm_moe
+    from hyperflare_recipes.recipes.nemotron_h import moe as nh_moe
+
+    class _FakeProj:
+        def __init__(self, pid, qpid=None, act_pid=None):
+            self.plan = _FakePlan(pid)
+            self.quantizer_plan = None if qpid is None else _FakePlan(qpid)
+            self.act_plan = None if act_pid is None else _FakePlan(act_pid)
+
+        def __call__(self, *a, **k):
+            return torch.zeros((4, 16), dtype=torch.bfloat16)
+
+    class _FakeExperts:
+        def __init__(self, pid, spid=None):
+            self.plan = _FakePlan(pid)
+            self.scale_plan = None if spid is None else _FakePlan(spid)
+
+    class _FakeShared:
+        def __init__(self, up_q=None, down_q=None):
+            self.up_projection = _FakeProj("sh_up", qpid=up_q)
+            self.down_projection = _FakeProj("sh_down", qpid=down_q, act_pid="sh_act_q")
+            self.activation_plan = _FakePlan("sh_act")
+
+    plans_a = eo.collect_shared_expert_schedule_plans(
+        router_projection=_FakeProj("rproj", qpid="rq0"),
+        router_role="routing",
+        router=SimpleNamespace(plan=_FakePlan("route")),
+        experts=_FakeExperts("exp", spid="scale_a"),
+        shared=_FakeShared(up_q="up_q_a", down_q="down_q_a"),
+        extra_projections=(("down", _FakeProj("lat_down", qpid="ld_q_a")), ("up", _FakeProj("lat_up", qpid="lu_q_a"))),
+    )
+    roles_a = {role for role, _ in plans_a}
+    assert {
+        "router_projection",
+        "router_projection_quantizer",
+        "routing",
+        "experts",
+        "experts_scale",
+        "down",
+        "down_quantizer",
+        "up",
+        "up_quantizer",
+        "shared_up",
+        "shared_up_quantizer",
+        "shared_down",
+        "shared_down_quantizer",
+        "shared_act",
+        "shared_act_quant",
+    } <= roles_a
+
+    # Changing experts.scale_plan or a projection's quantizer_plan MUST change child_plans_digest.
+    plans_diff_scale = eo.collect_shared_expert_schedule_plans(
+        router_projection=_FakeProj("rproj", qpid="rq0"),
+        router_role="routing",
+        router=SimpleNamespace(plan=_FakePlan("route")),
+        experts=_FakeExperts("exp", spid="scale_b"),
+        shared=_FakeShared(up_q="up_q_a", down_q="down_q_a"),
+        extra_projections=(("down", _FakeProj("lat_down", qpid="ld_q_a")), ("up", _FakeProj("lat_up", qpid="lu_q_a"))),
+    )
+    plans_diff_quant = eo.collect_shared_expert_schedule_plans(
+        router_projection=_FakeProj("rproj", qpid="rq0"),
+        router_role="routing",
+        router=SimpleNamespace(plan=_FakePlan("route")),
+        experts=_FakeExperts("exp", spid="scale_a"),
+        shared=_FakeShared(up_q="up_q_b", down_q="down_q_a"),
+        extra_projections=(("down", _FakeProj("lat_down", qpid="ld_q_a")), ("up", _FakeProj("lat_up", qpid="lu_q_a"))),
+    )
+    d_a = eo.child_plans_digest(plans_a)
+    assert d_a != eo.child_plans_digest(plans_diff_scale)
+    assert d_a != eo.child_plans_digest(plans_diff_quant)
+
+    # Verify PreparedGlmMoe and PreparedLatentMoE both expose bound _schedule_plan_digest (no lambda cycle)
+    # and bind_shared_expert_schedule clears _schedule_handle on bind.
+    assert hasattr(glm_moe.PreparedGlmMoe, "_schedule_plan_digest")
+    assert hasattr(nh_moe.PreparedLatentMoE, "_schedule_plan_digest")
+    holder = SimpleNamespace(
+        _overlap_owner=SimpleNamespace(set_schedule=lambda s: None),
+        concurrent_shared=None,
+        shared_expert_schedule="serial",
+        _schedule_handle=object(),
+    )
+    eo.bind_shared_expert_schedule(holder, "overlap_immediate")
+    assert holder._schedule_handle is None
+
+
+def test_to_geometry_value_preserves_duplicate_pair_keys():
+    """Nit 1: _to_geometry_value must not silently drop duplicate first keys when converting tuples."""
+    import hyperflare_recipes.components.expert_overlap as eo
+
+    unique_pairs = (("a", 1), ("b", 2))
+    assert eo._to_geometry_value(unique_pairs) == {"a": 1, "b": 2}
+    dup_pairs = (("a", 1), ("a", 2))
+    assert eo._to_geometry_value(dup_pairs) == (("a", 1), ("a", 2))

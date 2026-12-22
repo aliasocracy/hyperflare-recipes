@@ -530,20 +530,21 @@ def test_prepared_glm_moe_live_schedule_tuning_cuda(combine_output, tmp_path):
             )
             return (ref_res[0] + ref_res[1]).clone() if not combine_output else ref_res.clone()
 
-        ref0, ref1, ref2 = _run_serial(), _run_serial(), _run_serial()
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(ref0).all()
-        ref_max_jitter = max(
-            float((ref0.float() - ref1.float()).abs().max().item()),
-            float((ref0.float() - ref2.float()).abs().max().item()),
+        from hyperflare_recipes.components.expert_overlap import (
+            measure_reference_repeatability,
+            validate_schedule_output_close,
         )
 
-        def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
-            af, bf = a.float(), b.float()
-            return float((af - bf).norm().item() / (bf.norm().item() + 1e-6))
-
-        ref_l2_jitter = max(_rel_l2(ref0, ref1), _rel_l2(ref0, ref2))
-        out = torch.empty_like(ref0)
+        ref_samples = [_run_serial(), _run_serial(), _run_serial()]
+        torch.cuda.synchronize(device)
+        assert all(torch.isfinite(sample).all() for sample in ref_samples)
+        ref_stats = measure_reference_repeatability(
+            ref_samples,
+            reference_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        out = torch.empty_like(ref_samples[0])
 
         def _invoke():
             res = moe0(x, combine_output=combine_output)
@@ -558,7 +559,5 @@ def test_prepared_glm_moe_live_schedule_tuning_cuda(combine_output, tmp_path):
         out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize(device)
-        assert torch.isfinite(out).all()
-        torch.testing.assert_close(out, ref0, rtol=2e-2, atol=max(2e-2, 2.0 * ref_max_jitter))
-        assert _rel_l2(out, ref0) <= max(2e-2, 3.0 * ref_l2_jitter)
+        validate_schedule_output_close(out, ref_stats, rtol=2e-2, atol=2e-2)
         graph.reset()
