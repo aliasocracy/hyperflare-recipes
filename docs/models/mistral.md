@@ -55,8 +55,9 @@
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
   Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
-  `--lm-head-quantization bf12` (SM120/SM121 only; currently unqualified pending
-  SM120 export and live serving verification) losslessly packs the BF16
+  `--lm-head-quantization bf12` (SM120/SM121 only; qualified on single-host
+  SM120 `nemochonk-nano` at TP1 and TP2; `nemochonk-flash` and SM121 remain
+  unqualified) losslessly packs the BF16
   `lm_head` into b12x BF12 + CSR storage at load time (preserving exact BF16
   weight values while reducing resident `lm_head` storage by ~380 MiB /
   `world_size` on Nano). In default `auto` activation mode on SM120, dense MXFP8
