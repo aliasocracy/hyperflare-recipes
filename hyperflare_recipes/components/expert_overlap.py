@@ -779,10 +779,11 @@ class ConcurrentSharedExpert:
         self.swiglu_alpha = 1.0
         self.swiglu_beta = 0.0
         self.mlp, self.parallel_plans, self.arena = mlp, tuple(parallel_plans), workspace
+        if split_down and defer_launch:
+            raise ValueError("ConcurrentSharedExpert split_down and defer_launch are mutually exclusive")
         self.defer_launch = bool(defer_launch)
         if split_down:
-            if defer_launch:
-                raise ValueError("ConcurrentSharedExpert split_down and defer_launch are mutually exclusive")
+            self._split_down = True
             self.launch_order = 2
             self._schedule = SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
         self.accept_external_encoded = bool(accept_external_encoded)
@@ -940,11 +941,15 @@ class ConcurrentSharedExpert:
 
     @property
     def defer_launch(self):
-        return bool(getattr(self, "_defer_launch", getattr(self, "launch_order", 0) == 1))
+        value = getattr(self, "_defer_launch", None)
+        if value is not None:
+            return bool(value)
+        return getattr(self, "launch_order", 0) == 1
 
     @defer_launch.setter
     def defer_launch(self, value):
         self._defer_launch = bool(value)
+        self._split_down = False
         self.launch_order = int(self._defer_launch)
         self._schedule = (
             SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED
@@ -974,6 +979,7 @@ class ConcurrentSharedExpert:
                 f"ConcurrentSharedExpert requires an overlap schedule, got {schedule!r}"
             )
         self._defer_launch = order == 1
+        self._split_down = order == 2
         self.launch_order = order
         self._schedule = schedule
 
@@ -1372,10 +1378,16 @@ class ConcurrentSharedExpert:
         """Pin shared-expert scratch lifetimes after MoE pre-initialized scatter completes."""
         if self.outputs is not None:
             raise ValueError("release_preinit requires functional ConcurrentSharedExpert")
-        if getattr(self, "launch_order", 0) != 0:
+        if getattr(self, "_defer_launch", False) or getattr(self, "_split_down", False):
             raise ValueError(
                 "release_preinit cannot be used with defer_launch=True or split_down=True"
             )
+        if not torch.compiler.is_compiling():
+            launch_order = getattr(self, "launch_order", 0)
+            if not isinstance(launch_order, torch.SymInt) and launch_order != 0:
+                raise ValueError(
+                    "release_preinit cannot be used with defer_launch=True or split_down=True"
+                )
         if routed is not pending.outputs[2]:
             raise ValueError("release_preinit expects routed to be the pre-initialized shared output tensor")
         scratch_outputs = [tensor for idx, tensor in enumerate(pending.outputs) if idx != 2]

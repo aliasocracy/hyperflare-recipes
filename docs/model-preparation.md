@@ -187,9 +187,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   retaining target checkpoint precision (`nvfp4`, `mxfp8`, or row-scaled `fp8`
   where supported).
 - **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
-  multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
+  multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048` on
   `deepseek41`, `qwen38_dense`, `qwen35_dense`, `inkling2`, and
-  `inkling2_mini`.
+  `inkling2_mini`; `W_req` up to `512`, `P <= 4,096` on `mistral5`).
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
@@ -199,7 +199,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 25 recipes registered in
+All 26 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -220,6 +220,7 @@ architecture, quirks, and qualification status):
 | [Inkling 2](models/inkling2.md) | `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`) | 1 | 1,048,576 (128) | 8 / 8192 / 7 packed (64, `dflash2`) | Y / N / N | `--packed-prefill`, `--expert-scale-compression`, `--online-mxfp8`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2_parallax` (`inkling-2-small-parallax`) | 1 | 1,048,576 (64) | 32 / 8192 / 7 packed (256, b=32) | Y / N / N | SM103 GB300 single-GPU Parallax (`--draft-head-quantization`, `--markov-head-quantization`) |
 | [Nemotron](models/nemotron.md) | `nemotron_h` (`nemotron-bolt-24gb`, `nemotron-3.5-super-vl-nvfp4`) | 1 (Bolt), 1–2 (Super VL) | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--no-stream-overlap`, `--native-dense-activations` |
+| [Nemotron](models/nemotron.md) | `nemotron_parse` (`nemotron-3.5-parse`, `nemotron-parse`) | 1 | 16,384 (128) | 64 / 4096 / 1 rect (128) | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 | [MiMo V2](models/mimo_v2.md) | `mimo_v2` (`mimo-v2.6-pro-mopd`, `mimo-v2.6-flash-mopd`, `mimo-v2.6-flash-rl`) | 2, 4, 8 (Pro); 2, 4 (Flash) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--native-dense-activations` |
 | [Step-5](models/step5.md) | `step5` (`step5-preview-nvfp4`) | 4, 8, 16 | 1,048,576 (128) | 32 / 4096 / 3 rect (128) | Y / Y / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [MiniMax M3](models/minimax_m3.md) | `minimax_m3` (`minimax-m3-1-flash`) | 4 | 1,048,576 (128) | 32 / 4096 / 5 packed (128, b=64) | Y / N / N | `--expert-scale-compression`, `--no-stream-overlap` |
@@ -228,7 +229,7 @@ architecture, quirks, and qualification status):
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (26B/31B) / Y / N | `--native-dense-activations` |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 | 262,144 (128; up to 1M) | 4 / 2048 / 7 packed (64, b=16, `dflash2`) | Y / Y / N | `--kv-cache-dtype`, `--language-model-only`, `--native-dense-activations` |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
-| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--enable-offload`, `--gdp-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
+| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--packed-prefill`, `--enable-offload`, `--gdp-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
 | [Dots.OCR](models/dots_ocr.md) | `dots_ocr` (`dots-ocr`) | 1 | 16,384 (128) | 32 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--language-model-only`, `--image-concurrency`, `--native-dense-activations` |
 | [OvisOCR3](models/ovis_ocr3.md) | `ovis_ocr3` (`ovis-ocr3`) | 1 | 32,768 (128) | 64 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 
