@@ -487,16 +487,21 @@ class DraftMLP:
                 and self.up.bias is None
                 and getattr(self.gate, "plan", None) is not None
             )
-            overlap_eligible = base_eligible and (
-                self._tokens <= DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS
-                if autotune_overlap
-                else default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+            race_overlap = (
+                base_eligible
+                and autotune_overlap
+                and self._tokens <= DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS
             )
-            if overlap_eligible:
+            static_overlap = (
+                base_eligible
+                and not race_overlap
+                and default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+            )
+            if race_overlap or static_overlap:
                 overlap_owner = ConcurrentProjectionChain(
                     (self.up,), parallel_plans=(self.gate.plan,), session=session, workspace=workspace,
                 )
-                if autotune_overlap:
+                if race_overlap:
                     self._overlap_owner = overlap_owner
                     self._overlap_workspace = workspace
                     self.overlap_schedule = default_schedule
@@ -516,6 +521,9 @@ class DraftMLP:
                             "up_format": weight_format_signature(up),
                         },
                     )
+                    estimated_trial_bytes = (
+                        self._tokens * self._hidden * 5 + self._tokens * self._intermediate
+                    ) * 2
                     self._overlap_handle = register_projection_overlap_target(
                         session,
                         key=overlap_key,
@@ -523,6 +531,8 @@ class DraftMLP:
                         make_trial=self._build_overlap_trial,
                         apply_schedule=self.apply_overlap_schedule,
                         plan_signature=self._overlap_plan_digest,
+                        numerics="bf16-draft-mlp-up-overlap-v1",
+                        estimated_trial_bytes=estimated_trial_bytes,
                         workspace=workspace,
                     )
                 else:

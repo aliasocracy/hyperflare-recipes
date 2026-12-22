@@ -225,6 +225,28 @@ class PreparedMamba:
                         "conv_dtype": str(state.convolution.dtype),
                     },
                 )
+                state_slots = int(state.convolution.shape[0])
+                active_seqs = (
+                    1
+                    if mode == "prefill"
+                    else min(tokens, int(sequences), max(1, state_slots - 1))
+                )
+                used_slots = active_seqs + 1
+                conv_slot_bytes = (
+                    int(state.convolution[0].numel()) * state.convolution.element_size()
+                )
+                ssm_slot_bytes = (
+                    int(state.recurrent[0].numel()) * state.recurrent.element_size()
+                )
+                rec_slot_bytes = (
+                    sum(int(r[0].numel()) * r.element_size() for r in records)
+                    if (mode == "verify" and records is not None)
+                    else 0
+                )
+                estimated_trial_bytes = (
+                    (tokens * source.shape[1] * 5 + tokens * width) * 2
+                    + used_slots * (2 * (conv_slot_bytes + ssm_slot_bytes) + rec_slot_bytes)
+                )
                 self._overlap_handle = register_projection_overlap_target(
                     session,
                     key=overlap_key,
@@ -232,6 +254,8 @@ class PreparedMamba:
                     make_trial=self._build_overlap_trial,
                     apply_schedule=self.apply_overlap_schedule,
                     plan_signature=self._overlap_plan_digest,
+                    numerics="bf16-mamba-gate-overlap-v1",
+                    estimated_trial_bytes=estimated_trial_bytes,
                     workspace=workspace,
                 )
             else:
@@ -431,21 +455,25 @@ class PreparedMamba:
         trial_meta.num_tokens.fill_(active_tokens)
 
         used_slots = active_seqs + 1
-        conv_gen = torch.Generator(device="cpu").manual_seed(821)
-        init_conv = (
-            torch.randn((used_slots, *state.convolution.shape[1:]), generator=conv_gen, dtype=state.convolution.dtype)
-            * 0.1
+        conv_gen = torch.Generator(device=device).manual_seed(821)
+        init_conv = torch.randn(
+            (used_slots, *state.convolution.shape[1:]),
+            generator=conv_gen,
+            dtype=state.convolution.dtype,
+            device=device,
         )
+        init_conv.mul_(0.1)
         init_conv[0].zero_()
-        init_conv = init_conv.to(device)
 
-        ssm_gen = torch.Generator(device="cpu").manual_seed(822)
-        init_ssm = (
-            torch.randn((used_slots, *state.recurrent.shape[1:]), generator=ssm_gen, dtype=state.recurrent.dtype)
-            * 0.1
+        ssm_gen = torch.Generator(device=device).manual_seed(822)
+        init_ssm = torch.randn(
+            (used_slots, *state.recurrent.shape[1:]),
+            generator=ssm_gen,
+            dtype=state.recurrent.dtype,
+            device=device,
         )
+        init_ssm.mul_(0.1)
         init_ssm[0].zero_()
-        init_ssm = init_ssm.to(device)
 
         records = self._trial_records if self.mode == "verify" else None
         replay_state = None
@@ -477,10 +505,12 @@ class PreparedMamba:
         saved: dict[str, object] = {}
 
         def prepare_state() -> None:
-            saved["conv"] = state.convolution[:used_slots].detach().cpu().clone()
-            saved["ssm"] = state.recurrent[:used_slots].detach().cpu().clone()
+            saved["conv"] = state.convolution[:used_slots].detach().to(device="cpu", copy=True)
+            saved["ssm"] = state.recurrent[:used_slots].detach().to(device="cpu", copy=True)
             if records is not None:
-                saved["records"] = tuple(r[:used_slots].detach().cpu().clone() for r in records)
+                saved["records"] = tuple(
+                    r[:used_slots].detach().to(device="cpu", copy=True) for r in records
+                )
 
         def reset_state() -> None:
             state.convolution[:used_slots].copy_(init_conv)
@@ -492,12 +522,12 @@ class PreparedMamba:
 
         def cleanup() -> None:
             if "conv" in saved:
-                state.convolution[:used_slots].copy_(saved["conv"].to(device))
+                state.convolution[:used_slots].copy_(saved["conv"])
             if "ssm" in saved:
-                state.recurrent[:used_slots].copy_(saved["ssm"].to(device))
+                state.recurrent[:used_slots].copy_(saved["ssm"])
             if records is not None and "records" in saved:
                 for dst, src in zip(records, saved["records"], strict=True):
-                    dst[:used_slots].copy_(src.to(device))
+                    dst[:used_slots].copy_(src)
             saved.clear()
 
         def make_producer(pattern: torch.Tensor):

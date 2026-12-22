@@ -53,10 +53,12 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
   and unfused separately scaled draft gate/up projections race `serial` against
   `overlapped` at preparation time through 64 rows via `race_compositions`
   (`cache_policy="cold"`, keyed by active compute SM count and materialized
-  child plans) and stay serial above 64 rows; under `--autotune-effort off`,
-  split Mamba gates overlap through 64 rows on SM120 and 16 rows on SM121, and
-  unfused separately scaled draft gate/up projections overlap unconditionally on
-  SM120 and through 16 rows on SM121 (`--no-stream-overlap` serializes all).
+  child plans); above 64 rows, split Mamba gates stay serial and unfused draft
+  gate/up projections retain their fallback schedules (overlapped on SM120,
+  serial on SM121). Under `--autotune-effort off`, split Mamba gates overlap
+  through 64 rows on SM120 and 16 rows on SM121, and unfused separately scaled
+  draft gate/up projections overlap unconditionally on SM120 and through 16 rows
+  on SM121 (`--no-stream-overlap` serializes all).
 - **Flags (`NemotronHParameters`):** `--kv-cache-dtype fp8|nvfp4` (default
   `fp8`; `nvfp4` stores paged attention K/V in SM120/SM121 block-16
   `nvfp4_4o6k` four-plane layout, shrinking KV page bytes by 43.75% for

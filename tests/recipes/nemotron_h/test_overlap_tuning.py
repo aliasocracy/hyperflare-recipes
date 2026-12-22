@@ -1381,9 +1381,23 @@ def test_validate_overlap_output_close_unconditional_l2_and_nonzero_jitter_caps(
     )
     cand_drift = torch.full(
         (4, 8), 0.11, dtype=torch.bfloat16
-    )  # max_abs=0.01 < atol=0.5, rel_l2=0.10 > 0.02
+    )  # max_abs=0.01 < atol=0.5, rel_l2=0.10 > 0.01
     with pytest.raises(AssertionError, match="rel_l2"):
         validate_overlap_output_close(cand_drift, stats_zero, rtol=1e-2, atol=0.5)
+
+    # Exact max_l2 = float(rtol) when ref_max_jitter == 0.0: rtol < cand_l2 < 0.02 MUST reject.
+    ref_one = torch.full((4, 8), 1.0, dtype=torch.bfloat16)
+    stats_one = measure_reference_repeatability(
+        [ref_one, ref_one.clone()],
+        reference_schedule=OVERLAP_SCHEDULE_SERIAL,
+        rtol=1e-2,
+        atol=0.5,
+    )
+    cand_between = torch.full(
+        (4, 8), 1.015625, dtype=torch.bfloat16
+    )  # rel_l2 = 0.015625: 0.01 < rel_l2 < 0.02
+    with pytest.raises(AssertionError, match="rel_l2"):
+        validate_overlap_output_close(cand_between, stats_one, rtol=1e-2, atol=0.5)
 
     # 2. ref_max_jitter > 0.0 widens acceptance up to hard caps and rejects beyond cand_l2_cap / cand_atol_cap.
     ref0 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
@@ -1462,7 +1476,9 @@ def test_select_projection_overlap_repeats_every_pattern_including_holdout(monke
     assert all(c >= 3 for c in ref_calls_per_pattern), ref_calls_per_pattern
 
 
-def test_draft_mlp_above_race_max_tokens_stays_serial_under_autotune(monkeypatch):
+def test_draft_mlp_above_race_max_tokens_preserves_default_schedule_under_autotune(
+    monkeypatch,
+):
     hidden, inter, big_tokens = 16, 32, DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS + 64
     weights = (
         torch.randn((inter, hidden), dtype=torch.bfloat16) * 0.1,
@@ -1471,33 +1487,51 @@ def test_draft_mlp_above_race_max_tokens_stays_serial_under_autotune(monkeypatch
     )
     arena = ScratchArena("cpu", overlap=True)
 
-    # Under autotune effort="default", tokens > DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS stays serial without racing.
+    # On SM120 (non-SM121), tokens > 64 preserves unconditional overlap under effort="default" without racing.
     _patch_draft_mlp_cpu(monkeypatch, sm121=False, active_sms=170)
-    default_session = _FakeRecordedSession(autotune_effort="default")
-    mlp_big = dflash.DraftMLP(
+    sm120_session = _FakeRecordedSession(autotune_effort="default")
+    mlp_sm120 = dflash.DraftMLP(
         weights,
         torch.zeros((big_tokens, hidden), dtype=torch.bfloat16),
-        session=default_session,
-        name="big_default",
+        session=sm120_session,
+        name="big_sm120_default",
         workspace=arena,
     )
-    mlp_big.functional(session=default_session)
-    assert mlp_big.concurrent_up is None
-    assert mlp_big._overlap_owner is None
-    assert mlp_big.overlap_schedule == OVERLAP_SCHEDULE_SERIAL
-    assert default_session._finalizers == []
+    mlp_sm120.functional(session=sm120_session)
+    assert isinstance(mlp_sm120.concurrent_up, _FakeConcurrentChain)
+    assert mlp_sm120._overlap_owner is None
+    assert mlp_sm120._overlap_handle is None
+    assert mlp_sm120.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+    assert sm120_session._finalizers == []
 
-    # Under effort="off" on SM120, prior unconditional overlap default is preserved.
-    off_session = _FakeRecordedSession(autotune_effort="off")
-    mlp_off = dflash.DraftMLP(
+    # Under effort="off" on SM120, unconditional overlap default is likewise preserved.
+    off_sm120 = _FakeRecordedSession(autotune_effort="off")
+    mlp_off_sm120 = dflash.DraftMLP(
         weights,
         torch.zeros((big_tokens, hidden), dtype=torch.bfloat16),
-        session=off_session,
-        name="big_off",
+        session=off_sm120,
+        name="big_sm120_off",
         workspace=arena,
     )
-    assert isinstance(mlp_off.concurrent_up, _FakeConcurrentChain)
-    assert mlp_off.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+    assert isinstance(mlp_off_sm120.concurrent_up, _FakeConcurrentChain)
+    assert mlp_off_sm120.overlap_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+
+    # On SM121, tokens > 64 preserves serial default under effort="default" without racing or parallel scratch.
+    _patch_draft_mlp_cpu(monkeypatch, sm121=True, active_sms=48)
+    sm121_session = _FakeRecordedSession(autotune_effort="default")
+    mlp_sm121 = dflash.DraftMLP(
+        weights,
+        torch.zeros((big_tokens, hidden), dtype=torch.bfloat16),
+        session=sm121_session,
+        name="big_sm121_default",
+        workspace=arena,
+    )
+    mlp_sm121.functional(session=sm121_session)
+    assert mlp_sm121.concurrent_up is None
+    assert mlp_sm121._overlap_owner is None
+    assert mlp_sm121._overlap_handle is None
+    assert mlp_sm121.overlap_schedule == OVERLAP_SCHEDULE_SERIAL
+    assert sm121_session._finalizers == []
 
 
 @pytest.mark.parametrize("num_blocks", [1, 2])
@@ -1650,3 +1684,168 @@ def test_plain_preparation_session_quantized_projection_finalizer_order(
         assert blk._overlap_workspace is None
         assert blk._overlap_owner is None
         assert blk._overlap_handle is None
+
+
+def test_multi_group_catalog_bounded_batching_and_pre_trial_cache_hit(monkeypatch):
+    race_calls, compiled_forwards, _ = _patch_race_harness(
+        monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_OVERLAPPED
+    )
+    capture_calls: list[int] = []
+    orig_capture = overlap_tuning.capture_forwards
+
+    def counting_capture(forwards, *args, **kwargs):
+        capture_calls.append(len(forwards))
+        return orig_capture(forwards, *args, **kwargs)
+
+    monkeypatch.setattr(overlap_tuning, "capture_forwards", counting_capture)
+    session = _FakeRecordedSession(autotune_effort="default")
+    registry = overlap_tuning._session_overlap_registry(session, create=True)
+    assert registry is not None
+
+    num_groups = 14
+    live_trials = 0
+    max_live_trials = 0
+    make_trial_calls = 0
+    events: list[str] = []
+    bound_wave1: dict[int, str] = {}
+
+    def register_mamba_wave(bound_map: dict[int, str]) -> None:
+        for group_idx in range(num_groups):
+            key = make_projection_overlap_key(
+                kind="mamba_input_gate",
+                rows=(group_idx % 4) + 1,
+                hidden=16,
+                signature={"group": group_idx, "mode": "decode"},
+                active_sms=48,
+            )
+
+            def make_trial_fn(idx=group_idx):
+                nonlocal live_trials, max_live_trials, make_trial_calls
+                make_trial_calls += 1
+                events.append(f"make:{idx}")
+                src = torch.zeros((4, 16), dtype=torch.bfloat16)
+                out = torch.zeros((4, 16), dtype=torch.bfloat16)
+                pat = torch.full((4, 16), 0.1 * (idx + 1), dtype=torch.bfloat16)
+
+                def prepare_state():
+                    nonlocal live_trials, max_live_trials
+                    live_trials += 1
+                    max_live_trials = max(max_live_trials, live_trials)
+                    events.append(f"prepare:{idx}")
+
+                def cleanup():
+                    nonlocal live_trials
+                    live_trials -= 1
+                    events.append(f"cleanup:{idx}")
+
+                def build(schedule):
+                    return lambda: out.copy_(src)
+
+                return ProjectionOverlapTrial(
+                    build_candidate_forward=build,
+                    plans=(),
+                    output_tensor=out,
+                    produce_inputs=(lambda p=pat, s=src: s.copy_(p),),
+                    prepare_state=prepare_state,
+                    cleanup=cleanup,
+                    resident_bytes=285 << 20,
+                    numerics="bf16-mamba-gate-overlap-v1",
+                )
+
+            registry.register(
+                key=key,
+                default_schedule=OVERLAP_SCHEDULE_SERIAL,
+                make_trial=make_trial_fn,
+                apply_schedule=lambda sched, idx=group_idx: bound_map.__setitem__(
+                    idx, sched
+                ),
+                plan_signature=lambda idx=group_idx: f"plan-{idx}",
+                numerics="bf16-mamba-gate-overlap-v1",
+                estimated_trial_bytes=285 << 20,
+            )
+
+    # Wave 1: 14 distinct ~285 MiB Mamba groups exceed the 256 MiB batch budget individually ->
+    # must run 1 group per batch, cleaning up each batch BEFORE making/preparing the next!
+    register_mamba_wave(bound_wave1)
+    report1 = registry.tune(session)
+    assert len(report1) == num_groups
+    assert make_trial_calls == num_groups
+    assert len(capture_calls) == num_groups
+    assert capture_calls == [2] * num_groups
+    assert len(compiled_forwards) == 2 * num_groups
+    assert all(fwd.retired for fwd in compiled_forwards)
+    assert len(race_calls) == num_groups
+    assert max_live_trials == 1
+    assert live_trials == 0
+    assert all(bound_wave1[i] == OVERLAP_SCHEDULE_OVERLAPPED for i in range(num_groups))
+    for i in range(num_groups - 1):
+        assert events.index(f"cleanup:{i}") < events.index(f"make:{i + 1}")
+        assert events.index(f"cleanup:{i}") < events.index(f"prepare:{i + 1}")
+
+    # Wave 2: Same 14 distinct groups on the same session -> in-session cache hit BEFORE make_trial()!
+    bound_wave2: dict[int, str] = {}
+    register_mamba_wave(bound_wave2)
+    report2 = registry.tune(session)
+    assert len(report2) == num_groups
+    assert make_trial_calls == num_groups  # ZERO additional make_trial() calls!
+    assert len(capture_calls) == num_groups  # ZERO additional capture_forwards() calls!
+    assert len(race_calls) == num_groups  # ZERO additional race_compositions() calls!
+    assert all(item["session_cache_hit"] is True for item in report2)
+    assert all(bound_wave2[i] == OVERLAP_SCHEDULE_OVERLAPPED for i in range(num_groups))
+
+    # Small groups (6 x 4 MiB) respect custom batch budget (10 MiB -> 3 batches of 2).
+    small_live = 0
+    small_max_live = 0
+    small_session = _FakeRecordedSession(autotune_effort="default")
+    small_reg = overlap_tuning._session_overlap_registry(small_session, create=True)
+    assert small_reg is not None
+    before_caps = len(capture_calls)
+    for idx in range(6):
+        key = make_projection_overlap_key(
+            kind="draft_mlp_up",
+            rows=8 + idx,
+            hidden=16,
+            signature={"group": idx},
+            active_sms=48,
+        )
+
+        def make_small_trial(i=idx):
+            src = torch.zeros((4, 16), dtype=torch.bfloat16)
+            out = torch.zeros((4, 16), dtype=torch.bfloat16)
+            pat = torch.full((4, 16), 0.1 * (i + 1), dtype=torch.bfloat16)
+
+            def prep():
+                nonlocal small_live, small_max_live
+                small_live += 1
+                small_max_live = max(small_max_live, small_live)
+
+            def clean():
+                nonlocal small_live
+                small_live -= 1
+
+            return ProjectionOverlapTrial(
+                build_candidate_forward=lambda _s: (lambda: out.copy_(src)),
+                plans=(),
+                output_tensor=out,
+                produce_inputs=(lambda p=pat, s=src: s.copy_(p),),
+                prepare_state=prep,
+                cleanup=clean,
+                resident_bytes=4 << 20,
+                numerics="bf16-draft-mlp-up-overlap-v1",
+            )
+
+        small_reg.register(
+            key=key,
+            default_schedule=OVERLAP_SCHEDULE_SERIAL,
+            make_trial=make_small_trial,
+            apply_schedule=lambda _s: None,
+            plan_signature=lambda i=idx: f"small-{i}",
+            numerics="bf16-draft-mlp-up-overlap-v1",
+            estimated_trial_bytes=4 << 20,
+        )
+
+    small_report = small_reg.tune(small_session, batch_budget_bytes=10 << 20)
+    assert len(small_report) == 6
+    assert capture_calls[before_caps:] == [4, 4, 4]
+    assert small_max_live == 2
+    assert small_live == 0
