@@ -206,9 +206,16 @@ class PreparedGlmMoe:
         bind_shared_expert_schedule(self, schedule)
 
     def _run_schedule(self, source, *, schedule: str, num_valid_tokens=None, combine_output: bool = True):
+        launch_order = schedule_launch_order(schedule)
+        if launch_order is None:
+            overlap = None
+        else:
+            overlap = self._overlap_owner
+            if overlap is None:
+                raise ValueError(
+                    f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
+                )
         logits = self.router_projection(source)
-        overlap = None if schedule == SHARED_EXPERT_SCHEDULE_SERIAL else self._overlap_owner
-        launch_order = None if overlap is None else schedule_launch_order(schedule)
         pending = (
             None
             if overlap is None

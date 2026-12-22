@@ -2010,3 +2010,119 @@ def test_collect_shared_expert_schedule_plans_dedups_aliased_act_plan():
     roles = [role for role, _ in plans]
     assert "shared_down_quantizer" in roles
     assert "shared_act_quant" not in roles
+
+
+def test_run_schedule_fails_closed_without_overlap_owner_and_on_invalid_schedule(monkeypatch):
+    """Round-4 Should Fix 1: both PreparedLatentMoE and PreparedGlmMoe _run_schedule fail closed on invalid or overlapped schedules when _overlap_owner is None."""
+    from hyperflare_recipes.recipes.glm53 import moe as glm_moe
+    from hyperflare_recipes.recipes.nemotron_h import moe as nh_moe
+
+    class _FakeOp:
+        def __init__(self, out):
+            self.out = out
+            self.plan = _FakePlan("p")
+
+        def __call__(self, *args, **kwargs):
+            return self.out
+
+    class _FakeMLP(_FakeOp):
+        def __init__(self, out):
+            super().__init__(out)
+            self.up_projection = SimpleNamespace(plan=_FakePlan("up"))
+            self.down_projection = SimpleNamespace(plan=_FakePlan("down"))
+            self.activation_plan = None
+            self.supports_residual = False
+
+    class _FakeConcurrent:
+        def __init__(self, mlp, **kw):
+            del kw
+            self.mlp = mlp
+
+        def set_schedule(self, schedule):
+            self.schedule = schedule
+
+        def start(self, source, *, anchors=(), launch_order=None):
+            return SimpleNamespace(source=source)
+
+        def finish(self, pending, routed, *, launch_order=None):
+            return self.mlp.out
+
+    tokens, hidden, latent = 4, 128, 64
+    x_nh = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    monkeypatch.setattr(nh_moe, "UnquantizedProjection", lambda *a, **k: _FakeOp(torch.zeros((tokens, 16))))
+    monkeypatch.setattr(nh_moe, "PreparedRouter", lambda *a, **k: _FakeOp(SimpleNamespace(ids=None, weights=None)))
+    monkeypatch.setattr(nh_moe, "prepare_projection", lambda *a, **k: _FakeOp(x_nh))
+    monkeypatch.setattr(nh_moe, "PreparedRoutedExperts", lambda *a, **k: _FakeOp(torch.zeros((tokens, latent), dtype=torch.bfloat16)))
+    monkeypatch.setattr(nh_moe, "PreparedUngatedMLP", lambda *a, **k: _FakeMLP(x_nh))
+    monkeypatch.setattr(nh_moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    nh_block = nh_moe.PreparedLatentMoE(
+        {
+            "router": torch.zeros((16, hidden), dtype=torch.bfloat16),
+            "correction": torch.zeros(16, dtype=torch.float32),
+            "latent_down": torch.zeros((latent, hidden), dtype=torch.bfloat16),
+            "latent_up": torch.zeros((hidden, latent), dtype=torch.bfloat16),
+            "experts": SimpleNamespace(
+                plan=SimpleNamespace(
+                    source=SimpleNamespace(format=SimpleNamespace(value="fp4_e8m0_k32")),
+                    activation=SimpleNamespace(a16_max_tokens=0, mode=SimpleNamespace(value="a16")),
+                )
+            ),
+            "shared_up": torch.zeros((64, hidden), dtype=torch.bfloat16),
+            "shared_down": torch.zeros((hidden, 64), dtype=torch.bfloat16),
+        },
+        x_nh,
+        SimpleNamespace(
+            hidden=hidden,
+            text={"routed_scaling_factor": 1.0, "moe_latent_size": latent},
+            block_config=lambda idx: {"n_routed_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 64},
+            local_shared_intermediate=lambda shard: 64,
+        ),
+        0,
+        session=SimpleNamespace(autotune=True, autotune_effort="default"),
+        name="nh_fc",
+        workspace=ScratchArena("cpu", overlap=True),
+    )
+    nh_block.apply_shared_expert_schedule(SHARED_EXPERT_SCHEDULE_SERIAL)
+    assert nh_block._overlap_owner is None
+    assert nh_block._run_schedule(x_nh, schedule=SHARED_EXPERT_SCHEDULE_SERIAL).shape == x_nh.shape
+    with pytest.raises(ValueError, match="without an active overlap owner"):
+        nh_block._run_schedule(x_nh, schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
+    with pytest.raises(ValueError):
+        nh_block._run_schedule(x_nh, schedule="not_a_schedule")
+
+    x_glm = torch.zeros((tokens, 4096), dtype=torch.bfloat16)
+    monkeypatch.setattr(glm_moe, "UnquantizedProjection", lambda *a, **k: _FakeOp(torch.zeros((tokens, 288))))
+    monkeypatch.setattr(glm_moe, "PreparedRouter", lambda *a, **k: _FakeOp(SimpleNamespace(ids=None, weights=None)))
+    monkeypatch.setattr(glm_moe, "PreparedRoutedExperts", lambda *a, **k: _FakeOp(x_glm))
+    monkeypatch.setattr(glm_moe, "PreparedMLP", lambda *a, **k: _FakeMLP(x_glm))
+    monkeypatch.setattr(glm_moe, "ConcurrentSharedExpert", _FakeConcurrent)
+
+    glm_block = glm_moe.PreparedGlmMoe(
+        SimpleNamespace(
+            gate=SimpleNamespace(
+                num_group=1, topk_group=1, top_k=8, num_experts=288,
+                norm_topk_prob=True, routed_scaling_factor=2.5,
+            ),
+            config=SimpleNamespace(swiglu_limit=10.0),
+        ),
+        x_glm,
+        SimpleNamespace(
+            router=torch.zeros((288, 4096), dtype=torch.bfloat16),
+            correction=torch.zeros(288),
+            experts=SimpleNamespace(num_experts=288, hidden_size=4096, intermediate_size=2048),
+            shared=SimpleNamespace(gate_up=None, down=None),
+            experts_a4_prefill=False,
+        ),
+        glm_moe.MoeScratch.allocate(tokens, 1, torch.device("cpu")),
+        session=SimpleNamespace(autotune=True, autotune_effort="default"),
+        name="glm_fc",
+        workspace=ScratchArena("cpu", overlap=True),
+    )
+    glm_block.apply_shared_expert_schedule(SHARED_EXPERT_SCHEDULE_SERIAL)
+    assert glm_block._overlap_owner is None
+    assert glm_block._run_schedule(x_glm, schedule=SHARED_EXPERT_SCHEDULE_SERIAL).shape == x_glm.shape
+    with pytest.raises(ValueError, match="without an active overlap owner"):
+        glm_block._run_schedule(x_glm, schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
+    with pytest.raises(ValueError):
+        glm_block._run_schedule(x_glm, schedule="not_a_schedule")

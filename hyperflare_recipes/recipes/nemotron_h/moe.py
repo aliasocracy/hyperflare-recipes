@@ -172,7 +172,6 @@ class PreparedLatentMoE:
                             "return_pair": self.return_pair,
                             "has_reduce": self.reduce is not None,
                             "reduce_fused_addend": bool(getattr(self.reduce, "fused_addend", False)),
-                            "shared_supports_residual": bool(getattr(self.shared, "supports_residual", False)),
                             "experts_format": weight_format_signature(weights["experts"]),
                             "latent_down_format": weight_format_signature(weights["latent_down"]),
                             "latent_up_format": weight_format_signature(weights["latent_up"]),
@@ -230,8 +229,15 @@ class PreparedLatentMoE:
         bind_shared_expert_schedule(self, schedule)
 
     def _run_schedule(self, source, *, schedule: str, live_tokens: torch.Tensor | None = None):
-        overlap = None if schedule == SHARED_EXPERT_SCHEDULE_SERIAL else self._overlap_owner
-        launch_order = None if overlap is None else schedule_launch_order(schedule)
+        launch_order = schedule_launch_order(schedule)
+        if launch_order is None:
+            overlap = None
+        else:
+            overlap = self._overlap_owner
+            if overlap is None:
+                raise ValueError(
+                    f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
+                )
         pending = None if overlap is None else overlap.start(source, launch_order=launch_order)
         logits = self.router_projection(source)
         routes = (
