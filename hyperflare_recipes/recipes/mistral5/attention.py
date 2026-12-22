@@ -641,12 +641,15 @@ class PreparedDSAIndexer:
             raise ValueError(f"{name}: DCP indexer requires DSAIndexerScratch allocated with context_world > 1")
 
         # Use request-indexed page tables with request_ids on multi-query decode
-        # plans (tokens > max_seqs, such as speculative verification) so b12x
-        # selects the grouped planar-FP8 decode route under route="auto".
-        # Single-query decode plans (tokens <= max_seqs) keep token_page_table
-        # so paged_fused avoids extra grouping and merge launches without shared K.
+        # plans (mode == "decode" and tokens > max_seqs, such as speculative
+        # verification) so b12x selects the grouped planar-FP8 decode route
+        # under route="auto". Single-query decode plans (tokens <= max_seqs)
+        # keep token_page_table so paged_fused avoids extra grouping and merge
+        # launches without shared K; non-shared prefill plans (--packed-prefill
+        # and --mixed-prefill) pass mode="prefill" and also stay on
+        # token_page_table.
         self._use_grouped_request_ids = (
-            indexer_mode == "decode"
+            mode == "decode"
             and not metadata.shared_page_table
             and int(metadata.page_table.shape[0]) < self.tokens
             and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])

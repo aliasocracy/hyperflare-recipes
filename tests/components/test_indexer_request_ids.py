@@ -504,6 +504,19 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     assert calls[-1]["page_table"] is meta_pre.token_page_table
     assert calls[-1]["request_ids"] is None
 
+    # 3b. Non-shared prefill (packed/mixed prefill: mode="prefill", shared=False, tokens > max_seqs):
+    # stays on token_page_table without request_ids in both bound and functional modes.
+    op_packed, meta_packed, src_packed = _build(
+        16, 4, mode="prefill", shared=False, supported=True, name="packed_prefill"
+    )
+    assert op_packed._use_grouped_request_ids is False
+    assert calls[-1]["page_table"] is meta_packed.token_page_table
+    assert calls[-1]["request_ids"] is None
+    op_packed.functional(session=session)
+    op_packed(src_packed)
+    assert functional_calls[-1]["page_table"] is meta_packed.token_page_table
+    assert functional_calls[-1]["request_ids"] is None
+
     # 4. Multi-query verify when b12x lacks grouped support (pre-#610 or ineligible caps): clean fallback.
     op_fallback, meta_fallback, src_fb = _build(8, 2, mode="decode", shared=False, supported=False, name="fallback")
     assert op_fallback._use_grouped_request_ids is False
