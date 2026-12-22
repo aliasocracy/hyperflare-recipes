@@ -1996,8 +1996,11 @@ def test_draft_mlp_overlap_key_includes_world_size(monkeypatch):
 
 
 def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monkeypatch):
+    import json
     import threading
     import torch.distributed as dist
+    from b12x.preparation import FrozenMapping
+    from ignition.preparation.composition_tuning import _CONTRACT
 
     gather_lock = threading.Lock()
     gather_ready = threading.Barrier(2)
@@ -2035,9 +2038,67 @@ def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monke
             gather_ready.wait()
             return ok
 
+    per_rank_race_geoms: dict[int, list[dict[str, object]]] = {0: [], 1: []}
+    per_rank_collective_sigs: dict[int, list[dict[str, object]]] = {0: [], 1: []}
+    per_rank_race_idx: dict[int, int] = {0: 0, 1: 0}
+
     _patch_race_harness(
         monkeypatch, winner_fn=lambda geom, cands, default: OVERLAP_SCHEDULE_OVERLAPPED
     )
+    orig_race = overlap_tuning.race_compositions
+
+    def spy_race(
+        candidates,
+        *,
+        operation,
+        geometry,
+        numerics,
+        workload,
+        default,
+        session,
+        coordinator,
+        cache_policy,
+        resident_bytes=0,
+        race_session=None,
+    ):
+        rank = coordinator.rank
+        call_idx = per_rank_race_idx[rank]
+        per_rank_race_idx[rank] += 1
+        per_rank_race_geoms[rank].append(dict(geometry))
+        query = FrozenMapping(
+            dict(
+                operation=operation,
+                geometry=geometry,
+                numerics=numerics,
+                workload=workload,
+                default=default,
+                catalog={name: f"cat-{name}" for name in candidates},
+            )
+        )
+        per_rank_collective_sigs[rank].append(_CONTRACT.collective_signature(query))
+        res = orig_race(
+            candidates,
+            operation=operation,
+            geometry=geometry,
+            numerics=numerics,
+            workload=workload,
+            default=default,
+            session=session,
+            coordinator=coordinator,
+            cache_policy=cache_policy,
+            resident_bytes=resident_bytes,
+            race_session=race_session,
+        )
+        winner = (
+            OVERLAP_SCHEDULE_OVERLAPPED
+            if call_idx % 2 == 0
+            else OVERLAP_SCHEDULE_SERIAL
+        )
+        res["implementation"] = winner
+        return res
+
+    monkeypatch.setattr(overlap_tuning, "race_compositions", spy_race)
+
     orig_capture = overlap_tuning.capture_forwards
     per_rank_captures: dict[int, list[tuple[str, ...]]] = {0: [], 1: []}
 
@@ -2052,6 +2113,7 @@ def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monke
     make_counts: dict[int, int] = {0: 0, 1: 0}
     bound_w1: dict[int, dict[int, str]] = {0: {}, 1: {}}
     bound_w2: dict[int, dict[int, str]] = {0: {}, 1: {}}
+    bound_w3: dict[int, dict[int, str]] = {0: {}, 1: {}}
     errors: list[BaseException] = []
 
     def run_rank(rank: int) -> None:
@@ -2100,25 +2162,33 @@ def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monke
                         estimated_trial_bytes=285 << 20,
                     )
 
-            # Pre-seed rank 0 session_cache for entry 0 ONLY (divergent cache state!).
+            key0 = make_projection_overlap_key(
+                kind="mamba_input_gate",
+                rows=16,
+                hidden=16,
+                signature={"mode": "decode", "layer_kind": "split"},
+                active_sms=active_sms,
+            )
+            group0_identity = json.dumps(
+                {
+                    "geom": [key0.kind, key0.rows, key0.hidden, key0.signature],
+                    "active_sms": [48, 44],
+                    "plans": ["p0", "p0"],
+                },
+                sort_keys=True,
+            )
+            dist_key0 = overlap_tuning._overlap_session_cache_key(
+                key0,
+                overlap_tuning.OVERLAP_SCHEDULES,
+                cache_policy="cold",
+                numerics="bf16-mamba-gate-overlap-v1",
+                rtol=overlap_tuning.DEFAULT_OVERLAP_RTOL,
+                atol=overlap_tuning.DEFAULT_OVERLAP_ATOL,
+                plan_digest="p0",
+                group_identity=group0_identity,
+            )
             if rank == 0:
-                key0 = make_projection_overlap_key(
-                    kind="mamba_input_gate",
-                    rows=16,
-                    hidden=16,
-                    signature={"mode": "decode", "layer_kind": "split"},
-                    active_sms=48,
-                )
-                pre_key0 = overlap_tuning._overlap_session_cache_key(
-                    key0,
-                    overlap_tuning.OVERLAP_SCHEDULES,
-                    cache_policy="cold",
-                    numerics="bf16-mamba-gate-overlap-v1",
-                    rtol=overlap_tuning.DEFAULT_OVERLAP_RTOL,
-                    atol=overlap_tuning.DEFAULT_OVERLAP_ATOL,
-                    plan_digest="p0",
-                )
-                overlap_tuning._session_overlap_cache(session)[pre_key0] = {
+                overlap_tuning._session_overlap_cache(session)[dist_key0] = {
                     "implementation": OVERLAP_SCHEDULE_SERIAL,
                     "source": "cached",
                     "cache_hits": 1,
@@ -2127,18 +2197,30 @@ def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monke
                     "coverage": {},
                 }
 
-            # Wave 1: divergent active_sms, plan_sig, and session_cache -> both ranks race 2 batches identically!
+            # Wave 1: Group 0 -> OVERLAPPED, Group 1 -> SERIAL; Group 1 MUST NOT overwrite Group 0 on rank 0!
             register_wave(bound_w1[rank])
             rep1 = registry.tune(session, coordinator=coord)
             assert len(rep1) == 2
 
-            # Wave 2: both ranks now hit session_cache -> 0 make_trial() calls and 0 new collectives!
+            # Wave 2: Both ranks hit distinct cross-rank cache keys -> 0 make_trial() calls and identical bindings!
             before_makes = make_counts[rank]
             register_wave(bound_w2[rank])
             rep2 = registry.tune(session, coordinator=coord)
             assert len(rep2) == 2
             assert make_counts[rank] == before_makes
             assert all(item["session_cache_hit"] is True for item in rep2)
+
+            # Wave 3: Tamper rank 0 Group 0 cached implementation to SERIAL while rank 1 has OVERLAPPED ->
+            # cache disagreement forces BOTH ranks to re-race Group 0 while skipping Group 1!
+            if rank == 0:
+                overlap_tuning._session_overlap_cache(session)[dist_key0][
+                    "implementation"
+                ] = OVERLAP_SCHEDULE_SERIAL
+            register_wave(bound_w3[rank])
+            rep3 = registry.tune(session, coordinator=coord)
+            assert len(rep3) == 2
+            assert rep3[0]["session_cache_hit"] is False
+            assert rep3[1]["session_cache_hit"] is True
         except BaseException as exc:
             errors.append(exc)
 
@@ -2150,23 +2232,14 @@ def test_multi_rank_alignment_divergent_plans_active_sms_and_session_cache(monke
         assert not t.is_alive(), "multi-rank alignment test deadlocked!"
     assert not errors, errors
 
-    assert len(per_rank_captures[0]) == 2
+    assert len(per_rank_captures[0]) == 3
     assert per_rank_captures[0] == per_rank_captures[1]
     assert traces[0] == traces[1]
-    assert make_counts == {0: 2, 1: 2}
-    assert (
-        bound_w1[0]
-        == bound_w1[1]
-        == {
-            0: OVERLAP_SCHEDULE_OVERLAPPED,
-            1: OVERLAP_SCHEDULE_OVERLAPPED,
-        }
-    )
-    assert (
-        bound_w2[0]
-        == bound_w2[1]
-        == {
-            0: OVERLAP_SCHEDULE_OVERLAPPED,
-            1: OVERLAP_SCHEDULE_OVERLAPPED,
-        }
-    )
+    assert make_counts == {0: 3, 1: 3}
+    assert per_rank_race_geoms[0] == per_rank_race_geoms[1]
+    assert all(g["active_sms"] == [48, 44] for g in per_rank_race_geoms[0])
+    assert per_rank_collective_sigs[0] == per_rank_collective_sigs[1]
+    expected = {0: OVERLAP_SCHEDULE_OVERLAPPED, 1: OVERLAP_SCHEDULE_SERIAL}
+    assert bound_w1[0] == bound_w1[1] == expected
+    assert bound_w2[0] == bound_w2[1] == expected
+    assert bound_w3[0] == bound_w3[1] == expected

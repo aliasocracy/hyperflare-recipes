@@ -290,7 +290,18 @@ def _overlap_session_cache_key(
     rtol: float,
     atol: float,
     plan_digest: str,
+    group_identity: str | None = None,
 ) -> tuple[object, ...]:
+    if group_identity is not None:
+        return (
+            "distributed",
+            str(group_identity),
+            candidates,
+            str(cache_policy),
+            str(numerics),
+            float(rtol),
+            float(atol),
+        )
     return (
         key,
         candidates,
@@ -444,6 +455,8 @@ def select_projection_overlap(
     _resident_bytes: int | None = None,
     _forward_names_override: dict[str, str] | None = None,
     _skip_session_cache: bool = False,
+    _group_identity: str | None = None,
+    _race_geometry: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Select ``serial`` vs ``overlapped`` via ``race_compositions`` under cold-L2 timing."""
     schedule_candidates = _validate_candidates(default_schedule, candidates)
@@ -473,6 +486,7 @@ def select_projection_overlap(
         rtol=trial.rtol,
         atol=trial.atol,
         plan_digest=eff_plan_digest,
+        group_identity=_group_identity,
     )
     session_cache = _session_overlap_cache(session)
     cached = None if _skip_session_cache else session_cache.get(cache_key)
@@ -650,7 +664,9 @@ def select_projection_overlap(
             chosen = race_compositions(
                 prepared_candidates,
                 operation=_OVERLAP_OPERATION,
-                geometry=key.to_geometry(),
+                geometry=key.to_geometry()
+                if _race_geometry is None
+                else _race_geometry,
                 numerics=trial.numerics,
                 workload=race_workload,
                 default=default_schedule,
@@ -729,6 +745,13 @@ class _OverlapGroup:
     group_identity: str | None
     all_ranks_cached: bool
     estimated_bytes: int
+    cross_active_sms: tuple[int, ...] | None = None
+
+    def report_geometry(self) -> dict[str, object]:
+        geom = self.key.to_geometry()
+        if self.cross_active_sms is not None:
+            geom["active_sms"] = list(self.cross_active_sms)
+        return geom
 
 
 def _batch_overlap_groups(
@@ -761,6 +784,7 @@ def _static_session_cache_key(
     schedule_candidates: tuple[str, ...],
     *,
     cache_policy: str,
+    group_identity: str | None = None,
 ) -> tuple[object, ...] | None:
     if entry.numerics is None or entry.plan_signature is None:
         return None
@@ -772,6 +796,7 @@ def _static_session_cache_key(
         rtol=entry.rtol,
         atol=entry.atol,
         plan_digest=plan_sig,
+        group_identity=group_identity,
     )
 
 
@@ -926,7 +951,6 @@ class ProjectionOverlapTuning:
                 local_static_geoms[i],
                 entries_list[i].key.active_sms,
                 local_plan_sigs[i],
-                local_cache_hits[i],
                 local_bytes[i],
                 entries_list[i].default_schedule,
             )
@@ -934,9 +958,9 @@ class ProjectionOverlapTuning:
         ]
         ranks = [None] * len(dist_coordinator.ranks)
         dist.all_gather_object(ranks, local_meta, group=dist_coordinator.group)
-        expected_order = [(item[0], item[5]) for item in local_meta]
+        expected_order = [(item[0], item[4]) for item in local_meta]
         if any(
-            [(item[0], item[5]) for item in rank_meta] != expected_order
+            [(item[0], item[4]) for item in rank_meta] != expected_order
             for rank_meta in ranks
         ):
             raise ValueError(
@@ -962,9 +986,11 @@ class ProjectionOverlapTuning:
                     )
                 bucket.append(i)
 
-        result: list[_OverlapGroup] = []
+        group_specs: list[tuple[tuple[int, ...], str, int, list[int]]] = []
+        local_group_cache: list[tuple[bool, str | None]] = []
         for (static_geom, cross_sms, cross_plans), idxs in cross_groups.items():
             first = idxs[0]
+            rep = entries_list[first]
             group_identity = json.dumps(
                 {
                     "geom": list(static_geom),
@@ -973,8 +999,48 @@ class ProjectionOverlapTuning:
                 },
                 sort_keys=True,
             )
-            all_cached = all(bool(rank_meta[i][3]) for rank_meta in ranks for i in idxs)
-            max_bytes = max(int(rank_meta[i][4]) for rank_meta in ranks for i in idxs)
+            max_bytes = max(int(rank_meta[i][3]) for rank_meta in ranks for i in idxs)
+            group_specs.append((cross_sms, group_identity, max_bytes, idxs))
+            schedule_candidates = _validate_candidates(rep.default_schedule, None)
+            pre_key = (
+                None
+                if session_cache is None
+                else _static_session_cache_key(
+                    rep.key,
+                    local_plan_sigs[first],
+                    rep,
+                    schedule_candidates,
+                    cache_policy=cache_policy,
+                    group_identity=group_identity,
+                )
+            )
+            cached = (
+                None
+                if (session_cache is None or pre_key is None)
+                else session_cache.get(pre_key)
+            )
+            local_group_cache.append(
+                (
+                    cached is not None,
+                    None if cached is None else str(cached["implementation"]),
+                )
+            )
+
+        cache_ranks = [None] * len(dist_coordinator.ranks)
+        dist.all_gather_object(
+            cache_ranks, local_group_cache, group=dist_coordinator.group
+        )
+
+        result: list[_OverlapGroup] = []
+        for g_idx, (cross_sms, group_identity, max_bytes, idxs) in enumerate(
+            group_specs
+        ):
+            first = idxs[0]
+            rank_cache_entries = [rank_cache[g_idx] for rank_cache in cache_ranks]
+            all_cached = (
+                all(hit for hit, _ in rank_cache_entries)
+                and len({impl for _, impl in rank_cache_entries}) == 1
+            )
             result.append(
                 _OverlapGroup(
                     key=entries_list[first].key,
@@ -983,6 +1049,7 @@ class ProjectionOverlapTuning:
                     group_identity=group_identity,
                     all_ranks_cached=all_cached,
                     estimated_bytes=max_bytes,
+                    cross_active_sms=cross_sms,
                 )
             )
         return result
@@ -1052,6 +1119,7 @@ class ProjectionOverlapTuning:
                 rep,
                 schedule_candidates,
                 cache_policy=cache_policy,
+                group_identity=group.group_identity,
             )
             if (
                 group.all_ranks_cached
@@ -1062,7 +1130,7 @@ class ProjectionOverlapTuning:
                 for entry in group.entries:
                     entry.apply_schedule(str(chosen["implementation"]))
                 ordered_report[idx] = {
-                    "geometry": group.key.to_geometry(),
+                    "geometry": group.report_geometry(),
                     "targets": len(group.entries),
                     **chosen,
                 }
@@ -1177,6 +1245,7 @@ class ProjectionOverlapTuning:
                     rtol=trial.rtol,
                     atol=trial.atol,
                     plan_digest=eff_plan_digest,
+                    group_identity=group.group_identity,
                 )
                 if dist_coordinator is None and cache_key in session_cache:
                     del trial
@@ -1299,11 +1368,17 @@ class ProjectionOverlapTuning:
                         ],
                         _forward_names_override=forward_names,
                         _skip_session_cache=(dist_coordinator is not None),
+                        _group_identity=group.group_identity,
+                        _race_geometry=(
+                            group.report_geometry()
+                            if group.cross_active_sms is not None
+                            else None
+                        ),
                     )
                 for entry in group.entries:
                     entry.apply_schedule(str(chosen["implementation"]))
                 ordered_report[idx] = {
-                    "geometry": group.key.to_geometry(),
+                    "geometry": group.report_geometry(),
                     "targets": len(group.entries),
                     **chosen,
                 }
