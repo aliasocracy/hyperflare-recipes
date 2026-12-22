@@ -20,7 +20,16 @@
   verified from their model cards. Default preparation targets concurrency 8
   (max 16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
   (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
-  `--mtp-draft-tokens`).
+  `--mtp-draft-tokens`). Prefill chunk capacities above 256 split into
+  non-terminal `prefill` graphs (which preserve last-token hidden states and
+  MTP cache absorption while eliding `lm_head` and sampling) and
+  `terminal_prefill` graphs, keeping `prefill256` as a single always-sampling
+  bucket. Passing `--packed-prefill` adds multi-request text-only
+  `terminal_prefill` graphs (`B >= 2`, `W_req` up to 512, packed capacity up to
+  4,096 bounded by concurrency and chunk size) sharing `shared_prefill_scratch`
+  and one per-token page-table buffer across serialized replays, with compact
+  ragged `P`-row paged MTP absorption (`--packed-prefill` is compatible with
+  `--mtp-overlay` / `GlobalKVTap` and rejected with `--mtp-local-window`).
 - **Backbone architecture and precision:**
   - **Nano:** 72 sublayers (`n_layers=72`, `dim=3072`) fused into 40 blocks
     combining 32 Gated DeltaProduct (GDP, 24 heads, `qk_head_dim=128`,
@@ -152,7 +161,7 @@
   peer DMA prefill all-reduce is disabled whenever `AsyncTransfer` is active,
   routing prefill reductions through the SM `AllReduce` channel.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, `--no-context-parallel`,
+  `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
@@ -217,7 +226,9 @@ default checkpoint preparation.
   Checkpoint MTP weights were trained with full sparse context, so long-context
   acceptance with `--mtp-local-window` benefits from an adapted
   `--mtp-overlay`. Non-`GlobalKVTap` overlays and `--mtp-local-window` alone do
-  not require `--no-context-parallel`.
+  not require `--no-context-parallel`. `--mtp-local-window` is not supported
+  with `--packed-prefill` (use `--mtp-overlay` without `--mtp-local-window` for
+  packed prefill with `GlobalKVTap`).
 - **Qualification and reproduction:** CPU planning, validation, manifest,
   contract, and snapshot checks plus SM120 Layer-2 CUDA kernel, rollback, and
   `CUDAGraph` scratch-poisoning parity tests live in
