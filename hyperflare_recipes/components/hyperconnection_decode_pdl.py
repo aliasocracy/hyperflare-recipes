@@ -27,7 +27,6 @@ with early HBM weight prefetching before ``griddepcontrol.wait``:
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -74,7 +73,6 @@ from b12x.preparation import (
     require_prepared,
 )
 
-from hyperflare_recipes.components.native_operator import load_b12x_symbol
 
 _LANES = 32
 _MAX_DECODE_TOKENS = 32
@@ -126,16 +124,6 @@ def _device_identity_for_decode_pdl(device: torch.device | None) -> DeviceIdenti
     except Exception:
         sm_count = 1
     return DeviceIdentity("nvidia", cap, sm_count, "cuda")
-
-
-def _active_autotune_effort() -> str:
-    capture = load_b12x_symbol("b12x.preparation._efficiency", "capture_autotune_effort")
-    if capture is not None:
-        return str(capture().value)
-    value = os.environ.get("B12X_AUTOTUNE_EFFORT")
-    if value is None:
-        return AutotuneEffort.DEFAULT.value
-    return AutotuneEffort(value).value
 
 
 @dsl_user_op
@@ -1059,15 +1047,15 @@ def make_decode_combine_mix_pdl_query(
     fuse_mlp: bool = False,
     device: torch.device | None = None,
     use_pdl: bool | None = None,
-    autotune_effort: str | None = None,
+    autotune_effort: AutotuneEffort | str = "default",
 ) -> DecodeCombineMixPdlQuery:
-    """Build a ``DecodeCombineMixPdlQuery`` resolving PDL override and active effort."""
+    """Build a ``DecodeCombineMixPdlQuery`` resolving PDL override and effort."""
     resolved_pdl = (
         sm120_consumer_pdl_enabled(device, default=True)
         if use_pdl is None and device is not None
         else bool(True if use_pdl is None else use_pdl)
     )
-    resolved_effort = _active_autotune_effort() if autotune_effort is None else AutotuneEffort(autotune_effort).value
+    resolved_effort = AutotuneEffort(autotune_effort).value
     return DecodeCombineMixPdlQuery(
         tokens=int(tokens),
         hidden_size=int(hidden_size),
@@ -1285,6 +1273,38 @@ DECODE_COMBINE_MIX_PDL_CONTRACT = TuningContract(
 )
 
 
+def _resolve_down_schedule(
+    *,
+    tokens: int,
+    k: int,
+    use_m1: bool,
+    down_variant: str | None,
+    down_split_k: int,
+    down_warps: int | None,
+) -> tuple[str, int, int]:
+    use_m1_b = bool(use_m1)
+    if use_m1_b and int(tokens) != 1:
+        raise ValueError(f"decode PDL use_m1=True requires tokens == 1, got {tokens}")
+    if use_m1_b:
+        resolved_variant = "m1" if down_variant is None else str(down_variant)
+        resolved_split_k = 1
+        resolved_down_warps = _default_m1_warps(k) if down_warps is None else int(down_warps)
+    else:
+        max_rows = _max_rows_for_tokens(int(tokens))
+        resolved_variant = (
+            ("dsmem16" if max_rows > _MAX_DECODE_TOKENS else "dsmem8")
+            if down_variant is None
+            else str(down_variant)
+        )
+        resolved_split_k = int(down_split_k)
+        resolved_down_warps = 8 if down_warps is None else int(down_warps)
+    if (resolved_variant == "m1") != use_m1_b:
+        raise ValueError(
+            f"decode PDL down_variant={resolved_variant!r} is inconsistent with use_m1={use_m1_b}"
+        )
+    return resolved_variant, resolved_split_k, resolved_down_warps
+
+
 @dataclass(frozen=True)
 class DecodeCombineMixPdlSpec:
     tokens: int
@@ -1302,20 +1322,14 @@ class DecodeCombineMixPdlSpec:
     gate_warps: int = 4
 
     def resolved_config(self) -> DecodeCombineMixPdlConfig:
-        k = 4 * int(self.hidden_size)
-        max_rows = 1 if self.use_m1 else _max_rows_for_tokens(int(self.tokens))
-        if self.use_m1:
-            dv = "m1" if self.down_variant is None else str(self.down_variant)
-            sk = 1
-            dw = _default_m1_warps(k) if self.down_warps is None else int(self.down_warps)
-        else:
-            dv = (
-                ("dsmem16" if max_rows > _MAX_DECODE_TOKENS else "dsmem8")
-                if self.down_variant is None
-                else str(self.down_variant)
-            )
-            sk = int(self.down_split_k)
-            dw = 8 if self.down_warps is None else int(self.down_warps)
+        dv, sk, dw = _resolve_down_schedule(
+            tokens=int(self.tokens),
+            k=4 * int(self.hidden_size),
+            use_m1=bool(self.use_m1),
+            down_variant=self.down_variant,
+            down_split_k=int(self.down_split_k),
+            down_warps=self.down_warps,
+        )
         return DecodeCombineMixPdlConfig(
             cn_warps=int(self.cn_warps),
             down_variant=dv,
@@ -1583,18 +1597,14 @@ def _get_compiled(
                 f"decode_combine_mix_pdl supports at most {max_cap} tokens "
                 f"on cuda:{dev_idx}, got {tokens}"
             )
-    if use_m1:
-        resolved_variant = "m1" if down_variant is None else str(down_variant)
-        resolved_split_k = 1
-        resolved_down_warps = _default_m1_warps(k) if down_warps is None else int(down_warps)
-    else:
-        resolved_variant = (
-            ("dsmem16" if max_rows > _MAX_DECODE_TOKENS else "dsmem8")
-            if down_variant is None
-            else str(down_variant)
-        )
-        resolved_split_k = int(down_split_k)
-        resolved_down_warps = 8 if down_warps is None else int(down_warps)
+    resolved_variant, resolved_split_k, resolved_down_warps = _resolve_down_schedule(
+        tokens=tokens,
+        k=k,
+        use_m1=use_m1,
+        down_variant=down_variant,
+        down_split_k=down_split_k,
+        down_warps=down_warps,
+    )
 
     key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps)
     k_cn = _CACHE.get(key_cn)
@@ -2074,7 +2084,7 @@ def _mhc_decode_combine_mix_pdl_plan(
     block_input: torch.Tensor,
     plan_handle: int,
 ) -> None:
-    state: DecodeCombineMixPdlState = require_prepared(plan_from_handle(plan_handle), DECODE_COMBINE_MIX_PDL_CONTRACT.component_id)
+    state: DecodeCombineMixPdlState = require_prepared(plan_from_handle(plan_handle), DECODE_COMBINE_MIX_PDL_CONTRACT.component_id, residual.device)
     _launch_compiled_trio(
         state.k_cn,
         state.k_dn,
@@ -2294,7 +2304,7 @@ def launch_decode_combine_mix_pdl_plan(
     shared_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Launch a session-prepared ``plan_decode_combine_mix_pdl`` plan (CUDA-graph & Inductor safe)."""
-    state: DecodeCombineMixPdlState = require_prepared(plan, DECODE_COMBINE_MIX_PDL_CONTRACT.component_id)
+    state: DecodeCombineMixPdlState = require_prepared(plan, DECODE_COMBINE_MIX_PDL_CONTRACT.component_id, residual.device)
     spec = state.spec
     _validate_launch_tensors(
         residual, block_out, injection, norm_gain, w_down, w_up,

@@ -739,3 +739,126 @@ def test_decode_pdl_contract_rejects_non_canonical_effort_and_bool_config_fields
                 }
             )
         )
+
+
+def test_make_decode_combine_mix_pdl_query_effort_defaults_and_validation(monkeypatch):
+    """make_decode_combine_mix_pdl_query defaults to 'default', ignores env overrides, and rejects invalid efforts."""
+    from b12x.preparation import AutotuneEffort
+
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    q_default = pdl.make_decode_combine_mix_pdl_query(tokens=16, hidden_size=2560, lowrank=320)
+    assert q_default.autotune_effort == "default"
+    assert not hasattr(pdl, "_active_autotune_effort")
+
+    for effort, expected in (
+        ("off", "off"),
+        ("default", "default"),
+        ("audit", "audit"),
+        (AutotuneEffort.OFF, "off"),
+        (AutotuneEffort.DEFAULT, "default"),
+        (AutotuneEffort.AUDIT, "audit"),
+    ):
+        q = pdl.make_decode_combine_mix_pdl_query(
+            tokens=16, hidden_size=2560, lowrank=320, autotune_effort=effort
+        )
+        assert q.autotune_effort == expected
+
+    for bad_effort in ("DEFAULT", "fast", "", None):
+        with pytest.raises(ValueError):
+            pdl.make_decode_combine_mix_pdl_query(
+                tokens=16, hidden_size=2560, lowrank=320, autotune_effort=bad_effort  # type: ignore[arg-type]
+            )
+
+
+def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkeypatch):
+    """Both launch_decode_combine_mix_pdl_plan and _mhc_decode_combine_mix_pdl_plan enforce operand device."""
+    from b12x.preparation import plan_from_handle
+
+    query = pdl.DecodeCombineMixPdlQuery(tokens=4, hidden_size=2560, lowrank=320)
+    plan = pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0"))
+    spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=4, hidden_size=2560, lowrank=320,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True,
+    )
+    fake_state = pdl.DecodeCombineMixPdlState(
+        query=query,
+        config=spec.resolved_config(),
+        spec=spec,
+        k_cn=None,
+        k_dn=None,
+        k_gt=None,
+    )
+    fake_prepared = SimpleNamespace(
+        state=fake_state,
+        closed=False,
+        device=SimpleNamespace(ordinal=0),
+    )
+    object.__setattr__(plan, "_prepared", fake_prepared)
+
+    # CPU tensor fails closed in real require_prepared with device mismatch.
+    z_res = torch.zeros((4, 10240), dtype=torch.bfloat16)
+    z_blk = torch.zeros((4, 2560), dtype=torch.bfloat16)
+    z_inj = torch.zeros((4, 4), dtype=torch.bfloat16)
+    z_gain = torch.ones((10240,), dtype=torch.float32)
+    z_wd = torch.zeros((324, 10240), dtype=torch.bfloat16)
+    z_wu = torch.zeros((10240, 320), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="plan and tensor device differ"):
+        pdl.launch_decode_combine_mix_pdl_plan(
+            z_res, z_blk, z_inj, z_gain, z_wd, z_wu, plan=plan
+        )
+
+    # Custom op entrypoint also forwards residual.device to require_prepared.
+    seen_devices: list[torch.device] = []
+    orig_require = pdl.require_prepared
+
+    def _spy_require(target_plan, component_id, device=None):
+        seen_devices.append(device)
+        return orig_require(target_plan, component_id, device)
+
+    monkeypatch.setattr(pdl, "require_prepared", _spy_require)
+    assert plan_from_handle(int(plan.handle)) is plan
+    with pytest.raises(ValueError, match="plan and tensor device differ"):
+        pdl._mhc_decode_combine_mix_pdl_plan(
+            z_res, z_blk, z_blk, z_inj, z_inj, z_gain, z_wd, z_wu,
+            torch.empty_like(z_res),
+            torch.empty_like(z_res),
+            torch.empty((4, 320), dtype=torch.bfloat16),
+            torch.empty((4, 4), dtype=torch.bfloat16),
+            torch.empty((4, 2560), dtype=torch.bfloat16),
+            int(plan.handle),
+        )
+    assert seen_devices == [torch.device("cpu")]
+
+
+def test_decode_pdl_enforces_use_m1_and_down_variant_consistency(monkeypatch):
+    """resolved_config() and _get_compiled() reject inconsistent use_m1 / down_variant / tokens combinations."""
+    bad_specs = (
+        pdl.DecodeCombineMixPdlSpec(
+            tokens=1, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, use_m1=True, use_pdl=True, down_variant="dsmem16",
+        ),
+        pdl.DecodeCombineMixPdlSpec(
+            tokens=4, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True, down_variant="m1",
+        ),
+        pdl.DecodeCombineMixPdlSpec(
+            tokens=4, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, use_m1=True, use_pdl=True, down_variant="m1",
+        ),
+    )
+    for bad in bad_specs:
+        with pytest.raises(ValueError):
+            bad.resolved_config()
+        with pytest.raises(ValueError):
+            pdl._get_compiled(
+                device=torch.device("cuda:0"),
+                tokens=bad.tokens,
+                hidden_size=bad.hidden_size,
+                lowrank=bad.lowrank,
+                has_next_injection=bad.has_next_injection,
+                fuse_mlp=bad.fuse_mlp,
+                eps=bad.eps,
+                use_m1=bad.use_m1,
+                use_pdl=bad.use_pdl,
+                down_variant=bad.down_variant,
+            )
