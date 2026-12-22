@@ -1001,3 +1001,36 @@ def test_decode_pdl_benchmark_inputs_produce_zeroes_all_outputs():
     assert torch.count_nonzero(inputs.combined).item() == 0
     assert torch.count_nonzero(inputs.block_input).item() == 0
     assert torch.count_nonzero(inputs.next_injection).item() == 0
+
+
+def test_device_identity_and_warmup_fail_closed_on_zero_sm_and_non_sm120(monkeypatch):
+    """0-SM and non-SM120 devices fail closed; CUDA probe errors return None rather than sm_count=1."""
+    cuda_dev = torch.device("cuda:0")
+    monkeypatch.setattr(pdl, "sm120_consumer_pdl_enabled", lambda _dev, default=True: True)
+
+    # Probe error in get_active_sm_count returns None (preserving default 48-SM / split_k=4 fallback).
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    for exc_cls in (RuntimeError, AssertionError, ValueError):
+        monkeypatch.setattr(
+            pdl, "get_active_sm_count", lambda _dev, _e=exc_cls: (_ for _ in ()).throw(_e("probe failed"))
+        )
+        assert pdl._device_identity_for_decode_pdl(cuda_dev) is None
+
+    # 0 active SMs fails closed with ValueError in both _device_identity_for_decode_pdl and warmup.
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 0)
+    with pytest.raises(ValueError, match="sm_count must be positive"):
+        pdl._device_identity_for_decode_pdl(cuda_dev)
+    with pytest.raises(ValueError, match="sm_count must be positive"):
+        pdl.warmup_decode_combine_mix_pdl(
+            tokens=16, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, device=cuda_dev,
+        )
+
+    # Non-SM120+ (SM103) fails closed in warmup even when config is None.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 132)
+    with pytest.raises(ValueError, match=r"SM120\+"):
+        pdl.warmup_decode_combine_mix_pdl(
+            tokens=16, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, device=cuda_dev,
+        )

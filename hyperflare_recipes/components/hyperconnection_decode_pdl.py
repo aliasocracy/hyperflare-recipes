@@ -122,9 +122,9 @@ def _device_identity_for_decode_pdl(device: torch.device | None) -> DeviceIdenti
     except (RuntimeError, AssertionError, ValueError):
         return None
     try:
-        sm_count = max(1, int(get_active_sm_count(dev)))
-    except Exception:
-        sm_count = 1
+        sm_count = int(get_active_sm_count(dev))
+    except (RuntimeError, AssertionError, ValueError):
+        return None
     return DeviceIdentity("nvidia", cap, sm_count, "cuda")
 
 
@@ -2167,10 +2167,10 @@ def warmup_decode_combine_mix_pdl(
         autotune_effort=AutotuneEffort.OFF.value,
     )
     identity = _device_identity_for_decode_pdl(device)
+    DECODE_COMBINE_MIX_PDL_CONTRACT.validate_query(query, identity)
     if config is None:
         cfg = DECODE_COMBINE_MIX_PDL_CONTRACT.default_config(query, identity)
     else:
-        DECODE_COMBINE_MIX_PDL_CONTRACT.validate_query(query, identity)
         DECODE_COMBINE_MIX_PDL_CONTRACT.validate_config(query, config, identity)
         cfg = config
     spec = DecodeCombineMixPdlSpec(
