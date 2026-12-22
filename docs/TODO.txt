@@ -794,3 +794,14 @@
     `tests/components/test_tether_cuda.py` plus split-selection parity on discrete
     SM120 and SM103 GPUs (and reduced-SM / Green Context SM121 partitions). Close
     once Qwen4 Tether exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify preparation-time `nemotron_h` projection overlap tuning
+    (`hyperflare_recipes/recipes/nemotron_h/overlap_tuning.py`, `mamba.py`,
+    and `dflash.py`) through Layer-3 `ignition export` and live
+    `flare run CORE` on a split-input Nemotron-H / separately-scaled LiLiCorr
+    checkpoint (e.g. `nemotron-3.5-super-vl-nvfp4`, matching
+    `--autotune-effort off` vs `--autotune-effort default`), and run
+    `tests/recipes/nemotron_h/test_overlap_tuning_cuda.py` plus interleaved
+    cold-L2 A/B/B/A benchmarks on discrete SM120, SM103, and reduced-SM /
+    CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
+    serving and cross-architecture CUDA runs pass.
