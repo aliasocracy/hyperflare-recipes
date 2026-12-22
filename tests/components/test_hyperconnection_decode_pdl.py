@@ -399,3 +399,343 @@ def test_down_dsmem16_pdl_kernel_ast_orders_pdl_wait_before_gmem_and_launch():
     assert gmem_lines, "DownDsmem16Pdl.kernel must emit global loads"
     assert min(wait_lines) < min(launch_lines)
     assert min(wait_lines) < min(gmem_lines)
+
+
+def test_decode_pdl_contract_defaults_and_search_space_invariants():
+    """Every reachable geometry/device has a valid default_config inside default and audit spaces."""
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+    devices = (
+        None,
+        DeviceIdentity("nvidia", (12, 0), 170, "rtx5090"),
+        DeviceIdentity("nvidia", (12, 1), 48, "gb10"),
+        DeviceIdentity("nvidia", (12, 1), 44, "rtx_spark"),
+        DeviceIdentity("nvidia", (12, 1), 40, "n1x"),
+        DeviceIdentity("nvidia", (12, 1), 2, "green_2sm"),
+        DeviceIdentity("nvidia", (12, 1), 1, "green_1sm"),
+    )
+    shapes = (
+        (1, 2048, 256),
+        (1, 2560, 320),
+        (2, 2560, 320),
+        (8, 2048, 256),
+        (16, 2560, 320),
+        (24, 2560, 320),
+        (32, 2048, 256),
+        (33, 2560, 320),
+        (40, 2560, 320),
+        (64, 2048, 256),
+        (40, 3072, 384),
+        (16, 4096, 512),
+    )
+    for tokens, hidden_size, lowrank in shapes:
+        for dev in devices:
+            q_def = pdl.DecodeCombineMixPdlQuery(
+                tokens=tokens,
+                hidden_size=hidden_size,
+                lowrank=lowrank,
+                has_next_injection=True,
+                fuse_mlp=(tokens == 40),
+                use_pdl=True,
+                autotune_effort="default",
+            )
+            q_aud = pdl.DecodeCombineMixPdlQuery(
+                tokens=tokens,
+                hidden_size=hidden_size,
+                lowrank=lowrank,
+                has_next_injection=True,
+                fuse_mlp=(tokens == 40),
+                use_pdl=True,
+                autotune_effort="audit",
+            )
+            default_cfg = contract.default_config(q_def, dev)
+            contract.validate_query(q_def, dev)
+            contract.validate_config(q_def, default_cfg, dev)
+            encoded = contract.encode_config(default_cfg)
+            assert contract.decode_config(FrozenMapping(encoded)) == default_cfg
+            assert set(contract.encode_query(q_def)) == contract.query_fields
+
+            def_choices = [cfg for _, cfg in contract.choices(q_def, dev)]
+            aud_choices = [cfg for _, cfg in contract.choices(q_aud, dev)]
+            assert default_cfg in def_choices
+            assert set(def_choices) <= set(aud_choices)
+            if dev is not None:
+                assert all(cfg.down_split_k <= dev.sm_count for cfg in aud_choices)
+
+            # Verify exact origin/main default schedule when sm_count >= 4 (or device=None).
+            assert default_cfg.cn_warps == 8
+            assert default_cfg.gate_warps == 4
+            if tokens == 1:
+                assert default_cfg.down_variant == "m1"
+                assert default_cfg.down_split_k == 1
+                assert default_cfg.down_warps == (5 if hidden_size == 2560 else 4)
+            else:
+                expected_variant = "dsmem16" if tokens > 32 else "dsmem8"
+                assert default_cfg.down_variant == expected_variant
+                assert default_cfg.down_warps == 8
+                if dev is None or dev.sm_count >= 4:
+                    assert default_cfg.down_split_k == 4
+                elif dev.sm_count >= 2:
+                    assert default_cfg.down_split_k == 2
+                else:
+                    assert default_cfg.down_split_k == 1
+
+
+def test_decode_pdl_contract_reachability_and_rejection():
+    """Contract opens dsmem16 at M<=32, M=33..64 on SM120, one-pass cn_warps, and rejects illegal configs."""
+    from b12x.preparation import DeviceIdentity
+
+    contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+    sm120 = DeviceIdentity("nvidia", (12, 0), 170, "rtx5090")
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "n1x")
+    sm121_2 = DeviceIdentity("nvidia", (12, 1), 2, "green_2sm")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 132, "b200")
+
+    # SM120 can plan M=33..64 via the contract; SM103 is rejected.
+    q_m40 = pdl.DecodeCombineMixPdlQuery(tokens=40, hidden_size=2560, lowrank=320, autotune_effort="default")
+    contract.validate_query(q_m40, sm120)
+    with pytest.raises(ValueError, match="SM120\\+"):
+        contract.validate_query(q_m40, sm103)
+
+    # At M=16, default search races dsmem8 baseline and dsmem16 (split_k in {default_sk, 1}) plus cn_warps=10 and gate_warps=8.
+    q_m16 = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=320, autotune_effort="default")
+    def_choices = [cfg for _, cfg in contract.choices(q_m16, sm121_40)]
+    assert any(c.down_variant == "dsmem8" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
+    assert any(c.down_variant == "dsmem16" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
+    assert any(c.down_variant == "dsmem16" and c.down_split_k == 1 and c.down_warps == 8 for c in def_choices)
+    assert all(c.down_warps == 8 for c in def_choices)
+    assert any(c.cn_warps == 10 for c in def_choices)
+    assert any(c.gate_warps == 8 for c in def_choices)
+
+    # Audit-only pins (cn_warps=4, gate_warps=2) pass validate_config even on a default-effort query.
+    audit_pin = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=4, down_variant="dsmem16", down_split_k=2, down_warps=4, gate_warps=2
+    )
+    contract.validate_config(q_m16, audit_pin, sm121_40)
+
+    # Illegal configs fail closed.
+    bad_cluster = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="dsmem16", down_split_k=4, down_warps=8, gate_warps=4
+    )
+    with pytest.raises(ValueError):
+        contract.validate_config(q_m16, bad_cluster, sm121_2)
+
+    q_m24 = pdl.DecodeCombineMixPdlQuery(tokens=24, hidden_size=2560, lowrank=320, autotune_effort="audit")
+    bad_dsmem8_w4 = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="dsmem8", down_split_k=4, down_warps=4, gate_warps=4
+    )
+    with pytest.raises(ValueError):
+        contract.validate_config(q_m24, bad_dsmem8_w4, sm121_40)
+
+    bad_dsmem8_m40 = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="dsmem8", down_split_k=4, down_warps=8, gate_warps=4
+    )
+    with pytest.raises(ValueError):
+        contract.validate_config(q_m40, bad_dsmem8_m40, sm121_40)
+
+    # Invalid queries fail closed.
+    for bad_q in (
+        pdl.DecodeCombineMixPdlQuery(tokens=0, hidden_size=2560, lowrank=320),
+        pdl.DecodeCombineMixPdlQuery(tokens=65, hidden_size=2560, lowrank=320),
+        pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=512, lowrank=320),
+        pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2500, lowrank=320),
+        pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=64),
+        pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=300),
+    ):
+        with pytest.raises(ValueError):
+            contract.validate_query(bad_q, sm121_40)
+
+
+def test_decode_pdl_kernel_classes_and_smem_annotations_on_cpu():
+    """Kernel classes construct cleanly for every legal warp/split_k setting and omit part SMEM at split_k=1."""
+    cn8 = pdl.CombineNormMlpPdl(hidden_size=2560, warps=8)
+    cn10 = pdl.CombineNormMlpPdl(hidden_size=2560, warps=10)
+    cn12 = pdl.CombineNormMlpPdl(hidden_size=3072, warps=12)
+    assert cn8.iters == 2 and cn8.threads == 256
+    assert cn10.iters == 1 and cn10.threads == 320
+    assert cn12.iters == 1 and cn12.threads == 384
+
+    m1_5 = pdl.DownM1Pdl(k=10240, lowrank=320, warps=5)
+    m1_4 = pdl.DownM1Pdl(k=10240, lowrank=320, warps=4)
+    m1_8 = pdl.DownM1Pdl(k=8192, lowrank=256, warps=8)
+    assert m1_5.steps == 4 and m1_4.steps == 5 and m1_8.steps == 2
+
+    for cls in (pdl.DownDsmemPdl, pdl.DownDsmem16Pdl):
+        k_sk1 = cls(k=10240, lowrank=320, max_rows=16, split_k=1, warps=8)
+        k_sk2 = cls(k=10240, lowrank=320, max_rows=16, split_k=2, warps=4)
+        k_sk4 = cls(k=10240, lowrank=320, max_rows=16, split_k=4, warps=8)
+        assert "part" not in k_sk1._smem_cls()._annotations
+        assert "part" in k_sk2._smem_cls()._annotations
+        assert "part" in k_sk4._smem_cls()._annotations
+
+    assert pdl.GateNoSyncPdl(hidden_size=2560, lowrank=320, max_rows=40, warps=2).grid_x == 320
+    assert pdl.GateNoSyncPdl(hidden_size=2560, lowrank=320, max_rows=40, warps=4).grid_x == 160
+    assert pdl.GateNoSyncPdl(hidden_size=2560, lowrank=320, max_rows=40, warps=8).grid_x == 80
+
+
+def test_decode_pdl_cache_keys_and_compile_job_deduplication():
+    """Every compile-bound knob produces a distinct cache key and CompileJobs deduplicate cleanly."""
+    from b12x.preparation import DeviceIdentity, plan_compile_jobs
+
+    assert pdl._cn_cache_key(0, 2560, False, True, 8) != pdl._cn_cache_key(0, 2560, False, True, 10)
+    assert pdl._cn_cache_key(0, 2560, False, True, 8) != pdl._cn_cache_key(0, 2560, False, False, 8)
+    assert pdl._dn_cache_key(0, 10240, 320, True, "dsmem8", 16, 4, 8, True) != pdl._dn_cache_key(
+        0, 10240, 320, True, "dsmem16", 16, 4, 8, True
+    )
+    assert pdl._dn_cache_key(0, 10240, 320, True, "dsmem16", 16, 4, 8, True) != pdl._dn_cache_key(
+        0, 10240, 320, True, "dsmem16", 16, 2, 8, True
+    )
+    assert pdl._dn_cache_key(0, 10240, 320, True, "dsmem16", 16, 2, 8, True) != pdl._dn_cache_key(
+        0, 10240, 320, True, "dsmem16", 16, 2, 4, True
+    )
+    assert pdl._gt_cache_key(0, 2560, 320, 16, 4, True) != pdl._gt_cache_key(0, 2560, 320, 16, 8, True)
+
+    sm121_48 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
+    q_m16 = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=320, autotune_effort="default")
+    plan = pdl.plan_decode_combine_mix_pdl(q_m16, device=torch.device("cuda:0"))
+    choices = [cfg for _, cfg in pdl.DECODE_COMBINE_MIX_PDL_CONTRACT.choices(q_m16, sm121_48)]
+    unique_jobs = set()
+    for cfg in choices:
+        jobs = plan_compile_jobs(plan, cfg, SimpleNamespace(ordinal=0))
+        assert len(jobs) == 3
+        for job in jobs:
+            mod_name, fn_name = job.factory.split(":")
+            assert mod_name == "hyperflare_recipes.components.hyperconnection_decode_pdl"
+            assert callable(getattr(pdl, fn_name))
+            unique_jobs.add(job)
+    # 12 default candidates share 2 cn + 3 down + 2 gate = 7 unique CompileJobs.
+    assert len(choices) == 12
+    assert len(unique_jobs) == 7
+
+
+def test_decode_pdl_active_sm_scaling_and_cpu_guards(monkeypatch):
+    """Warmup scales split_k to active SMs, tunable predicate widens safely, and CPU identity never initializes CUDA."""
+    cuda_dev = torch.device("cuda:0")
+    w_down_2560 = _FakeCudaTensor((324, 10240))
+    w_up_2560 = _FakeCudaTensor((10240, 320))
+    w_down_3072 = _FakeCudaTensor((388, 12288))
+    w_up_3072 = _FakeCudaTensor((12288, 384))
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 2)
+    assert pdl.supports_decode_combine_mix_pdl(
+        16, 16, 2560, 320, w_down_2560, w_up_2560, cuda_dev, has_next_injection=True
+    ) is True
+    assert pdl.supports_tunable_decode_combine_mix_pdl(
+        40, 40, 3072, 384, w_down_3072, w_up_3072, cuda_dev, has_next_injection=True
+    ) is True
+
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 0)
+    assert pdl.supports_decode_combine_mix_pdl(
+        16, 16, 2560, 320, w_down_2560, w_up_2560, cuda_dev, has_next_injection=True
+    ) is False
+
+    # Warmup scales default split_k to 2 on a 2-SM partition and 1 on a 1-SM partition.
+    compiled_calls: list[dict] = []
+    monkeypatch.setattr(pdl, "sm120_consumer_pdl_enabled", lambda _dev, default=True: True)
+    monkeypatch.setattr(pdl, "_get_compiled", lambda **kw: compiled_calls.append(kw) or (None, None, None))
+    for sms, expected_sk in ((48, 4), (40, 4), (2, 2), (1, 1)):
+        monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev, _s=sms: _s)
+        spec = pdl.warmup_decode_combine_mix_pdl(
+            tokens=16, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, device=cuda_dev,
+        )
+        assert spec.down_split_k == expected_sk
+        assert compiled_calls[-1]["down_split_k"] == expected_sk
+
+    # Explicit config with split_k=4 on a 2-SM partition fails closed.
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 2)
+    with pytest.raises(ValueError):
+        pdl.warmup_decode_combine_mix_pdl(
+            tokens=16, hidden_size=2560, lowrank=320, has_next_injection=True,
+            fuse_mlp=False, eps=1e-6, device=cuda_dev,
+            config=pdl.DecodeCombineMixPdlConfig(
+                cn_warps=8, down_variant="dsmem16", down_split_k=4, down_warps=8, gate_warps=4
+            ),
+        )
+
+    # _device_identity_for_decode_pdl handles CPU and CPU-only torch AssertionError cleanly.
+    assert pdl._device_identity_for_decode_pdl(torch.device("cpu")) is None
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _dev: (_ for _ in ()).throw(AssertionError("Torch not compiled with CUDA enabled")),
+    )
+    assert pdl._device_identity_for_decode_pdl(cuda_dev) is None
+
+
+def test_decode_pdl_spec_legacy_compat_and_owner_free_prepare_call():
+    """Legacy 8-field DecodeCombineMixPdlSpec resolves defaults and prepare_call keeps owners=()."""
+    legacy_m1 = pdl.DecodeCombineMixPdlSpec(
+        tokens=1, hidden_size=2560, lowrank=320,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=True, use_pdl=True,
+    )
+    assert legacy_m1.resolved_config() == pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="m1", down_split_k=1, down_warps=5, gate_warps=4
+    )
+    legacy_m40 = pdl.DecodeCombineMixPdlSpec(
+        tokens=40, hidden_size=2560, lowrank=320,
+        has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=True,
+    )
+    assert legacy_m40.resolved_config() == pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="dsmem16", down_split_k=4, down_warps=8, gate_warps=4
+    )
+
+    state = pdl.DecodeCombineMixPdlState(
+        query=pdl.DecodeCombineMixPdlQuery(tokens=4, hidden_size=2560, lowrank=320),
+        config=pdl.DecodeCombineMixPdlConfig(
+            cn_warps=8, down_variant="dsmem8", down_split_k=4, down_warps=8, gate_warps=4
+        ),
+        spec=pdl.DecodeCombineMixPdlSpec(
+            tokens=4, hidden_size=2560, lowrank=320,
+            has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True,
+        ),
+        k_cn=None,
+        k_dn=None,
+        k_gt=None,
+    )
+    z = torch.zeros((4, 10240), dtype=torch.bfloat16)
+    call = pdl.prepare_decode_combine_mix_pdl_call(
+        state,
+        residual=z,
+        block_out=torch.zeros((4, 2560), dtype=torch.bfloat16),
+        injection=torch.zeros((4, 4), dtype=torch.bfloat16),
+        norm_gain=torch.ones((10240,), dtype=torch.float32),
+        w_down=torch.zeros((324, 10240), dtype=torch.bfloat16),
+        w_up=torch.zeros((10240, 320), dtype=torch.bfloat16),
+    )
+    assert call.owners == ()
+
+
+def test_decode_pdl_contract_rejects_non_canonical_effort_and_bool_config_fields():
+    """validate_query rejects enum/uppercase efforts; config validation rejects bool-as-int fields."""
+    from b12x.preparation import AutotuneEffort, DeviceIdentity, FrozenMapping
+
+    contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
+    for bad_effort in ("DEFAULT", "off ", "fast", AutotuneEffort.DEFAULT):
+        q = pdl.DecodeCombineMixPdlQuery(
+            tokens=16, hidden_size=2560, lowrank=320, autotune_effort=bad_effort  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="autotune_effort"):
+            contract.validate_query(q, sm121)
+
+    q_ok = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=320, autotune_effort="default")
+    bad_bool_cfg = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=True, down_variant="dsmem16", down_split_k=4, down_warps=8, gate_warps=4  # type: ignore[arg-type]
+    )
+    with pytest.raises(TypeError, match="cn_warps"):
+        contract.validate_config(q_ok, bad_bool_cfg, sm121)
+    with pytest.raises(TypeError, match="down_split_k"):
+        pdl.DecodeCombineMixPdlConfig.from_config(
+            FrozenMapping(
+                {
+                    "cn_warps": 8,
+                    "down_variant": "dsmem16",
+                    "down_split_k": True,
+                    "down_warps": 8,
+                    "gate_warps": 4,
+                }
+            )
+        )
