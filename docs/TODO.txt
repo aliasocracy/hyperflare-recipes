@@ -1060,17 +1060,30 @@
     for both `ring_swa` and `paged_swa`). Close once exported-core serving and
     SM120/SM103 CUDA runs pass.
 
+[ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
+    (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU TP serving across
+    RoCE SM121 and PCIe DMA SM120/SM103 topologies; CPU reservation contracts,
+    `packed_engram_blk0_prefetches` prefill-only / fail-closed checks, and
+    single-GPU GB10 CUDA Graph parity and combined `ConcurrentSharedExpert`
+    timings are verified. Close when exported-core multi-GPU decode, verify,
+    and draft serving pass deadlock, numerical parity, and A/B throughput
+    checks on target topologies.
+
 [ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
     serving (`ignition export` and live `flare run CORE`, requiring Helios at
     or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
-    asynchronous `Execution.grammar_delivery` enabled across recipes
-    (including `--vocabulary-parallel-sampling`, `deepseek41` staged
-    speculative and row-shard pipelines, and `ReadinessTimings` recipes such
-    as `qwen38` and `deepseek41`) on SM120, SM121, and SM103. Unit wiring,
-    `deepseek41/staged.py` CPU and single-GPU GB10 CUDA speculative grammar
-    tests, and single-GPU GB10 CUDA sharded-vocabulary mask tests pass in
-    `tests/components/test_grammar_delivery_wiring.py` and
-    `tests/recipes/test_deepseek41_staged.py`; multi-GPU / multi-host TP
-    ranks and full multi-rank checkpoints were not available on the
-    single-GPU GB10 test host. Close once multi-rank exported cores pass
-    constrained and unconstrained serving parity checks.
+    asynchronous `Execution.grammar_delivery` enabled across remaining recipes
+    (`qwen38`, `glm53`, `glm54`, `gemma4`, etc.) and SM103 topologies. Verified
+    so far: unit wiring, `deepseek41/staged.py` CPU/CUDA speculative grammar,
+    sharded-vocabulary mask tests, and SM120 `FLARE_RUN_TP_CUDA_TESTS=1` suites
+    (`test_grammar_delivery_wiring.py`, `test_deepseek41_staged.py`,
+    `test_deepseek41_persistent_decode_cuda.py`, `test_qwen38_bootstrap.py`);
+    SM120 single-host TP4 default staged `deepseek41` (`staged_compile=True`,
+    `--vocabulary-parallel-sampling`, `C=64`, `MTP-7`) `ignition export` + live
+    `flare run CORE` constrained (`strict: true` JSON schema & DSML tool calls),
+    mixed, and unconstrained serving; and SM121 multi-host RoCE TP2 (`mistral5`)
+    and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
+    sibling multi-rank exported cores pass constrained and unconstrained serving
+    parity checks.
