@@ -51,7 +51,10 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+from ignition.components.grammar_delivery import (
+    publish_grammar_proposals,
+    publish_single_token_grammar_proposals,
+)
 from ignition.components.state import save_hidden
 from ignition.preparation.aot import CompiledStage, StageTensorSpec
 
@@ -2819,6 +2822,24 @@ class _PackedTargetStemStage:
             steering_scales=getattr(o.inputs, "steering_scales", None),
             page_row_indices=safe,
         )
+        gd = getattr(t.operations[0], "grammar_delivery", None) if getattr(t, "operations", ()) else None
+        if gd is not None:
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                metadata.query_start_loc[:batch],
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[batch : batch + 1],
+                candidates_out[:, 1:],
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
 
         (
             metadata,
@@ -2961,6 +2982,24 @@ class _ParallelDraftStemStage:
             steering_scales=getattr(o.inputs, "steering_scales", None),
             page_row_indices=safe,
         )
+        gd = getattr(r.operations[0], "grammar_delivery", None) if getattr(r, "operations", ()) else None
+        if gd is not None:
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                metadata.query_start_loc[:b],
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[b : b + 1],
+                proposal.drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
 
         (
             metadata,
@@ -3198,6 +3237,8 @@ class _VerifyTailStage:
         )
 
         target_op, _, verify_op, commit_op = t.operations
+        gd = getattr(target_op, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b] if gd is not None else None
         row_slots = o.inputs.row_slot_ids[:b]
         query_limits = o.inputs.query_lengths[:b]
         start_fn = None if t.context is None else getattr(t.context, "start", None)
@@ -3226,6 +3267,8 @@ class _VerifyTailStage:
             target_kwargs = {"raw_lse": raw_lse} if raw_lse is not None else {}
             if target_norm_stats is not None:
                 target_kwargs["norm_stats"] = target_norm_stats
+            if gd is not None:
+                target_kwargs["row_offsets"] = row_offsets
             if use_compact:
                 target_probabilities, target_valid, _ = target_op.run(
                     logits,
@@ -3300,7 +3343,8 @@ class _VerifyTailStage:
                 name: torch.empty(shape, dtype=dtype, device=logits.device)
                 for name, (shape, dtype) in verify_op.layout.items()
             }
-            target_op.run(target_scratch, logits.view(b, w, -1), candidates=drafts)
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
+            target_op.run(target_scratch, logits.view(b, w, -1), candidates=drafts, **offset_kwargs)
             acceptance = verify_op.run(
                 verify_scratch,
                 probabilities,
@@ -3601,6 +3645,7 @@ def _build_verify_or_packed_stages(
             getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
+            bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
         )
@@ -3655,6 +3700,7 @@ def _build_verify_or_packed_stages(
             getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
+            bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
         )
@@ -3800,6 +3846,7 @@ def _build_verify_or_packed_stages(
         getattr(decoder, "_host_rows_task", None) is not None,
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
+        bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
         len(verify_r2_comp_layers),
         _layer_structural_signature(
             decoder.layers[last_idx],
@@ -4443,6 +4490,7 @@ def _suffix128_boundary_writes_and_stages(
         s_tok,
         last_in_mode,
         bool(gen.sample),
+        bool(gen.sample and getattr(getattr(gen, "completion", None), "grammar_delivery", None) is not None),
         gen.context is not None,
         bool(getattr(decoder, "compact_head", False)),
         bool(getattr(decoder, "compact_logits", False)),
@@ -6646,6 +6694,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._suffix_meta_layout.tokens,
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
+                bool(gen.sample and getattr(gen.batch.requests, "grammar_delivery", None) is not None),
                 getattr(decoder, "vision", None) is not None,
                 suffix_carry_layout.schema_key,
                 suffix_has_sel,

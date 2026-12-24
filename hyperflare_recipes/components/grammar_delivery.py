@@ -71,7 +71,7 @@ def attach_recipe_grammar_delivery(
     readiness_interval: int | None = None,
     min_packed_rows: int = 0,
     shard=None,
-) -> GrammarDeliveryState | None:
+) -> GrammarDeliveryState:
     """Allocate and bind ``GrammarDeliveryState`` sized to a recipe's graph catalog.
 
     Derives ``max_packed_rows`` from the recipe's speculative round and packed shape
@@ -81,8 +81,7 @@ def attach_recipe_grammar_delivery(
     TP topology attaches the same ``Execution.grammar_delivery`` descriptor so
     Helios's cross-rank topology check agrees across ranks.
     """
-    if not grammar_delivery_enabled(shard=shard):
-        return None
+    grammar_delivery_enabled(shard=shard)
     max_rows = recipe_max_packed_rows(requests.capacity, config, min_packed_rows=min_packed_rows)
     return GrammarDeliveryState.attach(
         requests,

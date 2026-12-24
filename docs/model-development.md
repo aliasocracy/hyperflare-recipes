@@ -148,7 +148,9 @@ independently without a shared model framework:
   `readiness_interval` for grammar readiness on every rank. Pass `shard=shard`
   uniformly across recipe bootstraps so every tensor-parallel rank emits an
   identical `Execution.grammar_delivery` descriptor and matching per-graph
-  flags for Helios's cross-rank topology validation.
+  flags for Helios's cross-rank topology validation (multi-rank cores
+  require Helios at or after `NVIDIA/hyperflare-inference#1364`, commit
+  `e3fd1a29`).
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

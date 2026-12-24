@@ -44,10 +44,7 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
-from hyperflare_recipes.components.grammar_delivery import (
-    attach_recipe_grammar_delivery,
-    grammar_delivery_enabled,
-)
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
     frontend_asset_path,
@@ -1085,15 +1082,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     max_batch=slots, **host_storage)
                 export_table = CombinedPLETable(table, tether_channel)
             base_readiness_intervals = 2 if tether_channel is not None else 1
-            grammar_readiness = grammar_delivery_enabled(shard=shard)
-            table.timings = ReadinessTimings.allocate(frame, base_readiness_intervals + int(grammar_readiness))
+            table.timings = ReadinessTimings.allocate(frame, base_readiness_intervals + 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
             grammar_delivery = attach_recipe_grammar_delivery(
                 requests,
                 config,
                 completion,
-                timings=table.timings if grammar_readiness else None,
-                readiness_interval=base_readiness_intervals if grammar_readiness else None,
+                timings=table.timings,
+                readiness_interval=base_readiness_intervals,
                 min_packed_rows=sample_rows,
                 shard=shard,
             )

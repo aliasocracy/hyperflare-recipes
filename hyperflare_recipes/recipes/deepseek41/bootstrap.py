@@ -131,10 +131,7 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
-from hyperflare_recipes.components.grammar_delivery import (
-    attach_recipe_grammar_delivery,
-    grammar_delivery_enabled,
-)
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -2985,7 +2982,6 @@ def _prepare_rank_impl(
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
-    grammar_readiness = grammar_delivery_enabled(shard=shard)
     tables = Tables.prepare(
         manifest,
         weights.config,
@@ -2997,7 +2993,7 @@ def _prepare_rank_impl(
         progress=progress,
         shard=shard,
         lcm_shards=lcm_shards,
-        extra_readiness_intervals=int(grammar_readiness),
+        extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
@@ -3045,8 +3041,8 @@ def _prepare_rank_impl(
         )
         grammar_delivery = attach_recipe_grammar_delivery(
             requests, config, completion,
-            timings=tables.timings if grammar_readiness else None,
-            readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
+            timings=tables.timings,
+            readiness_interval=len(tables.geometry.layer_ids),
             shard=shard,
         )
         verification_samples = (
@@ -3648,7 +3644,7 @@ def _prepare_rank_impl(
                             context_factory=ctx_factory,
                             sample=sample)
                         if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
+                            forward.compilation_variant = f"{forward.compilation_variant}.rank{shard.rank}"
                         fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
                         if graph_kind == "prefill" and lookahead_inputs is not None:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")

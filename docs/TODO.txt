@@ -1061,10 +1061,16 @@
     SM120/SM103 CUDA runs pass.
 
 [ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
-    serving (`ignition export` and live `flare run CORE`) with asynchronous
-    `Execution.grammar_delivery` enabled across recipes (including
-    `--vocabulary-parallel-sampling` and `ReadinessTimings` recipes such as
-    `qwen38` and `deepseek41`) on SM120, SM121, and SM103. Unit wiring and
-    single-GPU GB10 CUDA sharded-vocabulary mask tests pass in
-    `tests/components/test_grammar_delivery_wiring.py`; close once multi-rank
-    exported cores pass constrained and unconstrained serving parity checks.
+    serving (`ignition export` and live `flare run CORE`, requiring Helios at
+    or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
+    asynchronous `Execution.grammar_delivery` enabled across recipes
+    (including `--vocabulary-parallel-sampling`, `deepseek41` staged
+    speculative and row-shard pipelines, and `ReadinessTimings` recipes such
+    as `qwen38` and `deepseek41`) on SM120, SM121, and SM103. Unit wiring,
+    `deepseek41/staged.py` CPU and single-GPU GB10 CUDA speculative grammar
+    tests, and single-GPU GB10 CUDA sharded-vocabulary mask tests pass in
+    `tests/components/test_grammar_delivery_wiring.py` and
+    `tests/recipes/test_deepseek41_staged.py`; multi-GPU / multi-host TP
+    ranks and full multi-rank checkpoints were not available on the
+    single-GPU GB10 test host. Close once multi-rank exported cores pass
+    constrained and unconstrained serving parity checks.
