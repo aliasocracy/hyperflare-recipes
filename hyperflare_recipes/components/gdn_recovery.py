@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from b12x._lib.utils.device import get_active_sm_count
+from b12x.preparation import get_active_sm_count
 from b12x.sequence.short_conv import (
     speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel_export,
 )

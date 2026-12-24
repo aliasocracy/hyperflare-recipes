@@ -70,7 +70,7 @@ def active_sm_count_for_device(device) -> int:
     resolved = torch.device(device)
     if resolved.type != "cuda":
         return 1
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
 
     return max(1, int(get_active_sm_count(resolved)))
 

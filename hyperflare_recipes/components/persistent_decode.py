@@ -55,9 +55,10 @@ from b12x.decode import (
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
 )
-from b12x._lib.utils.device import get_active_sm_count, require_min_compute_sms
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 from b12x.preparation import (
+    get_active_sm_count,
     CompileJob,
     FrozenMapping,
     Knob,

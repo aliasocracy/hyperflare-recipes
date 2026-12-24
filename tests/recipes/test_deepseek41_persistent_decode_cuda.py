@@ -51,11 +51,8 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
 
-from b12x._lib.utils.device import (
-    get_active_sm_count,
-    limit_active_sm_count,
-    track_capture_min_compute_sms,
-)
+from b12x._lib.utils.device import track_capture_min_compute_sms
+from b12x.preparation import get_active_sm_count, limit_active_sm_count
 from b12x.gemm import wo_projection
 from b12x.loader._csf_blocks import export_csf_blocks
 from b12x.moe import fused_moe as moe

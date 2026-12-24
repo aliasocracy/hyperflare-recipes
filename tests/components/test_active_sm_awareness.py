@@ -377,3 +377,43 @@ def test_persistent_decode_trellismx_p8_uses_get_active_sm_count(monkeypatch):
         )
         is None
     )
+
+
+def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
+    import ast
+    import importlib
+    from pathlib import Path
+
+    from b12x.preparation import get_active_sm_count as public_get_active_sm_count
+
+    repo_root = Path(__file__).resolve().parents[2]
+    private_imports: list[str] = []
+    for sub in ("hyperflare_recipes", "tests"):
+        for fp in sorted((repo_root / sub).rglob("*.py")):
+            src = fp.read_text(encoding="utf-8")
+            if "get_active_sm_count" not in src:
+                continue
+            tree = ast.parse(src, filename=str(fp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "b12x._lib.utils.device":
+                    if any(alias.name == "get_active_sm_count" for alias in node.names):
+                        private_imports.append(f"{fp.relative_to(repo_root)}:{node.lineno}")
+    assert private_imports == [], f"Private get_active_sm_count imports remain: {private_imports}"
+
+    # Verify top-level-importing production modules bind the exact public callable.
+    for mod_name in (
+        "hyperflare_recipes.components.dense_epilogues",
+        "hyperflare_recipes.components.gdn_recovery",
+        "hyperflare_recipes.components.hyperconnection_combine",
+        "hyperflare_recipes.components.hyperconnection_decode_pdl",
+        "hyperflare_recipes.components.hyperconnection_gate",
+        "hyperflare_recipes.components.mamba_speculation",
+        "hyperflare_recipes.components.mega_attention",
+        "hyperflare_recipes.components.megamoe",
+        "hyperflare_recipes.components.megamoe_tiers",
+        "hyperflare_recipes.components.persistent_decode",
+        "hyperflare_recipes.components.shortlist_topk",
+        "hyperflare_recipes.components.vocabulary_topk",
+    ):
+        mod = importlib.import_module(mod_name)
+        assert mod.get_active_sm_count is public_get_active_sm_count

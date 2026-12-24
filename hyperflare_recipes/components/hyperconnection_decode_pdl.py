@@ -53,11 +53,12 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
 from b12x.preparation import (
+    current_cuda_stream,
+    get_active_sm_count,
     AutotuneEffort,
     CompileJob,
     DeviceIdentity,

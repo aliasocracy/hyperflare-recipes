@@ -1488,12 +1488,9 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    import b12x
+    from b12x.preparation import get_active_sm_count
 
-    getter = getattr(b12x, "get_active_sm_count", None)
-    if getter is None:
-        from b12x._lib.utils.device import get_active_sm_count as getter
-    return int(getter(dev))
+    return int(get_active_sm_count(dev))
 
 
 def session_autotune_enabled(session) -> bool:

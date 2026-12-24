@@ -664,7 +664,7 @@ def _roce_all_reduce_mhc_post_y_norm_core(
     torch.Tensor | None,
 ]:
     """Execute fused RoCE one-shot all-reduce + mHC post-Y RMSNorm [+ MXFP8]."""
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components import _roce_mhc_post_y_norm_cute
 
     with runtime._lock:

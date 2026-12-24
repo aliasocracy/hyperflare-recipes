@@ -838,7 +838,7 @@ _GKV_MAX_SPLITS = 32
 
 def _resolve_gkv_active_sms(device: torch.device, session=None) -> int | None:
     if device.type == "cuda":
-        from b12x._lib.utils.device import get_active_sm_count
+        from b12x.preparation import get_active_sm_count
 
         return int(get_active_sm_count(device))
     identity = getattr(session, "device_identity", None)
