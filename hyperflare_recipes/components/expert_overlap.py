@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -1488,8 +1488,6 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    from b12x.preparation import get_active_sm_count
-
     return int(get_active_sm_count(dev))
 
 

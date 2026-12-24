@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, get_active_sm_count
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
@@ -838,8 +838,6 @@ _GKV_MAX_SPLITS = 32
 
 def _resolve_gkv_active_sms(device: torch.device, session=None) -> int | None:
     if device.type == "cuda":
-        from b12x.preparation import get_active_sm_count
-
         return int(get_active_sm_count(device))
     identity = getattr(session, "device_identity", None)
     sm_count = getattr(identity, "sm_count", None)

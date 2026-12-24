@@ -403,6 +403,7 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
     # Verify top-level-importing production modules bind the exact public callable.
     for mod_name in (
         "hyperflare_recipes.components.dense_epilogues",
+        "hyperflare_recipes.components.expert_overlap",
         "hyperflare_recipes.components.gdn_recovery",
         "hyperflare_recipes.components.hyperconnection_combine",
         "hyperflare_recipes.components.hyperconnection_decode_pdl",
@@ -414,6 +415,11 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
         "hyperflare_recipes.components.persistent_decode",
         "hyperflare_recipes.components.shortlist_topk",
         "hyperflare_recipes.components.vocabulary_topk",
+        "hyperflare_recipes.recipes.dots_ocr.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.mistral5.localspark",
+        "hyperflare_recipes.recipes.nemotron_h.overlap_tuning",
+        "hyperflare_recipes.recipes.nemotron_parse.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.ovis_ocr3.cute_decode_megakernel",
     ):
         mod = importlib.import_module(mod_name)
         assert mod.get_active_sm_count is public_get_active_sm_count
