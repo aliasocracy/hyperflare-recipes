@@ -1059,3 +1059,12 @@
     pre-existing SM121 argmax tie `149507 == 7567` on unmodified `origin/main`
     for both `ring_swa` and `paged_swa`). Close once exported-core serving and
     SM120/SM103 CUDA runs pass.
+
+[ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
+    serving (`ignition export` and live `flare run CORE`) with asynchronous
+    `Execution.grammar_delivery` enabled across recipes (including
+    `--vocabulary-parallel-sampling` and `ReadinessTimings` recipes such as
+    `qwen38` and `deepseek41`) on SM120, SM121, and SM103. Unit wiring and
+    single-GPU GB10 CUDA sharded-vocabulary mask tests pass in
+    `tests/components/test_grammar_delivery_wiring.py`; close once multi-rank
+    exported cores pass constrained and unconstrained serving parity checks.

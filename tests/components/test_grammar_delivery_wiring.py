@@ -162,43 +162,39 @@ def test_attach_recipe_grammar_delivery_multi_rank_topology(monkeypatch):
     completion = SimpleNamespace(token_capacity=6)
     cfg = SimpleNamespace(speculative_shapes=((4, 2),))
 
-    # Multi-rank topologies return None on every rank, matching Helios's single-rank contract.
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=0, world_size=2)
-        )
-        is None
-    )
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=1, world_size=2)
-        )
-        is None
-    )
-    assert not calls
+    # Multi-rank topologies attach an identical descriptor on every rank so
+    # Helios's cross-rank grammar_delivery agreement check succeeds.
+    for shard in (
+        None,
+        SimpleNamespace(rank=0, world_size=1),
+        SimpleNamespace(rank=0, world_size=2),
+        SimpleNamespace(rank=1, world_size=2),
+        SimpleNamespace(rank=3, world_size=4),
+    ):
+        assert attach_recipe_grammar_delivery(requests, cfg, completion, shard=shard) is sentinel
 
-    # Single-rank (shard=None or world_size=1) attaches normally.
-    assert attach_recipe_grammar_delivery(requests, cfg, completion) is sentinel
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=0, world_size=1)
-        )
-        is sentinel
-    )
-    assert len(calls) == 2
+    assert len(calls) == 5
+    assert all(call == calls[0] for call in calls[1:])
+    assert calls[0]["max_packed_rows"] == 8
+    assert calls[0]["commit_token_capacity"] == 6
 
 
 def test_grammar_delivery_enabled_rules():
     from hyperflare_recipes.components.grammar_delivery import grammar_delivery_enabled
 
-    tp1 = SimpleNamespace(rank=0, world_size=1)
-    tp2_r0 = SimpleNamespace(rank=0, world_size=2)
-    tp2_r1 = SimpleNamespace(rank=1, world_size=2)
+    for shard in (
+        None,
+        SimpleNamespace(rank=0, world_size=1),
+        SimpleNamespace(rank=0, world_size=2),
+        SimpleNamespace(rank=1, world_size=2),
+        SimpleNamespace(rank=3, world_size=4),
+        SimpleNamespace(rank=15, world_size=16),
+    ):
+        assert grammar_delivery_enabled(shard=shard) is True
 
-    assert grammar_delivery_enabled() is True
-    assert grammar_delivery_enabled(shard=tp1) is True
-    assert grammar_delivery_enabled(shard=tp2_r0) is False
-    assert grammar_delivery_enabled(shard=tp2_r1) is False
+    for invalid_world in (0, -1):
+        with pytest.raises(ValueError, match="shard.world_size >= 1"):
+            grammar_delivery_enabled(shard=SimpleNamespace(rank=0, world_size=invalid_world))
 
 
 def test_non_default_readiness_interval_wait_bounds():
@@ -787,3 +783,156 @@ def test_cuda_vocabulary_topk_and_softmax_async_grammar_masks():
         assert gd.mailbox.host_view[-1].item() == 17
     finally:
         gd.close()
+
+
+
+
+def test_attach_recipe_grammar_delivery_multirank_sharded_vocab_cuda(monkeypatch):
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("CUDA tests require FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.grammar_delivery import track_capture_grammar_delivery
+    from ignition.components.sampling import DeviceRequestState, RequestAdmission
+    from hyperflare_recipes.components import vocabulary_topk as vtopk_mod
+    from hyperflare_recipes.components.vocabulary_topk import PreparedVocabularyTopKDistributions
+
+    device = torch.device("cuda", 0)
+    batch, width, vocab = 2, 2, 128
+    local_vocab = 64
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    cfg = SimpleNamespace(speculative_shapes=((batch, width),))
+
+    # Build rank 0 (tokens 0..63) and rank 1 (tokens 64..127) with identical descriptors.
+    rank_states = []
+    for rank in (0, 1):
+        requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+        completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + 4), device=device)
+        gd = attach_recipe_grammar_delivery(
+            requests,
+            cfg,
+            completion,
+            frame=frame,
+            shard=SimpleNamespace(rank=rank, world_size=2),
+        )
+        assert gd is not None
+        assert requests.grammar_delivery is gd
+        rank_states.append((rank, requests, completion, gd))
+
+    assert rank_states[0][3].max_packed_rows == rank_states[1][3].max_packed_rows
+    assert rank_states[0][3].mask_words == rank_states[1][3].mask_words
+    assert rank_states[0][3].commit_token_capacity == rank_states[1][3].commit_token_capacity
+
+    # In-process two-rank gather stub combining real GPU stage1/pack outputs from both ranks.
+    packets: dict[int, torch.Tensor] = {}
+
+    class _TwoRankGather:
+        def __init__(self, src, dst, *, runtime, **_kw):
+            self._rank = runtime.rank
+            self._src = src
+            self._dst = dst
+
+        def functional(self, **_kw):
+            return None
+
+        def __call__(self, src=None):
+            src_t = self._src if src is None else src
+            src_i32 = src_t.view(torch.int32)
+            packets[self._rank] = src_i32.clone()
+            out = torch.empty_like(self._dst)
+            out_i32 = out.view(torch.int32)
+            w = src_i32.shape[1]
+            for r in (0, 1):
+                if r in packets:
+                    out_i32[:, r * w : (r + 1) * w].copy_(packets[r])
+            return out
+
+    monkeypatch.setattr(vtopk_mod, "PreparedAllGather", _TwoRankGather)
+
+    try:
+        slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        generations = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        live_rows = torch.tensor([batch], dtype=torch.int32, device=device)
+        drafts = torch.tensor([[10], [30]], dtype=torch.int64, device=device)
+        limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+        row_offsets = torch.tensor([0, width], dtype=torch.int32, device=device)
+
+        # Global logits: blocked tokens 3 (rank 0) & 64 (rank 1) have highest scores on lane 0;
+        # allowed tokens are 67 (pos 0, rank 1) and 100 (pos 1, rank 1); lane 1 is unconstrained (70).
+        full_logits = torch.full((batch, width, vocab), -20.0, dtype=torch.bfloat16, device=device)
+        full_logits[0, :, 3] = 12.0
+        full_logits[0, :, 64] = 10.0
+        full_logits[0, 0, 67] = 2.0
+        full_logits[0, 1, 100] = 2.0
+        full_logits[1, :, 70] = 8.0
+
+        ops = []
+        for rank, requests, _completion, gd in rank_states:
+            for slot in range(batch):
+                requests.admit(
+                    slot,
+                    RequestAdmission(
+                        generation=slot + 1,
+                        seed=100 + slot,
+                        temperature=1.0,
+                        top_p=1.0,
+                        min_p=0.0,
+                        top_k=4,
+                        repetition_penalty=1.0,
+                        presence_penalty=0.0,
+                        frequency_penalty=0.0,
+                        max_new_tokens=16,
+                        eos_token_ids=(),
+                    ),
+                    [1, 2],
+                    consumed_tokens=2,
+                )
+
+            gd.masks.zero_()
+            gd.masks[0, 67 // 32] = 1 << (67 % 32)
+            gd.masks[1, 100 // 32] = 1 << (100 % 32)
+            gd.row_mask_index.fill_(-1)
+            gd.row_mask_index[0] = 0
+            gd.row_mask_index[1] = 1
+            gd.ready.record(torch.cuda.current_stream(device))
+
+            start = rank * local_vocab
+            shard_logits = full_logits[:, :, start : start + local_vocab].contiguous()
+            op = PreparedVocabularyTopKDistributions(
+                shard_logits,
+                requests,
+                slots,
+                generations,
+                live_rows,
+                drafts,
+                start=start,
+                runtime=SimpleNamespace(rank=rank, world_size=2),
+                session=None,
+                coordinator=None,
+                name=f"test.topk_tp2_rank{rank}",
+                max_top_k=4,
+                token_limits=limits,
+                row_offsets=row_offsets,
+            )
+            assert op.grammar_delivery is gd
+            op.prepare()
+            op.functional()
+            ops.append((rank, gd, shard_logits, op))
+
+        # Pass 1 populates packets from both ranks; pass 2 finishes with complete two-rank gather.
+        for _rank, _gd, shard_logits, op in ops:
+            op.run(shard_logits, drafts, token_limits=limits, row_offsets=row_offsets)
+
+        for _rank, gd, shard_logits, op in ops:
+            with track_capture_grammar_delivery() as trace_topk:
+                ids, probs, valid = op.run(
+                    shard_logits, drafts, token_limits=limits, row_offsets=row_offsets
+                )
+            assert gd.ready.cuda_event in trace_topk.freeze().waited_events
+            assert valid.all().item()
+            assert ids[0, 0, 0].item() == 67 and probs[0, 0, 0].item() == pytest.approx(1.0, abs=1e-4)
+            assert ids[0, 1, 0].item() == 100 and probs[0, 1, 0].item() == pytest.approx(1.0, abs=1e-4)
+            assert ids[1, :, 0].tolist() == [70, 70]
+    finally:
+        for _rank, _req, _comp, gd in rank_states:
+            gd.close()
