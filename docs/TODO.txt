@@ -1469,3 +1469,8 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `ConcurrentSharedExpert` default overlap are qualified; SM103 and SM121
     remain on the standalone path. Close once SM120 `ignition export` and live
     `flare run` serving verify parity across these remaining cells.
+
+DeepSeek V4.1 opt-in --engram-quantization nvfp4:
+- Run full-checkpoint live `ignition export --engram-quantization nvfp4` and `flare run` qualification
+  on both SM121 (2x GB10 TP=2) and discrete SM120 (TP=2/TP=4/DCP) to verify end-to-end Heliopause
+  NVFP4_E4M3_GLOBAL export, core reload, and multi-rank TP parity on stock Flare.
