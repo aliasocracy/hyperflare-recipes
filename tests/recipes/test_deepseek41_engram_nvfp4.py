@@ -30,6 +30,7 @@ from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import (
     dequantize_fp8_e8m0_rows,
     dequantize_nvfp4_rows_cpu,
     engram_lookup_a2a_chunk_nvfp4,
+    quantize_fp32_engram_chunk_to_nvfp4,
     quantize_fp8_engram_chunk_to_nvfp4,
     quantize_fp8_engram_spans_to_nvfp4,
     run_lookup_a2a_chunk_nvfp4,
@@ -476,3 +477,685 @@ def test_tables_nvfp4_peer_rank_rejects_full_export_metadata_and_staged_sig_diff
     eng_nvfp4 = SimpleNamespace(lookup=lookup)
     eng_fp8 = SimpleNamespace(lookup=SimpleNamespace())
     assert _engram_obj_sig(eng_nvfp4) != _engram_obj_sig(eng_fp8)
+
+
+def _write_synthetic_engram_checkpoint(root: Path, *, layer_ids=(1,), base_table_size=101, vocab_size=32):
+    """Create a minimal synthetic checkpoint with tokenizer.json and FP8 Engram safetensors."""
+    import json
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+    from b12x.sequence import engram as b12x_engram
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    vocab = {f"tok{i}": i for i in range(vocab_size)}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="tok0"))
+    tok.pre_tokenizer = Whitespace()
+    tok_path = root / "tokenizer.json"
+    tok.save(str(tok_path))
+    fast_tok = PreTrainedTokenizerFast(tokenizer_file=str(tok_path))
+    token_map, compressed_size = b12x_engram.build_compressed_token_map(fast_tok)
+    geometry = b12x_engram.build_geometry(
+        layer_ids=layer_ids,
+        base_table_size=base_table_size,
+        compressed_vocab_size=compressed_size,
+    )
+    tensors = {}
+    weight_map = {}
+    shard_name = "model-00001-of-00001.safetensors"
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    for idx, layer in enumerate(layer_ids):
+        rows = geometry.num_embeddings[idx]
+        w_f32 = torch.randn((rows, 256), generator=gen, dtype=torch.float32) * 0.25
+        # Quantize to FP8_E4M3_E8M0 matching DeepSeek V4.1 checkpoint layout.
+        blocks = w_f32.reshape(rows, 8, 32)
+        bmax = blocks.abs().amax(dim=-1).clamp(min=1e-6)
+        exp = torch.ceil(torch.log2(bmax / 448.0)).clamp(min=-126, max=127).to(torch.int32)
+        s_u8 = (exp + 127).to(torch.uint8)
+        s_f32 = torch.pow(2.0, exp.to(torch.float32)).unsqueeze(-1)
+        w_fp8 = (blocks / s_f32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(rows, 256)
+        w_key = f"layers.{layer}.engram.embed.weight"
+        s_key = f"layers.{layer}.engram.embed.scale"
+        tensors[w_key] = w_fp8
+        tensors[s_key] = s_u8.view(torch.float8_e8m0fnu)
+        weight_map[w_key] = shard_name
+        weight_map[s_key] = shard_name
+    save_file(tensors, str(root / shard_name))
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    manifest = inspect_indexed_checkpoint(root)
+    cfg = SimpleNamespace(
+        text={
+            "engram_compressed_vocab_size": compressed_size,
+            "engram_layer_ids": list(layer_ids),
+            "engram_vocab_size": base_table_size,
+            "engram_num_embeddings": list(geometry.num_embeddings),
+        }
+    )
+    return manifest, cfg, geometry, token_map, tensors
+
+
+class _CpuHostAlloc:
+    def __init__(self, shape, dtype):
+        self.host_view = torch.zeros(shape, dtype=dtype)
+        self.device_view = self.host_view
+
+
+def test_dedupe_close_resources_handles_unhashable_tables_and_preserves_order(tmp_path):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _dedupe_close_resources
+    from hyperflare_recipes.recipes.deepseek41.engram import Tables
+
+    geometry = SimpleNamespace(
+        layer_ids=(1,),
+        num_embeddings=(8,),
+        offsets=((0,) * 24,),
+        primes=((1,) * 24,),
+        multipliers=((11,) * 24,),
+        compressed_vocab_size=4,
+    )
+    tables = Tables(
+        geometry=geometry,
+        token_map=(0, 1, 2, 3),
+        sources={},
+        inputs={},
+        mailboxes={},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        shard=TensorParallelShard(0, 1),
+        row_mapping={},
+        columns=torch.arange(256, dtype=torch.int64),
+    )
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(tables)
+    other = object()
+    deduped = _dedupe_close_resources((None, tables, other, tables, None, other))
+    assert deduped == (tables, other)
+
+
+def test_forward_namespace_separates_engram_quantization_and_preserves_fp8_default():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import build_forward_namespace
+
+    weights = SimpleNamespace(steering=None)
+    assert build_forward_namespace(weights, None) == {}
+    assert build_forward_namespace(weights, None, engram_quantization="fp8") == {}
+    assert build_forward_namespace(weights, None, engram_quantization="nvfp4") == {
+        "engram_quantization": "nvfp4"
+    }
+
+
+def test_quantize_fp32_engram_rejects_non_finite():
+    rows_nan = torch.zeros((2, 256), dtype=torch.float32)
+    rows_nan[1, 17] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp32_engram_chunk_to_nvfp4(rows_nan)
+
+    rows_inf = torch.zeros((2, 256), dtype=torch.float32)
+    rows_inf[0, 3] = float("inf")
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp32_engram_chunk_to_nvfp4(rows_inf)
+
+
+def test_nvfp4_lookup_and_supports_a2a_validate_dtype_and_global_scale():
+    from hyperflare_recipes.recipes.deepseek41.engram import PreparedEngram
+
+    geometry = SimpleNamespace(layer_ids=(1,), num_embeddings=(32,))
+    timings = SimpleNamespace(
+        timestamps=torch.zeros((2, 3), dtype=torch.int64),
+        frame=torch.zeros(1, dtype=torch.int32),
+    )
+    base_inp = EngramInputs(
+        torch.zeros((4 * 12, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.uint8),
+        torch.zeros((4 * 12, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.uint8),
+        torch.zeros((4, 12), dtype=torch.int64),
+        SimpleNamespace(cuda_event=1),
+        timings,
+        0,
+    )
+    out = torch.zeros((4, 12 * 256), dtype=torch.bfloat16)
+    count = torch.tensor([4], dtype=torch.int32)
+
+    bad_w_inp = EngramInputs(
+        torch.zeros((4 * 12, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.int8),
+        base_inp.scales,
+        base_inp.hashes,
+        base_inp.ready,
+        timings,
+        0,
+    )
+    with pytest.raises(ValueError, match="uint8 weights"):
+        PreparedNvfp4EngramLookup(bad_w_inp, out, count, layer=1, geometry=geometry)
+
+    bad_s_inp = EngramInputs(
+        base_inp.weights,
+        torch.zeros((4 * 12, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.int8),
+        base_inp.hashes,
+        base_inp.ready,
+        timings,
+        0,
+    )
+    with pytest.raises(ValueError, match="uint8 scales"):
+        PreparedNvfp4EngramLookup(bad_s_inp, out, count, layer=1, geometry=geometry)
+
+    for bad_scale in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite positive global_scale"):
+            PreparedNvfp4EngramLookup(base_inp, out, count, layer=1, geometry=geometry, global_scale=bad_scale)
+
+    valid_lookup = PreparedNvfp4EngramLookup(base_inp, out, count, layer=1, geometry=geometry)
+    eng = object.__new__(PreparedEngram)
+    eng._split_mb_pool = True
+    eng.use_all_to_all = True
+    eng.direct_local = True
+    eng.shard_rows = 2
+    eng.half_tokens = 2
+    eng.world_size = 2
+    eng.lookup = valid_lookup
+    assert eng.supports_a2a_chunk_lookup() is True
+
+    valid_lookup.global_scale = 0.0
+    assert eng.supports_a2a_chunk_lookup() is False
+    valid_lookup.global_scale = ENGRAM_NVFP4_GLOBAL_SCALE
+    valid_lookup.weights = valid_lookup.weights.to(torch.int8)
+    assert eng.supports_a2a_chunk_lookup() is False
+
+
+def test_nvfp4_capability_probe_fails_fast_in_validate_and_tables_prepare(tmp_path, monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import engram as ds41_engram
+
+    manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
+    monkeypatch.setattr(ds41_engram, "_supports_nvfp4_engram_inputs", lambda: False)
+
+    params = DeepSeek41Parameters(engram_quantization="nvfp4")
+    ctx = ParameterContext(gpus=(SimpleNamespace(capability=(12, 1)),), world_size=2)
+    with pytest.raises(UsageError, match="EngramInputs.allocate"):
+        params.validate(ctx)
+
+    with pytest.raises(RuntimeError, match="EngramInputs.allocate"):
+        ds41_engram.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=torch.zeros(1, dtype=torch.int64),
+            frame=torch.zeros(1, dtype=torch.int32),
+            host_allocator=lambda _name, shape, dtype: _CpuHostAlloc(shape, dtype),
+            engram_quantization="nvfp4",
+            staging_dir=tmp_path,
+        )
+
+
+def test_sm103_reference_rejects_nvfp4_before_session_enter(tmp_path, monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds41_boot
+
+    entered = {"count": 0}
+
+    class _SentinelSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            entered["count"] += 1
+            return self
+
+    monkeypatch.setattr(ds41_boot, "RecordedPreparationSession", _SentinelSession)
+    cfg = SimpleNamespace(
+        sm103=SimpleNamespace(to_dict=lambda: {}, dynamic_mover=None),
+        devices=(0,),
+        context=4096,
+        prefill_chunk_size=128,
+        decode_tokens=16,
+        request_capacity=4,
+        draft_tokens=0,
+        speculative_widths=(1,),
+        packed_verification=False,
+        page_tokens=128,
+        engram_quantization="nvfp4",
+        compile_workers=1,
+        autotune_effort="off",
+        tuning_replica=False,
+        native_dense_activations=False,
+        lock_gpu_clocks=False,
+        headroom_bytes=0,
+    )
+    with pytest.raises(ValueError, match="SM103 reference"):
+        ds41_boot._prepare_reference_rank(
+            tmp_path,
+            cfg,
+            rank=0,
+            group=None,
+            progress=None,
+            core_storage=SimpleNamespace(host_allocate=lambda *a, **k: None),
+        )
+    assert entered["count"] == 0
+
+
+def test_tables_prepare_nvfp4_end_to_end_cpu_and_disk_precheck(tmp_path, monkeypatch):
+    import shutil
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import engram as ds41_engram
+    from hyperflare_recipes.recipes.deepseek41.engram import Tables
+
+    manifest, cfg, geometry, _tmap, tensors = _write_synthetic_engram_checkpoint(tmp_path)
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+
+    def _cpu_timings_allocate(frame, intervals, **_kw):
+        return SimpleNamespace(
+            buffers=lambda: {},
+            timestamps=torch.zeros((2, intervals * 3), dtype=torch.int64),
+            frame=frame,
+        )
+
+    alloc_calls = []
+
+    def _cpu_inputs_allocate(tokens, device, *, timings, interval=0, heads=24, world=None, packed_fp4=False, scale_bytes=8):
+        alloc_calls.append((tokens, heads, packed_fp4, scale_bytes))
+        w_cols = ENGRAM_NVFP4_WEIGHT_BYTES if packed_fp4 else 256
+        return EngramInputs(
+            torch.zeros((tokens * heads, w_cols), dtype=torch.uint8),
+            torch.zeros((tokens * heads, scale_bytes), dtype=torch.uint8),
+            torch.full((tokens, heads), -1, dtype=torch.int64),
+            SimpleNamespace(cuda_event=1),
+            timings,
+            interval,
+        )
+
+    monkeypatch.setattr(ds41_engram.ReadinessTimings, "allocate", staticmethod(_cpu_timings_allocate))
+    monkeypatch.setattr(ds41_engram.EngramInputs, "allocate", staticmethod(_cpu_inputs_allocate))
+
+    # 1. Verify disk_usage precheck fails fast when free space is below required bytes.
+    orig_disk_usage = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(total=1024, used=1024, free=1024))
+    with pytest.raises(RuntimeError, match="insufficient free space"):
+        Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=torch.zeros(1, dtype=torch.int64),
+            frame=torch.zeros(1, dtype=torch.int32),
+            host_allocator=lambda _name, shape, dtype: _CpuHostAlloc(shape, dtype),
+            shard=TensorParallelShard(0, 2),
+            engram_quantization="nvfp4",
+            staging_dir=stage_dir,
+        )
+    monkeypatch.setattr(shutil, "disk_usage", orig_disk_usage)
+
+    # 2. Rank 0 full export + resident catalog + export_metadata + close cleanup.
+    t0 = Tables.prepare(
+        manifest,
+        cfg,
+        tokens=4,
+        device=torch.device("cpu"),
+        sequence=torch.zeros(1, dtype=torch.int64),
+        frame=torch.zeros(1, dtype=torch.int32),
+        host_allocator=lambda _name, shape, dtype: _CpuHostAlloc(shape, dtype),
+        shard=TensorParallelShard(0, 2),
+        engram_quantization="nvfp4",
+        staging_dir=stage_dir,
+    )
+    try:
+        assert t0.is_nvfp4
+        assert t0.encoding == ENGRAM_NVFP4_ENCODING
+        assert t0.row_bytes == ENGRAM_NVFP4_ROW_BYTES
+        assert t0.inputs[1].weights.shape == (4 * 12, ENGRAM_NVFP4_WEIGHT_BYTES)
+        assert t0.inputs[1].scales.shape == (4 * 12, ENGRAM_NVFP4_SCALE_BYTES)
+        assert alloc_calls[-1] == (4, 12, True, ENGRAM_NVFP4_SCALE_BYTES)
+        cat0 = t0.resident_catalog()
+        meta0 = t0.export_metadata()
+        assert [plane["row_bytes"] for plane in cat0["tables"][0]["planes"]] == [
+            ENGRAM_NVFP4_WEIGHT_BYTES,
+            ENGRAM_NVFP4_SCALE_BYTES,
+        ]
+        meta_tbl0 = meta0["tables"][0]
+        assert meta_tbl0["encoding"] == ENGRAM_NVFP4_ENCODING
+        assert meta_tbl0["global_scale"] == pytest.approx(ENGRAM_NVFP4_GLOBAL_SCALE)
+        assert meta_tbl0["scale_block"] == ENGRAM_NVFP4_SCALE_BLOCK
+        temp_path_0 = t0.sources[1][0].path
+        assert temp_path_0.is_file()
+        assert temp_path_0.stat().st_size == geometry.num_embeddings[0] * ENGRAM_NVFP4_WEIGHT_BYTES
+    finally:
+        t0.close()
+    assert not temp_path_0.exists()
+    t0.close()  # idempotent
+
+    # 3. Rank 1 peer compact spans + resident catalog + export_metadata fail-closed + close cleanup.
+    t1 = Tables.prepare(
+        manifest,
+        cfg,
+        tokens=4,
+        device=torch.device("cpu"),
+        sequence=torch.zeros(1, dtype=torch.int64),
+        frame=torch.zeros(1, dtype=torch.int32),
+        host_allocator=lambda _name, shape, dtype: _CpuHostAlloc(shape, dtype),
+        shard=TensorParallelShard(1, 2),
+        engram_quantization="nvfp4",
+        staging_dir=stage_dir,
+    )
+    try:
+        cat1 = t1.resident_catalog()
+        assert [plane["row_bytes"] for plane in cat1["tables"][0]["planes"]] == [
+            ENGRAM_NVFP4_WEIGHT_BYTES,
+            ENGRAM_NVFP4_SCALE_BYTES,
+        ]
+        with pytest.raises(RuntimeError, match="rank 0"):
+            t1.export_metadata()
+        temp_path_1 = t1.sources[1][0].path
+        assert temp_path_1.is_file()
+        assert temp_path_1.stat().st_size < geometry.num_embeddings[0] * ENGRAM_NVFP4_WEIGHT_BYTES
+    finally:
+        t1.close()
+    assert not temp_path_1.exists()
+
+
+def test_nvfp4_a2a_custom_ops_execute_cpu_and_decoder_dispatch(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import engram_nvfp4 as ds41_nvfp4
+    from hyperflare_recipes.recipes.deepseek41.decoder import _engram_lookup_a2a_chunk_nvfp4_on_stream
+    from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import (
+        engram_lookup_a2a_chunk_nvfp4,
+        engram_lookup_a2a_chunk_nvfp4_wait,
+        engram_lookup_a2a_chunk_nvfp4_wait_on_stream,
+    )
+
+    wait_calls = []
+    monkeypatch.setattr(
+        ds41_nvfp4,
+        "wait_for_readiness",
+        lambda *args, **kwargs: wait_calls.append(len(args)),
+    )
+
+    world = 2
+    tokens = 8
+    local_heads = 12
+    staged_heads = 12
+    table_rows = 64
+    shard_rows = 4
+    half_tokens = 4
+    gen = torch.Generator(device="cpu").manual_seed(91)
+    raw = torch.randn((tokens * staged_heads, 256), generator=gen, dtype=torch.float32) * 0.5
+    q_w, q_s = quantize_fp32_engram_chunk_to_nvfp4(raw)
+    ref_rows = dequantize_nvfp4_rows_cpu(q_w, q_s).reshape(tokens, staged_heads, 256).to(torch.bfloat16)
+
+    hashes = torch.randint(0, table_rows, (tokens, staged_heads), generator=gen, dtype=torch.int64)
+    hashes[6:, :] = -1
+    count = torch.tensor([6], dtype=torch.int32)
+    source = torch.zeros((tokens, 16), dtype=torch.bfloat16)
+    timings = torch.zeros((2, 3), dtype=torch.int64)
+    frame = torch.zeros(1, dtype=torch.int32)
+    b_in = torch.zeros(1, dtype=torch.int32)
+    b_out = torch.zeros(1, dtype=torch.int32)
+
+    expected = torch.zeros((world, shard_rows, local_heads * 256), dtype=torch.bfloat16)
+    for r in range(world):
+        for i in range(shard_rows):
+            tok = r * half_tokens + i
+            if tok < 6:
+                expected[r, i] = ref_rows[tok].reshape(-1)
+
+    for op_kind in ("wait", "wait_stream", "chunk", "decoder_on_stream"):
+        out = torch.full((world, shard_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16)
+        if op_kind == "wait":
+            engram_lookup_a2a_chunk_nvfp4_wait(
+                source, q_w, q_s, hashes, count, count, out, timings, frame, b_in, b_out,
+                0, -1, 0, 0, shard_rows, shard_rows, half_tokens, world, local_heads, staged_heads,
+                table_rows, False, ENGRAM_NVFP4_GLOBAL_SCALE, 0, 0, 0,
+            )
+        elif op_kind == "wait_stream":
+            engram_lookup_a2a_chunk_nvfp4_wait_on_stream(
+                source, q_w, q_s, hashes, count, count, out, timings, frame, b_in, b_out,
+                0, -1, 0, 0, shard_rows, shard_rows, half_tokens, world, local_heads, staged_heads,
+                table_rows, False, 0, ENGRAM_NVFP4_GLOBAL_SCALE, 0, 0, 0, -1,
+            )
+        elif op_kind == "chunk":
+            engram_lookup_a2a_chunk_nvfp4(
+                source, q_w, q_s, hashes, count, count, out, 0, shard_rows, shard_rows, half_tokens,
+                world, local_heads, staged_heads, table_rows, False, ENGRAM_NVFP4_GLOBAL_SCALE,
+                0, 0, 0, -1, None,
+            )
+        else:
+            _engram_lookup_a2a_chunk_nvfp4_on_stream(
+                source, q_w, q_s, hashes, count, count, out, 0, shard_rows, shard_rows, half_tokens,
+                world, local_heads, staged_heads, table_rows, False, 0, ENGRAM_NVFP4_GLOBAL_SCALE,
+                0, 0, 0, -1, 0, -1,
+            )
+        torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+    assert len(wait_calls) == 2
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_nvfp4_a2a_custom_ops_cuda_streams_and_events():
+    from hyperflare_recipes.recipes.deepseek41.decoder import _engram_lookup_a2a_chunk_nvfp4_on_stream
+    from hyperflare_recipes.recipes.deepseek41.engram import _EngramEventSlot
+    from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import (
+        engram_lookup_a2a_chunk_nvfp4,
+        engram_lookup_a2a_chunk_nvfp4_wait_on_stream,
+    )
+
+    device = torch.device("cuda", 0)
+    world = 2
+    tokens = 8
+    local_heads = 12
+    staged_heads = 12
+    table_rows = 64
+    shard_rows = 4
+    half_tokens = 4
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    raw = torch.randn((tokens * staged_heads, 256), generator=gen, dtype=torch.float32) * 0.5
+    q_w, q_s = quantize_fp32_engram_chunk_to_nvfp4(raw)
+    ref_rows = dequantize_nvfp4_rows_cpu(q_w, q_s).reshape(tokens, staged_heads, 256).to(torch.bfloat16)
+
+    hashes = torch.randint(0, table_rows, (tokens, staged_heads), generator=gen, dtype=torch.int64)
+    hashes[7:, :] = -1
+    expected = torch.zeros((world, shard_rows, local_heads * 256), dtype=torch.bfloat16)
+    for r in range(world):
+        for i in range(shard_rows):
+            tok = r * half_tokens + i
+            if tok < 7:
+                expected[r, i] = ref_rows[tok].reshape(-1)
+
+    w_gpu = q_w.to(device)
+    s_gpu = q_s.to(device)
+    h_gpu = hashes.to(device)
+    count = torch.tensor([7], dtype=torch.int32, device=device)
+    source = torch.zeros((tokens, 16), dtype=torch.bfloat16, device=device)
+    timings = torch.zeros((2, 3), dtype=torch.int64, device=device)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    b_in = torch.zeros(1, dtype=torch.int32, device=device)
+    b_out = torch.zeros(1, dtype=torch.int32, device=device)
+    ready_ev = torch.cuda.Event(external=True)
+    ready_ev.record(torch.cuda.current_stream(device))
+
+    aux_stream = torch.cuda.Stream(device=device)
+    sig_stream = torch.cuda.Stream(device=device)
+    ev_slot = _EngramEventSlot()
+
+    out_wait_stream = torch.full((world, shard_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16, device=device)
+    engram_lookup_a2a_chunk_nvfp4_wait_on_stream(
+        source, w_gpu, s_gpu, h_gpu, count, count, out_wait_stream, timings, frame, b_in, b_out,
+        0, -1, ready_ev.cuda_event, 0, shard_rows, shard_rows, half_tokens, world, local_heads,
+        staged_heads, table_rows, False, aux_stream.cuda_stream, ENGRAM_NVFP4_GLOBAL_SCALE,
+        0, 0, 0, ev_slot.handle,
+    )
+    out_chunk = torch.full((world, shard_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16, device=device)
+    engram_lookup_a2a_chunk_nvfp4(
+        source, w_gpu, s_gpu, h_gpu, count, count, out_chunk, 0, shard_rows, shard_rows, half_tokens,
+        world, local_heads, staged_heads, table_rows, False, ENGRAM_NVFP4_GLOBAL_SCALE,
+        0, 0, 0, ev_slot.handle, None,
+    )
+    out_dec = torch.full((world, shard_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16, device=device)
+    _engram_lookup_a2a_chunk_nvfp4_on_stream(
+        source, w_gpu, s_gpu, h_gpu, count, count, out_dec, 0, shard_rows, shard_rows, half_tokens,
+        world, local_heads, staged_heads, table_rows, False, aux_stream.cuda_stream,
+        ENGRAM_NVFP4_GLOBAL_SCALE, 0, 0, 0, -1, sig_stream.cuda_stream, 9001,
+    )
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(out_wait_stream.cpu(), expected, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_chunk.cpu(), expected, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_dec.cpu(), expected, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_nvfp4_tables_prepare_heliopause_embedding_tables_round_trip_cuda(tmp_path):
+    """End-to-end SM121 CUDA test: Tables.prepare(nvfp4) -> flare_heliopause.EmbeddingTables -> GraphExecutor."""
+    import time
+    from contextlib import ExitStack
+    import flare_heliopause
+    from ignition.components.engram import publish_requests
+    from ignition.preparation.storage_views import MappedHostAllocation
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.execution import GraphSignature, PreparedExecution
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41.engram import Tables
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    manifest, cfg, geometry, _token_map, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
+    stage_dir = tmp_path / "stage_gpu"
+    stage_dir.mkdir()
+
+    sequence = torch.zeros(1, dtype=torch.int64, device=device)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    host_allocs = []
+
+    def host_allocator(_name, shape, dtype):
+        alloc = MappedHostAllocation(shape, dtype, device)
+        host_allocs.append(alloc)
+        return alloc
+
+    tables = Tables.prepare(
+        manifest,
+        cfg,
+        tokens=4,
+        device=device,
+        sequence=sequence,
+        frame=frame,
+        host_allocator=host_allocator,
+        shard=TensorParallelShard(0, 1),
+        engram_quantization="nvfp4",
+        staging_dir=stage_dir,
+    )
+    rows = geometry.num_embeddings[0]
+    # Read quantized ground truth before sealing and closing tempdir.
+    q_w_src, q_s_src = tables.sources[1]
+    q_w_all = torch.frombuffer(bytearray(q_w_src.path.read_bytes()), dtype=torch.uint8).reshape(rows, 128)
+    q_s_all = torch.frombuffer(bytearray(q_s_src.path.read_bytes()), dtype=torch.uint8).reshape(rows, 16)
+    ref_table_bf16 = dequantize_nvfp4_rows_cpu(q_w_all, q_s_all).to(torch.bfloat16)
+
+    inputs = tables.inputs[1]
+    mailbox = tables.mailboxes[1]
+    output = torch.empty((4, 24 * 256), dtype=torch.bfloat16, device=device)
+    count = torch.full((1,), 4, dtype=torch.int32, device=device)
+    source = torch.zeros(1, dtype=torch.int32, device=device)
+    records = torch.zeros((2, 4, 32), dtype=torch.int64, device=device)
+    worker = graph = None
+    try:
+        with PreparationSession(device=device, autotune=False, compile_workers=1) as session, ExitStack() as native:
+            lookup = PreparedNvfp4EngramLookup(
+                inputs,
+                output,
+                count,
+                layer=1,
+                geometry=geometry,
+                global_scale=tables.global_scale,
+            )
+
+            def forward():
+                source.add_(1)
+                publish_requests(inputs.hashes, mailbox.device_view, sequence)
+                lookup(source)
+                records.zero_()
+                records[:, 0, 0] = 1
+                records[:, 0, 1].copy_(sequence[0].expand(2))
+                records[:, 0, 4] = -1
+                records[:, 0, 5] = 1
+                records[:, 0, 12] = -1
+                records[:, 0, 15] = 1
+                records[:, 0, 16:] = -1
+
+            compiled = compile_forward(forward)
+            compiled()
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with session.capture(), torch.cuda.graph(graph):
+                compiled()
+
+            catalog = tables.resident_catalog()
+            buffers = dict(
+                tables.buffers(),
+                output=output,
+                live_count=count,
+                frame_index=frame,
+                submission_sequence=sequence,
+                completion_records=records,
+            )
+            buffers.pop("readiness_timestamps", None)
+            execution = PreparedExecution(
+                device=0,
+                graphs={"decode": graph},
+                buffers=buffers,
+                signatures={"decode": GraphSignature("decode", 4, 1, ("engram_1_hashes", "live_count"))},
+                max_active=4,
+                resources=(tables, lookup, compiled, session),
+                export_events=tables.events(),
+            )
+            manifest_exec = execution.manifest()
+            # Seal NVFP4_E4M3_GLOBAL planes into stock Helios Rust EmbeddingTables, then delete temp files!
+            resident = flare_heliopause.EmbeddingTables(catalog)
+            tables.close()
+            assert not q_w_src.path.exists()
+            manifest_exec["engram"] = resident.bind(manifest_exec, execution.export_events)
+            execution._resident_owner = resident
+            torch.cuda.synchronize(device)
+
+            worker = flare_heliopause.GraphExecutor(execution, manifest_exec)
+            native.callback(worker.close)
+            before = torch.cuda.memory_stats(device)
+            for generation, live in enumerate((4, 2, 0, 4), 1):
+                ids = (torch.arange(4 * 24).reshape(4, 24) * 19 + generation) % rows
+                ids[live:] = -1
+                output.fill_(float("nan"))
+                torch.cuda.synchronize(device)
+                fence = worker.submit(
+                    0,
+                    [
+                        ("engram_1_hashes", 0, ids.numpy().tobytes()),
+                        ("live_count", 0, torch.tensor([live], dtype=torch.int32).numpy().tobytes()),
+                    ],
+                )
+                completion = None
+                deadline = time.monotonic() + 30.0
+                while completion is None and time.monotonic() < deadline:
+                    completion = worker.poll()
+                    if completion is None:
+                        time.sleep(0.001)
+                assert completion is not None and completion.fence == fence
+                expected = torch.zeros((4, 24, 256), dtype=torch.bfloat16)
+                if live > 0:
+                    expected[:live] = ref_table_bf16[ids[:live]]
+                torch.testing.assert_close(output.cpu(), expected.flatten(1), rtol=0.0, atol=0.0)
+            after = torch.cuda.memory_stats(device)
+            for key in (
+                "allocation.all.allocated",
+                "allocation.all.freed",
+                "segment.all.allocated",
+                "segment.all.freed",
+            ):
+                assert before[key] == after[key]
+            worker.close()
+            assert worker.drained
+            worker = None
+    finally:
+        if worker is not None:
+            worker.close()
+        if graph is not None:
+            graph.reset()
+        tables.close()
+        for alloc in host_allocs:
+            alloc.close()
