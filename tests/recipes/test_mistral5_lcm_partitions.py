@@ -1520,3 +1520,56 @@ def test_mistral5_lcm_detects_kv_tail_scale_divergence_on_tp2_rank1(plane: str) 
     per_rank = result["content_divergences"][expected_key]
     assert per_rank[(1, 0)] == per_rank[(2, 0)]
     assert per_rank[(2, 1)] != per_rank[(1, 0)]
+
+
+@pytest.mark.parametrize("trigger", ["nvfp4_csf", "has_csf_blocks"])
+def test_mistral5_lcm_keeps_csf_routed_experts_opaque_while_replicating_unit_scales(
+    trigger: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under --expert-scale-compression csf, packed expert buffers stay Opaque while unit scales stay Replicated."""
+    from types import SimpleNamespace
+
+    cfg = _compact_config()
+    vision_spec = _compact_vision_spec(cfg.dim)
+    src = _make_master_source(cfg, vision_spec)
+
+    rank_outputs = []
+    keep_alive = []
+    for tp in (1, 2):
+        for rank in range(tp):
+            weights, vision = _build_rank_weights(
+                cfg,
+                vision_spec,
+                src,
+                TensorParallelShard(rank, tp),
+                gdp_mxfp8=True,
+                expert_mode="w4a8_canonical_presplit",
+                draft_head_mode="mxfp8",
+                include_vision=True,
+            )
+            # Mark routed experts as CSF-compressed (shared expert_scale_scratch in export_zero_ranges).
+            for container in (weights.blocks[1].ffn.experts, weights.mtp.ffn.experts):
+                if trigger == "nvfp4_csf":
+                    object.__setattr__(container._impl, "nvfp4_csf", SimpleNamespace(w1=object(), w2=object()))
+                else:
+                    monkeypatch.setattr(type(container), "has_csf_blocks", property(lambda _self: True))
+            annotate_mistral5_weights(
+                weights,
+                vision=vision,
+                lcm_shards=2,
+                shares_resident_slabs=False,
+            )
+            atoms_by_view, _ = _collect_declared_atoms(weights, vision)
+            rank_outputs.append((tp, rank, atoms_by_view))
+            keep_alive.append((weights, vision))
+
+    res = _check_cross_deployment_atoms(rank_outputs)
+    assert not res["schema_divergences"], f"schema divergences: {res['schema_divergences']}"
+    assert not res["content_divergences"], f"content divergences: {res['content_divergences']}"
+
+    for attr in ("w1_fp4", "w1_blockscale", "w2_fp4", "w2_blockscale"):
+        assert res["schemas_by_view"][f"weights.blocks[1].ffn.experts._impl.{attr}"] == ["opaque"]
+        assert res["schemas_by_view"][f"weights.mtp.ffn.experts._impl.{attr}"] == ["opaque"]
+    for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+        assert res["schemas_by_view"][f"weights.blocks[1].ffn.experts._impl.{attr}"] == ["replicated"]
+        assert res["schemas_by_view"][f"weights.mtp.ffn.experts._impl.{attr}"] == ["replicated"]
