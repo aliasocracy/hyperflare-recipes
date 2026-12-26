@@ -3035,6 +3035,15 @@ def _prepare_rank_impl(
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
+    same_host_ranks = (
+        1
+        if (coordinator is not None and coordinator.spans_hosts and len(getattr(group, "local_ranks", ())) <= 1)
+        else (
+            len(getattr(group, "local_ranks", ()))
+            if (group is not None and len(getattr(group, "local_ranks", ())) > 0)
+            else shard.world_size
+        )
+    )
     tables = Tables.prepare(
         manifest,
         weights.config,
@@ -3049,6 +3058,7 @@ def _prepare_rank_impl(
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
         engram_quantization=config.engram_quantization,
+        same_host_ranks=same_host_ranks,
     )
     if _tables_cleanup is not None:
         _tables_cleanup.append(tables)
@@ -3344,6 +3354,8 @@ def _prepare_rank_impl(
             readiness_runtime=engram_readiness,
             share_token_map=bool(policy is not None and policy.memory.share_engram_token_map),
         )
+        if _tables_cleanup:
+            _tables_cleanup[-1] = tables
         effective_scale_compression = effective_backbone_scale_compression(
             config.expert_scale_compression,
             offload_enabled=tiered.enabled,

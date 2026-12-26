@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -164,6 +165,30 @@ def quantize_fp8_engram_chunk_to_nvfp4(
     )
 
 
+_PAGE_CACHE_EVICT_BYTES = 256 << 20  # Flush, fdatasync, and drop unified page cache every 256 MiB written.
+
+
+def _drop_file_range(fd: int, offset: int, length: int) -> None:
+    if length <= 0:
+        return
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        fadvise(fd, offset, length, dontneed)
+    except OSError:
+        pass
+
+
+def _sync_fd(fd: int) -> None:
+    fdatasync = getattr(os, "fdatasync", os.fsync)
+    try:
+        fdatasync(fd)
+    except OSError:
+        pass
+
+
 def quantize_fp8_engram_spans_to_nvfp4(
     weight_source: FileSource,
     scale_source: FileSource,
@@ -174,15 +199,20 @@ def quantize_fp8_engram_spans_to_nvfp4(
     device: torch.device | str = "cpu",
     global_scale: float = ENGRAM_NVFP4_GLOBAL_SCALE,
     chunk_rows: int = _STREAM_CHUNK_ROWS,
+    evict_interval_bytes: int = _PAGE_CACHE_EVICT_BYTES,
 ) -> tuple[FileSource, FileSource, tuple[tuple[int, int], ...]]:
     """Stream-quantize selected ``(start_row, end_row)`` spans into compact NVFP4 binary files.
 
     Returns ``(nvfp4_weight_source, nvfp4_scale_source, packed_spans)`` where each
     entry in ``packed_spans`` is ``(dst_start_row, dst_end_row)`` in the output file.
     """
+    from .trellismx import _should_release_page_cache, release_integrated_page_cache
+
     compute_device = torch.device(device)
+    evict_integrated = _should_release_page_cache(compute_device)
     packed_spans: list[tuple[int, int]] = []
     total_written = 0
+    evicted_out_rows = 0
     with (
         open(weight_source.path, "rb") as fw_in,
         open(scale_source.path, "rb") as fs_in,
@@ -194,6 +224,7 @@ def quantize_fp8_engram_spans_to_nvfp4(
                 raise ValueError(f"invalid Engram span ({start}, {end})")
             dst_start = total_written
             cursor = int(start)
+            in_evict_start = cursor
             while cursor < int(end):
                 take = min(int(chunk_rows), int(end) - cursor)
                 fw_in.seek(weight_source.offset + cursor * ENGRAM_NVFP4_WIDTH)
@@ -216,11 +247,43 @@ def quantize_fp8_engram_spans_to_nvfp4(
                 fs_out.write(q_s_cpu.numpy().tobytes())
                 cursor += take
                 total_written += take
+                if (
+                    evict_integrated
+                    and evict_interval_bytes > 0
+                    and (total_written - evicted_out_rows) * ENGRAM_NVFP4_ROW_BYTES >= evict_interval_bytes
+                ):
+                    fw_out.flush()
+                    fs_out.flush()
+                    _sync_fd(fw_out.fileno())
+                    _sync_fd(fs_out.fileno())
+                    _drop_file_range(
+                        fw_out.fileno(),
+                        evicted_out_rows * ENGRAM_NVFP4_WEIGHT_BYTES,
+                        (total_written - evicted_out_rows) * ENGRAM_NVFP4_WEIGHT_BYTES,
+                    )
+                    _drop_file_range(
+                        fs_out.fileno(),
+                        evicted_out_rows * ENGRAM_NVFP4_SCALE_BYTES,
+                        (total_written - evicted_out_rows) * ENGRAM_NVFP4_SCALE_BYTES,
+                    )
+                    _drop_file_range(
+                        fw_in.fileno(),
+                        weight_source.offset + in_evict_start * ENGRAM_NVFP4_WIDTH,
+                        (cursor - in_evict_start) * ENGRAM_NVFP4_WIDTH,
+                    )
+                    _drop_file_range(
+                        fs_in.fileno(),
+                        scale_source.offset + in_evict_start * 8,
+                        (cursor - in_evict_start) * 8,
+                    )
+                    evicted_out_rows = total_written
+                    in_evict_start = cursor
             packed_spans.append((dst_start, total_written))
         fw_out.flush()
         fs_out.flush()
-    from .trellismx import release_integrated_page_cache
-
+        if evict_integrated:
+            _sync_fd(fw_out.fileno())
+            _sync_fd(fs_out.fileno())
     release_integrated_page_cache(
         (weight_source.path, scale_source.path, out_weight_path, out_scale_path),
         device=compute_device,

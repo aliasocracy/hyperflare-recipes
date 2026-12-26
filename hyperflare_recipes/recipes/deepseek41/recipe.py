@@ -178,7 +178,7 @@ class DeepSeek41Parameters(RecipeParameters):
         choices=("fp8", "nvfp4"),
         manifest_key="engram_quantization",
         dict_key="engram_quantization",
-        scope=ParameterScope.COMBINE,
+        scope=ParameterScope.TARGET_WEIGHT,
         group="advanced options",
         help="Engram embedding table storage format: fp8 (stock FP8_E4M3_E8M0, 188.8 GiB) or"
              " nvfp4 (7-point MSE-optimal block-16 NVFP4_E4M3_GLOBAL, 103.0 GiB, -45.4%)",
@@ -553,9 +553,11 @@ class DeepSeek41Parameters(RecipeParameters):
                     "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
                     "(not the SM103 reference path)"
                 )
-            from .engram import _supports_nvfp4_engram_inputs
+            import inspect
+            from ignition.components.engram import EngramInputs
 
-            if not _supports_nvfp4_engram_inputs():
+            params = inspect.signature(EngramInputs.allocate).parameters
+            if not {"heads", "packed_fp4", "scale_bytes"}.issubset(params):
                 raise UsageError(
                     "--engram-quantization nvfp4 requires ignition EngramInputs.allocate("
                     "..., heads=, packed_fp4=, scale_bytes=)"
@@ -921,6 +923,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        # Omit default fp8 so pre-PR FP8 cores remain compatible with --reuse-weights and combine;
+        # non-default nvfp4 is emitted under TARGET_WEIGHT so --reuse-weights never mixes encodings.
+        entries = [item for item in entries if item[0] != "engram_quantization"]
+        if self.engram_quantization != "fp8":
+            entries.append(("engram_quantization", ParameterScope.TARGET_WEIGHT, self.engram_quantization))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)

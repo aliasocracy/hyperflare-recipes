@@ -86,6 +86,33 @@ def _supports_nvfp4_engram_inputs() -> bool:
     return "heads" in params and "packed_fp4" in params and "scale_bytes" in params
 
 
+def _is_ram_backed_filesystem(path: Path) -> bool:
+    """Return True when ``path`` resides on a Linux RAM-backed filesystem (tmpfs/ramfs)."""
+    mounts_file = Path("/proc/mounts")
+    if not mounts_file.is_file():
+        return False
+    try:
+        resolved = str(path.resolve())
+        lines = mounts_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    best_mount = ""
+    best_fstype = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = parts[1].replace("\040", " ")
+        fstype = parts[2]
+        if resolved == mount_point or (
+            mount_point == "/" or resolved.startswith(mount_point.rstrip("/") + "/")
+        ):
+            if len(mount_point) >= len(best_mount):
+                best_mount = mount_point
+                best_fstype = fstype
+    return best_fstype in {"tmpfs", "ramfs"}
+
+
 def _b12x_engram_mix_blocks4_fn():
     """Probe ``b12x.norm.hyperconnection.engram_mix_blocks4``; return callable or None."""
     try:
@@ -380,6 +407,7 @@ class Tables:
         no_readiness_barrier: bool | None = None,
         engram_quantization: str = "fp8",
         staging_dir: Path | None = None,
+        same_host_ranks: int | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -410,7 +438,7 @@ class Tables:
         if engram_quantization not in ("fp8", "nvfp4"):
             raise ValueError(f"unsupported engram_quantization {engram_quantization!r}; expected 'fp8' or 'nvfp4'")
         use_nvfp4 = engram_quantization == "nvfp4"
-        if use_nvfp4 and not (engram_staging_host and host_allocator is not None) and not _supports_nvfp4_engram_inputs():
+        if use_nvfp4 and not _supports_nvfp4_engram_inputs():
             raise RuntimeError(
                 "engram_quantization='nvfp4' requires ignition EngramInputs.allocate("
                 "..., heads=, packed_fp4=, scale_bytes=)"
@@ -425,26 +453,36 @@ class Tables:
         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
         tempdir = None
         if use_nvfp4:
-            required_rows = 0
+            target_parent = Path(staging_dir) if staging_dir is not None else Path(tempfile.gettempdir())
+            if _is_ram_backed_filesystem(target_parent):
+                raise RuntimeError(
+                    f"Engram NVFP4 staging directory {target_parent} is on a RAM-backed filesystem "
+                    f"(tmpfs/ramfs); set TMPDIR or staging_dir to a disk-backed volume"
+                )
+            full_rows = sum(int(rows) for rows in geometry.num_embeddings)
+            rank_rows = 0
             for index, _layer in enumerate(geometry.layer_ids):
                 rows = geometry.num_embeddings[index]
-                if shard.rank == 0:
-                    required_rows += rows
-                else:
-                    part = EmbeddingHeadPartition.for_rank(
-                        geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
-                    )
-                    required_rows += sum(end - start for start, end in part.source_rows)
+                part = EmbeddingHeadPartition.for_rank(
+                    geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
+                )
+                rank_rows += sum(end - start for start, end in part.source_rows)
+            local_ranks = shard.world_size if same_host_ranks is None else max(1, int(same_host_ranks))
+            if local_ranks > 1:
+                # Concurrent same-host ranks keep their staging tempdirs live simultaneously:
+                # rank 0 stages full tables while each peer rank stages its sharded slice.
+                required_rows = full_rows + (local_ranks - 1) * rank_rows
+            else:
+                required_rows = full_rows if shard.rank == 0 else rank_rows
             required_bytes = required_rows * ENGRAM_NVFP4_ROW_BYTES
-            target_parent = Path(staging_dir) if staging_dir is not None else Path(tempfile.gettempdir())
             free_bytes = shutil.disk_usage(target_parent).free
             margin_bytes = 64 << 20
             if free_bytes < required_bytes + margin_bytes:
                 raise RuntimeError(
                     f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
-                    f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB, "
-                    f"available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a disk-backed volume "
-                    f"with enough free space"
+                    f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for {local_ranks} "
+                    f"same-host rank(s), available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a "
+                    f"disk-backed volume with enough free space"
                 )
             tempdir = tempfile.TemporaryDirectory(prefix="flare-engram-nvfp4-", dir=str(target_parent))
         try:

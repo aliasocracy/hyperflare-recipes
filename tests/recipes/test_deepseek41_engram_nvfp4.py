@@ -131,7 +131,13 @@ def test_deepseek41_parameters_engram_quantization_flag_and_sm103_rejection():
     field = DeepSeek41Parameters.__dataclass_fields__["engram_quantization"]
     spec = next(iter(field.metadata.values()))
     assert spec.flag == "--engram-quantization"
-    assert spec.scope is ParameterScope.COMBINE
+    assert spec.scope is ParameterScope.TARGET_WEIGHT
+
+    ctx = ParameterContext(gpus=(SimpleNamespace(capability=(12, 1), total_bytes=128 << 30, sm_count=48, is_integrated=True),), world_size=2)
+    fp8_entries = default_params.manifest_parameters(ctx)
+    assert all(k != "engram_quantization" for k, _, _ in fp8_entries)
+    nvfp4_entries = DeepSeek41Parameters(engram_quantization="nvfp4").manifest_parameters(ctx)
+    assert ("engram_quantization", ParameterScope.TARGET_WEIGHT, "nvfp4") in nvfp4_entries
 
     with pytest.raises(ValueError, match="engram_quantization"):
         DeepSeek41Parameters(engram_quantization="int2")
@@ -662,8 +668,14 @@ def test_nvfp4_lookup_and_supports_a2a_validate_dtype_and_global_scale():
 def test_nvfp4_capability_probe_fails_fast_in_validate_and_tables_prepare(tmp_path, monkeypatch):
     from hyperflare_recipes.recipes.deepseek41 import engram as ds41_engram
 
+    from ignition.components.engram import EngramInputs
+
     manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
-    monkeypatch.setattr(ds41_engram, "_supports_nvfp4_engram_inputs", lambda: False)
+
+    def _legacy_allocate(cls, tokens, device, *, timings, interval=0, world=None):
+        raise AssertionError("should fail before calling allocate")
+
+    monkeypatch.setattr(EngramInputs, "allocate", classmethod(_legacy_allocate))
 
     params = DeepSeek41Parameters(engram_quantization="nvfp4")
     ctx = ParameterContext(gpus=(SimpleNamespace(capability=(12, 1)),), world_size=2)
@@ -1159,3 +1171,189 @@ def test_nvfp4_tables_prepare_heliopause_embedding_tables_round_trip_cuda(tmp_pa
         tables.close()
         for alloc in host_allocs:
             alloc.close()
+
+
+def test_quantize_fp8_engram_spans_fdatasyncs_and_evicts_integrated_page_cache(
+    tmp_path: Path, monkeypatch
+):
+    from hyperflare_recipes.recipes.deepseek41 import engram_nvfp4, trellismx
+
+    rows = 64
+    w_in_path = tmp_path / "w.bin"
+    s_in_path = tmp_path / "s.bin"
+    w_in_path.write_bytes(bytes(rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH))
+    s_in_path.write_bytes(bytes([127] * (rows * 8)))
+
+    synced_fds: list[int] = []
+    fadvise_calls: list[tuple[int, int, int]] = []
+    released_paths: list[tuple[Path, ...]] = []
+
+    monkeypatch.setattr(trellismx, "_should_release_page_cache", lambda _dev=None: True)
+    monkeypatch.setattr(
+        trellismx,
+        "release_integrated_page_cache",
+        lambda paths, *, device=None: released_paths.append(tuple(paths)),
+    )
+    monkeypatch.setattr(engram_nvfp4, "_sync_fd", lambda fd: synced_fds.append(fd))
+    monkeypatch.setattr(
+        engram_nvfp4,
+        "_drop_file_range",
+        lambda fd, off, length: fadvise_calls.append((fd, off, length)),
+    )
+
+    out_w = tmp_path / "out_w.bin"
+    out_s = tmp_path / "out_s.bin"
+    engram_nvfp4.quantize_fp8_engram_spans_to_nvfp4(
+        FileSource(w_in_path, 0, rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH),
+        FileSource(s_in_path, 0, rows * 8),
+        spans=((0, rows),),
+        out_weight_path=out_w,
+        out_scale_path=out_s,
+        device="cpu",
+        chunk_rows=16,
+        evict_interval_bytes=16 * ENGRAM_NVFP4_ROW_BYTES,
+    )
+    # 4 chunks of 16 rows -> 4 periodic sync pairs (8) + final sync pair (2) = 10 fdatasync calls
+    assert len(synced_fds) >= 10
+    # Each periodic eviction drops 4 fds (out_w, out_s, in_w, in_s)
+    assert len(fadvise_calls) >= 16
+    assert released_paths == [(w_in_path, s_in_path, out_w, out_s)]
+
+
+def test_tables_prepare_rejects_tmpfs_and_accounts_for_same_host_ranks(
+    tmp_path: Path, monkeypatch
+):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+
+    manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
+    seq = torch.zeros(1, dtype=torch.int64)
+    frm = torch.zeros(1, dtype=torch.int32)
+    def fake_host_alloc(shape, dtype, _name):
+        return SimpleNamespace(
+            tensor=torch.empty(shape, dtype=dtype),
+            nbytes=int(torch.tensor(shape).prod().item()) * torch.empty((), dtype=dtype).element_size(),
+        )
+
+    monkeypatch.setattr(
+        engram_mod.ReadinessTimings,
+        "allocate",
+        lambda frame, intervals, **_kw: SimpleNamespace(
+            buffers=lambda: {},
+            timestamps=torch.zeros((2, intervals * 3), dtype=torch.int64),
+            frame=frame,
+        ),
+    )
+
+    # 1. RAM-backed tmpfs staging dir is rejected immediately
+    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: True)
+    with pytest.raises(RuntimeError, match="RAM-backed filesystem"):
+        engram_mod.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=seq,
+            frame=frm,
+            host_allocator=fake_host_alloc,
+            shard=TensorParallelShard(0, 2),
+            engram_quantization="nvfp4",
+            staging_dir=tmp_path,
+            same_host_ranks=2,
+        )
+
+    # 2. Multi-rank same_host_ranks checks full_rows + (local_ranks - 1) * rank_rows
+    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: False)
+    seen_required: list[int] = []
+    orig_disk_usage = engram_mod.shutil.disk_usage
+
+    def tiny_disk_usage(_path):
+        return SimpleNamespace(total=1 << 30, used=1 << 30, free=64 << 20)
+
+    monkeypatch.setattr(engram_mod.shutil, "disk_usage", tiny_disk_usage)
+    with pytest.raises(RuntimeError, match=r"for 3 same-host rank\(s\)"):
+        engram_mod.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=seq,
+            frame=frm,
+            host_allocator=fake_host_alloc,
+            shard=TensorParallelShard(1, 3),
+            engram_quantization="nvfp4",
+            staging_dir=tmp_path,
+            same_host_ranks=3,
+        )
+    monkeypatch.setattr(engram_mod.shutil, "disk_usage", orig_disk_usage)
+    assert seen_required == []
+
+
+def test_prepared_engram_nvfp4_lookup_only_and_a2a_chunk_dispatch(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+    from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import PreparedNvfp4EngramLookup
+
+    calls: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        engram_mod,
+        "_lookup_nvfp4",
+        lambda *args: calls.append(("wait", float(args[14]))),
+    )
+    monkeypatch.setattr(
+        engram_mod,
+        "engram_lookup_a2a_chunk_nvfp4",
+        lambda *args: calls.append(("a2a", float(args[16]))),
+    )
+    monkeypatch.setattr(
+        engram_mod,
+        "engram_lookup_a2a_chunk_nvfp4_wait",
+        lambda *args: calls.append(("a2a_wait", float(args[23]))),
+    )
+    monkeypatch.setattr(
+        engram_mod,
+        "engram_lookup_a2a_chunk_nvfp4_wait_on_stream",
+        lambda *args: calls.append(("a2a_wait_stream", float(args[24]))),
+    )
+
+    fake_wait = SimpleNamespace(
+        timings=SimpleNamespace(timestamps=torch.zeros(2), frame=torch.zeros(1, dtype=torch.int32)),
+        interval=0,
+        handle=7,
+        operands=lambda _src: (torch.zeros(1), torch.zeros(1)),
+    )
+    nvfp4_lookup = PreparedNvfp4EngramLookup.__new__(PreparedNvfp4EngramLookup)
+    nvfp4_lookup.weights = torch.zeros((4 * 12, 128), dtype=torch.uint8)
+    nvfp4_lookup.scales = torch.zeros((4 * 12, 16), dtype=torch.uint8)
+    nvfp4_lookup.hashes = torch.zeros((4, 12), dtype=torch.int64)
+    nvfp4_lookup.wait = fake_wait
+    nvfp4_lookup.handle = 11
+    nvfp4_lookup.table_rows = 8
+    nvfp4_lookup.global_scale = 2.5
+    pe = engram_mod.PreparedEngram.__new__(engram_mod.PreparedEngram)
+    pe.lookup = nvfp4_lookup
+    pe.compact_lookup = True
+    pe.world_size = 2
+    pe.local_heads = 12
+    pe.staged_heads = 12
+    pe.local_cols = 12 * 128
+    pe.half_tokens = 2
+    pe.is_asym_row_shard = False
+    pe.a2a_shard_rows = 2
+    pe.a2a_asym_rows = (0, 0, 0)
+    pe.rank_tensor = torch.tensor([0], dtype=torch.int32)
+    pe._lookup_ready_ev = SimpleNamespace(handle=3)
+
+    anchor = torch.zeros(4, dtype=torch.int32)
+    count = torch.tensor([4], dtype=torch.int32)
+    local = torch.zeros((4, pe.local_cols), dtype=torch.bfloat16)
+    pe._run_lookup_only(anchor, count, torch.zeros(1), torch.zeros(1), torch.zeros(1), local)
+    meta = SimpleNamespace(live_counts=count)
+    pe.lookup_local_a2a_chunk(anchor, meta, begin=0, end=2, wait_ready=False)
+    pe.lookup_local_a2a_chunk(anchor, meta, begin=0, end=2, wait_ready=True, stream_handle=None)
+    pe.lookup_local_a2a_chunk(anchor, meta, begin=0, end=2, wait_ready=True, stream_handle=99, record_ready_ev=True)
+    assert calls == [
+        ("wait", 2.5),
+        ("a2a", 2.5),
+        ("a2a_wait", 2.5),
+        ("a2a_wait_stream", 2.5),
+    ]
