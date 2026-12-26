@@ -101,6 +101,7 @@ def test_isoindex_selector_traces_with_unbacked_plan_handles(
     comp.rms_eps = 1e-6
     comp._functional = True
     comp.binding = None
+    comp.workspace = None
     comp.scratch_layout = (((64,), torch.uint8),)
     expected_handles = [comp.plan.handle]
 
@@ -168,7 +169,7 @@ def test_isoindex_selector_traces_with_unbacked_plan_handles(
         ("dsa", 64, 1, 2048, True, 4, 4096, 0.88),
     ],
 )
-def test_isoindex_selector_functional_and_cuda_graph_parity_cuda(
+def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
     variant: str,
     num_heads: int,
     group_size: int,
@@ -179,7 +180,9 @@ def test_isoindex_selector_functional_and_cuda_graph_parity_cuda(
     min_recall: float,
 ):
     from b12x.attention.isoindex.reference import exact_relu_index_scores
-    from b12x.preparation import PreparationSession
+
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     dev = torch.device("cuda:0")
     batch = 1
@@ -214,28 +217,55 @@ def test_isoindex_selector_functional_and_cuda_graph_parity_cuda(
     seqlen = n_groups * group_size
     qpos = torch.full((batch,), seqlen - 1, device=dev, dtype=torch.int64)
     seqlens = torch.full((batch,), seqlen, device=dev, dtype=torch.int32)
+    bound_selected = torch.empty((batch, budget * group_size + (group_size - 1)), device=dev, dtype=torch.int32)
 
-    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
-        comp = object.__new__(PreparedIsoIndexSelector)
-        comp.caps = caps
-        comp.plan = isoindex.plan(caps)
-        comp.z_param = 1.0
-        comp.rms_eps = 1e-6
-        comp._functional = True
-        comp.binding = None
-        res = session.prepare((comp.plan.request(name="isoindex_test", prepare_call=comp.plan._benchmark_call),))
-        comp.plan = res.plans["isoindex_test"]
-        comp._finalize_functional()
+    with RecordedPreparationSession(
+        device=dev,
+        checkpoint="component-test",
+        workload_schema="component-test",
+        numerical_policy="fp32",
+        autotune_effort="off",
+        compile_workers=1,
+    ) as tuning_session:
+        arena = ScratchArena(device=dev)
+        bound_comp = PreparedIsoIndexSelector(
+            caps=caps,
+            session=tuning_session,
+            name=f"isoindex_bound_{variant}",
+            workspace=arena,
+            bound_operands={
+                "pool": pool,
+                "gauge": gauge,
+                "index_query": iq,
+                "comp_block_table": bt,
+                "query_positions": qpos,
+                "sequence_lengths": seqlens,
+                "selected_positions": bound_selected,
+                "head_weights": hw,
+            },
+        )
+        func_comp = PreparedIsoIndexSelector(
+            caps=caps,
+            session=tuning_session,
+            name=f"isoindex_func_{variant}",
+            workspace=arena,
+        ).functional(session=tuning_session)
+        assert func_comp.workspace is None
+        tuning_session.tune()
+        arena.finalize()
+        assert bound_comp.binding is not None
+        assert func_comp.workspace is None
 
         isoindex.pack_groups(
-            comp.plan,
+            func_comp.plan,
             pool=pool,
             gauge=gauge,
             k_in=k_groups,
             slot_mapping=slot_map,
         )
         planes = (pool.msb_u8, pool.lsb_u8, pool.scale_s2)
-        out_eager = comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
+        out_bound = bound_comp()
+        out_eager = func_comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
 
         if variant == "qsa":
             ref_scores = exact_relu_index_scores(iq, k_groups)
@@ -247,11 +277,15 @@ def test_isoindex_selector_functional_and_cuda_graph_parity_cuda(
             got_groups = {int(x) for x in out_eager[0].tolist() if int(x) >= 0}
         recall = len(ref_top & got_groups) / float(budget)
         assert recall >= min_recall, f"{variant} recall={recall:.3f} < {min_recall}"
+        assert torch.equal(
+            torch.sort(out_bound, dim=-1).values,
+            torch.sort(out_eager, dim=-1).values,
+        )
 
         g = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(g):
-            out_graph = comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
+            out_graph = func_comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
         out_graph.fill_(-999)
         g.replay()
         torch.cuda.synchronize()
@@ -284,13 +318,28 @@ def test_isoindex_selector_real_constructor_declares_and_functionalizes(monkeypa
         max_groups=4096,
         include_pack=False,
     )
-    comp = PreparedIsoIndexSelector(caps=caps, session=object(), name="layer0_isoindex")
+    ws_sentinel = object()
+    comp = PreparedIsoIndexSelector(
+        caps=caps, session=object(), name="layer0_isoindex", workspace=ws_sentinel
+    )
     assert len(declared) == 1
     assert declared[0].name == "layer0_isoindex"
+    assert declared[0].benchmark_call is not None
     assert len(finalizers) == 1
+    assert comp.workspace is ws_sentinel
+
+    with pytest.raises(RuntimeError, match="finalized before bound call"):
+        comp()
 
     comp.functional(session=object())
+    assert comp.workspace is None
     assert len(finalizers) == 2
+    # Repeated functional() calls are idempotent and do not duplicate finalizers.
+    comp.functional(session=object())
+    assert len(finalizers) == 2
+
+    with pytest.raises(ValueError, match="requires index_query"):
+        comp()
     with pytest.raises(RuntimeError, match="not finalized"):
         comp(
             torch.empty((1, 4, 128), dtype=torch.bfloat16),
