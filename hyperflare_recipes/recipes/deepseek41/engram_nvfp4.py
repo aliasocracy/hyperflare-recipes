@@ -16,6 +16,8 @@ without cross-rank coordination.
 
 from __future__ import annotations
 
+import math
+
 from pathlib import Path
 from typing import Sequence
 
@@ -41,7 +43,7 @@ _E2M1_LEVELS = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
-_STREAM_CHUNK_ROWS = 262_144
+_STREAM_CHUNK_ROWS = 32_768
 
 
 def dequantize_fp8_e8m0_rows(weights_u8: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
@@ -119,6 +121,8 @@ def quantize_fp32_engram_chunk_to_nvfp4(
         )
 
     blocks = rows_f32.to(torch.float32).reshape(n_rows, ENGRAM_NVFP4_SCALE_BYTES, ENGRAM_NVFP4_SCALE_BLOCK)
+    if not torch.isfinite(blocks).all():
+        raise ValueError("Engram FP32 rows contain non-finite values")
     bmax = blocks.abs().amax(dim=-1, keepdim=True)
     inv_gs = 1.0 / (6.0 * float(global_scale))
 
@@ -213,6 +217,16 @@ def quantize_fp8_engram_spans_to_nvfp4(
                 cursor += take
                 total_written += take
             packed_spans.append((dst_start, total_written))
+        fw_out.flush()
+        fs_out.flush()
+    from .trellismx import release_integrated_page_cache
+
+    release_integrated_page_cache(
+        (weight_source.path, scale_source.path, out_weight_path, out_scale_path),
+        device=compute_device,
+    )
+    if compute_device.type == "cuda":
+        torch.cuda.empty_cache()
     return (
         FileSource(out_weight_path, 0, total_written * ENGRAM_NVFP4_WEIGHT_BYTES),
         FileSource(out_scale_path, 0, total_written * ENGRAM_NVFP4_SCALE_BYTES),
@@ -371,9 +385,22 @@ class PreparedNvfp4EngramLookup:
             or not output.is_contiguous()
         ):
             raise ValueError("NVFP4 Engram lookup output must match contiguous [tokens, heads * 256] bfloat16")
+        if inputs.weights.dtype != torch.uint8:
+            raise ValueError(
+                f"PreparedNvfp4EngramLookup expects uint8 weights, got {inputs.weights.dtype}"
+            )
+        if inputs.scales.dtype != torch.uint8:
+            raise ValueError(
+                f"PreparedNvfp4EngramLookup expects uint8 scales, got {inputs.scales.dtype}"
+            )
         if inputs.weights.shape[1] != ENGRAM_NVFP4_WEIGHT_BYTES or inputs.scales.shape[1] != ENGRAM_NVFP4_SCALE_BYTES:
             raise ValueError(
                 f"NVFP4 Engram staging requires (128, 16) row bytes, got ({inputs.weights.shape[1]}, {inputs.scales.shape[1]})"
+            )
+        scale_val = float(global_scale)
+        if not math.isfinite(scale_val) or scale_val <= 0.0:
+            raise ValueError(
+                f"PreparedNvfp4EngramLookup expects finite positive global_scale, got {global_scale!r}"
             )
         self.weights = inputs.weights[: tokens * heads]
         self.scales = inputs.scales[: tokens * heads]
@@ -714,28 +741,19 @@ def engram_lookup_a2a_chunk_nvfp4_wait_on_stream(
     r2: int = 0,
     ready_ev_handle: int = -1,
 ) -> None:
-    from hyperflare_recipes.recipes.deepseek41.engram import _ENGRAM_EVENT_SLOTS
-    from ignition.preparation.streams import wait_on_stream
+    from .engram import _run_a2a_wait_on_stream
 
-    if stream_handle > 0 and out.is_cuda:
-        with wait_on_stream(stream_handle, device=out.device):
-            wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-            run_lookup_a2a_chunk_nvfp4(
-                weight, scales, hashes, count, rank_tensor, out,
-                begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows,
-                strided_rank, global_scale, r0, r1, r2,
-            )
-            if ready_ev_handle >= 0:
-                slot = _ENGRAM_EVENT_SLOTS[ready_ev_handle]
-                slot.ensure_event(out.device)
-                slot.event.record(torch.cuda.current_stream(out.device))
-    else:
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        run_lookup_a2a_chunk_nvfp4(
+    _run_a2a_wait_on_stream(
+        source,
+        stream_handle,
+        ready_ev_handle,
+        lambda: wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier),
+        lambda: run_lookup_a2a_chunk_nvfp4(
             weight, scales, hashes, count, rank_tensor, out,
             begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows,
             strided_rank, global_scale, r0, r1, r2,
-        )
+        ),
+    )
 
 
 @engram_lookup_a2a_chunk_nvfp4_wait_on_stream.register_fake
@@ -772,12 +790,10 @@ def engram_lookup_a2a_chunk_nvfp4(
     wait_ev_handle: int = -1,
     extra_dep: torch.Tensor | None = None,
 ) -> None:
-    from hyperflare_recipes.recipes.deepseek41.engram import _ENGRAM_EVENT_SLOTS
+    del extra_dep
+    from .engram import _wait_engram_event
 
-    if wait_ev_handle >= 0 and out.is_cuda:
-        slot = _ENGRAM_EVENT_SLOTS[wait_ev_handle]
-        slot.ensure_event(out.device)
-        torch.cuda.current_stream(out.device).wait_event(slot.event)
+    _wait_engram_event(source, wait_ev_handle)
     run_lookup_a2a_chunk_nvfp4(
         weight, scales, hashes, count, rank_tensor, out,
         begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows,

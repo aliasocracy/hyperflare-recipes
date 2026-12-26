@@ -547,11 +547,19 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.engram_quantization == "nvfp4" and any(gpu.capability == (10, 3) for gpu in context.gpus):
-            raise UsageError(
-                "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
-                "(not the SM103 reference path)"
-            )
+        if self.engram_quantization == "nvfp4":
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                    "(not the SM103 reference path)"
+                )
+            from .engram import _supports_nvfp4_engram_inputs
+
+            if not _supports_nvfp4_engram_inputs():
+                raise UsageError(
+                    "--engram-quantization nvfp4 requires ignition EngramInputs.allocate("
+                    "..., heads=, packed_fp4=, scale_bytes=)"
+                )
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed

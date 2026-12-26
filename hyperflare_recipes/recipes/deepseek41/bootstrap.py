@@ -153,12 +153,34 @@ ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
 FORWARD_NAMESPACE_KEYS = ("steering",)
 
 
-def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
+def _dedupe_close_resources(resources) -> tuple[object, ...]:
+    """Deduplicate closeable resources by object identity so unhashable containers remain valid."""
+    deduped = []
+    seen: set[int] = set()
+    for resource in resources:
+        if resource is None:
+            continue
+        ident = id(resource)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        deduped.append(resource)
+    return tuple(deduped)
+
+
+def build_forward_namespace(
+    weights,
+    policy: DeepSeek41TP3Policy | None,
+    *,
+    engram_quantization: str = "fp8",
+) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+    if engram_quantization != "fp8":
+        ns["engram_quantization"] = engram_quantization
     return ns
 
 
@@ -1617,6 +1639,10 @@ def _bind_reference_draft_heads(model, config):
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     if getattr(config, "dcp_degree", 1) != 1:
         raise ValueError("reference SM103 model does not support DCP")
+    if getattr(config, "engram_quantization", "fp8") != "fp8":
+        raise ValueError(
+            f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
+        )
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -1698,10 +1724,6 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
             parameters.load_ordinary(device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
-        if config.engram_quantization != "fp8":
-            raise ValueError(
-                f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
-            )
         delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
             capacity=max(config.prefill_chunk_size, config.decode_tokens),
             sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
@@ -2772,6 +2794,7 @@ def _allocate_dcp_recon_runtime(
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     dcp_cleanup: list[object] = []
+    tables_cleanup: list[object] = []
     try:
         return _prepare_rank_impl(
             snapshot,
@@ -2781,8 +2804,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress=progress,
             core_storage=core_storage,
             _dcp_cleanup=dcp_cleanup,
+            _tables_cleanup=tables_cleanup,
         )
     except BaseException:
+        for table_owner in tables_cleanup:
+            close_fn = getattr(table_owner, "close", None)
+            if callable(close_fn):
+                close_fn()
         if dcp_cleanup:
             devices = getattr(config, "devices", None)
             drain_device = (
@@ -2796,7 +2824,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 
 
 def _prepare_rank_impl(
-    snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
+    snapshot,
+    config,
+    *,
+    rank,
+    group,
+    progress=None,
+    core_storage=None,
+    _dcp_cleanup: list[object],
+    _tables_cleanup: list[object] | None = None,
 ):
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
@@ -3014,6 +3050,8 @@ def _prepare_rank_impl(
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
         engram_quantization=config.engram_quantization,
     )
+    if _tables_cleanup is not None:
+        _tables_cleanup.append(tables)
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
@@ -3328,8 +3366,13 @@ def _prepare_rank_impl(
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
+        if config.engram_quantization != "fp8":
+            identity_payload["engram_quantization"] = config.engram_quantization
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
-        forward_ns = {**tiered.identity_fields(), **build_forward_namespace(weights, policy)}
+        forward_ns = {
+            **tiered.identity_fields(),
+            **build_forward_namespace(weights, policy, engram_quantization=config.engram_quantization),
+        }
         if config.dcp_degree > 1:
             forward_ns["dcp_degree"] = config.dcp_degree
         session = RecordedPreparationSession(
@@ -4082,11 +4125,14 @@ def _prepare_rank_impl(
             dcp_subgroup_closer,
             coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
-        close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
-             *(dcp_context.close_resources() if dcp_context is not None else ()),
-             small_peer_slab, dcp_subgroup_closer,
-             tables, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+        close_resources=_dedupe_close_resources((
+            scoring, sampling_collective, logprob_collective, result_collective, prefill_collective,
+            kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+            *(dcp_context.close_resources() if dcp_context is not None else ()),
+            small_peer_slab, dcp_subgroup_closer,
+            tables, getattr(weights, "embedding_host_region", None),
+            getattr(weights, "vision_host_region", None), *tiered.close_resources(),
+        )))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

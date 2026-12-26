@@ -18,6 +18,8 @@ from functools import cached_property
 import inspect
 import itertools
 from pathlib import Path
+import math
+import shutil
 import tempfile
 import weakref
 
@@ -77,6 +79,11 @@ def _supports_compact_heads() -> bool:
 
 def _supports_advisory_prefetch() -> bool:
     return hasattr(PreparedEngramRequests, "publish_lookahead")
+
+
+def _supports_nvfp4_engram_inputs() -> bool:
+    params = inspect.signature(EngramInputs.allocate).parameters
+    return "heads" in params and "packed_fp4" in params and "scale_bytes" in params
 
 
 def _b12x_engram_mix_blocks4_fn():
@@ -372,6 +379,7 @@ class Tables:
         share_token_map: bool | None = None,
         no_readiness_barrier: bool | None = None,
         engram_quantization: str = "fp8",
+        staging_dir: Path | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -402,6 +410,11 @@ class Tables:
         if engram_quantization not in ("fp8", "nvfp4"):
             raise ValueError(f"unsupported engram_quantization {engram_quantization!r}; expected 'fp8' or 'nvfp4'")
         use_nvfp4 = engram_quantization == "nvfp4"
+        if use_nvfp4 and not (engram_staging_host and host_allocator is not None) and not _supports_nvfp4_engram_inputs():
+            raise RuntimeError(
+                "engram_quantization='nvfp4' requires ignition EngramInputs.allocate("
+                "..., heads=, packed_fp4=, scale_bytes=)"
+            )
         encoding = ENGRAM_NVFP4_ENCODING if use_nvfp4 else "FP8_E4M3_E8M0"
         global_scale = ENGRAM_NVFP4_GLOBAL_SCALE if use_nvfp4 else 0.0
         w_cols = ENGRAM_NVFP4_WEIGHT_BYTES if use_nvfp4 else 256
@@ -410,11 +423,30 @@ class Tables:
         sources, resident_sources, resident_spans = {}, {}, {}
         inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}
         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
-        tempdir = (
-            tempfile.TemporaryDirectory(prefix="flare-engram-nvfp4-")
-            if use_nvfp4
-            else None
-        )
+        tempdir = None
+        if use_nvfp4:
+            required_rows = 0
+            for index, _layer in enumerate(geometry.layer_ids):
+                rows = geometry.num_embeddings[index]
+                if shard.rank == 0:
+                    required_rows += rows
+                else:
+                    part = EmbeddingHeadPartition.for_rank(
+                        geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
+                    )
+                    required_rows += sum(end - start for start, end in part.source_rows)
+            required_bytes = required_rows * ENGRAM_NVFP4_ROW_BYTES
+            target_parent = Path(staging_dir) if staging_dir is not None else Path(tempfile.gettempdir())
+            free_bytes = shutil.disk_usage(target_parent).free
+            margin_bytes = 64 << 20
+            if free_bytes < required_bytes + margin_bytes:
+                raise RuntimeError(
+                    f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                    f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB, "
+                    f"available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a disk-backed volume "
+                    f"with enough free space"
+                )
+            tempdir = tempfile.TemporaryDirectory(prefix="flare-engram-nvfp4-", dir=str(target_parent))
         try:
             with phase(progress, "Prepare embedding tables") as stage:
                 for index, layer in enumerate(geometry.layer_ids):
@@ -3158,6 +3190,32 @@ def _engram_lookup_a2a_chunk_wait_fake(
     pass
 
 
+def _run_a2a_wait_on_stream(
+    source: torch.Tensor,
+    stream_handle: int,
+    ready_ev: int,
+    wait_fn,
+    lookup_fn,
+) -> None:
+    if not source.is_cuda or stream_handle == 0:
+        wait_fn()
+        lookup_fn()
+        return
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    aux.wait_stream(main)
+    with torch.cuda.stream(aux):
+        wait_fn()
+        if ready_ev >= 0:
+            _ENGRAM_EVENTS[ready_ev].get().record(aux)
+        lookup_fn()
+
+
+def _wait_engram_event(source: torch.Tensor, wait_ev: int) -> None:
+    if wait_ev >= 0 and source.is_cuda:
+        torch.cuda.current_stream(source.device).wait_event(_ENGRAM_EVENTS[wait_ev].get())
+
+
 @torch.library.custom_op(
     "flare::engram_lookup_a2a_chunk_wait_stream", mutates_args=("out", "timings", "frame", "barrier_output")
 )
@@ -3169,26 +3227,17 @@ def _engram_lookup_a2a_chunk_wait_on_stream(
     half_tokens: int, world: int, local_heads: int, staged_heads: int, table_rows: int,
     strided_rank: bool, stream_handle: int, r0: int = 0, r1: int = 0, r2: int = 0, ready_ev: int = -1,
 ) -> None:
-    if not source.is_cuda or stream_handle == 0:
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        _run_lookup_a2a_chunk(
+    _run_a2a_wait_on_stream(
+        source,
+        stream_handle,
+        ready_ev,
+        lambda: wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier),
+        lambda: _run_lookup_a2a_chunk(
             weight, scales, hashes, count, rank_tensor, out,
             begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
             r0, r1, r2,
-        )
-        return
-    main = torch.cuda.current_stream(source.device)
-    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
-    aux.wait_stream(main)
-    with torch.cuda.stream(aux):
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        if ready_ev >= 0:
-            _ENGRAM_EVENTS[ready_ev].get().record(aux)
-        _run_lookup_a2a_chunk(
-            weight, scales, hashes, count, rank_tensor, out,
-            begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
-            r0, r1, r2,
-        )
+        ),
+    )
 
 
 @_engram_lookup_a2a_chunk_wait_on_stream.register_fake
@@ -3210,8 +3259,7 @@ def _engram_lookup_a2a_chunk(
     r0: int = 0, r1: int = 0, r2: int = 0, wait_ev: int = -1, extra_dep: torch.Tensor | None = None,
 ) -> None:
     del extra_dep
-    if wait_ev >= 0 and source.is_cuda:
-        torch.cuda.current_stream(source.device).wait_event(_ENGRAM_EVENTS[wait_ev].get())
+    _wait_engram_event(source, wait_ev)
     _run_lookup_a2a_chunk(
         weight, scales, hashes, count, rank_tensor, out,
         begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
@@ -4409,8 +4457,11 @@ class PreparedEngram:
             return False
         if isinstance(lookup, PreparedNvfp4EngramLookup):
             return (
-                lookup.weights.shape[-1] == ENGRAM_NVFP4_WEIGHT_BYTES
+                lookup.weights.dtype == torch.uint8
+                and lookup.weights.shape[-1] == ENGRAM_NVFP4_WEIGHT_BYTES
                 and lookup.scales.shape[-1] == ENGRAM_NVFP4_SCALE_BYTES
+                and math.isfinite(float(lookup.global_scale))
+                and float(lookup.global_scale) > 0.0
                 and int(lookup.hashes.shape[1]) == 24 // self.world_size
             )
         if lookup.scales.shape[-1] != 8:
