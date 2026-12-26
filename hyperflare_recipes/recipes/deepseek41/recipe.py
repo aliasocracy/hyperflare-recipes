@@ -172,6 +172,18 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
+    engram_quantization: str = param(
+        "fp8",
+        flag="--engram-quantization",
+        choices=("fp8", "nvfp4"),
+        manifest_key="engram_quantization",
+        dict_key="engram_quantization",
+        scope=ParameterScope.COMBINE,
+        group="advanced options",
+        help="Engram embedding table storage format: fp8 (stock FP8_E4M3_E8M0, 188.8 GiB) or"
+             " nvfp4 (7-point MSE-optimal block-16 NVFP4_E4M3_GLOBAL, 103.0 GiB, -45.4%)",
+        status_label=lambda v: None if v == "fp8" else f"engram {v}",
+    )
     mla_compute_mode: str = param(
         "bf16",
         flag="--mla-compute-mode",
@@ -322,6 +334,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if self.engram_quantization not in ("fp8", "nvfp4"):
+            raise ValueError(
+                f"engram_quantization must be 'fp8' or 'nvfp4', got {self.engram_quantization!r}"
+            )
         validate_dcp_degree(self.dcp_degree, allow_none=True)
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
@@ -508,6 +524,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
+        if self.engram_quantization == "nvfp4" and context.gpus and all(
+            gpu.capability == (10, 3) for gpu in context.gpus
+        ):
+            raise UsageError(
+                "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                "(not the SM103 reference path)"
+            )
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -524,6 +547,11 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.engram_quantization == "nvfp4" and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError(
+                "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                "(not the SM103 reference path)"
+            )
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed

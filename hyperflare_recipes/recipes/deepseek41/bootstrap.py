@@ -519,6 +519,10 @@ class PreparationConfig(BasePreparationConfig):
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
 
+    @property
+    def engram_quantization(self) -> str:
+        return self.parameters.engram_quantization
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -1694,6 +1698,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
             parameters.load_ordinary(device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
+        if config.engram_quantization != "fp8":
+            raise ValueError(
+                f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
+            )
         delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
             capacity=max(config.prefill_chunk_size, config.decode_tokens),
             sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
@@ -3004,6 +3012,7 @@ def _prepare_rank_impl(
         lcm_shards=lcm_shards,
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        engram_quantization=config.engram_quantization,
     )
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
@@ -3954,7 +3963,7 @@ def _prepare_rank_impl(
     except BaseException as exc:
         primary_exc = exc
         _close_failed_preparation(
-            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered,
+            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered, tables=tables,
             repack_tuning_graphs=repack_tuning_graphs, dcp_cleanup=_dcp_cleanup, session=session, stream=stream,
         )
         raise
@@ -4009,7 +4018,8 @@ def _prepare_rank_impl(
         "vocabulary_parallel_sampling": use_vp_sampling,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
-        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264
+        "engram_quantization": config.engram_quantization,
+        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * tables.row_bytes
                                for ordinal in range(len(tables.sources))),
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
@@ -4076,7 +4086,7 @@ def _prepare_rank_impl(
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
              *(dcp_context.close_resources() if dcp_context is not None else ()),
              small_peer_slab, dcp_subgroup_closer,
-             getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+             tables, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
@@ -4085,14 +4095,16 @@ def _prepare_rank_impl(
 
 
 def _close_failed_preparation(
-    graphs, *, device, grammar_delivery, tiered, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
+    graphs, *, device, grammar_delivery, tiered, tables=None, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
 ):
     if repack_tuning_graphs:
         graphs = (*graphs.values(), *(tuner.graph for tuner in repack_tuning_graphs.values()))
     # The outer rank handler may close only the DCP owners left in its list.
     reset_failed_preparation_graphs(
-        graphs, device=device, owners=(grammar_delivery, tiered, session, stream), outer_cleanup=dcp_cleanup,
+        graphs, device=device, owners=(grammar_delivery, tiered, tables, session, stream), outer_cleanup=dcp_cleanup,
     )
     if grammar_delivery is not None:
         grammar_delivery.close()
+    if tables is not None:
+        tables.close()
     tiered.close()
