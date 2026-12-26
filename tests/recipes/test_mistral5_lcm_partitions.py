@@ -1002,18 +1002,20 @@ def test_mistral5_lcm_bit_exact_tp1_tp2_tp4_all_blocks_and_vision(
         assert result["shared_bytes"] > 0
         assert result["shard_bytes"] > 0
 
-        # Verify SparseMQA qkv_proj replicated KV tail deduplicates into a single shared digest across all ranks.
-        kv_view = "weights.blocks[1].mixer.qkv_proj.weight.values"
-        kv_tail_digests = {
-            digest
-            for (v, _shard, ordinal), per_rank in result["observations"].items()
-            if v == kv_view and ordinal == 1
-            for digest in per_rank.values()
-        }
-        assert len(kv_tail_digests) == 1
-        kv_digest = next(iter(kv_tail_digests))
-        # Across TP=1 (rank 0) and TP=2 (ranks 0, 1), KV tail is seen on >= 2 shard buckets -> shared bucket.
-        assert len(result["payload_info"][kv_digest][1]) >= 2
+        # Verify SparseMQA qkv_proj replicated KV tail shares one comparison identity
+        # (view, lcm_shards, 0) across every rank of every deployment and deduplicates cleanly.
+        for kv_view in (
+            "weights.blocks[1].mixer.qkv_proj.weight.values",
+            "weights.blocks[1].mixer.qkv_proj.weight.scale_rows",
+            "weights.blocks[1].mixer.qkv_proj.weight.scale_mma",
+        ):
+            per_rank = result["observations"].get((kv_view, lcm_shards, 0))
+            assert per_rank is not None, f"missing shared tail observation for {kv_view}"
+            assert len(per_rank) == sum(tp_set)
+            assert len(set(per_rank.values())) == 1
+            kv_digest = next(iter(per_rank.values()))
+            assert result["payload_info"][kv_digest][1] == {f"shard-{lcm_shards}"}
+            assert len(result["payload_info"][kv_digest][2]) == sum(tp_set)
 
 
 @pytest.mark.parametrize("expert_mode", ["logical", "offloaded_scales"])
@@ -1473,3 +1475,48 @@ def test_mistral5_weights_load_real_safetensors_cpu(
     assert result["opaque_bytes"] == 0
     assert result["shared_bytes"] > 0
     assert result["shard_bytes"] > 0
+@pytest.mark.parametrize("plane", ["scale_rows", "scale_mma"])
+def test_mistral5_lcm_detects_kv_tail_scale_divergence_on_tp2_rank1(plane: str) -> None:
+    """Flipping one byte in the replicated KV tail on TP=2 rank 1 must trigger a divergence."""
+    cfg = _compact_config()
+    vision_spec = _compact_vision_spec(cfg.dim)
+    src = _make_master_source(cfg, vision_spec)
+    lcm_shards = 2
+
+    rank_outputs = []
+    keep_alive = []
+    for tp, rank in ((1, 0), (2, 0), (2, 1)):
+        weights, vision = _build_rank_weights(
+            cfg,
+            vision_spec,
+            src,
+            TensorParallelShard(rank, tp),
+            gdp_mxfp8=False,
+            expert_mode="w4a8_canonical_presplit",
+            lm_head_mode="bf16",
+            draft_head_mode="mxfp8",
+            include_vision=False,
+        )
+        if tp == 2 and rank == 1:
+            qkv = weights.blocks[1].mixer.qkv_proj.weight
+            target = qkv.scale_rows if plane == "scale_rows" else qkv.scale_mma
+            # Flip the final byte, which lies strictly inside the replicated KV tail.
+            # Flip the final byte in underlying storage (strictly inside the replicated KV tail;
+            # scale_mma is a non-contiguous view so mutating untyped_storage modifies it in place).
+            storage = target.untyped_storage()
+            last = len(storage) - 1
+            storage[last] = storage[last] ^ 0x01
+        annotate_mistral5_weights(weights, vision=vision, lcm_shards=lcm_shards)
+        atoms_by_view, _ = _collect_declared_atoms(weights, vision)
+        rank_outputs.append((tp, rank, atoms_by_view))
+        keep_alive.append((weights, vision))
+
+    result = _check_cross_deployment_atoms(rank_outputs)
+    assert not result["schema_divergences"]
+    expected_key = (f"weights.blocks[1].mixer.qkv_proj.weight.{plane}", lcm_shards, 0)
+    assert expected_key in result["content_divergences"], (
+        f"expected content divergence on {expected_key}, got {list(result["content_divergences"])}"
+    )
+    per_rank = result["content_divergences"][expected_key]
+    assert per_rank[(1, 0)] == per_rank[(2, 0)]
+    assert per_rank[(2, 1)] != per_rank[(1, 0)]
