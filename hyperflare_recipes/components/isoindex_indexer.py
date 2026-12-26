@@ -7,9 +7,9 @@
 Adapts ``b12x.attention.isoindex`` (ported from Antonio Fiumano / @repne's
 ``repne/isoindex``, Apache-2.0) to Hyperflare recipes and ``aot_forward`` graph
 capture for both QSA (``H=4, K=512``) and signed-weight DSA64 (``H=64, K=2048``).
-Maps the 3 contiguous page-major slabs (``PAGE_SIZE_GROUPS=32``, 128 tokens/page)
-directly onto Helios opaque ``PAGED_LATENT`` cache regions with zero Helios
-changes.
+Maps the 3 contiguous page-major slabs (``PAGE_SIZE_GROUPS=32``, 128 tokens/page
+for ``G=4``, 32 tokens/page for ``G=1``) directly onto Helios opaque
+``PAGED_LATENT`` cache regions with zero Helios changes.
 """
 
 from __future__ import annotations
@@ -162,9 +162,16 @@ class PreparedIsoIndexSelector:
         self.scratch_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...] | None = None
         self._functional = False
 
+        benchmark = self.plan._benchmark_call
         declare(
             session,
-            (self.plan.request(name=name, prepare_call=self.plan._benchmark_call),),
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=benchmark,
+                    benchmark_call=benchmark,
+                ),
+            ),
         )
 
         def finalize() -> None:
@@ -181,22 +188,23 @@ class PreparedIsoIndexSelector:
                 **self._bound_operands,
             )
 
-        self._finalize = finalize
         register_finalizer(session, finalize, workspace=workspace)
 
     def functional(self, *, session) -> PreparedIsoIndexSelector:
         """Switch to functional tracing mode for ``aot_forward`` graph capture."""
-        self._functional = True
-        self._bound_operands = None
-        self.binding = None
-        register_finalizer(session, self._finalize_functional)
+        if not self._functional:
+            self._functional = True
+            self._bound_operands = None
+            self.binding = None
+            self.workspace = None
+            register_finalizer(session, self._finalize_functional)
         return self
 
     def _finalize_functional(self) -> None:
         self.scratch_layout = tuple(
             (tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs()
         )
-        self._finalize = None
+        self.workspace = None
 
     def __call__(
         self,
@@ -220,6 +228,16 @@ class PreparedIsoIndexSelector:
                 raise RuntimeError("PreparedIsoIndexSelector must be finalized before bound call")
             return isoindex.run(self.binding)
 
+        if (
+            index_query is None
+            or comp_block_table is None
+            or query_positions is None
+            or sequence_lengths is None
+        ):
+            raise ValueError(
+                "functional IsoIndex call requires index_query, comp_block_table, "
+                "query_positions, and sequence_lengths"
+            )
         if planes is None or len(planes) != 3:
             raise ValueError(
                 f"functional IsoIndex call requires 3 plane tensors, got {0 if planes is None else len(planes)}"
