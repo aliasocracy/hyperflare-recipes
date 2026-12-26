@@ -458,11 +458,6 @@ class Tables:
         tempdir = None
         if use_nvfp4:
             target_parent = Path(staging_dir) if staging_dir is not None else Path(tempfile.gettempdir())
-            if _is_ram_backed_filesystem(target_parent):
-                raise RuntimeError(
-                    f"Engram NVFP4 staging directory {target_parent} is on a RAM-backed filesystem "
-                    f"(tmpfs/ramfs); set TMPDIR or staging_dir to a disk-backed volume"
-                )
             full_rows = sum(int(rows) for rows in geometry.num_embeddings)
 
             def _rows_for_rank(rank_id: int) -> int:
@@ -485,22 +480,37 @@ class Tables:
             if shard.rank not in host_rank_ids:
                 host_rank_ids = tuple(sorted((*host_rank_ids, shard.rank)))
             margin_bytes = 64 << 20
+            local_error: Exception | None = None
+            if _is_ram_backed_filesystem(target_parent):
+                local_error = RuntimeError(
+                    f"Engram NVFP4 staging directory {target_parent} is on a RAM-backed filesystem "
+                    f"(tmpfs/ramfs); set TMPDIR to a disk-backed volume"
+                )
             if staging_barrier is not None:
-                # Synchronize all ranks before and after reading disk_usage so every host checks
-                # its untouched staging volume once for its exact participating local ranks and
-                # no rank can raise between barriers and stall peers at the second barrier.
-                staging_barrier()
+                # Compute required bytes before barrier #1 and defer all local precondition
+                # errors until after barrier #2 so a single failing host/TMPDIR can never
+                # skip a barrier and stall healthy peers until collective timeout.
                 required_bytes = sum(_rows_for_rank(r) for r in host_rank_ids) * ENGRAM_NVFP4_ROW_BYTES
-                free_bytes = shutil.disk_usage(target_parent).free
                 staging_barrier()
-                if free_bytes < required_bytes + margin_bytes:
-                    raise RuntimeError(
-                        f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
-                        f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for same-host "
-                        f"ranks {host_rank_ids}, available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR "
-                        f"to a disk-backed volume with enough free space"
-                    )
+                if local_error is None:
+                    try:
+                        free_bytes = shutil.disk_usage(target_parent).free
+                    except OSError as exc:
+                        local_error = exc
+                    else:
+                        if free_bytes < required_bytes + margin_bytes:
+                            local_error = RuntimeError(
+                                f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                                f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for same-host "
+                                f"ranks {host_rank_ids}, available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR "
+                                f"to a disk-backed volume with enough free space"
+                            )
+                staging_barrier()
+                if local_error is not None:
+                    raise local_error
             else:
+                if local_error is not None:
+                    raise local_error
                 # Without a pre-write barrier (single rank or staggered callers), check and
                 # reserve this rank's own exact output extents so earlier writers cannot cause
                 # false rejections by reducing remaining free space below a whole-group sum.

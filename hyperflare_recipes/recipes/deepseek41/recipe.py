@@ -998,6 +998,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise UsageError(
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
         )
+    if plan.parameters.engram_quantization == "nvfp4" and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+        raise UsageError(
+            "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+            "(not the SM103 reference path)"
+        )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,

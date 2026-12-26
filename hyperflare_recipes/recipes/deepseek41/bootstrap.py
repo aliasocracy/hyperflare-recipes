@@ -2874,6 +2874,11 @@ def _prepare_rank_impl(
         cfg_file = metadata_path / "config.json"
         if cfg_file.is_file():
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if config.engram_quantization == "nvfp4" and is_sm103(device):
+        raise ValueError(
+            "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+            "(not the SM103 reference path)"
+        )
     if is_exl3:
         if is_sm103(device):
             raise ValueError(
