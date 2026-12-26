@@ -171,9 +171,11 @@ def partition_prefix_with_replicated_tail(
 ) -> Partitioned:
     """Partition a tensor with ``sharded_units`` split across ``shard_indices`` followed by ``tail_units`` replicated rows.
 
-    The sharded prefix occupies ordinal 0 for each shard index; the replicated tail follows at a strictly
-    higher byte offset (ordinal 1 on ``shard_indices[0]``), allowing Heliopause content addressing to
-    deduplicate the tail once into the shared bucket without diverging across tensor-parallel widths.
+    The sharded prefix occupies ``shard_indices`` in ``0..lcm_shards - 1``; the replicated tail is
+    emitted under the dedicated shared tail shard index ``lcm_shards`` (with
+    ``Partitioned.lcm_shards = lcm_shards + 1``) on every deployment and rank. Every rank therefore
+    compares the replicated tail under the exact same ``(view_name, Some(lcm_shards), 0)`` key in
+    Heliopause divergence verification while deduplicating the tail into a single stored atom.
     """
     count = len(shard_indices)
     total_units = sharded_units + tail_units
@@ -199,14 +201,14 @@ def partition_prefix_with_replicated_tail(
     tail_bytes = tail_units * unit_bytes
     parts.append(
         PartitionPart(
-            shard_index=shard_indices[0],
+            shard_index=lcm_shards,
             byte_offset=sharded_units * unit_bytes,
             outer_rows=1,
             outer_stride_bytes=tail_bytes,
             atom_row_bytes=tail_bytes,
         )
     )
-    return Partitioned(lcm_shards=lcm_shards, parts=tuple(parts))
+    return Partitioned(lcm_shards=lcm_shards + 1, parts=tuple(parts))
 
 
 def is_mxfp8_linear(linear: object) -> bool:
