@@ -1969,9 +1969,14 @@ def _annotate_routed_experts(
         tensor = getattr(impl, attr, None)
         if isinstance(tensor, torch.Tensor):
             annotate_partition(tensor, replicated)
-    if shares_resident_slabs:
-        # Resident slab sharing owns packed routed-expert buffers via export_zero_ranges
-        # and strided_initializers; keep them Opaque to prevent dual ownership with LCM atoms.
+    is_csf = (
+        getattr(impl, "nvfp4_csf", None) is not None
+        or bool(getattr(experts, "has_csf_blocks", False))
+    )
+    if shares_resident_slabs or is_csf:
+        # Resident slab sharing and CSF scale compression own packed routed-expert buffers via
+        # export_zero_ranges / strided_initializers / shared scale_scratch; keep them Opaque to
+        # prevent dual ownership with LCM atoms.
         return
 
     rep = getattr(impl, "representation", None)
