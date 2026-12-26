@@ -142,9 +142,27 @@ def test_deepseek41_parameters_engram_quantization_flag_and_sm103_rejection():
     with pytest.raises(ValueError, match="engram_quantization"):
         DeepSeek41Parameters(engram_quantization="int2")
 
-    sm103_ctx = ParameterContext(gpus=(SimpleNamespace(capability=(10, 3)),))
+    sm103_multi_ctx = ParameterContext(
+        gpus=(
+            SimpleNamespace(index=0, capability=(10, 3), free_bytes=200 << 30),
+            SimpleNamespace(index=1, capability=(10, 3), free_bytes=200 << 30),
+        )
+    )
     with pytest.raises(UsageError, match="SM103"):
-        DeepSeek41Parameters(engram_quantization="nvfp4").validate(sm103_ctx)
+        DeepSeek41Parameters(engram_quantization="nvfp4").validate(sm103_multi_ctx)
+
+    sm103_probe_ctx = ParameterContext(
+        gpus=(SimpleNamespace(index=0, capability=(10, 3), free_bytes=200 << 30),)
+    )
+    # Single-GPU SM103 probe is disqualified via adjust_headroom_bytes (preserving mixed hosts)
+    # and rejected on homogeneous SM103 hosts in filter_world_sizes.
+    DeepSeek41Parameters(engram_quantization="nvfp4").validate(sm103_probe_ctx)
+    assert (
+        DeepSeek41Parameters(engram_quantization="nvfp4").adjust_headroom_bytes(0, sm103_probe_ctx)
+        > 200 << 30
+    )
+    with pytest.raises(UsageError, match="SM103"):
+        DeepSeek41Parameters(engram_quantization="nvfp4").filter_world_sizes((1, 2), sm103_probe_ctx)
 
     sm121_ctx = ParameterContext(gpus=(SimpleNamespace(capability=(12, 1)),))
     DeepSeek41Parameters(engram_quantization="nvfp4").validate(sm121_ctx)
@@ -1220,21 +1238,59 @@ def test_quantize_fp8_engram_spans_fdatasyncs_and_evicts_integrated_page_cache(
     assert released_paths == [(w_in_path, s_in_path, out_w, out_s)]
 
 
-def test_tables_prepare_rejects_tmpfs_and_accounts_for_same_host_ranks(
+def test_sync_fd_propagates_writeback_errors_and_cleans_up_tempdir(
     tmp_path: Path, monkeypatch
 ):
+    """Blocker 1: periodic and final fdatasync/fsync OSErrors must propagate and clean up staging."""
+    import errno
+    import os
+
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+    from hyperflare_recipes.recipes.deepseek41 import engram_nvfp4
+    from hyperflare_recipes.recipes.deepseek41 import trellismx
+    from ignition.preparation.runtime_core import FileSource
 
-    manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
-    seq = torch.zeros(1, dtype=torch.int64)
-    frm = torch.zeros(1, dtype=torch.int32)
-    def fake_host_alloc(shape, dtype, _name):
-        return SimpleNamespace(
-            tensor=torch.empty(shape, dtype=dtype),
-            nbytes=int(torch.tensor(shape).prod().item()) * torch.empty((), dtype=dtype).element_size(),
+    assert engram_nvfp4._MSE_SCALE_FACTORS == (0.78, 0.84, 0.90, 0.96, 1.00, 1.06, 1.12)
+
+    rows = 32
+    w_in = tmp_path / "w_in.bin"
+    s_in = tmp_path / "s_in.bin"
+    w_in.write_bytes(bytes([0x38] * (rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH)))
+    s_in.write_bytes(bytes([127] * (rows * 8)))
+
+    monkeypatch.setattr(trellismx, "_should_release_page_cache", lambda _dev=None: True)
+    monkeypatch.setattr(
+        trellismx, "release_integrated_page_cache", lambda _paths, *, device=None: None
+    )
+    monkeypatch.setattr(engram_nvfp4, "_drop_file_range", lambda _fd, _o, _l: None)
+
+    sync_attr = "fdatasync" if hasattr(os, "fdatasync") else "fsync"
+
+    # (a) Periodic sync error must propagate immediately without returning FileSources
+    def fail_on_first_sync(_fd: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, sync_attr, fail_on_first_sync)
+    with pytest.raises(OSError) as exc_info:
+        engram_nvfp4.quantize_fp8_engram_spans_to_nvfp4(
+            FileSource(w_in, 0, rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH),
+            FileSource(s_in, 0, rows * 8),
+            spans=((0, rows),),
+            out_weight_path=tmp_path / "out_w_periodic.bin",
+            out_scale_path=tmp_path / "out_s_periodic.bin",
+            device="cpu",
+            chunk_rows=16,
+            evict_interval_bytes=16 * engram_nvfp4.ENGRAM_NVFP4_ROW_BYTES,
         )
+    assert exc_info.value.errno == errno.ENOSPC
 
+    # (b) Final sync error (after loop completes) must propagate through Tables.prepare and delete tempdir
+    (tmp_path / "ckpt").mkdir(exist_ok=True)
+    manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path / "ckpt")
+    stage_root = tmp_path / "stage_sync_fail"
+    stage_root.mkdir()
+    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: False)
     monkeypatch.setattr(
         engram_mod.ReadinessTimings,
         "allocate",
@@ -1245,33 +1301,222 @@ def test_tables_prepare_rejects_tmpfs_and_accounts_for_same_host_ranks(
         ),
     )
 
-    # 1. RAM-backed tmpfs staging dir is rejected immediately
-    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: True)
-    with pytest.raises(RuntimeError, match="RAM-backed filesystem"):
+    sync_calls = [0]
+
+    def fail_on_final_sync(_fd: int) -> None:
+        sync_calls[0] += 1
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, sync_attr, fail_on_final_sync)
+    with pytest.raises(OSError) as exc_io:
         engram_mod.Tables.prepare(
             manifest,
             cfg,
             tokens=4,
             device=torch.device("cpu"),
-            sequence=seq,
-            frame=frm,
-            host_allocator=fake_host_alloc,
-            shard=TensorParallelShard(0, 2),
+            sequence=torch.zeros(1, dtype=torch.int64),
+            frame=torch.zeros(1, dtype=torch.int32),
+            host_allocator=None,
+            shard=TensorParallelShard(0, 1),
             engram_quantization="nvfp4",
-            staging_dir=tmp_path,
-            same_host_ranks=2,
+            staging_dir=stage_root,
         )
+    assert exc_io.value.errno == errno.EIO
+    assert sync_calls[0] >= 1
+    assert list(stage_root.iterdir()) == [], "staging tempdir leaked after sync OSError"
 
-    # 2. Multi-rank same_host_ranks checks full_rows + (local_ranks - 1) * rank_rows
+
+def test_disjoint_input_spans_evict_unreadvised_tail_at_span_boundary(
+    tmp_path: Path, monkeypatch
+):
+    """Should-Fix 2: two disjoint spans crossing the eviction threshold only in combination must both evict input ranges."""
+    import os
+
+    from hyperflare_recipes.recipes.deepseek41 import engram_nvfp4
+    from hyperflare_recipes.recipes.deepseek41 import trellismx
+    from ignition.preparation.runtime_core import FileSource
+
+    rows = 300
+    w_in = tmp_path / "w_spans.bin"
+    s_in = tmp_path / "s_spans.bin"
+    w_in.write_bytes(bytes([0x38] * (rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH)))
+    s_in.write_bytes(bytes([127] * (rows * 8)))
+
+    fadvise_calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(trellismx, "_should_release_page_cache", lambda _dev=None: True)
+    monkeypatch.setattr(
+        trellismx, "release_integrated_page_cache", lambda _paths, *, device=None: None
+    )
+    sync_attr = "fdatasync" if hasattr(os, "fdatasync") else "fsync"
+    monkeypatch.setattr(os, sync_attr, lambda _fd: None)
+    monkeypatch.setattr(
+        engram_nvfp4,
+        "_drop_file_range",
+        lambda fd, off, length: fadvise_calls.append((fd, off, length)),
+    )
+
+    # Span 1 = 64 rows (9,216 B < 12,000 B threshold); Span 2 = 64 rows (combined 18,432 B > 12,000 B)
+    engram_nvfp4.quantize_fp8_engram_spans_to_nvfp4(
+        FileSource(w_in, 0, rows * engram_nvfp4.ENGRAM_NVFP4_WIDTH),
+        FileSource(s_in, 0, rows * 8),
+        spans=((0, 64), (200, 264)),
+        out_weight_path=tmp_path / "out_w_spans.bin",
+        out_scale_path=tmp_path / "out_s_spans.bin",
+        device="cpu",
+        chunk_rows=64,
+        evict_interval_bytes=12_000,
+    )
+    # Span 1 weight tail: (offset=0, length=64*256=16384); Span 2 weight: (offset=200*256=51200, length=16384)
+    ranges = {(off, length) for _fd, off, length in fadvise_calls}
+    assert (0, 64 * engram_nvfp4.ENGRAM_NVFP4_WIDTH) in ranges
+    assert (0, 64 * 8) in ranges
+    assert (200 * engram_nvfp4.ENGRAM_NVFP4_WIDTH, 64 * engram_nvfp4.ENGRAM_NVFP4_WIDTH) in ranges
+    assert (200 * 8, 64 * 8) in ranges
+
+
+def test_ram_backed_filesystem_decodes_octal_mount_escapes(tmp_path: Path, monkeypatch):
+    """Should-Fix 1: /proc/mounts octal escapes like \040 (space) must be decoded without mocking the detector."""
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+
+    fake_mounts = tmp_path / "mounts"
+    space_dir = tmp_path / "fast scratch" / "nested"
+    disk_dir = tmp_path / "disk_vol" / "nested"
+    space_dir.mkdir(parents=True)
+    disk_dir.mkdir(parents=True)
+    escaped_mount = str((tmp_path / "fast scratch").resolve()).replace(" ", r"\040")
+    disk_mount = str((tmp_path / "disk_vol").resolve())
+    fake_mounts.write_text(
+        f"ext4 / ext4 rw 0 0\n"
+        f"tmpfs {escaped_mount} tmpfs rw,nosuid,nodev 0 0\n"
+        f"/dev/nvme0n1 {disk_mount} ext4 rw 0 0\n",
+        encoding="utf-8",
+    )
+
+    real_path_cls = engram_mod.Path
+
+    def fake_path(arg, *rest):
+        if arg == "/proc/mounts" and not rest:
+            return real_path_cls(fake_mounts)
+        return real_path_cls(arg, *rest)
+
+    monkeypatch.setattr(engram_mod, "Path", fake_path)
+    assert engram_mod._is_ram_backed_filesystem(space_dir) is True
+    assert engram_mod._is_ram_backed_filesystem(disk_dir) is False
+
+
+def test_tables_prepare_staggered_tp2_peer_only_host_and_barrier_check(
+    tmp_path: Path, monkeypatch
+):
+    """Blocker 2: exact participating rank IDs, staggered TP2 start, peer-only host, and coordinated pre-write check."""
+    from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+    from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import ENGRAM_NVFP4_ROW_BYTES
+
+    (tmp_path / "ckpt").mkdir(exist_ok=True)
+    manifest, cfg, geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path / "ckpt")
+    seq = torch.zeros(1, dtype=torch.int64)
+    frm = torch.zeros(1, dtype=torch.int32)
+
     monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: False)
-    seen_required: list[int] = []
-    orig_disk_usage = engram_mod.shutil.disk_usage
+    monkeypatch.setattr(
+        engram_mod.ReadinessTimings,
+        "allocate",
+        lambda frame, intervals, **_kw: SimpleNamespace(
+            buffers=lambda: {},
+            timestamps=torch.zeros((2, intervals * 3), dtype=torch.int64),
+            frame=frame,
+        ),
+    )
+    monkeypatch.setattr(
+        engram_mod.EngramInputs,
+        "allocate",
+        lambda *a, heads=24, packed_fp4=False, scale_bytes=8, **kw: SimpleNamespace(
+            buffers=lambda: {}
+        ),
+    )
 
-    def tiny_disk_usage(_path):
-        return SimpleNamespace(total=1 << 30, used=1 << 30, free=64 << 20)
+    full_rows = sum(int(r) for r in geom.num_embeddings)
+    margin = 64 << 20
 
-    monkeypatch.setattr(engram_mod.shutil, "disk_usage", tiny_disk_usage)
-    with pytest.raises(RuntimeError, match=r"for 3 same-host rank\(s\)"):
+    def rows_for(rank_id: int, world: int) -> int:
+        if rank_id == 0:
+            return full_rows
+        tot = 0
+        for idx in range(len(geom.layer_ids)):
+            p = EmbeddingHeadPartition.for_rank(geom.offsets[idx], geom.num_embeddings[idx], rank_id, world)
+            tot += sum(e - s for s, e in p.source_rows)
+        return tot
+
+    # 1. Staggered TP2 start (no barrier): free space is BELOW full + peer + margin (rank 0 already wrote),
+    #    but ABOVE rank 1's own output + margin -> rank 1 must SUCCEED rather than false-reject!
+    tp2_peer_bytes = rows_for(1, 2) * ENGRAM_NVFP4_ROW_BYTES
+    tp2_full_bytes = full_rows * ENGRAM_NVFP4_ROW_BYTES
+    # Pick remaining free space strictly between (peer + margin) and (full + peer + margin)
+    staggered_free = tp2_peer_bytes + margin + (tp2_full_bytes // 2)
+    assert staggered_free < tp2_full_bytes + tp2_peer_bytes + margin
+
+    monkeypatch.setattr(
+        engram_mod.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=1 << 30, used=1 << 30, free=staggered_free),
+    )
+    t_staggered = engram_mod.Tables.prepare(
+        manifest,
+        cfg,
+        tokens=4,
+        device=torch.device("cpu"),
+        sequence=seq,
+        frame=frm,
+        host_allocator=lambda _n, shape, dtype: SimpleNamespace(host_view=torch.zeros(shape, dtype=dtype), device_view=torch.zeros(shape, dtype=dtype)),
+        shard=TensorParallelShard(1, 2),
+        engram_quantization="nvfp4",
+        staging_dir=tmp_path,
+        same_host_rank_ids=(0, 1),
+    )
+    t_staggered.close()
+
+    # 2. Peer-only host on TP4 (ranks (2, 3) share host, rank 0 is on another host):
+    #    free space fits rank2 + rank3 + margin, but is strictly smaller than full + rank2 + margin.
+    tp4_r2 = rows_for(2, 4) * ENGRAM_NVFP4_ROW_BYTES
+    tp4_r3 = rows_for(3, 4) * ENGRAM_NVFP4_ROW_BYTES
+    peer_host_free = tp4_r2 + tp4_r3 + margin + 4096
+    assert peer_host_free < tp2_full_bytes + tp4_r2 + margin
+
+    barrier_hits = [0]
+    monkeypatch.setattr(
+        engram_mod.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=1 << 30, used=1 << 30, free=peer_host_free),
+    )
+    t_peer = engram_mod.Tables.prepare(
+        manifest,
+        cfg,
+        tokens=4,
+        device=torch.device("cpu"),
+        sequence=seq,
+        frame=frm,
+        host_allocator=lambda _n, shape, dtype: SimpleNamespace(host_view=torch.zeros(shape, dtype=dtype), device_view=torch.zeros(shape, dtype=dtype)),
+        shard=TensorParallelShard(2, 4),
+        engram_quantization="nvfp4",
+        staging_dir=tmp_path,
+        same_host_rank_ids=(2, 3),
+        staging_barrier=lambda: barrier_hits.__setitem__(0, barrier_hits[0] + 1),
+    )
+    t_peer.close()
+    assert barrier_hits[0] == 2
+
+    # 3. Undersized volume with staging_barrier rejects BEFORE writing any staging files
+    undersized_free = tp4_r2 + tp4_r3 + margin - 1
+    stage_fail = tmp_path / "stage_under"
+    stage_fail.mkdir()
+    monkeypatch.setattr(
+        engram_mod.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=1 << 30, used=1 << 30, free=undersized_free),
+    )
+    fail_barriers: list[int] = []
+    with pytest.raises(RuntimeError, match=r"for same-host ranks \(2, 3\)"):
         engram_mod.Tables.prepare(
             manifest,
             cfg,
@@ -1279,14 +1524,16 @@ def test_tables_prepare_rejects_tmpfs_and_accounts_for_same_host_ranks(
             device=torch.device("cpu"),
             sequence=seq,
             frame=frm,
-            host_allocator=fake_host_alloc,
-            shard=TensorParallelShard(1, 3),
+            host_allocator=lambda _n, shape, dtype: SimpleNamespace(host_view=torch.zeros(shape, dtype=dtype), device_view=torch.zeros(shape, dtype=dtype)),
+            shard=TensorParallelShard(2, 4),
             engram_quantization="nvfp4",
-            staging_dir=tmp_path,
-            same_host_ranks=3,
+            staging_dir=stage_fail,
+            same_host_rank_ids=(2, 3),
+            staging_barrier=lambda: fail_barriers.append(len(fail_barriers) + 1),
         )
-    monkeypatch.setattr(engram_mod.shutil, "disk_usage", orig_disk_usage)
-    assert seen_required == []
+    # Both pre- and post-check barriers must complete before raising so peers never deadlock.
+    assert fail_barriers == [1, 2]
+    assert list(stage_fail.iterdir()) == []
 
 
 def test_prepared_engram_nvfp4_lookup_only_and_a2a_chunk_dispatch(monkeypatch):
