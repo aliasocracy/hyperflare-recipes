@@ -524,13 +524,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
-        if self.engram_quantization == "nvfp4" and context.gpus and all(
-            gpu.capability == (10, 3) for gpu in context.gpus
-        ):
-            raise UsageError(
-                "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
-                "(not the SM103 reference path)"
-            )
+        if self.engram_quantization == "nvfp4" and context.gpus:
+            eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+            if not eligible_gpus:
+                raise UsageError(
+                    "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                    "(not the SM103 reference path)"
+                )
+            if len(eligible_gpus) < len(context.gpus):
+                sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -548,7 +550,14 @@ class DeepSeek41Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.engram_quantization == "nvfp4":
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
+            # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
+            # SM120/SM121 GPUs, while rejecting explicit/multi-GPU SM103 deployments here and
+            # homogeneous SM103 hosts in filter_world_sizes.
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
                 raise UsageError(
                     "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
                     "(not the SM103 reference path)"
@@ -755,7 +764,7 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
-            _is_exl3_checkpoint(context.checkpoint)
+            (_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4")
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             # Mark SM103 probes non-fitting during automatic selection on mixed hosts.

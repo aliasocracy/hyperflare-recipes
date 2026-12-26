@@ -13,9 +13,12 @@ request publication, and decode side-stream overlap — all driven by ``DeepSeek
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import errno
 import inspect
+import re
 import itertools
 from pathlib import Path
 import math
@@ -102,7 +105,7 @@ def _is_ram_backed_filesystem(path: Path) -> bool:
         parts = line.split()
         if len(parts) < 3:
             continue
-        mount_point = parts[1].replace("\040", " ")
+        mount_point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
         fstype = parts[2]
         if resolved == mount_point or (
             mount_point == "/" or resolved.startswith(mount_point.rstrip("/") + "/")
@@ -407,7 +410,8 @@ class Tables:
         no_readiness_barrier: bool | None = None,
         engram_quantization: str = "fp8",
         staging_dir: Path | None = None,
-        same_host_ranks: int | None = None,
+        same_host_rank_ids: Sequence[int] | None = None,
+        staging_barrier: Callable[[], None] | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -460,30 +464,55 @@ class Tables:
                     f"(tmpfs/ramfs); set TMPDIR or staging_dir to a disk-backed volume"
                 )
             full_rows = sum(int(rows) for rows in geometry.num_embeddings)
-            rank_rows = 0
-            for index, _layer in enumerate(geometry.layer_ids):
-                rows = geometry.num_embeddings[index]
-                part = EmbeddingHeadPartition.for_rank(
-                    geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
-                )
-                rank_rows += sum(end - start for start, end in part.source_rows)
-            local_ranks = shard.world_size if same_host_ranks is None else max(1, int(same_host_ranks))
-            if local_ranks > 1:
-                # Concurrent same-host ranks keep their staging tempdirs live simultaneously:
-                # rank 0 stages full tables while each peer rank stages its sharded slice.
-                required_rows = full_rows + (local_ranks - 1) * rank_rows
-            else:
-                required_rows = full_rows if shard.rank == 0 else rank_rows
-            required_bytes = required_rows * ENGRAM_NVFP4_ROW_BYTES
-            free_bytes = shutil.disk_usage(target_parent).free
+
+            def _rows_for_rank(rank_id: int) -> int:
+                if rank_id == 0:
+                    return full_rows
+                total = 0
+                for index, _layer in enumerate(geometry.layer_ids):
+                    rows = geometry.num_embeddings[index]
+                    part = EmbeddingHeadPartition.for_rank(
+                        geometry.offsets[index], rows, rank_id, shard.world_size, lcm_shards=lcm_shards
+                    )
+                    total += sum(end - start for start, end in part.source_rows)
+                return total
+
+            host_rank_ids = (
+                (shard.rank,)
+                if same_host_rank_ids is None
+                else tuple(sorted({int(r) for r in same_host_rank_ids}))
+            )
+            if shard.rank not in host_rank_ids:
+                host_rank_ids = tuple(sorted((*host_rank_ids, shard.rank)))
             margin_bytes = 64 << 20
-            if free_bytes < required_bytes + margin_bytes:
-                raise RuntimeError(
-                    f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
-                    f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for {local_ranks} "
-                    f"same-host rank(s), available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a "
-                    f"disk-backed volume with enough free space"
-                )
+            if staging_barrier is not None:
+                # Synchronize all ranks before and after reading disk_usage so every host checks
+                # its untouched staging volume once for its exact participating local ranks and
+                # no rank can raise between barriers and stall peers at the second barrier.
+                staging_barrier()
+                required_bytes = sum(_rows_for_rank(r) for r in host_rank_ids) * ENGRAM_NVFP4_ROW_BYTES
+                free_bytes = shutil.disk_usage(target_parent).free
+                staging_barrier()
+                if free_bytes < required_bytes + margin_bytes:
+                    raise RuntimeError(
+                        f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                        f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for same-host "
+                        f"ranks {host_rank_ids}, available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR "
+                        f"to a disk-backed volume with enough free space"
+                    )
+            else:
+                # Without a pre-write barrier (single rank or staggered callers), check and
+                # reserve this rank's own exact output extents so earlier writers cannot cause
+                # false rejections by reducing remaining free space below a whole-group sum.
+                own_bytes = _rows_for_rank(shard.rank) * ENGRAM_NVFP4_ROW_BYTES
+                free_bytes = shutil.disk_usage(target_parent).free
+                if free_bytes < own_bytes + margin_bytes:
+                    raise RuntimeError(
+                        f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                        f"(need {(own_bytes + margin_bytes) / (1 << 30):.2f} GiB for rank {shard.rank}, "
+                        f"available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a disk-backed "
+                        f"volume with enough free space"
+                    )
             tempdir = tempfile.TemporaryDirectory(prefix="flare-engram-nvfp4-", dir=str(target_parent))
         try:
             with phase(progress, "Prepare embedding tables") as stage:
@@ -569,6 +598,14 @@ class Tables:
                 stage.update(
                     f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in {label}"
                 )
+        except OSError as exc:
+            if tempdir is not None:
+                tempdir.cleanup()
+            if exc.errno == errno.ENOSPC and use_nvfp4:
+                raise RuntimeError(
+                    f"insufficient free space in Engram NVFP4 staging directory {target_parent}: {exc}"
+                ) from exc
+            raise
         except BaseException:
             if tempdir is not None:
                 tempdir.cleanup()

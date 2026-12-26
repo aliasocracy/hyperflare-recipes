@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 
+import errno
 import os
 from pathlib import Path
 from typing import Sequence
@@ -39,7 +40,7 @@ ENGRAM_NVFP4_ROW_BYTES = ENGRAM_NVFP4_WEIGHT_BYTES + ENGRAM_NVFP4_SCALE_BYTES  #
 # normal mantissa range of FP8 E4M3 (~3.2..32.0) while covering magnitudes up to 84.0.
 ENGRAM_NVFP4_GLOBAL_SCALE = 1.0 / 32.0
 _E4M3_MAX = 448.0
-_MSE_SCALE_FACTORS = (0.76, 0.82, 0.88, 0.94, 1.00, 1.06, 1.12)
+_MSE_SCALE_FACTORS = (0.78, 0.84, 0.90, 0.96, 1.00, 1.06, 1.12)
 _E2M1_LEVELS = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -183,10 +184,28 @@ def _drop_file_range(fd: int, offset: int, length: int) -> None:
 
 def _sync_fd(fd: int) -> None:
     fdatasync = getattr(os, "fdatasync", os.fsync)
+    fdatasync(fd)
+
+
+def _reserve_file_bytes(fd: int, length: int) -> bool:
+    """Reserve ``length`` bytes on disk via ``posix_fallocate`` when supported.
+
+    Returns True when reservation succeeded, False when the filesystem does not
+    support ``posix_fallocate``. Propagates ``ENOSPC`` and I/O errors so callers
+    fail before spending time quantizing.
+    """
+    if length <= 0:
+        return True
+    fallocate = getattr(os, "posix_fallocate", None)
+    if fallocate is None:
+        return False
     try:
-        fdatasync(fd)
-    except OSError:
-        pass
+        fallocate(fd, 0, int(length))
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            return False
+        raise
 
 
 def quantize_fp8_engram_spans_to_nvfp4(
@@ -219,9 +238,14 @@ def quantize_fp8_engram_spans_to_nvfp4(
         open(out_weight_path, "wb") as fw_out,
         open(out_scale_path, "wb") as fs_out,
     ):
+        expected_rows = 0
         for start, end in spans:
             if end < start or start < 0:
                 raise ValueError(f"invalid Engram span ({start}, {end})")
+            expected_rows += int(end) - int(start)
+        _reserve_file_bytes(fw_out.fileno(), expected_rows * ENGRAM_NVFP4_WEIGHT_BYTES)
+        _reserve_file_bytes(fs_out.fileno(), expected_rows * ENGRAM_NVFP4_SCALE_BYTES)
+        for start, end in spans:
             dst_start = total_written
             cursor = int(start)
             in_evict_start = cursor
@@ -278,6 +302,17 @@ def quantize_fp8_engram_spans_to_nvfp4(
                     )
                     evicted_out_rows = total_written
                     in_evict_start = cursor
+            if evict_integrated and cursor > in_evict_start:
+                _drop_file_range(
+                    fw_in.fileno(),
+                    weight_source.offset + in_evict_start * ENGRAM_NVFP4_WIDTH,
+                    (cursor - in_evict_start) * ENGRAM_NVFP4_WIDTH,
+                )
+                _drop_file_range(
+                    fs_in.fileno(),
+                    scale_source.offset + in_evict_start * 8,
+                    (cursor - in_evict_start) * 8,
+                )
             packed_spans.append((dst_start, total_written))
         fw_out.flush()
         fs_out.flush()

@@ -3035,14 +3035,22 @@ def _prepare_rank_impl(
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
-    same_host_ranks = (
-        1
-        if (coordinator is not None and coordinator.spans_hosts and len(getattr(group, "local_ranks", ())) <= 1)
-        else (
-            len(getattr(group, "local_ranks", ()))
-            if (group is not None and len(getattr(group, "local_ranks", ())) > 0)
-            else shard.world_size
+    same_host_rank_ids: tuple[int, ...]
+    coord_hosts = getattr(coordinator, "hosts", None) if coordinator is not None else None
+    coord_ranks = getattr(coordinator, "ranks", None) if coordinator is not None else None
+    if coord_hosts and coord_ranks and len(coord_hosts) == len(coord_ranks) and shard.rank in coord_ranks:
+        my_host = coord_hosts[coord_ranks.index(shard.rank)]
+        same_host_rank_ids = tuple(
+            int(r) for r, h in zip(coord_ranks, coord_hosts, strict=True) if h == my_host
         )
+    elif coordinator is not None and coordinator.spans_hosts:
+        same_host_rank_ids = (shard.rank,)
+    else:
+        same_host_rank_ids = tuple(range(shard.world_size))
+    staging_barrier = (
+        (lambda: coordinator.barrier("engram_nvfp4_staging", coordinator.ranks))
+        if (coordinator is not None and hasattr(coordinator, "barrier"))
+        else None
     )
     tables = Tables.prepare(
         manifest,
@@ -3058,7 +3066,8 @@ def _prepare_rank_impl(
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
         engram_quantization=config.engram_quantization,
-        same_host_ranks=same_host_ranks,
+        same_host_rank_ids=same_host_rank_ids,
+        staging_barrier=staging_barrier,
     )
     if _tables_cleanup is not None:
         _tables_cleanup.append(tables)
