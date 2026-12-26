@@ -1282,3 +1282,7 @@
     GB10; full Qwen3.8 safetensors checkpoints and discrete SM120/SM103 hardware
     were unavailable on the test host. Close once exported-core serving on
     SM121 and CUDA runs on SM120/SM103 pass.
+
+PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_indexer.py`):
+- [ ] Qualify PreparedIsoIndexSelector on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoIndex 2-bit sparse selection.

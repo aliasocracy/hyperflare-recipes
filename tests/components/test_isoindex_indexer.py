@@ -219,6 +219,8 @@ def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
     seqlens = torch.full((batch,), seqlen, device=dev, dtype=torch.int32)
     bound_selected = torch.empty((batch, budget * group_size + (group_size - 1)), device=dev, dtype=torch.int32)
 
+    from ignition.preparation.compilation import compile_forward
+
     with RecordedPreparationSession(
         device=dev,
         checkpoint="component-test",
@@ -228,6 +230,7 @@ def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
         compile_workers=1,
     ) as tuning_session:
         arena = ScratchArena(device=dev)
+        tuning_session.register_scratch(arena)
         bound_comp = PreparedIsoIndexSelector(
             caps=caps,
             session=tuning_session,
@@ -252,9 +255,17 @@ def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
         ).functional(session=tuning_session)
         assert func_comp.workspace is None
         tuning_session.tune()
-        arena.finalize()
         assert bound_comp.binding is not None
         assert func_comp.workspace is None
+        arena_lo = arena.tensor.data_ptr()
+        arena_hi = arena_lo + arena.tensor.nbytes
+        bound_scratch = tuple(bound_comp.binding.ws.values())
+        assert len(bound_scratch) > 0
+        for buf in bound_scratch:
+            assert arena_lo <= buf.data_ptr() < arena_hi
+
+        with pytest.raises(ValueError, match="replacement operands"):
+            bound_comp(index_query=torch.zeros_like(iq), comp_block_table=torch.zeros_like(bt))
 
         isoindex.pack_groups(
             func_comp.plan,
@@ -267,14 +278,33 @@ def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
         out_bound = bound_comp()
         out_eager = func_comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
 
+        raw_row = [int(x) for x in out_eager[0].tolist()]
         if variant == "qsa":
+            valid = [x for x in raw_row if x >= 0]
+            pads = [x for x in raw_row if x < 0]
+            assert len(valid) == budget * group_size, f"Expected {budget * group_size} valid positions, got {len(valid)}"
+            assert pads == [-1] * (group_size - 1), f"Expected {group_size - 1} -1 pads, got {pads[:8]}"
+            assert all(0 <= x < seqlen for x in valid), "QSA emitted out-of-range token position"
+            assert len(set(valid)) == len(valid), "QSA emitted duplicate token positions"
+            group_offsets: dict[int, set[int]] = {}
+            for pos in valid:
+                group_offsets.setdefault(pos // group_size, set()).add(pos % group_size)
+            assert len(group_offsets) == budget, f"Expected {budget} distinct QSA groups, got {len(group_offsets)}"
+            expected_offsets = set(range(group_size))
+            assert all(offs == expected_offsets for offs in group_offsets.values()), (
+                "Each selected QSA group must contain all group_size offsets exactly once"
+            )
             ref_scores = exact_relu_index_scores(iq, k_groups)
             ref_top = set(torch.topk(ref_scores[0], budget).indices.tolist())
-            got_groups = {int(x) // group_size for x in out_eager[0].tolist() if int(x) >= 0}
+            got_groups = set(group_offsets.keys())
         else:
+            valid = [x for x in raw_row if x >= 0]
+            assert len(valid) == budget, f"Expected {budget} valid DSA positions, got {len(valid)}"
+            assert all(0 <= x < seqlen for x in valid), "DSA emitted out-of-range token position"
+            assert len(set(valid)) == budget, "DSA emitted duplicate token positions"
             ref_scores = exact_relu_index_scores(iq, k_groups, head_weights=hw)
             ref_top = set(torch.topk(ref_scores[0], budget).indices.tolist())
-            got_groups = {int(x) for x in out_eager[0].tolist() if int(x) >= 0}
+            got_groups = set(valid)
         recall = len(ref_top & got_groups) / float(budget)
         assert recall >= min_recall, f"{variant} recall={recall:.3f} < {min_recall}"
         assert torch.equal(
@@ -282,17 +312,30 @@ def test_isoindex_selector_bound_functional_and_cuda_graph_parity_cuda(
             torch.sort(out_eager, dim=-1).values,
         )
 
+        compiled_out = torch.empty_like(out_eager)
+
+        def forward() -> None:
+            compiled_out.copy_(func_comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw))
+
+        compiled = compile_forward(forward)
+        compiled()
+        torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
-        torch.cuda.synchronize()
-        with torch.cuda.graph(g):
-            out_graph = func_comp(iq, planes, gauge, bt, qpos, seqlens, head_weights=hw)
-        out_graph.fill_(-999)
-        g.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(
-            torch.sort(out_graph, dim=-1).values,
-            torch.sort(out_eager, dim=-1).values,
-        )
+        try:
+            with tuning_session.capture(), torch.cuda.graph(g):
+                compiled()
+            tuning_session.freeze()
+            compiled_out.fill_(-999)
+            allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+            assert torch.equal(
+                torch.sort(compiled_out, dim=-1).values,
+                torch.sort(out_eager, dim=-1).values,
+            )
+        finally:
+            g.reset()
 
 
 def test_isoindex_selector_real_constructor_declares_and_functionalizes(monkeypatch):
@@ -349,3 +392,25 @@ def test_isoindex_selector_real_constructor_declares_and_functionalizes(monkeypa
             torch.empty((1,), dtype=torch.int64),
             torch.empty((1,), dtype=torch.int32),
         )
+
+
+def test_isoindex_bound_call_rejects_replacement_operands(monkeypatch):
+    import hyperflare_recipes.components.isoindex_indexer as mod
+
+    monkeypatch.setattr(mod, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(mod, "register_finalizer", lambda session, fn, workspace=None: None)
+    caps = isoindex.Caps(
+        device="cuda:0",
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        max_batch=1,
+        max_groups=2048,
+    )
+    comp = PreparedIsoIndexSelector(caps=caps, session=object(), name="bound_reject")
+    comp.binding = object()
+    with pytest.raises(ValueError, match="replacement operands"):
+        comp(index_query=torch.zeros((1, 4, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="replacement operands"):
+        comp(comp_block_table=torch.zeros((1, 16), dtype=torch.int32))

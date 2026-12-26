@@ -226,6 +226,16 @@ class PreparedIsoIndexSelector:
         if not self._functional:
             if self.binding is None:
                 raise RuntimeError("PreparedIsoIndexSelector must be finalized before bound call")
+            if any(
+                arg is not None
+                for arg in (
+                    index_query, planes, gauge, comp_block_table, query_positions, sequence_lengths,
+                    head_weights, request_ids, q_norm_w, rope_cos, rope_sin, z_param, rms_eps,
+                )
+            ):
+                raise ValueError(
+                    "PreparedIsoIndexSelector bound calls do not accept replacement operands; call functional() first"
+                )
             return isoindex.run(self.binding)
 
         if (
