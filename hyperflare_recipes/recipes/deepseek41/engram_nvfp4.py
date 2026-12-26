@@ -576,9 +576,10 @@ def _lookup_a2a_chunk_vec4_nvfp4_kernel(
     R1: tl.constexpr = 0,
     R2: tl.constexpr = 0,
     ROWS_PER_CTA: tl.constexpr = 4,
+    CONTIG_ALL_HEADS: tl.constexpr = True,
     HAS_ROW_TAIL: tl.constexpr = False,
 ):
-    """Coalesced NVFP4 Engram A2A chunk dequantization kernel for row-sharded prefill."""
+    """Coalesced multi-head x multi-row NVFP4 Engram A2A chunk dequantization kernel."""
     pid = tl.program_id(0).to(tl.int64)
     total_out_rows = WORLD * CHUNK_ROWS
     base_row = pid * ROWS_PER_CTA
@@ -586,42 +587,84 @@ def _lookup_a2a_chunk_vec4_nvfp4_kernel(
     nt_ok = (nt >= 0) & (nt <= T)
     rank = tl.load(rank_ptr).to(tl.int64) if STRIDED_RANK else tl.full((), 0, tl.int64)
 
-    col256 = tl.arange(0, 256).to(tl.int64)
-    byte_off = col256 >> 1
-    shift = ((col256 & 1) << 2).to(tl.int32)
-    scale_off = col256 >> 4
-
-    for row_off in tl.static_range(ROWS_PER_CTA):
-        out_row = base_row + row_off
-        row_valid = (out_row < total_out_rows) if HAS_ROW_TAIL else True
-        r = out_row // CHUNK_ROWS
-        i = out_row % CHUNK_ROWS
-        pos = BEGIN + i
-        half_idx = pos // SHARD_ROWS
-        in_half = pos % SHARD_ROWS
-        if HAS_ASYM:
-            r_split = tl.where(r == 0, R0, tl.where(r == 1, R1, R2))
-            r_off = tl.where(r == 0, 0, tl.where(r == 1, R0, R0 + R1))
-            t = half_idx * HALF_TOKENS + r_off + in_half
-            in_shard = in_half < r_split
-        else:
-            t = half_idx * HALF_TOKENS + r * SHARD_ROWS + in_half
-            in_shard = True
-        live = row_valid & in_shard & (t < nt) & (t < prepared_tokens) & nt_ok
-        for lh in tl.static_range(LOCAL_HEADS):
-            head = rank + lh * WORLD if STRIDED_RANK else lh
-            local_row = t * STAGED_HEADS + head
-            row_h = tl.load(hashes + local_row, mask=live, other=-1).to(tl.int64)
-            local = live & (row_h >= 0) & (row_h < ROWS)
-            packed = tl.load(weight + local_row * 128 + byte_off, mask=local, other=0).to(tl.int32)
-            nibble = (packed >> shift) & 0x0F
-            val = _decode_e2m1_triton(nibble)
-            block_scale = tl.load(scales + local_row * 16 + scale_off, mask=local, other=0.0).to(tl.float32)
-            out_vec = tl.where(local, (val * block_scale * global_scale).to(tl.bfloat16), 0)
-            if HAS_ROW_TAIL:
-                tl.store(out + out_row * (LOCAL_HEADS * 256) + lh * 256 + col256, out_vec, mask=row_valid)
+    if CONTIG_ALL_HEADS:
+        hidx = tl.arange(0, LOCAL_HEADS).to(tl.int64)
+        sidx = tl.arange(0, LOCAL_HEADS * 16).to(tl.int64)
+        bidx = tl.arange(0, LOCAL_HEADS * 128).to(tl.int64)
+        col_all = tl.arange(0, LOCAL_HEADS * 256).to(tl.int64)
+        for row_off in tl.static_range(ROWS_PER_CTA):
+            out_row = base_row + row_off
+            row_valid = (out_row < total_out_rows) if HAS_ROW_TAIL else True
+            r = out_row // CHUNK_ROWS
+            i = out_row % CHUNK_ROWS
+            pos = BEGIN + i
+            half_idx = pos // SHARD_ROWS
+            in_half = pos % SHARD_ROWS
+            if HAS_ASYM:
+                r_split = tl.where(r == 0, R0, tl.where(r == 1, R1, R2))
+                r_off = tl.where(r == 0, 0, tl.where(r == 1, R0, R0 + R1))
+                t = half_idx * HALF_TOKENS + r_off + in_half
+                in_shard = in_half < r_split
             else:
-                tl.store(out + out_row * (LOCAL_HEADS * 256) + lh * 256 + col256, out_vec)
+                t = half_idx * HALF_TOKENS + r * SHARD_ROWS + in_half
+                in_shard = True
+            live = row_valid & in_shard & (t < nt) & (t < prepared_tokens) & nt_ok
+            row_h = tl.load(hashes + t * LOCAL_HEADS + hidx, mask=live, other=-1).to(tl.int64)
+            local_h = live & (row_h >= 0) & (row_h < ROWS)
+            local_s = tl.reshape(tl.broadcast_to(local_h[:, None], (LOCAL_HEADS, 16)), (LOCAL_HEADS * 16,))
+            block_scale = tl.load(
+                scales + t * (LOCAL_HEADS * 16) + sidx, mask=local_s, other=0.0
+            ).to(tl.float32)
+            scale_w = tl.reshape(
+                tl.broadcast_to(block_scale[:, None], (LOCAL_HEADS * 16, 16)), (LOCAL_HEADS * 256,)
+            )
+            local_b = tl.reshape(tl.broadcast_to(local_h[:, None], (LOCAL_HEADS, 128)), (LOCAL_HEADS * 128,))
+            packed = tl.load(weight + t * (LOCAL_HEADS * 128) + bidx, mask=local_b, other=0).to(tl.int32)
+            lo = _decode_e2m1_triton(packed & 0x0F)
+            hi = _decode_e2m1_triton((packed >> 4) & 0x0F)
+            val = tl.reshape(tl.join(lo, hi), (LOCAL_HEADS * 256,))
+            local_w = tl.reshape(tl.broadcast_to(local_h[:, None], (LOCAL_HEADS, 256)), (LOCAL_HEADS * 256,))
+            out_vec = tl.where(local_w, (val * scale_w * global_scale).to(tl.bfloat16), 0)
+            if HAS_ROW_TAIL:
+                tl.store(out + out_row * (LOCAL_HEADS * 256) + col_all, out_vec, mask=row_valid)
+            else:
+                tl.store(out + out_row * (LOCAL_HEADS * 256) + col_all, out_vec)
+    else:
+        col256 = tl.arange(0, 256).to(tl.int64)
+        byte_off = col256 >> 1
+        shift = ((col256 & 1) << 2).to(tl.int32)
+        scale_off = col256 >> 4
+        for row_off in tl.static_range(ROWS_PER_CTA):
+            out_row = base_row + row_off
+            row_valid = (out_row < total_out_rows) if HAS_ROW_TAIL else True
+            r = out_row // CHUNK_ROWS
+            i = out_row % CHUNK_ROWS
+            pos = BEGIN + i
+            half_idx = pos // SHARD_ROWS
+            in_half = pos % SHARD_ROWS
+            if HAS_ASYM:
+                r_split = tl.where(r == 0, R0, tl.where(r == 1, R1, R2))
+                r_off = tl.where(r == 0, 0, tl.where(r == 1, R0, R0 + R1))
+                t = half_idx * HALF_TOKENS + r_off + in_half
+                in_shard = in_half < r_split
+            else:
+                t = half_idx * HALF_TOKENS + r * SHARD_ROWS + in_half
+                in_shard = True
+            live = row_valid & in_shard & (t < nt) & (t < prepared_tokens) & nt_ok
+            for lh in tl.static_range(LOCAL_HEADS):
+                head = rank + lh * WORLD if STRIDED_RANK else lh
+                local_row = t * STAGED_HEADS + head
+                row_h = tl.load(hashes + local_row, mask=live, other=-1).to(tl.int64)
+                local = live & (row_h >= 0) & (row_h < ROWS)
+                packed = tl.load(weight + local_row * 128 + byte_off, mask=local, other=0).to(tl.int32)
+                nibble = (packed >> shift) & 0x0F
+                val = _decode_e2m1_triton(nibble)
+                block_scale = tl.load(scales + local_row * 16 + scale_off, mask=local, other=0.0).to(tl.float32)
+                out_vec = tl.where(local, (val * block_scale * global_scale).to(tl.bfloat16), 0)
+                if HAS_ROW_TAIL:
+                    tl.store(out + out_row * (LOCAL_HEADS * 256) + lh * 256 + col256, out_vec, mask=row_valid)
+                else:
+                    tl.store(out + out_row * (LOCAL_HEADS * 256) + lh * 256 + col256, out_vec)
 
 
 def _lookup_a2a_chunk_nvfp4_cpu(
@@ -707,6 +750,7 @@ def run_lookup_a2a_chunk_nvfp4(
         total_rows = world * chunk_rows
         rows_per_cta = 4
         grid = ((total_rows + rows_per_cta - 1) // rows_per_cta,)
+        contig_all = (not strided_rank) and (staged_heads == local_heads) and (local_heads in (1, 2, 4, 8))
         has_tail = (total_rows % rows_per_cta) != 0
         _lookup_a2a_chunk_vec4_nvfp4_kernel[grid](
             weight,
@@ -732,8 +776,9 @@ def run_lookup_a2a_chunk_nvfp4(
             R1=r1,
             R2=r2,
             ROWS_PER_CTA=rows_per_cta,
+            CONTIG_ALL_HEADS=contig_all,
             HAS_ROW_TAIL=has_tail,
-            num_warps=4,
+            num_warps=1 if contig_all else 4,
         )
         return
     _lookup_a2a_chunk_nvfp4_cpu(

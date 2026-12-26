@@ -1582,7 +1582,7 @@ def test_prepared_engram_nvfp4_lookup_only_and_a2a_chunk_dispatch(monkeypatch):
     pe.world_size = 2
     pe.local_heads = 12
     pe.staged_heads = 12
-    pe.local_cols = 12 * 128
+    pe.local_cols = 12 * 256
     pe.half_tokens = 2
     pe.is_asym_row_shard = False
     pe.a2a_shard_rows = 2
@@ -1604,3 +1604,173 @@ def test_prepared_engram_nvfp4_lookup_only_and_a2a_chunk_dispatch(monkeypatch):
         ("a2a_wait", 2.5),
         ("a2a_wait_stream", 2.5),
     ]
+
+
+def test_tables_prepare_staging_barrier_completes_on_ramfs_and_disk_usage_errors(
+    tmp_path: Path, monkeypatch
+):
+    """Both barriers must execute even when local tmpfs or disk_usage checks fail so peers never deadlock."""
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+
+    (tmp_path / "ckpt").mkdir(exist_ok=True)
+    manifest, cfg, _geom, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path / "ckpt")
+    seq = torch.zeros(1, dtype=torch.int64)
+    frm = torch.zeros(1, dtype=torch.int32)
+    def alloc(_n, shape, dtype):
+        return SimpleNamespace(
+            host_view=torch.zeros(shape, dtype=dtype),
+            device_view=torch.zeros(shape, dtype=dtype),
+        )
+
+    monkeypatch.setattr(
+        engram_mod.ReadinessTimings,
+        "allocate",
+        lambda frame, intervals, **_kw: SimpleNamespace(
+            buffers=lambda: {},
+            timestamps=torch.zeros((2, intervals * 3), dtype=torch.int64),
+            frame=frame,
+        ),
+    )
+    monkeypatch.setattr(
+        engram_mod.EngramInputs,
+        "allocate",
+        lambda *a, heads=24, packed_fp4=False, scale_bytes=8, **kw: SimpleNamespace(
+            buffers=lambda: {}
+        ),
+    )
+
+    # Case A: tmpfs on one host -> must STILL complete barrier #1 and barrier #2 before raising
+    ram_barriers: list[int] = []
+    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: True)
+    with pytest.raises(RuntimeError, match="RAM-backed filesystem"):
+        engram_mod.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=seq,
+            frame=frm,
+            host_allocator=alloc,
+            shard=TensorParallelShard(1, 2),
+            engram_quantization="nvfp4",
+            staging_dir=tmp_path,
+            same_host_rank_ids=(1,),
+            staging_barrier=lambda: ram_barriers.append(len(ram_barriers) + 1),
+        )
+    assert ram_barriers == [1, 2]
+
+    # Case B: shutil.disk_usage raises FileNotFoundError -> must STILL complete barrier #2 before raising
+    du_barriers: list[int] = []
+    monkeypatch.setattr(engram_mod, "_is_ram_backed_filesystem", lambda _p: False)
+
+    def _boom(_p):
+        raise FileNotFoundError("missing TMPDIR")
+
+    monkeypatch.setattr(engram_mod.shutil, "disk_usage", _boom)
+    with pytest.raises(FileNotFoundError, match="missing TMPDIR"):
+        engram_mod.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=seq,
+            frame=frm,
+            host_allocator=alloc,
+            shard=TensorParallelShard(0, 2),
+            engram_quantization="nvfp4",
+            staging_dir=tmp_path,
+            same_host_rank_ids=(0,),
+            staging_barrier=lambda: du_barriers.append(len(du_barriers) + 1),
+        )
+    assert du_barriers == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("world", "local_heads", "chunk_rows", "rank_splits"),
+    [
+        (3, 8, 2, None),       # TP=3 symmetric CONTIG_ALL_HEADS (total_rows=6, HAS_ROW_TAIL=True)
+        (3, 8, 4, (5, 4, 3)),  # TP=3 asymmetric CONTIG_ALL_HEADS (total_rows=12, HAS_ASYM=True)
+        (6, 4, 2, None),       # TP=6 symmetric CONTIG_ALL_HEADS (total_rows=12, LOCAL_HEADS=4)
+    ],
+)
+def test_lookup_a2a_chunk_nvfp4_contig_all_heads_cuda_parity(
+    world: int, local_heads: int, chunk_rows: int, rank_splits: tuple[int, int, int] | None
+):
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and CUDA")
+    from hyperflare_recipes.recipes.deepseek41.engram_nvfp4 import (
+        ENGRAM_NVFP4_GLOBAL_SCALE,
+        ENGRAM_NVFP4_SCALE_BYTES,
+        ENGRAM_NVFP4_WEIGHT_BYTES,
+        _lookup_a2a_chunk_nvfp4_cpu,
+        quantize_fp32_engram_chunk_to_nvfp4,
+        run_lookup_a2a_chunk_nvfp4,
+    )
+
+    gen = torch.Generator().manual_seed(1337 + world * 10 + local_heads)
+    if rank_splits is not None:
+        r0, r1, r2 = rank_splits
+        shard_rows = max(rank_splits)
+        half_tokens = sum(rank_splits)
+    else:
+        r0 = r1 = r2 = 0
+        shard_rows = chunk_rows
+        half_tokens = world * shard_rows
+    tokens = 2 * half_tokens
+    table_rows = 64
+
+    raw = torch.randn((tokens * local_heads, 256), generator=gen, dtype=torch.float32) * 0.75
+    w_cpu, s_cpu = quantize_fp32_engram_chunk_to_nvfp4(raw, global_scale=ENGRAM_NVFP4_GLOBAL_SCALE)
+    assert w_cpu.shape == (tokens * local_heads, ENGRAM_NVFP4_WEIGHT_BYTES)
+    assert s_cpu.shape == (tokens * local_heads, ENGRAM_NVFP4_SCALE_BYTES)
+
+    hashes_cpu = torch.randint(-4, table_rows + 4, (tokens, local_heads), generator=gen, dtype=torch.int64)
+    count_cpu = torch.tensor([tokens - 2], dtype=torch.int32)
+    rank_cpu = torch.tensor([0], dtype=torch.int32)
+
+    ref = torch.full((world * chunk_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16)
+    _lookup_a2a_chunk_nvfp4_cpu(
+        w_cpu,
+        s_cpu,
+        hashes_cpu,
+        count_cpu,
+        rank_cpu,
+        ref,
+        begin=0,
+        chunk_rows=chunk_rows,
+        shard_rows=shard_rows,
+        half_tokens=half_tokens,
+        world=world,
+        local_heads=local_heads,
+        staged_heads=local_heads,
+        table_rows=table_rows,
+        strided_rank=False,
+        global_scale=ENGRAM_NVFP4_GLOBAL_SCALE,
+        rank_splits=rank_splits,
+    )
+
+    out_gpu = torch.full((world * chunk_rows, local_heads * 256), float("nan"), dtype=torch.bfloat16, device="cuda")
+    run_lookup_a2a_chunk_nvfp4(
+        w_cpu.cuda(),
+        s_cpu.cuda(),
+        hashes_cpu.cuda(),
+        count_cpu.cuda(),
+        rank_cpu.cuda(),
+        out_gpu,
+        begin=0,
+        chunk_rows=chunk_rows,
+        shard_rows=shard_rows,
+        half_tokens=half_tokens,
+        world=world,
+        local_heads=local_heads,
+        staged_heads=local_heads,
+        table_rows=table_rows,
+        strided_rank=False,
+        global_scale=ENGRAM_NVFP4_GLOBAL_SCALE,
+        r0=r0,
+        r1=r1,
+        r2=r2,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_gpu.cpu(), ref)
