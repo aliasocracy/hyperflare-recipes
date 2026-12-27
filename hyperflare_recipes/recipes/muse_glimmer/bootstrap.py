@@ -95,6 +95,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None
 
     @property
+    def online_mxfp8(self) -> bool:
+        return self.parameters.online_mxfp8.enabled
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -222,6 +226,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         vision=config.vision,
         steering_sidecar=config.steering_sidecar,
         expected_steering_sha256=config.expected_steering_sha256,
+        online_mxfp8=config.online_mxfp8,
     )
     steering_sha256 = None if weights.steering is None else weights.steering.sha256.hex()
     del manifest
@@ -302,6 +307,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
+                    **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
+                    **({"online_mxfp8": True} if config.online_mxfp8 else {}),
                     **({"steering_sidecar_sha256": steering_sha256} if steering_sha256 is not None else {}),
                 ),
                 sort_keys=True,

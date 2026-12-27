@@ -443,6 +443,16 @@
     serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
     live serving parity, and weight-reuse manifest checks.
 
+[ ] Qualify mixed-precision MXFP8/BF16 Muse Glimmer checkpoints
+    (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with calibrated FP8
+    KV scales, `--online-mxfp8`, and `--kv-cache-dtype bf16` live serving on
+    SM120 and SM103 GPUs (plus `--kv-cache-dtype bf16` live serving on SM121).
+    CPU contract/loader/scaling tests, SM121 CUDA tests, and two-host TP2 SM121
+    `ignition export` + live `flare run` serving with calibrated FP8 KV,
+    `--online-mxfp8`, 50L MXFP8 vision, 15-token DFlash2, and `--steering-sidecar`
+    are verified. Close when SM120, SM103, and `--kv-cache-dtype bf16` pass
+    export and live serving parity.
+
 [ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
     Muse Glimmer (`muse_glimmer` / `muse-glimmer-1.5-30b-nvfp4`) at two-host
     TP2 and on SM103/SM121 when base Muse Glimmer hardware qualification

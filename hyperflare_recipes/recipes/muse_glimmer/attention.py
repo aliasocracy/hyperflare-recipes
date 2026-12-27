@@ -20,6 +20,15 @@ from .pool import resolve_kv_dtype
 from .model import norm
 
 
+def projection_activation_mode(weight) -> str:
+    """Use A16 for uncalibrated W4A16_NVFP4 weights and auto for MXFP8 / calibrated blockscaled weights."""
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
+
+
 @dataclass(frozen=True)
 class AttentionScratch:
     projected: torch.Tensor
@@ -133,7 +142,7 @@ class PreparedAttention(torch.nn.Module):
             session=session,
             name=name + ".qkv_gate",
             workspace=workspace,
-            activation_mode="a16",
+            activation_mode=projection_activation_mode(weights.qkv),
         ).functional(session=session)
         self.output_projection = prepare_projection(
             scratch.gated.flatten(1),
@@ -142,7 +151,7 @@ class PreparedAttention(torch.nn.Module):
             session=session,
             name=name + ".o_proj",
             workspace=workspace,
-            activation_mode="a16",
+            activation_mode=projection_activation_mode(weights.output),
         ).functional(session=session)
         self.reduction = (
             None
@@ -173,6 +182,9 @@ class PreparedAttention(torch.nn.Module):
         self.query_factor = float(config.text["qk_scale_factor"])
         key_cache = pool.cache(layer, "key")
         value_cache = pool.cache(layer, "value")
+        use_fp8_scales = pool.kv_dtype == torch.float8_e4m3fn
+        self.k_scale = getattr(weights, "k_scale", None) if use_fp8_scales else None
+        self.v_scale = getattr(weights, "v_scale", None) if use_fp8_scales else None
         if mode in ("prefill", "verify") and geometry.window > 0:
             self.key_cache = key_cache
             self.value_cache = value_cache
@@ -197,6 +209,8 @@ class PreparedAttention(torch.nn.Module):
                         key_cache,
                         value_cache,
                         slots_example,
+                        k_scale=self.k_scale,
+                        v_scale=self.v_scale,
                         session=session,
                         name=name + ".commit",
                     ).functional()
@@ -232,6 +246,8 @@ class PreparedAttention(torch.nn.Module):
                 key,
                 value,
                 slots_example,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
                 session=session,
                 name=name + ".cache_write",
             ).functional()
@@ -254,6 +270,8 @@ class PreparedAttention(torch.nn.Module):
             scratch.attended,
             mode=mode,
             window=window,
+            k_descale=self.k_scale,
+            v_descale=self.v_scale,
             tuning_page_count=tuning_page_count,
             width=1 if mode == "prefill" else metadata.max_query_tokens,
             session=session,
@@ -326,15 +344,15 @@ class PreparedAttention(torch.nn.Module):
         elif self.mode == "prefill":
             k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
-            stage_windows(self.key_cache, k, k_cache, m)
-            stage_windows(self.value_cache, v, v_cache, m)
+            stage_windows(self.key_cache, k, k_cache, m, scale=self.k_scale)
+            stage_windows(self.value_cache, v, v_cache, m, scale=self.v_scale)
             lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
         else:
             k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
-            stage_windows(self.key_cache, k, k_cache, m)
-            stage_windows(self.value_cache, v, v_cache, m)
+            stage_windows(self.key_cache, k, k_cache, m, scale=self.k_scale)
+            stage_windows(self.value_cache, v, v_cache, m, scale=self.v_scale)
             lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
             if self._active_records is not None:
@@ -349,8 +367,8 @@ class PreparedAttention(torch.nn.Module):
             cu_seqlens_q=m.query_start_loc,
         )
         if a.window > 0 and self.mode == "prefill":
-            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
-            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.k_scale)
+            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.v_scale)
         return attended, gate
 
     def _forward_gated(self, hidden_states: torch.Tensor) -> torch.Tensor:

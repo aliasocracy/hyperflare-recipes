@@ -17,7 +17,7 @@ from hyperflare_recipes.components.paged_resume import PreparedResume as _Prepar
 from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-from .attention import AttentionScratch, PreparedAttention
+from .attention import AttentionScratch, PreparedAttention, projection_activation_mode
 from .model import decoder_layer, norm
 
 
@@ -308,6 +308,7 @@ class PreparedDecoder:
             coordinator=coordinator,
             session=session,
             name=name + ".head",
+            activation_mode=projection_activation_mode(weights.head),
             gather=not self.vocabulary_parallel,
             buffers=buffers,
             workspace=workspace,
