@@ -239,16 +239,13 @@ def inspect_replacement(metadata, replacement):
         expansion_bytes=expansion_bytes,
         ranks=ranks,
         plain_ranks=plain_ranks,
-    )
-    return MuseGlimmerCheckpoint(
-        **base,
-        bf16_lm_head=bf16_lm_head,
         online_quantized_device_bytes=(
             MappingProxyType({"all": device_bytes - _BF16_TO_MXFP8_HEAD_SAVINGS})
             if bf16_lm_head
             else MappingProxyType({})
         ),
     )
+    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head)
 
 
 def prepare(
