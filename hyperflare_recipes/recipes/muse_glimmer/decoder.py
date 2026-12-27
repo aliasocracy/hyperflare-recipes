@@ -414,6 +414,7 @@ class SoftcappedProjection:
 
 class PreparedResume(_PreparedResume):
     def __init__(self, weights, *args, **kwargs) -> None:
+        kwargs.setdefault("activation_mode", projection_activation_mode(weights.head))
         super().__init__(weights, *args, **kwargs)
         c = weights.config.text
         self.projection = SoftcappedProjection(

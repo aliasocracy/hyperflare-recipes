@@ -138,7 +138,7 @@ class GlimmerLoader(DirectWeightLoader):
         layers, _ = glimmer_quantized_layers(raw)
         return layers
 
-    def _scale_name(self, prefixes: tuple[str, ...]) -> str:
+    def scale_name(self, prefixes: tuple[str, ...]) -> str:
         has_inv = [f"{p}.weight_scale_inv" in self._sources for p in prefixes]
         if any(has_inv) and not all(has_inv):
             raise ValueError(f"mixed weight_scale_inv / weight_scale across fused group {prefixes!r}")
@@ -161,8 +161,15 @@ class GlimmerLoader(DirectWeightLoader):
             return None, None
         loaded = []
         for name in pair:
-            scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
-            if scale.numel() != 1 or not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+            raw = self.load_tensor(name, temporary=True)
+            if not raw.is_floating_point() or raw.numel() != 1:
+                raise ValueError(f"{name}: KV cache scale must be a finite positive scalar")
+            scale = raw.reshape(1).to(torch.float32)
+            if not bool(
+                torch.isfinite(scale).all()
+                and (scale > 0).all()
+                and torch.isfinite(scale.reciprocal()).all()
+            ):
                 raise ValueError(f"{name}: KV cache scale must be a finite positive scalar")
             loaded.append(persistent_copy(scale))
         return loaded[0], loaded[1]
@@ -176,7 +183,7 @@ class GlimmerLoader(DirectWeightLoader):
                 ("lm_head",),
                 row_ranges=((first, last),),
                 row_alignment=width,
-                scale_name=self._scale_name(("lm_head",)),
+                scale_name=self.scale_name(("lm_head",)),
             )
         if self.linear_format("lm_head") != "bfloat16":
             raise ValueError("unquantized lm_head must be stored in BF16")
@@ -247,15 +254,16 @@ class GlimmerLoader(DirectWeightLoader):
         base = f"{PREFIX}.layers.{index}"
         qkv_prefixes = tuple(f"{base}.self_attn.{name}_proj" for name in ("q", "k", "v", "gate"))
         qkv = self.load_linear_group(
-            qkv_prefixes, row_ranges=(q, kv, kv, q), scale_name=self._scale_name(qkv_prefixes)
+            qkv_prefixes, row_ranges=(q, kv, kv, q), scale_name=self.scale_name(qkv_prefixes)
         )
         o_prefix = base + ".self_attn.o_proj"
         output = self.load_linear_group(
-            (o_prefix,), column_range=q, scale_name=self._scale_name((o_prefix,))
+            (o_prefix,), column_range=q, scale_name=self.scale_name((o_prefix,))
         )
-        k_scale, v_scale = self._load_kv_scales(
-            base + ".self_attn", required=(config.kv_cache_quant_algo == "FP8")
-        )
+        if config.kv_cache_quant_algo == "FP8":
+            k_scale, v_scale = self._load_kv_scales(base + ".self_attn", required=True)
+        else:
+            k_scale, v_scale = None, None
         norms = self.load_tensors(tuple(
             f"{base}.{name}_layernorm.weight"
             for name in ("input", "post_attention", "pre_feedforward", "post_feedforward")

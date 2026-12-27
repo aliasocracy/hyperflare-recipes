@@ -163,9 +163,15 @@ def test_inspect_replacement_and_online_mxfp8_validation(tmp_path):
     assert isinstance(el8_cp, MuseGlimmerCheckpoint)
     assert el8_cp.bf16_lm_head is True
     assert el8_cp.expansion_bytes == 0
-    assert el8_cp.device_bytes > meta_cp.device_bytes
-    assert el8_cp.online_quantized_device_bytes is not None
-    assert el8_cp.online_quantized_device_bytes["all"] < el8_cp.device_bytes
+    assert meta_cp.online_quantized_device_bytes == {}
+    # Checkpoint-native MXFP8 retains both scale_rows and scale_mma (34/32 B/elem), while BF16 lm_head is 64/32 B/elem.
+    expected_attn_delta = 52 * ((32 * 128 * 2 + 2 * 128 * 2) + 32 * 128) * 6656 * (34 - 18) // 32
+    expected_head_delta = 202048 * 6656 * (64 - 18) // 32
+    expected_embed_delta = 202048 * 6656 * (32 - 9) // 16 - 4
+    expected_vision_delta = 50 * 8960 * 1536 * (34 - 18) // 32
+    assert el8_cp.device_bytes == meta_cp.device_bytes + expected_embed_delta + expected_head_delta + expected_attn_delta
+    assert el8_cp.ranks[2].vision_bytes == meta_cp.ranks[2].vision_bytes + expected_vision_delta
+    assert el8_cp.online_quantized_device_bytes["all"] == el8_cp.device_bytes - (202048 * 6656 * (64 - 33) // 32)
 
     params_on = replace(RECIPE.parameters, online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True))
     ctx_meta = ParameterContext(recipe=RECIPE, checkpoint=meta_cp, world_size=2, root=params_on)
@@ -223,6 +229,55 @@ def test_kv_scale_loader_conventions_and_validation_cpu():
     loader = _cpu_loader({f"{attn}.k_scale": torch.tensor(0.0), f"{attn}.v_scale": torch.tensor(0.25)})
     with pytest.raises(ValueError, match="finite positive scalar"):
         loader._load_kv_scales(attn, required=True)
+
+    # Multi-element, non-floating-point, and subnormal scales whose reciprocal overflows must raise ValueError.
+    loader = _cpu_loader({f"{attn}.k_scale": torch.tensor([0.25, 0.5]), f"{attn}.v_scale": torch.tensor(0.25)})
+    with pytest.raises(ValueError, match="finite positive scalar"):
+        loader._load_kv_scales(attn, required=True)
+
+    loader = _cpu_loader({f"{attn}.k_scale": torch.tensor(1, dtype=torch.int32), f"{attn}.v_scale": torch.tensor(0.25)})
+    with pytest.raises(ValueError, match="finite positive scalar"):
+        loader._load_kv_scales(attn, required=True)
+
+    loader = _cpu_loader({f"{attn}.k_scale": torch.tensor(1e-39, dtype=torch.float32), f"{attn}.v_scale": torch.tensor(0.25)})
+    with pytest.raises(ValueError, match="finite positive scalar"):
+        loader._load_kv_scales(attn, required=True)
+
+
+def test_head_activation_mode_threaded_to_resume_and_dflash_cpu(monkeypatch):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+    from hyperflare_recipes.recipes.muse_glimmer import decoder as glimmer_decoder
+    from hyperflare_recipes.recipes.muse_glimmer import dflash as glimmer_dflash
+
+    seen_resume: list[str | None] = []
+
+    def fake_resume_init(self, weights, *args, **kwargs):
+        seen_resume.append(kwargs.get("activation_mode"))
+        self.projection = lambda x: x
+
+    monkeypatch.setattr(glimmer_decoder._PreparedResume, "__init__", fake_resume_init)
+    dummy_cfg = SimpleNamespace(text={"output_multiplier": 1.0, "final_logit_softcapping": 30.0})
+
+    mxfp8_head = MXFP8LinearWeight.__new__(MXFP8LinearWeight)
+    w4a16_head = NVFP4LinearWeight.__new__(NVFP4LinearWeight)
+    object.__setattr__(w4a16_head, 'activation_global_scale', None)
+    bf16_head = torch.empty((4, 4), dtype=torch.bfloat16)
+
+    glimmer_decoder.PreparedResume(SimpleNamespace(head=mxfp8_head, config=dummy_cfg))
+    glimmer_decoder.PreparedResume(SimpleNamespace(head=bf16_head, config=dummy_cfg))
+    glimmer_decoder.PreparedResume(SimpleNamespace(head=w4a16_head, config=dummy_cfg))
+    assert seen_resume == ["auto", "auto", "a16"]
+
+    seen_dflash: list[str | None] = []
+
+    def fake_dflash_init(self, *args, **kwargs):
+        seen_dflash.append(kwargs.get("head_activation_mode"))
+
+    monkeypatch.setattr(glimmer_dflash.DFlash2Preparation, "__init__", fake_dflash_init)
+    for head in (mxfp8_head, bf16_head, w4a16_head):
+        w = SimpleNamespace(embedding=None, head=head, config=SimpleNamespace(vocabulary=202048))
+        glimmer_dflash.SpeculativePreparation(w, None, None, None, None, embedding_runtime=None)
+    assert seen_dflash == ["auto", "auto", "a16"]
 
 
 def test_stage_and_commit_window_calibrated_fp8_scales_cpu():
@@ -365,8 +420,9 @@ def test_el8_loader_and_kv_scales_cuda(tmp_path):
 
     # Verify calibrated FP8 SWA stage_windows + commit_window parity under CUDA & torch.compile(fullgraph=True).
     scale = torch.tensor([0.05], dtype=torch.float32, device=device)
-    hist_raw = torch.randn((2, 1, 128), dtype=torch.bfloat16, device=device) * 4.0
-    new_vals = torch.randn((2, 1, 128), dtype=torch.bfloat16, device=device) * 4.0
+    gen = torch.Generator(device=device).manual_seed(0)
+    hist_raw = torch.randn((2, 1, 128), dtype=torch.bfloat16, device=device, generator=gen) * 4.0
+    new_vals = torch.randn((2, 1, 128), dtype=torch.bfloat16, device=device, generator=gen) * 4.0
     history = torch.zeros((2, 4, 1, 128), dtype=torch.float8_e4m3fn, device=device)
     output = torch.zeros((1, 8, 1, 128), dtype=torch.float8_e4m3fn, device=device)
     meta = SimpleNamespace(

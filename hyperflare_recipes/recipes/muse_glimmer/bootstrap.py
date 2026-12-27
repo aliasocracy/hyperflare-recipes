@@ -49,6 +49,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_modes,
 )
 
+from .attention import projection_activation_mode
 from .config import PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, PreparedResume, Scratch
@@ -577,6 +578,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     frame,
                     sequence,
                     rows=capacity,
+                    activation_mode=projection_activation_mode(mode_weights.head),
                     runtime=collective,
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
