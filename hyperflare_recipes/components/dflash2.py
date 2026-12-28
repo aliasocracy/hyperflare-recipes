@@ -541,7 +541,7 @@ class PreparedDraft:
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=scratch.block_size,
                 group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
-                coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
+                coordinator=coordinator, workspace=workspace) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
                 operation.functional(session=session)
             attention_kwargs = {"inverse": shared_inverse} if shared_inverse is not None else {}

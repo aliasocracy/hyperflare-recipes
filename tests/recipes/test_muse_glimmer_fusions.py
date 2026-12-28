@@ -1174,3 +1174,302 @@ def test_muse_glimmer_swa_decode_continuation_pool_compiled_and_aot_cuda(tmp_pat
     assert torch.equal(pool2.reserved_backing, ref_backing)
     assert torch.equal(probe_k2, probe_k)
     assert torch.equal(probe_v2, probe_v)
+
+def _bf16_draft_config_dict() -> dict:
+    return {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+        "vocab_size": 202048,
+        "max_position_embeddings": 1048576,
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "is_causal": False,
+        "num_target_layers": 52,
+        "dtype": "bfloat16",
+        "sliding_window": 2048,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention"] * 5,
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 201818,
+            "target_layer_ids": [1, 13, 25, 37, 49],
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+    }
+
+
+def test_bf16_draft_config_and_metadata_validation_cpu():
+    from hyperflare_recipes.recipes.muse_glimmer.draft_config import DraftConfig
+    from hyperflare_recipes.recipes.muse_glimmer.draft_weights import _draft_linear_shapes, validate_metadata
+
+    target = SimpleNamespace(hidden=6656, vocabulary=202048, layers=52)
+    bf16_raw = _bf16_draft_config_dict()
+    bf16_cfg = DraftConfig.from_dict(bf16_raw, target)
+    assert bf16_cfg.is_nvfp4 is False
+
+    nvfp4_raw = dict(bf16_raw, quantization_config={"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16})
+    nvfp4_cfg = DraftConfig.from_dict(nvfp4_raw, target)
+    assert nvfp4_cfg.is_nvfp4 is True
+
+    bad_raw = dict(bf16_raw, quantization_config={"quant_method": "modelopt", "quant_algo": "MXFP8", "group_size": 32})
+    with pytest.raises(ValueError, match="unquantized BF16 or ModelOpt W4A16_NVFP4"):
+        DraftConfig.from_dict(bad_raw, target)
+
+    # Build exact 81-tensor BF16 assistant manifest and verify validate_metadata accepts it.
+    tensors = {
+        "hidden_norm.weight": SimpleNamespace(shape=(6656,), dtype="BF16"),
+        "norm.weight": SimpleNamespace(shape=(6656,), dtype="BF16"),
+        "candidate_selector.hidden_projection.weight": SimpleNamespace(shape=(256, 6656), dtype="BF16"),
+        "candidate_selector.predecessor_codebook": SimpleNamespace(shape=(202048, 256), dtype="BF16"),
+        "candidate_selector.successor_codebook": SimpleNamespace(shape=(202048, 256), dtype="BF16"),
+    }
+    for prefix, shape in _draft_linear_shapes(bf16_cfg).items():
+        tensors[f"{prefix}.weight"] = SimpleNamespace(shape=shape, dtype="BF16")
+    for layer in range(5):
+        p = f"layers.{layer}."
+        for name, shape in (
+            ("self_attn.q_norm.weight", (128,)),
+            ("self_attn.k_norm.weight", (128,)),
+            ("input_layernorm.weight", (6656,)),
+            ("post_attention_layernorm.weight", (6656,)),
+        ):
+            tensors[p + name] = SimpleNamespace(shape=shape, dtype="BF16")
+        for conv_name in ("attention_conv", "mlp_conv"):
+            tensors[p + conv_name + ".base_kernel"] = SimpleNamespace(shape=(2, 2, 6656), dtype="BF16")
+            tensors[p + conv_name + ".kernel_projection.weight"] = SimpleNamespace(shape=(1664, 6656), dtype="BF16")
+    assert len(tensors) == 81
+    validate_metadata(SimpleNamespace(tensors=tensors), bf16_cfg)
+
+    # Mismatched dtype or missing tensor must fail closed.
+    bad_dtype = dict(tensors, **{"fc.weight": SimpleNamespace(shape=(6656, 33280), dtype="U8")})
+    with pytest.raises(ValueError, match="DFlash-2 BF16 requires BF16"):
+        validate_metadata(SimpleNamespace(tensors=bad_dtype), bf16_cfg)
+    missing_one = {k: v for k, v in tensors.items() if k != "fc.weight"}
+    with pytest.raises(ValueError, match="tensor names disagree"):
+        validate_metadata(SimpleNamespace(tensors=missing_one), bf16_cfg)
+
+
+def test_grouped_conv_a16_activation_and_replicated_dflash_wiring_cpu(monkeypatch):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+    from hyperflare_recipes.components import grouped_convolution as gc_mod
+    from hyperflare_recipes.recipes.muse_glimmer.draft_config import DraftConfig
+
+    seen_proj: list[dict] = []
+
+    def fake_prepare_projection(source, weight, output, **kwargs):
+        seen_proj.append(dict(weight=weight, **kwargs))
+        return SimpleNamespace(functional=lambda **kw: None)
+
+    monkeypatch.setattr(gc_mod, "prepare_projection", fake_prepare_projection)
+
+    source = torch.zeros((16, 128), dtype=torch.bfloat16)
+    base = torch.zeros((2, 2, 128), dtype=torch.bfloat16)
+    uncal_nvfp4 = NVFP4LinearWeight.__new__(NVFP4LinearWeight)
+    object.__setattr__(uncal_nvfp4, "activation_global_scale", None)
+    cal_nvfp4 = NVFP4LinearWeight.__new__(NVFP4LinearWeight)
+    object.__setattr__(cal_nvfp4, "activation_global_scale", torch.ones(1))
+    mxfp8_w = MXFP8LinearWeight.__new__(MXFP8LinearWeight)
+
+    for w, expected_mode in ((uncal_nvfp4, "a16"), (cal_nvfp4, "auto"), (mxfp8_w, "auto")):
+        seen_proj.clear()
+        gc_mod.PreparedGroupedConvolution(
+            source,
+            {"base": base, "projection": w},
+            block_size=16,
+            group_size=16,
+            session=None,
+            name="conv_test",
+            buffers={},
+            workspace="ws-sentinel",
+        )
+        assert len(seen_proj) == 1
+        assert seen_proj[0]["activation_mode"] == expected_mode
+        assert seen_proj[0]["workspace"] == "ws-sentinel"
+
+    # Verify SpeculativePreparation disables convolution_runtime when conv projection is replicated (1664 rows)
+    # and enables it when conv projection is TP2-sharded (832 rows).
+    seen_conv_rt: list[object] = []
+
+    def fake_dflash_init(self, *args, **kwargs):
+        seen_conv_rt.append(kwargs.get("convolution_runtime"))
+
+    monkeypatch.setattr(glimmer_dflash.DFlash2Preparation, "__init__", fake_dflash_init)
+    target = SimpleNamespace(hidden=6656, vocabulary=202048, layers=52)
+    draft_cfg = DraftConfig.from_dict(_bf16_draft_config_dict(), target)
+    sentinel_rt = object()
+
+    replicated_proj = SimpleNamespace(out_features=1664)
+    sharded_proj = SimpleNamespace(out_features=832)
+    for proj, expected_rt in ((replicated_proj, None), (sharded_proj, sentinel_rt)):
+        seen_conv_rt.clear()
+        w = SimpleNamespace(
+            embedding=None,
+            head=torch.empty((4, 4), dtype=torch.bfloat16),
+            draft=SimpleNamespace(layers=(SimpleNamespace(attention_conv={"projection": proj}),)),
+            config=SimpleNamespace(vocabulary=202048, draft=draft_cfg),
+        )
+        glimmer_dflash.SpeculativePreparation(w, None, None, None, None, embedding_runtime=sentinel_rt)
+        assert seen_conv_rt == [expected_rt]
+
+
+def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
+    from hyperflare_recipes.recipes.muse_glimmer import draft_weights as dw
+
+    # Use a compact 1-layer geometry that preserves exact Muse-Glimmer alignment invariants (TP2).
+    compact_text = {
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 128,
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 1,
+            "target_layer_ids": [0, 1],
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 16,
+        },
+    }
+    cfg = SimpleNamespace(
+        text=compact_text,
+        layers=1,
+        target_layers=(0, 1),
+        is_nvfp4=False,
+        validate_shard=lambda shard: None,
+    )
+
+    quantized_shapes: list[tuple[int, int]] = []
+
+    def fake_nvfp4(weight_bf16, *, rows_per_chunk=1024):
+        assert weight_bf16.dtype == torch.bfloat16 and weight_bf16.is_contiguous()
+        quantized_shapes.append(tuple(weight_bf16.shape))
+        return SimpleNamespace(
+            kind="nvfp4",
+            out_features=weight_bf16.shape[0],
+            in_features=weight_bf16.shape[1],
+            activation_global_scale=None,
+        )
+
+    temp_calls: list[tuple[str, bool]] = []
+
+    class _FakeLoader:
+        def __init__(self, manifest, device, *, progress=None, progress_label=None):
+            self.quantization = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            temp_calls.append((name, temporary))
+            shape_map = {
+                "fc.weight": (256, 512),
+                "layers.0.self_attn.q_proj.weight": (256, 256),
+                "layers.0.self_attn.k_proj.weight": (128, 256),
+                "layers.0.self_attn.v_proj.weight": (128, 256),
+                "layers.0.self_attn.o_proj.weight": (256, 256),
+                "layers.0.mlp.gate_proj.weight": (256, 256),
+                "layers.0.mlp.up_proj.weight": (256, 256),
+                "layers.0.mlp.down_proj.weight": (256, 256),
+                "layers.0.attention_conv.base_kernel": (2, 2, 256),
+                "layers.0.attention_conv.kernel_projection.weight": (64, 256),
+                "layers.0.mlp_conv.base_kernel": (2, 2, 256),
+                "layers.0.mlp_conv.kernel_projection.weight": (64, 256),
+            }
+            full = torch.zeros(shape_map[name], dtype=torch.bfloat16)
+            return full[extent] if extent is not None else full
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            return tuple(torch.zeros((16,), dtype=torch.bfloat16) for _ in names)
+
+    monkeypatch.setattr(dw, "inspect_indexed_checkpoint", lambda snap: SimpleNamespace(tensors={}))
+    monkeypatch.setattr(dw, "validate_metadata", lambda manifest, config: None)
+    monkeypatch.setattr(dw, "DirectWeightLoader", _FakeLoader)
+    monkeypatch.setattr(dw, "nvfp4_draft_projection", fake_nvfp4)
+
+    loaded = dw.load_draft("dummy", cfg, "cpu", TensorParallelShard(1, 2))
+    # Verify TP2 sharded dense projections AND replicated (64, 256) conv projections.
+    assert loaded.projection.out_features == 128 and loaded.projection.in_features == 512
+    assert loaded.layers[0].qkv.out_features == 256  # 128 q + 64 k + 64 v
+    assert loaded.context_kv.widths == (128,)  # 64 k + 64 v
+    assert loaded.layers[0].output.out_features == 256 and loaded.layers[0].output.in_features == 128
+    assert loaded.layers[0].mlp.gate_up.out_features == 256
+    assert loaded.layers[0].mlp.down.out_features == 256 and loaded.layers[0].mlp.down.in_features == 128
+    # Both conv projections are replicated full 64 rows (not 32) and quantized to NVFP4.
+    assert loaded.layers[0].attention_conv["projection"].out_features == 64
+    assert loaded.layers[0].mlp_conv["projection"].out_features == 64
+    # Every BF16 matrix loaded for online quantization used temporary=True; base_kernel stayed persistent.
+    for name, is_temp in temp_calls:
+        if name.endswith(".base_kernel"):
+            assert is_temp is False
+        else:
+            assert is_temp is True
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@torch.no_grad()
+def test_nvfp4_grouped_conv_projection_parity_and_cudagraph_cuda():
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+
+    device = torch.device("cuda:0")
+    tokens, hidden, block_size, group_size = 16, 256, 16, 16
+    channels = 2 * 2 * (hidden // group_size)  # 64
+    gen = torch.Generator(device=device).manual_seed(31)
+    source = (torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.5).contiguous()
+    base = (torch.randn((2, 2, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+    proj_bf16 = (torch.randn((channels, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+    proj_nvfp4 = nvfp4_draft_projection(proj_bf16)
+    assert isinstance(proj_nvfp4, NVFP4LinearWeight)
+    assert proj_nvfp4.activation_global_scale is None
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        ref_conv = PreparedGroupedConvolution(
+            source, {"base": base, "projection": proj_bf16},
+            block_size=block_size, group_size=group_size, session=session, name="conv_ref", buffers={},
+        )
+        nv4_conv = PreparedGroupedConvolution(
+            source, {"base": base, "projection": proj_nvfp4},
+            block_size=block_size, group_size=group_size, session=session, name="conv_nv4", buffers={},
+        )
+        ref_before, ref_coeff = ref_conv.prepare(source)
+        nv4_before, nv4_coeff = nv4_conv.prepare(source)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_before, g_coeff = nv4_conv.prepare(source)
+        g_before.fill_(float("nan"))
+        g_coeff.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+
+    assert torch.isfinite(g_before).all() and torch.isfinite(g_coeff).all()
+    assert torch.equal(g_before, nv4_before)
+    cos_coeff = torch.nn.functional.cosine_similarity(g_coeff.float().flatten(), ref_coeff.float().flatten(), dim=0).item()
+    cos_out = torch.nn.functional.cosine_similarity(g_before.float().flatten(), ref_before.float().flatten(), dim=0).item()
+    assert cos_coeff > 0.99, f"expected NVFP4 conv coeff cosine > 0.99, got {cos_coeff:.4f}"
+    assert cos_out > 0.99, f"expected NVFP4 conv output cosine > 0.99, got {cos_out:.4f}"
