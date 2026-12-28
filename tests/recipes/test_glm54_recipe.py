@@ -1466,3 +1466,329 @@ def test_glm54_indexer_shared_active_width_computed_once(monkeypatch) -> None:
     assert trace.int_amax_count == 1
     assert len(seen_functional_aw) == 1 and seen_functional_aw[0] is not None
     assert int(seen_functional_aw[0].item()) == 0
+
+
+def _collect_tensor_spans(obj) -> list[tuple[int, int, int, torch.dtype]]:
+    """Return (storage_ptr, byte_start, byte_end, dtype) for every leaf tensor in a scratch tree."""
+    spans: list[tuple[int, int, int, torch.dtype]] = []
+    seen_ids: set[int] = set()
+
+    def walk(value):
+        if isinstance(value, torch.Tensor):
+            if id(value) in seen_ids:
+                return
+            seen_ids.add(id(value))
+            storage = value.untyped_storage()
+            start = value.storage_offset() * value.element_size()
+            end = start + value.numel() * value.element_size()
+            spans.append((storage.data_ptr(), start, end, value.dtype))
+        elif hasattr(value, "__dataclass_fields__"):
+            for name in value.__dataclass_fields__:
+                walk(getattr(value, name))
+
+    walk(obj)
+    return spans
+
+
+def _unique_storage_bytes(*objs) -> int:
+    seen: dict[int, int] = {}
+    for obj in objs:
+        for ptr, _, _, _ in _collect_tensor_spans(obj):
+            if ptr not in seen:
+                # Resolve exact storage size via walk.
+                seen[ptr] = 0
+
+    def walk(value):
+        if isinstance(value, torch.Tensor):
+            storage = value.untyped_storage()
+            seen[storage.data_ptr()] = storage.nbytes()
+        elif hasattr(value, "__dataclass_fields__"):
+            for name in value.__dataclass_fields__:
+                walk(getattr(value, name))
+
+    for obj in objs:
+        walk(obj)
+    return sum(seen.values())
+
+
+def _assert_disjoint_tensors(tensors: list[torch.Tensor]) -> None:
+    spans: list[tuple[int, int, int]] = []
+    for tensor in tensors:
+        start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+        end = start + tensor.numel() * tensor.element_size()
+        spans.append((start, end, id(tensor)))
+    spans.sort()
+    for (s0, e0, _), (s1, e1, _) in zip(spans, spans[1:]):
+        assert e0 <= s1, f"unexpected overlapping scratch spans [{s0:#x}, {e0:#x}) and [{s1:#x}, {e1:#x})"
+
+
+def test_glm54_vision_and_decoder_scratch_graph_buffer_pool_aliasing():
+    """VisionScratch aliases BF16 chunks with DecoderScratch while keeping per-cursor tensors disjoint."""
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm54.indexer import IndexScratch
+    from hyperflare_recipes.recipes.glm54.mla import MLAScratch
+    from hyperflare_recipes.recipes.glm54.stack import DecoderScratch
+
+    shard = TensorParallelShard(0, 4)
+    patches, prefill_tokens, decode_tokens, blocks = 1024, 128, 16, 16
+
+    pool = GraphBufferPool("cpu", chunk_bytes=2 << 20)
+    decoder_buffers = pool.cursor()
+    vision = VisionScratch.allocate(patches, "cpu", buffers=pool.cursor())
+    prefill = DecoderScratch.allocate(
+        prefill_tokens, blocks, "prefill", "cpu", shard=shard, sample_rows=1, buffers=decoder_buffers
+    )
+    decode = DecoderScratch.allocate(
+        decode_tokens, blocks, "decode", "cpu", shard=shard, sample_rows=decode_tokens, buffers=decoder_buffers
+    )
+
+    # Every tensor inside VisionScratch must be mutually disjoint.
+    _assert_disjoint_tensors([getattr(vision, f) for f in vision.__dataclass_fields__])
+
+    # Every non-view tensor across prefill + decode shares one decoder cursor and must stay disjoint
+    # (preventing int32/fp32 priming metadata overlap between prefill and decode modes).
+    def non_view_tensors(dec: DecoderScratch) -> list[torch.Tensor]:
+        mla = dec.mla
+        idx = mla.index
+        assert idx is not None
+        return [
+            dec.embedding,
+            dec.residual,
+            dec.normalized,
+            dec.hidden,
+            dec.local_logits,
+            dec.logits,
+            dec.attention_output,
+            dec.mlp_output,
+            dec.dense.gate_up,
+            dec.dense.intermediate,
+            dec.dense.output,
+            dec.moe.router_logits,
+            dec.moe.router.selected_logits,
+            dec.moe.router.ids,
+            dec.moe.router.weights,
+            dec.moe.shared.gate_up,
+            dec.moe.shared.intermediate,
+            dec.moe.shared.output,
+            dec.moe.routed,
+            dec.moe.output,
+            mla.projected_input,
+            mla.query_residual,
+            mla.latent,
+            mla.k_pe,
+            mla.query,
+            mla.absorbed_query,
+            mla.attended,
+            mla.expanded,
+            mla.output,
+            mla.visible,
+            mla.swa_selected_indices,
+            mla.swa_selected_lengths,
+            idx.key,
+            idx.query,
+            idx.query_fp8,
+            idx.query_scales,
+            idx.raw_weights,
+            idx.weights,
+            idx.cache_lengths,
+            idx.topk_indices,
+            idx.selected_lengths,
+            idx.page_table,
+            *([] if idx.active_width is None else [idx.active_width]),
+        ]
+
+    _assert_disjoint_tensors(non_view_tensors(prefill) + non_view_tensors(decode))
+
+    # VisionScratch shares BF16 chunk storages with DecoderScratch, reducing total backing bytes.
+    vision_storages = {getattr(vision, f).untyped_storage().data_ptr() for f in vision.__dataclass_fields__}
+    prefill_bf16_storages = {
+        ptr for ptr, _, _, dtype in _collect_tensor_spans(prefill) if dtype == torch.bfloat16
+    }
+    assert vision_storages & prefill_bf16_storages, "VisionScratch BF16 tensors must alias DecoderScratch BF16 chunks"
+
+    separate_bytes = _unique_storage_bytes(
+        VisionScratch.allocate(patches, "cpu"),
+        DecoderScratch.allocate(prefill_tokens, blocks, "prefill", "cpu", shard=shard, sample_rows=1),
+        DecoderScratch.allocate(decode_tokens, blocks, "decode", "cpu", shard=shard, sample_rows=decode_tokens),
+    )
+    assert pool.nbytes < separate_bytes, f"expected pooled bytes ({pool.nbytes}) < separate ({separate_bytes})"
+
+    # rows() slicing preserves shapes and aliases the same underlying chunks.
+    sub_v = vision.rows(256)
+    assert sub_v.patches.shape == (256, 1176) and sub_v.output.shape == (64, 6144)
+    assert sub_v.patches.untyped_storage().data_ptr() == vision.patches.untyped_storage().data_ptr()
+
+    # Combining GraphBuffers with empty=True is rejected explicitly.
+    with pytest.raises(ValueError, match="empty=True"):
+        IndexScratch.allocate(16, 4, "prefill", "cpu", empty=True, buffers=pool.cursor())
+    with pytest.raises(ValueError, match="empty=True"):
+        MLAScratch.allocate(16, 16, 4, "prefill", "cpu", empty=True, buffers=pool.cursor())
+    with pytest.raises(ValueError, match="empty=True"):
+        DecoderScratch.allocate(16, 4, "prefill", "cpu", shard=shard, sample_rows=1, empty=True, buffers=pool.cursor())
+
+
+def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch, tmp_path):
+    """prepare_rank allocates VisionScratch and DecoderScratch inside scratch_pool() via one GraphBufferPool."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.glm54 import bootstrap
+
+    cfg = Glm54Config()
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+
+    events: list[tuple] = []
+    recorded_buffers: list[tuple[str, object, int]] = []
+
+    class _FakeScratchPool:
+        def __init__(self):
+            self.depth = 0
+            self.retired = False
+
+        def __enter__(self):
+            self.depth += 1
+            events.append(("enter_scratch_pool", self.depth))
+            return self
+
+        def __exit__(self, *args):
+            self.depth -= 1
+            events.append(("exit_scratch_pool", self.depth))
+            return False
+
+        def retire(self):
+            self.retired = True
+            events.append(("retire_scratch_pool",))
+
+    fake_scratch_pool = _FakeScratchPool()
+
+    class _FakeCoreStorage:
+        peer_storage = None
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            yield
+
+        def scratch_pool(self):
+            return fake_scratch_pool
+
+        def host_allocate(self, *args, **kwargs):
+            return None
+
+    class _FakeGraphBufferPool:
+        def __init__(self, device, *, chunk_bytes=64 << 20):
+            self.device = device
+            self.chunk_bytes = chunk_bytes
+            self.cursors: list[object] = []
+
+        def cursor(self):
+            c = SimpleNamespace(pool=self, index=len(self.cursors))
+            self.cursors.append(c)
+            return c
+
+    stop = RuntimeError("stop after declaration scratch allocation")
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=False, major=12, minor=1),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1 << 34, 1 << 34))
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(1))
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda snapshot: SimpleNamespace(metadata_path=tmp_path, shards=(), shard_paths=()),
+    )
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        lambda *a, **kw: SimpleNamespace(
+            config=cfg, vision=object(), allocated_bytes=0, host_embedding_owner=None
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.ContinuationPool,
+        "allocate",
+        lambda *a, **kw: SimpleNamespace(
+            backing=torch.empty(1),
+            memory_capacity=torch.zeros(2, dtype=torch.int64),
+            clear_for_preparation=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.DeviceRequestState,
+        "allocate",
+        lambda *a, **kw: SimpleNamespace(grammar_mask=torch.empty(1)),
+    )
+    monkeypatch.setattr(bootstrap.BatchInputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap.AdmissionBuffers, "allocate", lambda *a, **kw: SimpleNamespace(__dataclass_fields__=()))
+    monkeypatch.setattr(bootstrap.StateCommands, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap.CompletionOutputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "RecordedPreparationSession",
+        lambda *a, **kw: SimpleNamespace(
+            __enter__=lambda self=None: None,
+            register_scratch=lambda *a, **kw: None,
+            close=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(bootstrap, "register_benchmark_state", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: SimpleNamespace(nbytes=0))
+    monkeypatch.setattr(bootstrap, "GraphBufferPool", _FakeGraphBufferPool)
+    monkeypatch.setattr(
+        bootstrap.VisionInputs,
+        "allocate",
+        lambda device: (events.append(("vision_inputs", fake_scratch_pool.depth)) or SimpleNamespace(buffers=lambda: {})),
+    )
+    monkeypatch.setattr(
+        bootstrap.PrefillVisionInputs,
+        "allocate",
+        lambda cap, device: (events.append(("vision_prefill", fake_scratch_pool.depth)) or SimpleNamespace(buffers=lambda: {})),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "VisionState",
+        lambda *a, **kw: (events.append(("vision_state", fake_scratch_pool.depth)) or SimpleNamespace()),
+    )
+
+    def _record_vision(patches, device, *, buffers=None):
+        recorded_buffers.append(("vision", buffers, fake_scratch_pool.depth))
+        return SimpleNamespace()
+
+    def _record_decoder(tokens, blocks, mode, device, **kw):
+        recorded_buffers.append((mode, kw.get("buffers"), fake_scratch_pool.depth))
+        if mode == "decode":
+            raise stop
+        return SimpleNamespace()
+
+    monkeypatch.setattr(bootstrap.VisionScratch, "allocate", _record_vision)
+    monkeypatch.setattr(bootstrap.DecoderScratch, "allocate", _record_decoder)
+    monkeypatch.setattr(bootstrap, "reset_failed_preparation_graphs", lambda *a, **kw: None)
+
+    prep_cfg = bootstrap.PreparationConfig(
+        parameters=bootstrap._default_parameters(),
+        devices=(0,),
+        chat_template={"path": "unused"},
+    )
+    with pytest.raises(RuntimeError, match="stop after declaration scratch allocation"):
+        bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, core_storage=_FakeCoreStorage())
+
+    # Permanent vision inputs/state must allocate OUTSIDE scratch_pool().
+    assert ("vision_inputs", 0) in events
+    assert ("vision_prefill", 0) in events
+    assert ("vision_state", 0) in events
+
+    # VisionScratch, prefill DecoderScratch, and decode DecoderScratch all allocate INSIDE scratch_pool(),
+    # with VisionScratch first on its own cursor and prefill+decode sharing the decoder cursor on the same pool.
+    assert [name for name, _, _ in recorded_buffers] == ["vision", "prefill", "decode"]
+    assert all(depth == 1 for _, _, depth in recorded_buffers)
+    vision_buf, prefill_buf, decode_buf = (buf for _, buf, _ in recorded_buffers)
+    assert vision_buf is not None and prefill_buf is not None and decode_buf is not None
+    assert vision_buf.pool is prefill_buf.pool
+    assert prefill_buf is decode_buf
+    assert vision_buf is not prefill_buf
+    assert fake_scratch_pool.depth == 0

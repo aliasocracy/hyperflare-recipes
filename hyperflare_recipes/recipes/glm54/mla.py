@@ -110,6 +110,7 @@ class MLAScratch:
         has_swa: bool = True,
         dcp_size: int = 1,
         empty: bool = False,
+        buffers=None,
     ) -> MLAScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive token capacity, got {tokens!r}")
@@ -121,17 +122,28 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA scratch requires mode 'decode' or 'prefill', got {mode!r}")
+        if buffers is not None and empty:
+            raise ValueError("GLM-5.4 MLA scratch cannot combine GraphBuffers with empty=True")
         _validate_blocks_per_page(page_tokens)
 
         alloc = torch.empty if empty else torch.zeros
 
         def buf(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
             return alloc(shape, dtype=dtype, device=device)
 
         projected = buf(tokens, QKV_A_WIDTH)
         index = (
             IndexScratch.allocate(
-                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_size=dcp_size, empty=empty
+                tokens,
+                blocks,
+                mode,
+                device,
+                page_tokens=page_tokens,
+                dcp_size=dcp_size,
+                empty=empty,
+                buffers=buffers,
             )
             if has_indexer
             else None
