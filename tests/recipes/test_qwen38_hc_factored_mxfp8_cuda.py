@@ -929,7 +929,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
             dflash_capture_mixed_input=False,
         )
         # PreparedDecoder sets is_qsa = (index % 4 == 3), so layer 3 is QSA and layer 4 is GDN.
-        # Layers 0/1 skip HC-MXFP8 for rank=320 (supports_sm121_hc_mxfp8_layer01 is False);
+        # Layers 0/1 enable HC-MXFP8 for (H=2560, R=320) via supports_sm121_hc_mxfp8_layer01;
         # Layer 2: mixed GDN (MXFP8 in_proj_qkvz + BF16 in_proj_ba) -> bf16_and_mxfp8 on TP=1
         # Layer 3: full QSA (all MXFP8) -> mxfp8_only on TP=1
         # Layer 4: reversed partial GDN (BF16 in_proj_qkvz + MXFP8 in_proj_ba) -> None (must not crash)
@@ -1024,6 +1024,8 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
         return dict(records["hc"])
 
     hc_tp1 = _build_decoder(runtime=None)
+    assert hc_tp1["dec_r320.layer0.attn_hc"] == "mxfp8_only"
+    assert hc_tp1["dec_r320.layer1.attn_hc"] == "mxfp8_only"
     assert hc_tp1["dec_r320.layer2.attn_hc"] == "bf16_and_mxfp8"
     assert hc_tp1["dec_r320.layer3.attn_hc"] == "mxfp8_only"
     assert hc_tp1["dec_r320.layer4.attn_hc"] is None

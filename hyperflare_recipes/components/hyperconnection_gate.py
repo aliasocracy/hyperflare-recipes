@@ -855,9 +855,9 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and is_sm120 and rows >= 1):
+            if not (triton_base and (is_sm120 or is_sm121) and rows >= 1):
                 raise ValueError(
-                    "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
+                    "MXFP8-packed hyperconnection gate requires SM120/SM121 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
                 )
             self.implementation = "triton_bptr_4acc_mxfp8_packed"
