@@ -1230,6 +1230,7 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
         )
         assert packed_gate.implementation == "triton_bptr_4acc_mxfp8_packed"
         assert packed_gate.plan is None
+        assert packed_gate._evict_mxfp8_norm is True
         assert len(warmed) == 1
 
     with pytest.raises(ValueError, match="SM120/SM121"):

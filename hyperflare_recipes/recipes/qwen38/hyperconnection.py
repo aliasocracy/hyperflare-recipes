@@ -102,15 +102,16 @@ def supports_sm121_hc_mxfp8_layer01(
     lowrank: int,
     device: torch.device,
 ) -> bool:
-    """Return True when Layer 0/1 SM121 HC-MXFP8 fusion geometry matches (2048/256 or 2560/320)."""
+    """Return True when Layer 0/1 SM121 HC-MXFP8 fusion geometry matches measured win bounds."""
     from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
-    return (
-        _is_sm121(device)
-        and tokens >= 512
-        and tokens % 128 == 0
-        and (hidden_size, lowrank) in ((2048, 256), (2560, 320))
-    )
+    if not _is_sm121(device) or tokens % 128 != 0:
+        return False
+    if (hidden_size, lowrank) == (2048, 256):
+        return tokens >= 512
+    if (hidden_size, lowrank) == (2560, 320):
+        return tokens >= 2048
+    return False
 
 
 def embed_down_weff(module: torch.nn.Module) -> torch.Tensor:

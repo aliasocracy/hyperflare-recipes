@@ -389,16 +389,16 @@ def test_sm121_hc_gate_emit_mxfp8_packed_parity_and_graph_replay(hidden: int, ra
             emit_mxfp8=True,
             mxfp8_pack_bf16_cols=pack_bf16_cols,
             emit_bf16_with_mxfp8=emit_bf16,
-            zero_mxfp8_tail=True,
         )
         assert gate.implementation == "triton_bptr_4acc_mxfp8_packed"
+        assert gate._evict_mxfp8_norm is True
         session.prepare(())
         gate.functional(session=session)
         session.freeze()
 
     @torch.compile(fullgraph=True)
     def run_packed(s, n):
-        return gate.call_mxfp8_packed(s, n)
+        return gate.call_mxfp8_packed(s, n, pack_bf16_cols=pack_bf16_cols)
 
     # Warm up and capture into CUDAGraph.
     packed_out = torch.empty((rows, pack_bf16_cols), dtype=torch.bfloat16, device=device)
@@ -407,13 +407,13 @@ def test_sm121_hc_gate_emit_mxfp8_packed_parity_and_graph_replay(hidden: int, ra
     stream.wait_stream(torch.cuda.current_stream(device))
 
     def step():
-        res = run_packed(source, normalized)
+        bf16_got, pack_got = run_packed(source, normalized)
         if emit_bf16:
-            bf16_got, pack_got = res
+            assert bf16_got is not None
             bf16_out.copy_(bf16_got)
-            packed_out.copy_(pack_got)
         else:
-            packed_out.copy_(res)
+            assert bf16_got is None
+        packed_out.copy_(pack_got)
 
     with torch.cuda.stream(stream):
         step()
@@ -433,8 +433,9 @@ def test_sm121_hc_gate_emit_mxfp8_packed_parity_and_graph_replay(hidden: int, ra
     packed_u8 = packed_out.view(torch.uint8)
     q_got = packed_u8[:, :hidden].view(torch.float8_e4m3fn)
     sr_got = packed_u8[:, hidden : hidden + hidden // 32]
-    tail_got = packed_u8[:, hidden + hidden // 32 :]
-    assert torch.all(tail_got == 0)
+    if not emit_bf16:
+        tail_got = packed_u8[:, hidden + hidden // 32 :]
+        assert torch.all(tail_got == 0)
 
     if emit_bf16:
         assert torch.isfinite(bf16_out).all()

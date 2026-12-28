@@ -843,7 +843,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
             self.following = following
 
         def prepare_embed_init(self):
-            return False
+            return bool(self.gate.outputs_mxfp8)
 
         def prepare_combine_only_mlp(self):
             return False
@@ -892,8 +892,8 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
         def __init__(self, *_a, **_kw):
             pass
 
-        def prepare_residual_down_mix(self, *_a, **_kw):
-            return False
+        def prepare_residual_down_mix(self, layer1_hc, *_a, **_kw):
+            return bool(layer1_hc.gate.outputs_mxfp8)
 
         def prepare_residual_norm(self, *_a, **_kw):
             return False

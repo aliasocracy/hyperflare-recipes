@@ -1282,3 +1282,14 @@
     GB10; full Qwen3.8 safetensors checkpoints and discrete SM120/SM103 hardware
     were unavailable on the test host. Close once exported-core serving on
     SM121 and CUDA runs on SM120/SM103 pass.
+
+[ ] Qualify Qwen3.8-Flash (`H=2560, R=320`) SM121 Layer 0/1 HC-MXFP8 fusion
+    (`supports_sm121_hc_mxfp8_layer01`, `_embed_broadcast_down_weff`,
+    `_ple_combine_down_factored_split4`) and SM121 `emit_mxfp8` packed
+    hyperconnection gate (`PreparedHyperconnectionGate`) through full-model
+    `ignition export` and live `flare run CORE` serving on SM121 (GB10) and
+    discrete SM120 non-regression runs. Verified so far on GB10 (SM121):
+    CUDA parity, `torch.compile(fullgraph=True)`, `CUDAGraph` replay, and
+    interleaved cold-DRAM ABBA benchmarks; complete `Qwen3.8-Flash` safetensors
+    weights were absent on the GB10 test host. Close once full exported-core
+    serving passes on SM121 and SM120.

@@ -174,9 +174,12 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch, hidden, lowra
     monkeypatch.setattr(hc_mod, "persistent_copy", lambda t: t.clone())
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
-    tokens = 512
-    assert supports_sm121_hc_mxfp8_layer01(tokens, 2048, 256, torch.device("cpu"))
-    assert supports_sm121_hc_mxfp8_layer01(tokens, 2560, 320, torch.device("cpu"))
+    tokens = 512 if (hidden, lowrank) == (2048, 256) else 2048
+    assert supports_sm121_hc_mxfp8_layer01(512, 2048, 256, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(2048, 2560, 320, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(4096, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(512, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(1024, 2560, 320, torch.device("cpu"))
     assert not supports_sm121_hc_mxfp8_layer01(tokens, 2560, 256, torch.device("cpu"))
     assert not supports_sm121_hc_mxfp8_layer01(tokens, 2048, 320, torch.device("cpu"))
     assert not supports_sm121_hc_mxfp8_layer01(256, hidden, lowrank, torch.device("cpu"))
