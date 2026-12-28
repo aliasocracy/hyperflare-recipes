@@ -1412,3 +1412,49 @@ def test_qwen38_bootstrap_aliases_vision_scratch_and_retires_scratch_pool(monkey
     owners_i = events.index(("release_preparation_session_owners", True))
     retire_i = events.index(("retire_scratch_pool",))
     assert tune_i < arena_i < owners_i < retire_i
+
+
+def test_qwen38_speculative_round_functional_clears_decoder_local_logits():
+    """PreparedSpeculativeRound.functional() clears decoder.local_logits and auxiliary so pooled chunks expire."""
+    from types import SimpleNamespace
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.speculative_model import PreparedSpeculativeRound
+
+    pool = GraphBufferPool("cpu", chunk_bytes=2 << 20)
+    decoder_scratch = DecoderScratch.allocate(16, "cpu", sample_rows=4, world_size=1, buffers=pool.cursor())
+    local_logits_ref = StorageWeakRef(decoder_scratch.logits.untyped_storage())
+
+    noop = SimpleNamespace(functional=lambda **kw: None, release_outputs=lambda: None)
+    fake_decoder = SimpleNamespace(
+        functional=lambda **kw: None,
+        scratch=decoder_scratch,
+        residual_output=decoder_scratch.residual,
+        auxiliary=decoder_scratch.hidden,
+        local_logits=decoder_scratch.logits,
+        _runtime=object(),
+        _barrier_runtime=object(),
+        _coordinator=object(),
+    )
+    round_op = object.__new__(PreparedSpeculativeRound)
+    round_op.operations = (noop, (noop,), noop, noop, ())
+    round_op.decoder = fake_decoder
+    round_op.draft = None
+    round_op.absorb = noop
+    round_op.draft_metadata = noop
+    round_op.absorb_metadata = noop
+    round_op.state = SimpleNamespace(functional=lambda **kw: None, _commit=())
+
+    round_op.functional(session=object())
+    assert fake_decoder.scratch is None
+    assert fake_decoder.residual_output is None
+    assert fake_decoder.auxiliary is None
+    assert fake_decoder.local_logits is None
+    assert fake_decoder._runtime is None
+    assert fake_decoder._barrier_runtime is None
+    assert fake_decoder._coordinator is None
+
+    del decoder_scratch, pool
+    gc.collect()
+    assert local_logits_ref.expired()
