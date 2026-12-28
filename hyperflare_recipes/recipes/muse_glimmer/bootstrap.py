@@ -138,14 +138,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.dflash and self.draft_snapshot is None:
             raise ValueError("Muse-Glimmer DFlash-2 requires a resolved draft checkpoint")
-        if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
-            raise ValueError("Muse-Glimmer draft head quantization must be nvfp4 or mxfp8")
-        if self.draft_head_quantization is not None and (
-            not self.dflash
-            or self.parameters.speculation is None
-            or self.parameters.speculation.draft_tokens < 1
-        ):
-            raise ValueError("Muse-Glimmer draft head quantization requires positive learned draft depth")
+        if self.draft_head_quantization is not None and not self.dflash:
+            raise ValueError("Muse-Glimmer draft head quantization requires enabled DFlash-2 speculation")
         _ = self.speculative_round_shapes
 
     @property

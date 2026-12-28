@@ -325,12 +325,14 @@ def test_nvfp4_draft_projection_tensor_fp8_recovers_weight_scale_and_validates(m
     cos = torch.nn.functional.cosine_similarity(deq_uniform.flatten(), ref.flatten(), dim=0).item()
     assert cos > 0.99
     assert abs(deq_uniform.norm().item() / ref.norm().item() - 1.0) < 0.05
-    # Importance-weighted MSE strictly improves over uniform search.
+    # Importance-weighted MSE does not worsen weighted error vs uniform search.
     wmse_u = ((deq_uniform - ref).pow(2) * imp.unsqueeze(0)).mean().item()
     wmse_w = ((deq_weighted - ref).pow(2) * imp.unsqueeze(0)).mean().item()
     assert wmse_w <= wmse_u
 
-    # Negative validation checks: non-64 rows, padded_in_features mismatch, and non-positive scales.
+    # Negative validation checks: unsupported weight type, non-64 rows, and non-positive scales.
+    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight"):
+        nvfp4_draft_projection(SimpleNamespace(out_features=rows, in_features=cols))
     bad_rows = TensorFP8Weight(
         packed=SimpleNamespace(
             values=torch.zeros((32, cols), dtype=torch.float8_e4m3fn),

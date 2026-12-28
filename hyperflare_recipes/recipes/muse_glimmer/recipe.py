@@ -134,6 +134,9 @@ class MuseGlimmerParameters(RecipeParameters):
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         default_method="dflash2",
+        draft_head_help_extra=(
+            " (adds ~721 MiB / world_size persistent VRAM for nvfp4 or ~1.3 GiB / world_size for mxfp8)"
+        ),
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)

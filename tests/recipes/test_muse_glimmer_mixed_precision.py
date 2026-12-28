@@ -515,11 +515,14 @@ def test_draft_head_quantization_parameters_and_wiring_cpu(tmp_path, monkeypatch
     with pytest.raises(UsageError, match="positive learned draft depth"):
         params_no_spec.validate(ParameterContext(recipe=RECIPE, checkpoint=r3_cp, world_size=2, root=params_no_spec))
 
-    # Verify adjust_weights_bytes accounts for the exact per-rank NVFP4 draft head footprint.
+    # Verify adjust_weights_bytes accounts for the exact per-rank NVFP4 and MXFP8 draft head footprint.
     for world in (1, 2):
         base_bytes = RECIPE.weights_bytes(r3_cp, world, RECIPE.parameters)
         nvfp4_bytes = RECIPE.weights_bytes(r3_cp, world, params_nvfp4)
         assert nvfp4_bytes == base_bytes + _draft_head_bytes("nvfp4", world)
+        r2_base_bytes = RECIPE.weights_bytes(r2_cp, world, RECIPE.parameters)
+        mxfp8_bytes = RECIPE.weights_bytes(r2_cp, world, params_mxfp8)
+        assert mxfp8_bytes == r2_base_bytes + _draft_head_bytes("mxfp8", world)
 
     # Verify SpeculativePreparation threads weights.draft_head + "a16" while keeping weights.head untouched.
     seen_dflash: list[tuple[object, str | None]] = []
@@ -551,6 +554,7 @@ def test_draft_head_quantization_parameters_and_wiring_cpu(tmp_path, monkeypatch
         return nvfp4_head
 
     monkeypatch.setattr(vocab_mod, "nvfp4_draft_projection", fake_nvfp4_proj)
+    monkeypatch.setattr(vocab_mod, "nvfp4_draft_head", fake_nvfp4_proj)
     loader = GlimmerLoader.__new__(GlimmerLoader)
     loader.__dict__["quantization"] = {"lm_head": {"quant_algo": "FP8"}}
     loader._sources = {"lm_head.weight_scale": torch.ones(())}
@@ -562,6 +566,47 @@ def test_draft_head_quantization_parameters_and_wiring_cpu(tmp_path, monkeypatch
     )
     assert head_out is fp8_head and draft_out is nvfp4_head
     assert captured["weight"] is fp8_head
+    torch.testing.assert_close(captured["channel_importance"], vocab_mod.norm_channel_importance(draft_norm))
+
+    # Verify BF16 head paths: (a) draft_head_quantization="mxfp8" keeps target BF16 untouched,
+    # and (b) online_mxfp8=True + draft_head_quantization="nvfp4" quantizes draft directly from BF16.
+    bf16_raw = torch.randn((192, 128), dtype=torch.bfloat16)
+    fake_mxfp8_draft = SimpleNamespace(tag="mxfp8_draft_head")
+    fake_mxfp8_target = SimpleNamespace(tag="mxfp8_target_head")
+    draft_mxfp8_calls: list[torch.Tensor] = []
+    target_mxfp8_calls: list[tuple[torch.Tensor, bool]] = []
+
+    monkeypatch.setattr(
+        vocab_mod,
+        "mxfp8_draft_head",
+        lambda tensor, **_kw: (draft_mxfp8_calls.append(tensor), fake_mxfp8_draft)[1],
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.muse_glimmer.weights.quantize_bf16_linear_as_mxfp8",
+        lambda tensor, *, retain_scale_rows=True, **_kw: (
+            target_mxfp8_calls.append((tensor, retain_scale_rows)),
+            fake_mxfp8_target,
+        )[1],
+    )
+    bf16_loader = GlimmerLoader.__new__(GlimmerLoader)
+    bf16_loader.__dict__["quantization"] = {}
+    bf16_loader.linear_format = lambda _prefix: "bfloat16"
+    bf16_loader.load_padded_tensor = lambda *_a, **_kw: bf16_raw
+
+    h_bf16, d_mxfp8 = bf16_loader.load_head_pair(
+        0, 192, 192, online_mxfp8=False, draft_head_quantization="mxfp8"
+    )
+    assert h_bf16 is bf16_raw and d_mxfp8 is fake_mxfp8_draft
+    assert len(draft_mxfp8_calls) == 1 and draft_mxfp8_calls[0] is bf16_raw
+    assert target_mxfp8_calls == []
+
+    captured.clear()
+    h_online, d_nvfp4 = bf16_loader.load_head_pair(
+        0, 192, 192, online_mxfp8=True, draft_head_quantization="nvfp4", draft_norm=draft_norm
+    )
+    assert h_online is fake_mxfp8_target and d_nvfp4 is nvfp4_head
+    assert target_mxfp8_calls == [(bf16_raw, False)]
+    assert captured["weight"] is bf16_raw
     torch.testing.assert_close(captured["channel_importance"], vocab_mod.norm_channel_importance(draft_norm))
 
 
@@ -943,3 +988,75 @@ def test_round3_nvfp4_draft_head_from_tensor_fp8_cuda(tmp_path):
         assert cos > 0.99, f"expected NVFP4 draft head cosine > 0.99, got {cos:.4f}"
         if is_tp2_r1:
             assert torch.equal(out[:, 64:], torch.zeros_like(out[:, 64:]))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@torch.no_grad()
+def test_bf16_head_draft_quantization_mxfp8_and_online_nvfp4_cuda(tmp_path):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.linear import QuantizedProjection
+
+    device = torch.device("cuda:0")
+    vocab, hidden = 192, 256
+    torch.manual_seed(29)
+    head_bf16 = (torch.randn((vocab, hidden), dtype=torch.bfloat16) * 0.25).contiguous()
+    save_file({"lm_head.weight": head_bf16}, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {},
+                }
+            }
+        )
+    )
+    draft_norm = torch.full((hidden,), 2.0, dtype=torch.bfloat16, device=device)
+    draft_norm[[5, 31, 97, 149]] = 8.0
+    manifest = inspect_indexed_checkpoint(tmp_path)
+
+    with GlimmerLoader(manifest, device, prefixes=("lm_head.",)) as loader:
+        target_bf16, draft_mxfp8 = loader.load_head_pair(
+            0, vocab, vocab, online_mxfp8=False, draft_head_quantization="mxfp8"
+        )
+        target_mxfp8, draft_nvfp4 = loader.load_head_pair(
+            0, vocab, vocab, online_mxfp8=True, draft_head_quantization="nvfp4", draft_norm=draft_norm
+        )
+
+    assert isinstance(target_bf16, torch.Tensor) and target_bf16.dtype == torch.bfloat16
+    assert torch.equal(target_bf16.cpu(), head_bf16)
+    assert isinstance(draft_mxfp8, MXFP8LinearWeight)
+    assert projection_activation_mode(draft_mxfp8) == "auto"
+
+    assert isinstance(target_mxfp8, MXFP8LinearWeight)
+    assert isinstance(draft_nvfp4, NVFP4LinearWeight)
+    assert draft_nvfp4.activation_global_scale is None
+    assert projection_activation_mode(draft_nvfp4) == "a16"
+
+    x = (torch.randn((16, hidden), dtype=torch.bfloat16, device=device) * 1.5).contiguous()
+    ref = x.float() @ head_bf16.to(device).float().t()
+    for label, weight, act_mode in (
+        ("mxfp8", draft_mxfp8, "auto"),
+        ("online_nvfp4", draft_nvfp4, "a16"),
+    ):
+        out = torch.full((16, vocab), float("nan"), dtype=torch.bfloat16, device=device)
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            proj = QuantizedProjection(
+                x, weight, out, session=session, name=f"test_bf16_draft_{label}", activation_mode=act_mode
+            )
+            proj(x)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                proj(x)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0).item()
+        assert cos > 0.99, f"expected {label} draft head cosine > 0.99, got {cos:.4f}"

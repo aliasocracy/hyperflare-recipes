@@ -81,7 +81,17 @@
   native per-tensor `FP8` `lm_head` checkpoints (such as
   `original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD` rev `b65c2b7376`,
   qualified at TP2 on SM121 with FP8 KV, vision, and DFlash2 without
-  `--online-mxfp8`) load directly via `TensorFP8Weight`. Each
+  `--online-mxfp8`) load directly via `TensorFP8Weight`. With DFlash2 enabled,
+  opt-in `--draft-head-quantization {nvfp4,mxfp8}` builds a separate quantized
+  proposal head for `PreparedDraft` while keeping target `lm_head` verification
+  untouched (`nvfp4` applies to `BF16`, `MXFP8`, and native per-tensor `FP8`
+  target heads and adds `~721 MiB / world_size` persistent VRAM; `mxfp8` applies
+  to unquantized `BF16` target heads without `--online-mxfp8` and adds
+  `~1.3 GiB / world_size`). `--draft-head-quantization nvfp4` from a native
+  per-tensor `FP8` `lm_head` is verified on SM121 TP2 (unit/CUDA parity,
+  offline real-hidden-state acceptance, and combined-stack exported-core
+  serving); `--draft-head-quantization mxfp8` is unit- and SM121 CUDA-tested
+  but not yet live-served on exported cores. Each
   continuation stores 39 circular sliding windows of 2,048 tokens; the 13
   global NoPE layers use 128-token paged KV storage.
   `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with

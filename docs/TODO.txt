@@ -497,6 +497,17 @@
     discrete SM120/SM103 and isolated TP2 / `--kv-cache-dtype bf16` exports
     pass live serving parity.
 
+[ ] Qualify Muse Glimmer `--draft-head-quantization {nvfp4,mxfp8}` across
+    isolated single-PR exported-core serving (`nvfp4` from `TensorFP8Weight`
+    and `mxfp8` from `BF16` `lm_head`), `tests/components/test_draft_head_cuda.py`
+    with `flare_heliopause --features=qualification`, and discrete SM120/SM103
+    GPUs. CPU contract/CLI tests, SM121 CUDA parity/graph-replay tests for both
+    `nvfp4` and `mxfp8`, isolated `lm_head` ABBA benchmarks, offline
+    real-hidden-state DFlash2 acceptance checks, and combined-stack SM121 TP2
+    `ignition export` + live `flare run` serving (`gb10-tp2-202612282027`) are
+    verified. Close when isolated exported-core serving (`nvfp4` and `mxfp8`),
+    qualification-feature replay tests, and SM120/SM103 runs pass.
+
 [ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
     Muse Glimmer (`muse_glimmer` / `muse-glimmer-1.5-30b-nvfp4`) at two-host
     TP2 and on SM103/SM121 when base Muse Glimmer hardware qualification

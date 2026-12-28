@@ -77,8 +77,6 @@ class ModelWeights:
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
-        if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
-            raise ValueError(f"unsupported Muse-Glimmer draft_head_quantization: {draft_head_quantization!r}")
         if draft_head_quantization is not None and draft_snapshot is None:
             raise ValueError("Muse-Glimmer draft_head_quantization requires a resolved draft checkpoint")
         if draft_snapshot is not None:
