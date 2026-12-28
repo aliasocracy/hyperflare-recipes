@@ -151,7 +151,7 @@ class HyperconnectionScratch:
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, projected=None,
                  block_input=None, lowrank: int = 320, hidden_size: int = 2560,
-                 full_lowrank: int | None = None) -> HyperconnectionScratch:
+                 full_lowrank: int | None = None, buffers=None) -> HyperconnectionScratch:
         if tokens <= 0:
             raise ValueError("hyperconnection token capacity must be positive")
         if hidden_size not in (2048, 2560):
@@ -163,6 +163,8 @@ class HyperconnectionScratch:
             raise ValueError(f"Qwen hyperconnection lowrank must be in {valid_lowranks}")
         residual_width = 4 * hidden_size
         def zeros(width):
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
             return torch.zeros((tokens, width), device=device, dtype=torch.bfloat16)
         normalized = zeros(residual_width)
         projected = zeros((lowrank + 4 + 15) // 16 * 16) if projected is None else projected

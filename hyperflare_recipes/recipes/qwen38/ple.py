@@ -840,13 +840,17 @@ class PLEScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device, *, hidden_size: int = 2560) -> PLEScratch:
+    def allocate(cls, tokens: int, device, *, hidden_size: int = 2560, buffers=None) -> PLEScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("PLE token capacity must be positive")
         residual = 4 * hidden_size
+        def zeros(width: int) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
+            return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
         return cls(
             *(
-                torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
+                zeros(width)
                 for width in (hidden_size, residual, hidden_size, residual, residual, residual, residual)
             )
         )
