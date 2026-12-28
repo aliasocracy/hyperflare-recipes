@@ -904,16 +904,18 @@
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
 
-[ ] Qualify active-SM component wiring (`dense_epilogues`, `megamoe`,
-    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`, and
-    `vocabulary_topk`) under live CUDA Green Context partitions and across
+[ ] Qualify active-SM component and recipe wiring (`dense_epilogues`, `megamoe`,
+    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`,
+    `vocabulary_topk`, `mistral5/decoder.py`, `deepseek41/attention.py`, and
+    `deepseek41/bootstrap.py`) under live CUDA Green Context partitions and across
     SM103, SM120, and multi-GPU TP2 (`test_vocabulary_topk_cuda.py` TP2 cases,
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
-    and exported-core `ignition export` + `flare run` serving), and evaluate
-    whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
-    analogous single-wave SM-relative stage-1 chunk schedule. Close once live
-    Green Context, SM103/SM120, TP2, and
-    exported-core checks pass.
+    and exported-core `ignition export` + `flare run` serving; full Mistral 5
+    and DeepSeek-V4.1 safetensors checkpoints were absent on the GB10 host),
+    and evaluate whether `hyperflare_recipes/components/shortlist_topk.py`
+    benefits from an analogous single-wave SM-relative stage-1 chunk schedule.
+    Close once live Green Context, SM103/SM120, TP2, and exported-core checks
+    pass.
 
 [ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
     `kv_splits` tuning in `hyperflare_recipes/components/tether.py` through Layer-3

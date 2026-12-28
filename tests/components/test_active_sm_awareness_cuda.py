@@ -27,7 +27,12 @@ def test_mistral5_and_deepseek41_dcp_honor_live_active_sm_limit(monkeypatch):
     physical_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
     capped_sms = min(40, max(16, physical_sms - 8))
 
-    with limit_active_sm_count(device, capped_sms):
+    uncapped_reserve = m5_decoder._decoder_moe_reserve_sms(
+        stream_overlap=True, mode="decode", device=device, collective_sms=0
+    )
+    assert uncapped_reserve == max(4, physical_sms // 4)
+
+    with limit_active_sm_count(capped_sms, device=device):
         assert int(get_active_sm_count(device)) == capped_sms
         expected_reserve = max(4, capped_sms // 4)
         assert (
@@ -36,6 +41,8 @@ def test_mistral5_and_deepseek41_dcp_honor_live_active_sm_limit(monkeypatch):
             )
             == expected_reserve
         )
+        if physical_sms >= 20:
+            assert expected_reserve < uncapped_reserve
 
         # Under active SM cap < DCP_A2A_REQUIRED_SMS (64), _kv_gather_runtime must reject DCP A2A.
         ag_called = []
@@ -99,7 +106,7 @@ def test_deepseek41_compressor_dual_tc_under_live_active_sm_limit():
         "norm": torch.randn((512,), dtype=torch.float32, device=device),
     }
 
-    with limit_active_sm_count(device, capped_sms):
+    with limit_active_sm_count(capped_sms, device=device):
         with PreparationSession(device=device, autotune=False, compile_workers=1) as session:
             comp = PreparedCompressor(
                 2, weights, source, metadata, pool, slots,
