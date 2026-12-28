@@ -1774,3 +1774,43 @@ def test_lookup_a2a_chunk_nvfp4_contig_all_heads_cuda_parity(
     )
     torch.cuda.synchronize()
     assert torch.equal(out_gpu.cpu(), ref)
+
+
+def test_nvfp4_mixed_sm103_host_non_exl3_filters_viable_world_sizes_and_row_shard_probe() -> None:
+    """Non-EXL3 checkpoints with --engram-quantization nvfp4 on mixed SM103 + SM120/SM121 hosts
+    must apply planning.fit viable-subset filtering and exempt single-GPU SM103 probes under
+    --row-shard-prefill so automatic selection picks the eligible SM120/SM121 GPUs."""
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.deepseek41 import recipe
+    from ignition import planning
+
+    stock_ckpt = recipe.RECIPE.checkpoints[0]
+    assert not recipe._is_exl3_checkpoint(stock_ckpt)
+
+    # 4x SM120 (85 GiB free each) + 1x SM103 (280 GiB free): TP3 cannot fit the ~330 GiB stock
+    # resident weights on 3x 85 GiB SM120 GPUs, so viable-subset filtering must skip TP3 and
+    # select TP4 on the four SM120 GPUs instead of raising UsageError.
+    mixed_sm120 = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 96 << 30, 85 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 96 << 30, 85 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 96 << 30, 85 << 30, (12, 0)),
+        planning.Gpu(3, "RTX PRO 6000", "GPU-3", 96 << 30, 85 << 30, (12, 0)),
+        planning.Gpu(4, "B300", "GPU-4", 288 << 30, 280 << 30, (10, 3)),
+    )
+    params_nvfp4 = replace(recipe.RECIPE.parameters, engram_quantization="nvfp4")
+    plan_sm120 = planning.plan(recipe.RECIPE, stock_ckpt, mixed_sm120, parameters=params_nvfp4, reserve_bytes=0)
+    assert len(plan_sm120.gpus) == 4
+    assert all(gpu.capability == (12, 0) for gpu in plan_sm120.gpus)
+
+    # Same mixed SM120 + SM103 host with --engram-quantization nvfp4 --row-shard-prefill on a
+    # non-EXL3 checkpoint must exempt the single-GPU SM103 probe and select the 4x SM120 GPUs.
+    params_rs = replace(
+        recipe.RECIPE.parameters,
+        row_shard_prefill=True,
+        max_concurrency=4,
+        engram_quantization="nvfp4",
+    )
+    plan_rs = planning.plan(recipe.RECIPE, stock_ckpt, mixed_sm120, parameters=params_rs, reserve_bytes=0)
+    assert len(plan_rs.gpus) == 4
+    assert all(gpu.capability == (12, 0) for gpu in plan_rs.gpus)

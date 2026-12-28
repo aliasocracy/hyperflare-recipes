@@ -538,6 +538,39 @@ class DeepSeek41Parameters(RecipeParameters):
             decode=replace(policy.decode, overlap_host_embed=False),
         )
 
+    def _filter_mixed_sm103_world_sizes(
+        self,
+        context: ParameterContext,
+        sizes: tuple[int, ...],
+        eligible_gpus: tuple[object, ...],
+    ) -> tuple[int, ...]:
+        # On mixed SM103 + SM120/SM121 hosts, cap automatic world sizes to the eligible
+        # non-SM103 devices and skip smaller sizes that cannot fit on any eligible subset
+        # so Ignition does not fall back to mixing an SM103 device into a smaller group.
+        sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
+        if context.recipe is not None and context.checkpoint is not None:
+            viable: list[int] = []
+            for size in sizes:
+                fitting_count = 0
+                for gpu in eligible_gpus:
+                    try:
+                        if planning.fit(
+                            context.recipe,
+                            context.checkpoint,
+                            (gpu,) * size,
+                            parameters=self,
+                            explicit_flags=context.explicit_flags,
+                        ).fits:
+                            fitting_count += 1
+                            if fitting_count >= size:
+                                viable.append(size)
+                                break
+                    except UsageError:
+                        continue
+            if viable:
+                sizes = tuple(viable)
+        return sizes
+
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
@@ -553,31 +586,7 @@ class DeepSeek41Parameters(RecipeParameters):
                         "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
                     )
                 if len(eligible_gpus) < len(context.gpus):
-                    # On mixed SM103 + SM120/SM121 hosts, cap automatic world sizes to the eligible
-                    # non-SM103 devices and skip smaller sizes that cannot fit on any eligible subset
-                    # so Ignition does not fall back to mixing an SM103 device into a smaller group.
-                    sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
-                    if context.recipe is not None and context.checkpoint is not None:
-                        viable: list[int] = []
-                        for size in sizes:
-                            fitting_count = 0
-                            for gpu in eligible_gpus:
-                                try:
-                                    if planning.fit(
-                                        context.recipe,
-                                        context.checkpoint,
-                                        (gpu,) * size,
-                                        parameters=self,
-                                        explicit_flags=context.explicit_flags,
-                                    ).fits:
-                                        fitting_count += 1
-                                        if fitting_count >= size:
-                                            viable.append(size)
-                                            break
-                                except UsageError:
-                                    continue
-                        if viable:
-                            sizes = tuple(viable)
+                    sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
         if not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
@@ -591,7 +600,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     "(not the SM103 reference path)"
                 )
             if len(eligible_gpus) < len(context.gpus):
-                sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
+                sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -774,7 +783,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     )
             if (
                 any(gpu.capability == (10, 3) for gpu in context.gpus)
-                and not (_is_exl3_checkpoint(context.checkpoint) and self._is_single_gpu_probe(context.gpus))
+                and not ((_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4") and self._is_single_gpu_probe(context.gpus))
             ):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
