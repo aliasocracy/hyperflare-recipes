@@ -374,7 +374,8 @@ def test_decode_fusion_policy_persistent_decode_defaults_and_validation():
     assert pol_tp4.decode.persistent_decode_max_tokens == 128
     assert pol_tp4.decode.persistent_decode_wire_mode == "bf16"
 
-    # TrellisMX resident (TP=1/2/3/4) on SM120 -> enabled; on SM121 -> disabled until tested!
+    # TrellisMX resident: SM120 enables TP=1..4 up to 128 tokens; SM121 enables TP=1 SmallM
+    # (max_tokens=16) and keeps multi-GPU PCIe TP>1 disabled.
     for ws in (1, 2, 3, 4):
         pol_tmx = DeepSeek41TP3Policy.resolve(
             world_size=ws,
@@ -383,6 +384,8 @@ def test_decode_fusion_policy_persistent_decode_defaults_and_validation():
             tiered_offload=False,
         )
         assert pol_tmx.decode.persistent_decode is True
+        assert pol_tmx.decode.persistent_decode_max_tokens == 128
+        assert pol_tmx.decode.persistent_decode_wire_mode == "bf16"
 
         pol_tmx_sm121 = DeepSeek41TP3Policy.resolve(
             world_size=ws,
@@ -391,7 +394,13 @@ def test_decode_fusion_policy_persistent_decode_defaults_and_validation():
             tiered_offload=False,
             is_sm121=True,
         )
-        assert pol_tmx_sm121.decode.persistent_decode is False
+        if ws == 1:
+            assert pol_tmx_sm121.decode.persistent_decode is True
+            assert pol_tmx_sm121.decode.persistent_decode_max_tokens == 16
+            assert pol_tmx_sm121.decode.persistent_decode_wire_mode == "bf16"
+        else:
+            assert pol_tmx_sm121.decode.persistent_decode is False
+            assert pol_tmx_sm121.decode.persistent_decode_max_tokens == 16
 
     # TrellisMX offload, SM103, RoCE, tiered offload, and conservative baseline -> disabled.
     pol_tmx_offload = DeepSeek41TP3Policy.resolve(
@@ -596,6 +605,20 @@ def test_inspect_persistent_decode_layer_fail_closed_guards(monkeypatch):
     assert res_tmx is not None and res_tmx[0].backend == "trellismx_p8" and res_tmx[2] is fake_tmx_att
     assert supported_calls[-1]["backend"] == "trellismx_p8"
     assert supported_calls[-1]["max_tokens"] == 16
+
+    # SM121 TP=1 resident TrellisMX policy caps persistent_decode to SmallM (max_tokens=16).
+    pol_sm121_tp1 = DeepSeek41TP3Policy.resolve(
+        world_size=1,
+        prefill_chunk_size=16384,
+        trellismx=True,
+        tiered_offload=False,
+        is_sm121=True,
+    )
+    sm121_cap = pol_sm121_tp1.decode.persistent_decode_max_tokens
+    assert sm121_cap == 16
+    assert inspect_persistent_decode_layer(base_w, **{**common, "tokens": 16, "max_tokens_cap": sm121_cap}) is not None
+    assert inspect_persistent_decode_layer(base_w, **{**common, "tokens": 17, "max_tokens_cap": sm121_cap}) is None
+    assert inspect_persistent_decode_layer(base_w, **{**common, "tokens": 32, "max_tokens_cap": sm121_cap}) is None
 
     # Expert count mismatch on TrellisMX attachment -> fails closed.
     bad_tmx_att = SimpleNamespace(contract=SimpleNamespace(intermediate_size=1152, num_experts=16))

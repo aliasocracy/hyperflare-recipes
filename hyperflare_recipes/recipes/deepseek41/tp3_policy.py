@@ -1387,8 +1387,8 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                persistent_decode=not is_sm121,
-                persistent_decode_max_tokens=128,
+                persistent_decode=(not is_sm121) or (world == 1),
+                persistent_decode_max_tokens=16 if is_sm121 else 128,
                 persistent_decode_wire_mode="bf16",
             )
             return cls(
