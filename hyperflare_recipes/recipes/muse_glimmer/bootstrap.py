@@ -100,6 +100,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.enabled
 
     @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -228,6 +232,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         steering_sidecar=config.steering_sidecar,
         expected_steering_sha256=config.expected_steering_sha256,
         online_mxfp8=config.online_mxfp8,
+        draft_body_quantization=config.draft_body_quantization,
     )
     steering_sha256 = None if weights.steering is None else weights.steering.sha256.hex()
     del manifest
@@ -310,6 +315,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
                     **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
                     **({"online_mxfp8": True} if config.online_mxfp8 else {}),
+                    **(
+                        {"draft_body_quantization": config.draft_body_quantization}
+                        if config.draft_body_quantization is not None
+                        else {}
+                    ),
                     **({"steering_sidecar_sha256": steering_sha256} if steering_sha256 is not None else {}),
                 ),
                 sort_keys=True,
@@ -407,6 +417,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 embedding_runtime=embedding_collective,
+                replicated_convolutions=config.draft_body_quantization == "nvfp4",
                 coordinator=coordinator,
                 verification_width=max(config.speculative_widths),
                 block_size=weights.config.draft.block_size,

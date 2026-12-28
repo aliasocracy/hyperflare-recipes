@@ -234,16 +234,17 @@ class PreparedGroupedConvolution:
             self.project = UnquantizedProjection(source, proj_weight, local,
                                                  session=session, name=name + ".coefficients")
         else:
-            from b12x.gemm.blockscaled import NVFP4LinearWeight
+            from hyperflare_recipes.components.linear import projection_activation_mode
 
-            act_mode = (
-                "a16"
-                if isinstance(proj_weight, NVFP4LinearWeight) and proj_weight.activation_global_scale is None
-                else "auto"
+            self.project = prepare_projection(
+                source,
+                proj_weight,
+                local,
+                session=session,
+                name=name + ".coefficients",
+                activation_mode=projection_activation_mode(proj_weight),
+                workspace=workspace,
             )
-            self.project = prepare_projection(source, proj_weight, local,
-                                              session=session, name=name + ".coefficients",
-                                              activation_mode=act_mode, workspace=workspace)
         self._functional_layout = None
 
     def functional(self, *, session):

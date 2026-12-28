@@ -139,6 +139,23 @@ def slice_linear_weight_rows(weight, row_start: int, row_end: int):
     )
 
 
+def projection_activation_mode(weight) -> str:
+    """Use A16 activations for uncalibrated W4A16 NVFP4 weights and auto for calibrated/MXFP8 weights."""
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from .weights import GroupedLinearWeights
+
+    if isinstance(weight, GroupedLinearWeights):
+        if any(
+            isinstance(part, NVFP4LinearWeight) and part.activation_global_scale is None
+            for part in weight.parts
+        ):
+            return "a16"
+        return "auto"
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
+
+
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
                        bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""

@@ -103,10 +103,16 @@
   `1024`, `4096`, and `16384` (up to 4 images of 4,096 merged tokens per
   request). Pass `--language-model-only` to omit the vision encoder and arena.
 - **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
-  5-layer `W4A16_NVFP4` DFlash2 draft (resolved from a co-located `assistant/`
-  directory when present, otherwise downloaded at its pinned revision) tapping
-  layers 1/13/25/37/49 with 2,048-token FP8 sliding windows; defaults to 7 draft
-  tokens (up to 15), 64 packed target rows, and 16 speculative graphs.
+  5-layer `W4A16_NVFP4` or unquantized `BF16` DFlash2 draft (resolved from a
+  co-located `assistant/` directory when present, otherwise downloaded at its
+  pinned `W4A16_NVFP4` revision) tapping layers 1/13/25/37/49 with 2,048-token
+  FP8 sliding windows; defaults to 7 draft tokens (up to 15), 64 packed target
+  rows, and 16 speculative graphs. Checkpoint precision (including TP-sharded
+  BF16 grouped-convolution projections) is preserved by default; passing
+  `--draft-body-quantization nvfp4` online MSE-NVFP4 quantizes unquantized BF16
+  draft linear layers and replicates NVFP4-quantized grouped-convolution
+  projections across ranks (62.3 MB/rank across all 10 convs, eliminating the
+  10 per-round TP2 conv AllGathers).
 - **Template and reasoning:** Applies
   `hyperflare_recipes/recipes/muse_glimmer/assets/chat_template.patch.json`;
   supports recipient headers (`self` reasoning, `commentary`/`user` content),

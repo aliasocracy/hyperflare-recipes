@@ -72,6 +72,7 @@ class ModelWeights:
         steering_sidecar: str | Path | None = None,
         expected_steering_sha256: str | None = None,
         online_mxfp8: bool = False,
+        draft_body_quantization: str | None = None,
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
@@ -108,7 +109,14 @@ class ModelWeights:
         if draft_snapshot is not None:
             from .draft_weights import load_draft
             with transient_storage_context(core_storage):
-                draft = load_draft(draft_snapshot, config.draft, device, shard, progress=progress)
+                draft = load_draft(
+                    draft_snapshot,
+                    config.draft,
+                    device,
+                    shard,
+                    progress=progress,
+                    draft_body_quantization=draft_body_quantization,
+                )
         vision_weights = None
         if vision:
             from .vision import VisionWeights

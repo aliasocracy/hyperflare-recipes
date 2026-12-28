@@ -36,22 +36,12 @@ from hyperflare_recipes.components.shortlist_topk import (
 )
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
+from hyperflare_recipes.components.linear import (
+    projection_activation_mode as _projection_activation_mode,
+)
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.weights import GroupedLinearWeights
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
-
-
-def _projection_activation_mode(weight) -> str:
-    """Use A16 activations for W4A16 NVFP4 projections that lack an activation global scale."""
-    from b12x.gemm.blockscaled import NVFP4LinearWeight
-
-    if isinstance(weight, GroupedLinearWeights):
-        if any(isinstance(part, NVFP4LinearWeight) and part.activation_global_scale is None for part in weight.parts):
-            return "a16"
-        return "auto"
-    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
-        return "a16"
-    return "auto"
 
 PAGE_TOKENS = 128
 

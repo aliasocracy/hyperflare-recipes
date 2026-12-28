@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU contract and SM121 CUDA parity tests for Muse-Glimmer norm/MLP fusions, compact sparse verify, TP conv sharding, and VisionScratch aliasing."""
+"""CPU contract and SM121 CUDA parity tests for Muse-Glimmer norm/MLP fusions, compact sparse verify, DFlash-2 draft quantization/conv wiring, and VisionScratch aliasing."""
 
 from __future__ import annotations
 
@@ -1263,7 +1263,10 @@ def test_bf16_draft_config_and_metadata_validation_cpu():
 
 def test_grouped_conv_a16_activation_and_replicated_dflash_wiring_cpu(monkeypatch):
     from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+    from hyperflare_recipes.components import dflash2 as dflash2_mod
     from hyperflare_recipes.components import grouped_convolution as gc_mod
+    from hyperflare_recipes.components.linear import projection_activation_mode
+    from hyperflare_recipes.components.weights import GroupedLinearWeights
     from hyperflare_recipes.recipes.muse_glimmer.draft_config import DraftConfig
 
     seen_proj: list[dict] = []
@@ -1281,6 +1284,15 @@ def test_grouped_conv_a16_activation_and_replicated_dflash_wiring_cpu(monkeypatc
     cal_nvfp4 = NVFP4LinearWeight.__new__(NVFP4LinearWeight)
     object.__setattr__(cal_nvfp4, "activation_global_scale", torch.ones(1))
     mxfp8_w = MXFP8LinearWeight.__new__(MXFP8LinearWeight)
+    grouped_uncal = GroupedLinearWeights((cal_nvfp4, uncal_nvfp4), (16, 16))
+    grouped_cal = GroupedLinearWeights((cal_nvfp4, mxfp8_w), (16, 16))
+
+    assert projection_activation_mode(uncal_nvfp4) == "a16"
+    assert projection_activation_mode(cal_nvfp4) == "auto"
+    assert projection_activation_mode(mxfp8_w) == "auto"
+    assert projection_activation_mode(grouped_uncal) == "a16"
+    assert projection_activation_mode(grouped_cal) == "auto"
+    assert projection_activation_mode(torch.empty((4, 4), dtype=torch.bfloat16)) == "auto"
 
     for w, expected_mode in ((uncal_nvfp4, "a16"), (cal_nvfp4, "auto"), (mxfp8_w, "auto")):
         seen_proj.clear()
@@ -1298,8 +1310,7 @@ def test_grouped_conv_a16_activation_and_replicated_dflash_wiring_cpu(monkeypatc
         assert seen_proj[0]["activation_mode"] == expected_mode
         assert seen_proj[0]["workspace"] == "ws-sentinel"
 
-    # Verify SpeculativePreparation disables convolution_runtime when conv projection is replicated (1664 rows)
-    # and enables it when conv projection is TP2-sharded (832 rows).
+    # Verify SpeculativePreparation drives convolution_runtime explicitly from replicated_convolutions.
     seen_conv_rt: list[object] = []
 
     def fake_dflash_init(self, *args, **kwargs):
@@ -1309,22 +1320,137 @@ def test_grouped_conv_a16_activation_and_replicated_dflash_wiring_cpu(monkeypatc
     target = SimpleNamespace(hidden=6656, vocabulary=202048, layers=52)
     draft_cfg = DraftConfig.from_dict(_bf16_draft_config_dict(), target)
     sentinel_rt = object()
-
-    replicated_proj = SimpleNamespace(out_features=1664)
-    sharded_proj = SimpleNamespace(out_features=832)
-    for proj, expected_rt in ((replicated_proj, None), (sharded_proj, sentinel_rt)):
+    w = SimpleNamespace(
+        embedding=None,
+        head=torch.empty((4, 4), dtype=torch.bfloat16),
+        draft=SimpleNamespace(layers=()),
+        config=SimpleNamespace(vocabulary=202048, draft=draft_cfg),
+    )
+    for replicated, expected_rt in ((False, sentinel_rt), (True, None)):
         seen_conv_rt.clear()
-        w = SimpleNamespace(
-            embedding=None,
-            head=torch.empty((4, 4), dtype=torch.bfloat16),
-            draft=SimpleNamespace(layers=(SimpleNamespace(attention_conv={"projection": proj}),)),
-            config=SimpleNamespace(vocabulary=202048, draft=draft_cfg),
+        glimmer_dflash.SpeculativePreparation(
+            w,
+            None,
+            None,
+            None,
+            None,
+            embedding_runtime=sentinel_rt,
+            replicated_convolutions=replicated,
         )
-        glimmer_dflash.SpeculativePreparation(w, None, None, None, None, embedding_runtime=sentinel_rt)
         assert seen_conv_rt == [expected_rt]
 
+    # Verify PreparedDraft forwards workspace into PreparedGroupedConvolution.
+    conv_workspaces: list[object] = []
 
-def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
+    class _FakeConv:
+        def __init__(self, *args, **kwargs):
+            conv_workspaces.append(kwargs.get("workspace"))
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeOp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dflash2_mod, "PreparedGroupedConvolution", _FakeConv)
+    monkeypatch.setattr(dflash2_mod, "PreparedShardedEmbedding", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "PreparedMLP", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "PreparedAllReduce", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "PreparedVocabularyProjection", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "PreparedChunkedAllGather", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "PreparedCandidateSelector", _FakeOp)
+    monkeypatch.setattr(dflash2_mod, "_norm", lambda weight, eps: weight)
+    monkeypatch.setattr(dflash2_mod, "conv_geometry", lambda cfg: (2, 16))
+    monkeypatch.setattr(dflash2_mod, "_inverse", lambda attn, device: torch.zeros((4,), dtype=torch.float32))
+    ws_sentinel = object()
+    fake_layer = SimpleNamespace(
+        attention_conv={"base": base, "projection": uncal_nvfp4},
+        mlp_conv={"base": base, "projection": uncal_nvfp4},
+        input_norm=torch.ones(128, dtype=torch.bfloat16),
+        post_attention_norm=torch.ones(128, dtype=torch.bfloat16),
+        mlp=SimpleNamespace(gate_up=uncal_nvfp4, down=uncal_nvfp4),
+    )
+    fake_weights = SimpleNamespace(
+        config=SimpleNamespace(
+            draft=SimpleNamespace(
+                attention=SimpleNamespace(),
+                text={"rms_norm_eps": 1e-5, "dflash_config": {"selector_top_k": 16}},
+            )
+        ),
+        shard=TensorParallelShard(0, 1),
+        draft=SimpleNamespace(
+            layers=(fake_layer,),
+            norm=torch.ones(128, dtype=torch.bfloat16),
+            selector={
+                "projection": torch.zeros((16, 128), dtype=torch.bfloat16),
+                "predecessor": torch.zeros((32, 16), dtype=torch.bfloat16),
+                "successor": torch.zeros((32, 16), dtype=torch.bfloat16),
+            },
+        ),
+    )
+    fake_templates = SimpleNamespace(
+        local_embedding=torch.zeros((16, 128), dtype=torch.bfloat16),
+        embedding=torch.zeros((16, 128), dtype=torch.bfloat16),
+        normalized=torch.zeros((16, 128), dtype=torch.bfloat16),
+        hidden=torch.zeros((16, 128), dtype=torch.bfloat16),
+        convolution={"before": torch.zeros((16, 128), dtype=torch.bfloat16)},
+        mlp=SimpleNamespace(
+            gate_up=torch.zeros((16, 256), dtype=torch.bfloat16),
+            intermediate=torch.zeros((16, 128), dtype=torch.bfloat16),
+            output=torch.zeros((16, 128), dtype=torch.bfloat16),
+        ),
+        output=torch.zeros((16, 128), dtype=torch.bfloat16),
+        local_logits=torch.zeros((16, 32), dtype=torch.bfloat16),
+        gathered_logits=torch.zeros((16, 32), dtype=torch.bfloat16),
+        logits=torch.zeros((16, 32), dtype=torch.float32),
+        shortlist=torch.zeros((16, 16), dtype=torch.int32),
+    )
+    fake_scratch = SimpleNamespace(
+        tokens=16,
+        block_size=16,
+        vocabulary_size=32,
+        local_vocabulary_size=32,
+        hidden_size=128,
+    )
+    fake_metadata = SimpleNamespace(
+        starts=torch.zeros((1,), dtype=torch.int32),
+        token_ids=torch.zeros((16,), dtype=torch.int32),
+        live_counts=torch.zeros((2,), dtype=torch.int32),
+    )
+    dflash2_mod.PreparedDraft(
+        fake_weights,
+        fake_scratch,
+        fake_metadata,
+        None,
+        runtime=None,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
+        coordinator=None,
+        session=None,
+        name="draft_ws",
+        workspace=ws_sentinel,
+        embedding=torch.zeros((32, 128), dtype=torch.bfloat16),
+        head=torch.zeros((32, 128), dtype=torch.bfloat16),
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+        templates=fake_templates,
+        attention_factory=lambda *a, **kw: _FakeOp(),
+    )
+    assert conv_workspaces == [ws_sentinel, ws_sentinel]
+
+
+@pytest.mark.parametrize("is_nvfp4", [False, True])
+@pytest.mark.parametrize("draft_body_quantization", [None, "nvfp4"])
+def test_load_draft_checkpoint_precision_and_opt_in_nvfp4_cpu(
+    monkeypatch,
+    is_nvfp4: bool,
+    draft_body_quantization: str | None,
+):
+    from hyperflare_recipes.components.weights import GroupedLinearWeights
     from hyperflare_recipes.recipes.muse_glimmer import draft_weights as dw
 
     # Use a compact 1-layer geometry that preserves exact Muse-Glimmer alignment invariants (TP2).
@@ -1350,7 +1476,7 @@ def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
         text=compact_text,
         layers=1,
         target_layers=(0, 1),
-        is_nvfp4=False,
+        is_nvfp4=is_nvfp4,
         validate_shard=lambda shard: None,
     )
 
@@ -1378,6 +1504,23 @@ def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
         def __exit__(self, *exc):
             return False
 
+        def load_linear(self, prefix, *, rows=None, columns=None):
+            shape_map = {
+                "fc": (256, 512),
+                "layers.0.self_attn.o_proj": (256, 256),
+                "layers.0.mlp.down_proj": (256, 256),
+            }
+            out_f, in_f = shape_map[prefix]
+            if rows is not None:
+                out_f = rows[1] - rows[0]
+            if columns is not None:
+                in_f = columns[1] - columns[0]
+            return SimpleNamespace(kind="ckpt_nvfp4", out_features=out_f, in_features=in_f)
+
+        def load_linear_group(self, prefixes, *, row_ranges):
+            out_f = sum(hi - lo for lo, hi in row_ranges)
+            return SimpleNamespace(kind="ckpt_nvfp4_group", out_features=out_f, in_features=256)
+
         def load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
             temp_calls.append((name, temporary))
             shape_map = {
@@ -1404,24 +1547,127 @@ def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
     monkeypatch.setattr(dw, "validate_metadata", lambda manifest, config: None)
     monkeypatch.setattr(dw, "DirectWeightLoader", _FakeLoader)
     monkeypatch.setattr(dw, "nvfp4_draft_projection", fake_nvfp4)
+    monkeypatch.setattr(dw, "persistent_cat", lambda parts: torch.cat(list(parts), dim=0))
 
-    loaded = dw.load_draft("dummy", cfg, "cpu", TensorParallelShard(1, 2))
-    # Verify TP2 sharded dense projections AND replicated (64, 256) conv projections.
-    assert loaded.projection.out_features == 128 and loaded.projection.in_features == 512
-    assert loaded.layers[0].qkv.out_features == 256  # 128 q + 64 k + 64 v
-    assert loaded.context_kv.widths == (128,)  # 64 k + 64 v
-    assert loaded.layers[0].output.out_features == 256 and loaded.layers[0].output.in_features == 128
-    assert loaded.layers[0].mlp.gate_up.out_features == 256
-    assert loaded.layers[0].mlp.down.out_features == 256 and loaded.layers[0].mlp.down.in_features == 128
-    # Both conv projections are replicated full 64 rows (not 32) and quantized to NVFP4.
-    assert loaded.layers[0].attention_conv["projection"].out_features == 64
-    assert loaded.layers[0].mlp_conv["projection"].out_features == 64
-    # Every BF16 matrix loaded for online quantization used temporary=True; base_kernel stayed persistent.
-    for name, is_temp in temp_calls:
-        if name.endswith(".base_kernel"):
-            assert is_temp is False
+    loaded = dw.load_draft(
+        "dummy",
+        cfg,
+        "cpu",
+        TensorParallelShard(1, 2),
+        draft_body_quantization=draft_body_quantization,
+    )
+    if draft_body_quantization is None:
+        # Checkpoint precision preserved: conv projections stay TP2-sharded BF16 (32 rows), zero online NVFP4.
+        assert isinstance(loaded.layers[0].attention_conv["projection"], torch.Tensor)
+        assert loaded.layers[0].attention_conv["projection"].shape == (32, 256)
+        assert isinstance(loaded.layers[0].mlp_conv["projection"], torch.Tensor)
+        assert loaded.layers[0].mlp_conv["projection"].shape == (32, 256)
+        assert quantized_shapes == []
+        if is_nvfp4:
+            assert loaded.projection.kind == "ckpt_nvfp4"
+            assert isinstance(loaded.context_kv, GroupedLinearWeights)
         else:
-            assert is_temp is True
+            assert isinstance(loaded.projection, torch.Tensor) and loaded.projection.shape == (128, 512)
+            assert isinstance(loaded.layers[0].qkv, torch.Tensor) and loaded.layers[0].qkv.shape == (256, 256)
+            assert isinstance(loaded.context_kv, torch.Tensor) and loaded.context_kv.shape == (128, 256)
+            assert isinstance(loaded.layers[0].output, torch.Tensor) and loaded.layers[0].output.shape == (256, 128)
+            assert isinstance(loaded.layers[0].mlp.gate_up, torch.Tensor) and loaded.layers[0].mlp.gate_up.shape == (256, 256)
+            assert isinstance(loaded.layers[0].mlp.down, torch.Tensor) and loaded.layers[0].mlp.down.shape == (256, 128)
+    else:
+        # Opt-in NVFP4: both conv projections are replicated full 64 rows and quantized via temporary=True.
+        assert loaded.layers[0].attention_conv["projection"].kind == "nvfp4"
+        assert loaded.layers[0].attention_conv["projection"].out_features == 64
+        assert loaded.layers[0].mlp_conv["projection"].kind == "nvfp4"
+        assert loaded.layers[0].mlp_conv["projection"].out_features == 64
+        assert isinstance(loaded.context_kv, GroupedLinearWeights)
+        if is_nvfp4:
+            assert loaded.projection.kind == "ckpt_nvfp4"
+            assert quantized_shapes == [(64, 256), (64, 256)]
+        else:
+            assert loaded.projection.kind == "nvfp4" and loaded.projection.out_features == 128
+            assert loaded.layers[0].qkv.out_features == 256
+            assert loaded.context_kv.widths == (128,)
+            assert loaded.layers[0].output.out_features == 256 and loaded.layers[0].output.in_features == 128
+            assert loaded.layers[0].mlp.gate_up.out_features == 256
+            assert loaded.layers[0].mlp.down.out_features == 256 and loaded.layers[0].mlp.down.in_features == 128
+            for name, is_temp in temp_calls:
+                assert is_temp is (not name.endswith(".base_kernel"))
+
+    with pytest.raises(ValueError, match="draft_body_quantization"):
+        dw.load_draft("dummy", cfg, "cpu", TensorParallelShard(0, 1), draft_body_quantization="mxfp8")
+
+
+def test_draft_body_quantization_parameters_weights_bytes_and_manifest_cpu(tmp_path):
+    from dataclasses import replace
+    import json
+
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, ParameterScope
+    from hyperflare_recipes.recipes.muse_glimmer.recipe import (
+        MuseGlimmerCheckpoint,
+        RECIPE,
+        _BF16_CONV_BYTES,
+        _BF16_DRAFT_DENSE_DELTA,
+        _REPLICATED_NVFP4_CONV_BYTES,
+        inspect_replacement,
+    )
+    from tests.recipes.test_muse_glimmer_mixed_precision import _base_config
+
+    base_cp = RECIPE.checkpoints[0]
+    base_params = RECIPE.parameters
+    assert base_params.draft_quantization.draft_body_quantization is None
+
+    nvfp4_params = replace(
+        base_params,
+        draft_quantization=replace(base_params.draft_quantization, draft_body_quantization="nvfp4"),
+    )
+    ctx_default = ParameterContext(recipe=RECIPE, checkpoint=base_cp, world_size=2, root=base_params)
+    ctx_nvfp4 = ParameterContext(recipe=RECIPE, checkpoint=base_cp, world_size=2, root=nvfp4_params)
+    base_params.validate(ctx_default)
+    nvfp4_params.validate(ctx_nvfp4)
+
+    default_manifest = dict((k, (scope, val)) for k, scope, val in base_params.manifest_parameters(ctx_default))
+    nvfp4_manifest = dict((k, (scope, val)) for k, scope, val in nvfp4_params.manifest_parameters(ctx_nvfp4))
+    assert "speculation.draft_body_quantization" not in default_manifest
+    assert nvfp4_manifest["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "nvfp4")
+    assert nvfp4_params.draft_quantization.reproduction_args(ctx_nvfp4) == ["--draft-body-quantization", "nvfp4"]
+    assert ["--draft-body-quantization", "nvfp4"] == [
+        arg for arg in nvfp4_params.reproduction_args(ctx_nvfp4) if arg in ("--draft-body-quantization", "nvfp4")
+    ]
+
+    # Reject --draft-body-quantization without speculation.
+    no_spec = replace(nvfp4_params, speculation=None)
+    ctx_no_spec = ParameterContext(recipe=RECIPE, checkpoint=base_cp, world_size=2, root=no_spec)
+    with pytest.raises(UsageError, match="draft body quantization requires"):
+        no_spec.validate(ctx_no_spec)
+
+    # Verify adjust_weights_bytes on pinned W4A16_NVFP4 assistant (TP1 and TP2).
+    for world in (1, 2):
+        expected_delta = _REPLICATED_NVFP4_CONV_BYTES - _BF16_CONV_BYTES // world
+        assert RECIPE.weights_bytes(base_cp, world, nvfp4_params) == (
+            RECIPE.weights_bytes(base_cp, world, base_params) + expected_delta
+        )
+
+    # Verify inspect_replacement detects embedded BF16 assistant and adjust_weights_bytes subtracts dense + conv deltas.
+    snap = tmp_path / "bf16_assist_snap"
+    (snap / "assistant").mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps(_base_config(mixed_qad=False, lm_head_mode="w4a16", kv_algo=None)))
+    (snap / "assistant" / "config.json").write_text(json.dumps(_bf16_draft_config_dict()))
+    bf16_cp = inspect_replacement(snap, base_cp)
+    assert isinstance(bf16_cp, MuseGlimmerCheckpoint)
+    assert bf16_cp.bf16_draft is True
+    assert bf16_cp.draft_bytes == base_cp.draft_bytes + _BF16_DRAFT_DENSE_DELTA
+    assert bf16_cp.device_bytes == base_cp.device_bytes + _BF16_DRAFT_DENSE_DELTA
+    for world in (1, 2):
+        expected_delta = (_REPLICATED_NVFP4_CONV_BYTES - _BF16_CONV_BYTES // world) - (
+            _BF16_DRAFT_DENSE_DELTA // world
+        )
+        assert RECIPE.weights_bytes(bf16_cp, world, nvfp4_params) == (
+            RECIPE.weights_bytes(bf16_cp, world, base_params) + expected_delta
+        )
+        assert RECIPE.weights_bytes(bf16_cp, world, nvfp4_params) == RECIPE.weights_bytes(
+            base_cp, world, nvfp4_params
+        )
 
 
 @pytest.mark.skipif(
@@ -1431,9 +1677,10 @@ def test_load_draft_bf16_online_nvfp4_and_replicated_conv_cpu(monkeypatch):
 @torch.no_grad()
 def test_nvfp4_grouped_conv_projection_parity_and_cudagraph_cuda():
     from b12x.gemm.blockscaled import NVFP4LinearWeight
-    from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
     from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     device = torch.device("cuda:0")
     tokens, hidden, block_size, group_size = 16, 256, 16, 16
@@ -1446,26 +1693,53 @@ def test_nvfp4_grouped_conv_projection_parity_and_cudagraph_cuda():
     assert isinstance(proj_nvfp4, NVFP4LinearWeight)
     assert proj_nvfp4.activation_global_scale is None
 
-    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="test-muse-glimmer-nvfp4-conv",
+        workload_schema="muse_glimmer",
+        numerical_policy="default",
+        autotune_effort="off",
+        compile_workers=1,
+        native_dense_activations=True,
+    ) as session:
+        arena = ScratchArena(device, overlap=False)
+        session.register_scratch(arena)
         ref_conv = PreparedGroupedConvolution(
-            source, {"base": base, "projection": proj_bf16},
-            block_size=block_size, group_size=group_size, session=session, name="conv_ref", buffers={},
+            source,
+            {"base": base, "projection": proj_bf16},
+            block_size=block_size,
+            group_size=group_size,
+            session=session,
+            name="conv_ref",
+            buffers={},
+            workspace=arena,
         ).functional(session=session)
         nv4_conv = PreparedGroupedConvolution(
-            source, {"base": base, "projection": proj_nvfp4},
-            block_size=block_size, group_size=group_size, session=session, name="conv_nv4", buffers={},
+            source,
+            {"base": base, "projection": proj_nvfp4},
+            block_size=block_size,
+            group_size=group_size,
+            session=session,
+            name="conv_nv4",
+            buffers={},
+            workspace=arena,
         ).functional(session=session)
+        session.tune()
         ref_before, ref_coeff = ref_conv.prepare(source)
         nv4_before, nv4_coeff = nv4_conv.prepare(source)
         torch.cuda.synchronize()
 
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            g_before, g_coeff = nv4_conv.prepare(source)
-        g_before.fill_(float("nan"))
-        g_coeff.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                g_before, g_coeff = nv4_conv.prepare(source)
+            session.freeze()
+            g_before.fill_(float("nan"))
+            g_coeff.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
 
     assert torch.isfinite(g_before).all() and torch.isfinite(g_coeff).all()
     assert torch.equal(g_before, nv4_before)

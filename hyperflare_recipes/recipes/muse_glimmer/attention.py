@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.linear import prepare_projection, projection_activation_mode
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.persistent import persistent_copy
@@ -24,15 +24,6 @@ from .qk_norm_rope import (
     muse_glimmer_qk_norm_rope_qkv,
     muse_glimmer_qk_norm_rope_window_scatter,
 )
-
-
-def projection_activation_mode(weight) -> str:
-    """Use A16 for uncalibrated W4A16_NVFP4 weights and auto for MXFP8 / calibrated blockscaled weights."""
-    from b12x.gemm.blockscaled import NVFP4LinearWeight
-
-    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
-        return "a16"
-    return "auto"
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Muse Glimmer DFlash-2 draft projections (W4A16_NVFP4 or BF16 online MSE-NVFP4), selector, and NVFP4 convs."""
+"""Muse Glimmer DFlash-2 draft projections (checkpoint W4A16_NVFP4/BF16 or opt-in online MSE-NVFP4)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from hyperflare_recipes.components.dflash2_weights import DraftLayerWeights, Dra
 from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
 from hyperflare_recipes.components.weights import DirectWeightLoader, GroupedLinearWeights, MLPWeights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+from ignition.preparation.persistent import persistent_cat
 
 
 def _draft_linear_shapes(config) -> dict[str, tuple[int, int]]:
@@ -88,20 +89,34 @@ def validate_metadata(manifest, config) -> None:
 
 def _quantize_bf16_temp(weight_bf16: torch.Tensor):
     """Quantize a temporary contiguous BF16 matrix to persistent W4A16 NVFP4 via MSE scale search."""
-    quantized = nvfp4_draft_projection(weight_bf16.contiguous(), rows_per_chunk=1024)
-    del weight_bf16
-    return quantized
+    return nvfp4_draft_projection(weight_bf16.contiguous(), rows_per_chunk=1024)
 
 
-def load_draft(snapshot, config, device, shard, *, progress=None):
+def load_draft(
+    snapshot,
+    config,
+    device,
+    shard,
+    *,
+    progress=None,
+    draft_body_quantization: str | None = None,
+):
+    if draft_body_quantization not in (None, "nvfp4"):
+        raise ValueError(
+            f"Muse-Glimmer DFlash-2 draft_body_quantization must be None or 'nvfp4', got {draft_body_quantization!r}"
+        )
+    quantize_body = draft_body_quantization == "nvfp4"
     config.validate_shard(shard)
     manifest = inspect_indexed_checkpoint(snapshot)
     validate_metadata(manifest, config)
     c = config.text
+    d = c["dflash_config"]
     h = shard.partition(c["hidden_size"], alignment=128)
     q_rows = shard.partition(c["num_attention_heads"] * c["head_dim"], alignment=c["head_dim"])
     kv = shard.partition(c["num_key_value_heads"] * c["head_dim"], alignment=c["head_dim"])
     intermediate = shard.partition(c["intermediate_size"], alignment=128)
+    conv_channels = 2 * d["conv_kernel_size"] * (c["hidden_size"] // d["conv_group_size"])
+    conv_rows = shard.partition(conv_channels)
     layers = []
     context = []
     with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load DFlash2 weights") as loader:
@@ -112,21 +127,22 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
                 for name in _draft_linear_shapes(config)
             }
             projection = loader.load_linear("fc", rows=h)
-        else:
-            fc_bf16 = loader.load_tensor(
-                "fc.weight", extent=(slice(*h), slice(None)), dtype=torch.bfloat16, temporary=True
+        elif quantize_body:
+            projection = _quantize_bf16_temp(
+                loader.load_tensor("fc.weight", extent=(slice(*h), slice(None)), dtype=torch.bfloat16, temporary=True)
             )
-            projection = _quantize_bf16_temp(fc_bf16)
+        else:
+            projection = loader.load_tensor("fc.weight", extent=(slice(*h), slice(None)), dtype=torch.bfloat16)
         hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
 
-        def load_bf16_slice(prefix: str, *, rows=None, columns=None) -> torch.Tensor:
+        def load_bf16_slice(prefix: str, *, rows=None, columns=None, temporary: bool = True) -> torch.Tensor:
             row_slice = slice(*rows) if rows is not None else slice(None)
             col_slice = slice(*columns) if columns is not None else slice(None)
             return loader.load_tensor(
                 f"{prefix}.weight",
                 extent=(row_slice, col_slice),
                 dtype=torch.bfloat16,
-                temporary=True,
+                temporary=temporary,
             )
 
         for i in range(config.layers):
@@ -137,14 +153,23 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
                 # Each layer has its own global NVFP4 gain. Retain it for context projection.
                 context.append(loader.load_linear_group((k, v), row_ranges=(kv, kv)))
                 output = loader.load_linear(o, columns=q_rows)
-            else:
+            elif quantize_body:
                 q_bf16 = load_bf16_slice(q, rows=q_rows)
                 k_bf16 = load_bf16_slice(k, rows=kv)
                 v_bf16 = load_bf16_slice(v, rows=kv)
                 qkv = _quantize_bf16_temp(torch.cat((q_bf16, k_bf16, v_bf16), dim=0))
+                del q_bf16
                 context.append(_quantize_bf16_temp(torch.cat((k_bf16, v_bf16), dim=0)))
-                del q_bf16, k_bf16, v_bf16
+                del k_bf16, v_bf16
                 output = _quantize_bf16_temp(load_bf16_slice(o, columns=q_rows))
+            else:
+                q_bf16 = load_bf16_slice(q, rows=q_rows)
+                k_bf16 = load_bf16_slice(k, rows=kv)
+                v_bf16 = load_bf16_slice(v, rows=kv)
+                qkv = persistent_cat((q_bf16, k_bf16, v_bf16))
+                del q_bf16, k_bf16, v_bf16
+                context.append(qkv[q_rows[1] - q_rows[0]:])
+                output = load_bf16_slice(o, columns=q_rows, temporary=False)
             qn, kn, inn, post = loader.load_tensors(tuple(
                 f"{p}.{n}.weight" for n in ("self_attn.q_norm", "self_attn.k_norm",
                                             "input_layernorm", "post_attention_layernorm")
@@ -155,22 +180,36 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
                                              row_ranges=(intermediate, intermediate)),
                     loader.load_linear(p + ".mlp.down_proj", columns=intermediate),
                 )
-            else:
+            elif quantize_body:
                 gate_bf16 = load_bf16_slice(p + ".mlp.gate_proj", rows=intermediate)
                 up_bf16 = load_bf16_slice(p + ".mlp.up_proj", rows=intermediate)
                 gate_up = _quantize_bf16_temp(torch.cat((gate_bf16, up_bf16), dim=0))
                 del gate_bf16, up_bf16
                 down = _quantize_bf16_temp(load_bf16_slice(p + ".mlp.down_proj", columns=intermediate))
                 mlp = MLPWeights(gate_up, down)
+            else:
+                gate_bf16 = load_bf16_slice(p + ".mlp.gate_proj", rows=intermediate)
+                up_bf16 = load_bf16_slice(p + ".mlp.up_proj", rows=intermediate)
+                gate_up = persistent_cat((gate_bf16, up_bf16))
+                del gate_bf16, up_bf16
+                down = load_bf16_slice(p + ".mlp.down_proj", columns=intermediate, temporary=False)
+                mlp = MLPWeights(gate_up, down)
 
             def conv(name):
-                # Replicate the NVFP4-quantized conv projection (62.3 MB/rank total across 10 convs,
-                # 48.5 MB/rank smaller than TP2-sharded BF16) to eliminate all 10 RoCE AllGathers per round.
                 base = loader.load_tensor(f"{p}.{name}.base_kernel")
-                proj_bf16 = loader.load_tensor(
-                    f"{p}.{name}.kernel_projection.weight", dtype=torch.bfloat16, temporary=True
-                )
-                return dict(base=base, projection=_quantize_bf16_temp(proj_bf16))
+                if quantize_body:
+                    # Replicate NVFP4-quantized conv projections (62.3 MB/rank total across 10 convs)
+                    # to eliminate all 10 per-round RoCE AllGathers when --draft-body-quantization nvfp4 is set.
+                    proj = _quantize_bf16_temp(
+                        loader.load_tensor(f"{p}.{name}.kernel_projection.weight", dtype=torch.bfloat16, temporary=True)
+                    )
+                else:
+                    proj = loader.load_tensor(
+                        f"{p}.{name}.kernel_projection.weight",
+                        extent=(slice(*conv_rows), slice(None)),
+                        dtype=torch.bfloat16,
+                    )
+                return dict(base=base, projection=proj)
 
             layers.append(DraftLayerWeights(
                 qkv, output, qn, kn, inn, post, mlp, conv("attention_conv"), conv("mlp_conv")
@@ -180,6 +219,9 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
             "candidate_selector.predecessor_codebook",
             "candidate_selector.successor_codebook",
         ))
-    kv = GroupedLinearWeights(tuple(context), tuple(part.out_features for part in context))
+    if not config.is_nvfp4 and not quantize_body:
+        kv = persistent_cat(context)
+    else:
+        kv = GroupedLinearWeights(tuple(context), tuple(part.out_features for part in context))
     selector = dict(zip(("projection", "predecessor", "successor"), values, strict=True))
     return DraftWeights(projection, hidden_norm, kv, norm, tuple(layers), selector)

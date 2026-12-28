@@ -5,12 +5,10 @@
 
 from functools import partial
 
-import torch
-
 from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
+from hyperflare_recipes.components.linear import projection_activation_mode
 from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
 
-from .attention import projection_activation_mode
 from .config import PAGE_TOKENS
 from .recipe import RECIPE
 
@@ -21,21 +19,19 @@ def _target_decoder(weights, tables, scratch, metadata, pool, *, compact_logits:
     return PreparedDecoder(weights, scratch, metadata, pool, compact_logits=compact_logits, **kwargs)
 
 
-def _conv_is_sharded(weights) -> bool:
-    draft = getattr(weights, "draft", None)
-    layers = None if draft is None else getattr(draft, "layers", None)
-    if not layers:
-        return True
-    proj = layers[0].attention_conv["projection"]
-    out_rows = proj.shape[0] if isinstance(proj, torch.Tensor) else proj.out_features
-    draft_cfg = weights.config.draft
-    d = draft_cfg.text["dflash_config"]
-    full_channels = 2 * d["conv_kernel_size"] * (draft_cfg.text["hidden_size"] // d["conv_group_size"])
-    return out_rows < full_channels
-
-
 class SpeculativePreparation(DFlash2Preparation):
-    def __init__(self, weights, pool, requests, inputs, scratch, *, embedding_runtime, **kwargs):
+    def __init__(
+        self,
+        weights,
+        pool,
+        requests,
+        inputs,
+        scratch,
+        *,
+        embedding_runtime,
+        replicated_convolutions: bool = False,
+        **kwargs,
+    ):
         top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
         super().__init__(
             weights, pool, requests, inputs, scratch,
@@ -53,6 +49,6 @@ class SpeculativePreparation(DFlash2Preparation):
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
             head_activation_mode=projection_activation_mode(weights.head),
-            convolution_runtime=embedding_runtime if _conv_is_sharded(weights) else None,
+            convolution_runtime=None if replicated_convolutions else embedding_runtime,
             **kwargs,
         )

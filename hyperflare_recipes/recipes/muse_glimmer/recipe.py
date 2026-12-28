@@ -26,6 +26,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
@@ -45,8 +46,16 @@ _TEXT_BYTES = 15_670_316_280
 _VISION_BYTES = 1_731_113_616
 _VISION_UPLOAD_BYTES = 78 << 20
 _VISION_RANK_BYTES = _VISION_BYTES + _VISION_UPLOAD_BYTES
-# W4A16 assistant and five independently calibrated context KV projections.
+# W4A16 assistant and five independently calibrated context KV projections (with TP-sharded BF16 convs).
 _DRAFT_BYTES = 1_870_207_632 + 5 * (2048 * 6656 * 9 // 16 + 4)
+# Ten DFlash-2 conv projections ([1664, 6656]): TP-sharded BF16 vs opt-in replicated NVFP4.
+_BF16_CONV_BYTES = 10 * 1664 * 6656 * 2
+_REPLICATED_NVFP4_CONV_BYTES = 10 * (1664 * 6656 * 9 // 16 + 4)
+# Extra bytes when an unquantized BF16 assistant retains BF16 dense projections (including context KV copies).
+_DRAFT_DENSE_ELEMS = 6656 * (6656 * 5) + 5 * (
+    4096 * 6656 + 4 * 1024 * 6656 + 6656 * 4096 + 3 * 19968 * 6656
+)
+_BF16_DRAFT_DENSE_DELTA = _DRAFT_DENSE_ELEMS * (32 - 9) // 16
 _EMBEDDING_EXPANSION = 202048 * 6656 * (32 - 9) // 16 - 4
 # Exact byte deltas when switching projections from W4A16_NVFP4 (18/32 B/elem) to checkpoint-native
 # MXFP8 (34/32 B/elem, retaining scale_rows and scale_mma), online MXFP8 (33/32 B/elem with
@@ -66,6 +75,7 @@ _IMAGE_SLOT_BYTES = VISION_FEATURES * VISION_WIDTH * 2
 @dataclass(frozen=True)
 class MuseGlimmerCheckpoint(Checkpoint):
     bf16_lm_head: bool = False
+    bf16_draft: bool = False
     online_quantized_device_bytes: MappingProxyType = MappingProxyType({})
 
 # FP8 default costs (13 global KV layers x 128 tokens x local KV heads x 128 dim x 2 planes x 1 B).
@@ -118,6 +128,11 @@ class MuseGlimmerParameters(RecipeParameters):
         bf16_rank_costs_fn=_glimmer_bf16_rank_costs,
     )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(inherit_dflash2_draft_body=False)
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_body_choices=("nvfp4",),
+        draft_body_methods=("dflash2",),
+        default_method="dflash2",
+    )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
     steering_sidecar: str | None = param(
@@ -182,6 +197,20 @@ class MuseGlimmerParameters(RecipeParameters):
             digests[key] = digest
         return digest
 
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.speculation is None
+            or self.draft_quantization.draft_body_quantization != "nvfp4"
+            or context.world_size is None
+        ):
+            return weights_bytes
+        world = max(1, context.world_size)
+        delta = _REPLICATED_NVFP4_CONV_BYTES - _BF16_CONV_BYTES // world
+        if getattr(context.checkpoint, "bf16_draft", False):
+            delta -= _BF16_DRAFT_DENSE_DELTA // world
+        return max(0, weights_bytes + delta)
+
     def manifest_parameters(self, context: ParameterContext):
         entries = list(super().manifest_parameters(context))
         digest = self.pinned_steering_sidecar_sha256()
@@ -237,11 +266,19 @@ def inspect_replacement(metadata, replacement):
         raise UsageError(str(exc)) from exc
     has_vision = cfg.vision is not None
     device_bytes, expansion_bytes, vision_delta, bf16_lm_head = _estimated_device_bytes(cfg)
+    assistant_config = metadata / "assistant" / "config.json"
+    bf16_draft = False
+    if assistant_config.is_file():
+        assistant_raw = json.loads(assistant_config.read_text())
+        bf16_draft = assistant_raw.get("quantization_config") is None
+    draft_bytes = _DRAFT_BYTES + (_BF16_DRAFT_DENSE_DELTA if bf16_draft else 0)
+    if bf16_draft:
+        device_bytes += _BF16_DRAFT_DENSE_DELTA
     ranks = _ranks_with_vision_delta(_FP8_RANKS, vision_delta) if has_vision else _FP8_TEXT_ONLY_RANKS
     plain_ranks = _ranks_with_vision_delta(_FP8_PLAIN_RANKS, vision_delta) if has_vision else _FP8_TEXT_ONLY_PLAIN_RANKS
     base = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
     base.update(
-        draft_bytes=_DRAFT_BYTES,
+        draft_bytes=draft_bytes,
         device_bytes=device_bytes,
         expansion_bytes=expansion_bytes,
         ranks=ranks,
@@ -252,7 +289,7 @@ def inspect_replacement(metadata, replacement):
             else MappingProxyType({})
         ),
     )
-    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head)
+    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head, bf16_draft=bf16_draft)
 
 
 def prepare(
