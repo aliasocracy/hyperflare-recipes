@@ -1450,11 +1450,11 @@ def test_nvfp4_grouped_conv_projection_parity_and_cudagraph_cuda():
         ref_conv = PreparedGroupedConvolution(
             source, {"base": base, "projection": proj_bf16},
             block_size=block_size, group_size=group_size, session=session, name="conv_ref", buffers={},
-        )
+        ).functional(session=session)
         nv4_conv = PreparedGroupedConvolution(
             source, {"base": base, "projection": proj_nvfp4},
             block_size=block_size, group_size=group_size, session=session, name="conv_nv4", buffers={},
-        )
+        ).functional(session=session)
         ref_before, ref_coeff = ref_conv.prepare(source)
         nv4_before, nv4_coeff = nv4_conv.prepare(source)
         torch.cuda.synchronize()
