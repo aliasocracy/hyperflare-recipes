@@ -923,7 +923,7 @@ def test_qwen38_vision_scratch_graph_buffer_pool_cuda_aliasing_parity_and_retire
     )
     assert (
         {getattr(pooled_v, f).untyped_storage().data_ptr() for f in pooled_v.__dataclass_fields__}
-        & {pooled_d.residual.untyped_storage().data_ptr(), pooled_d.ple.residual_in.untyped_storage().data_ptr()}
+        & {pooled_d.residual.untyped_storage().data_ptr(), pooled_d.ple.embedding.untyped_storage().data_ptr()}
     )
 
     # 2. Verify functional PreparedVision captured into a CUDAGraph produces bit-exact output
@@ -1013,7 +1013,7 @@ def test_qwen38_vision_scratch_graph_buffer_pool_cuda_aliasing_parity_and_retire
             if aliased:
                 assert shared_decoder is not None
                 shared_decoder.residual.fill_(123.0)
-                shared_decoder.ple.residual_in.fill_(-456.0)
+                shared_decoder.ple.embedding.fill_(-456.0)
             session.tune()
             arena.release_preparation()
             release_preparation_session_owners(session)

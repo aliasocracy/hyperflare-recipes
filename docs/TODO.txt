@@ -1282,3 +1282,14 @@
     GB10; full Qwen3.8 safetensors checkpoints and discrete SM120/SM103 hardware
     were unavailable on the test host. Close once exported-core serving on
     SM121 and CUDA runs on SM120/SM103 pass.
+
+[ ] Qualify Qwen3.8 / Qwen4-35B `VisionScratch` `GraphBufferPool` aliasing and
+    `CoreStorage.scratch_pool().retire()` (`hyperflare_recipes/recipes/qwen38/bootstrap.py`)
+    through full multimodal `ignition export` and live `flare run CORE` serving
+    across SM121 (GB10), discrete SM120, and SM103 hosts (including checkpoint-backed
+    `tests/recipes/test_qwen38_vision.py` tests). Verified so far: CPU aliasing,
+    disjointness, and bootstrap owner-release/retire ordering tests, plus GB10 SM121
+    synthetic-weight CUDA CUDAGraph parity, `StorageWeakRef` zero-pin retirement, and
+    production-scale VRAM A/B (`-613` to `-697 MiB/rank`); full multimodal export and
+    discrete SM120/SM103 hardware runs were deferred. Close once multimodal exported-core
+    serving passes on SM121, SM120, and SM103.
