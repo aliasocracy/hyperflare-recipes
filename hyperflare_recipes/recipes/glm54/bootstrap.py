@@ -1268,9 +1268,9 @@ def prepare_rank(
         arena.release_preparation()
         if dcp_ctx is not None:
             dcp_ctx.release_declaration_examples()
-            release_preparation_session_owners(session)
-            gc.collect()
-            torch.cuda.empty_cache()
+        release_preparation_session_owners(session)
+        gc.collect()
+        torch.cuda.empty_cache()
         if core_storage is not None:
             scratch_pool.retire()
 

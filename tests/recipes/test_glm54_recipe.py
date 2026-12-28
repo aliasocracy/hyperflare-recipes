@@ -1492,11 +1492,6 @@ def _collect_tensor_spans(obj) -> list[tuple[int, int, int, torch.dtype]]:
 
 def _unique_storage_bytes(*objs) -> int:
     seen: dict[int, int] = {}
-    for obj in objs:
-        for ptr, _, _, _ in _collect_tensor_spans(obj):
-            if ptr not in seen:
-                # Resolve exact storage size via walk.
-                seen[ptr] = 0
 
     def walk(value):
         if isinstance(value, torch.Tensor):
@@ -1600,19 +1595,26 @@ def test_glm54_vision_and_decoder_scratch_graph_buffer_pool_aliasing():
 
     _assert_disjoint_tensors(non_view_tensors(prefill) + non_view_tensors(decode))
 
-    # VisionScratch shares BF16 chunk storages with DecoderScratch, reducing total backing bytes.
+    # VisionScratch shares BF16 chunk storages with DecoderScratch, reducing total backing bytes,
+    # while MLAScratch.latent and k_pe stay outside GraphBufferPool so plan_glm_nsa_cache_writer's
+    # Plan._materialize closure cannot pin large VisionScratch BF16 chunks across retire().
     vision_storages = {getattr(vision, f).untyped_storage().data_ptr() for f in vision.__dataclass_fields__}
     prefill_bf16_storages = {
         ptr for ptr, _, _, dtype in _collect_tensor_spans(prefill) if dtype == torch.bfloat16
     }
     assert vision_storages & prefill_bf16_storages, "VisionScratch BF16 tensors must alias DecoderScratch BF16 chunks"
+    pool_storages = {chunk.untyped_storage().data_ptr() for chunk in pool.chunks.get(torch.bfloat16, ())}
+    for dec in (prefill, decode):
+        assert dec.mla.latent.untyped_storage().data_ptr() not in pool_storages
+        assert dec.mla.k_pe.untyped_storage().data_ptr() not in pool_storages
 
     separate_bytes = _unique_storage_bytes(
         VisionScratch.allocate(patches, "cpu"),
         DecoderScratch.allocate(prefill_tokens, blocks, "prefill", "cpu", shard=shard, sample_rows=1),
         DecoderScratch.allocate(decode_tokens, blocks, "decode", "cpu", shard=shard, sample_rows=decode_tokens),
     )
-    assert pool.nbytes < separate_bytes, f"expected pooled bytes ({pool.nbytes}) < separate ({separate_bytes})"
+    pooled_bytes = _unique_storage_bytes(vision, prefill, decode)
+    assert pooled_bytes < separate_bytes, f"expected pooled bytes ({pooled_bytes}) < separate ({separate_bytes})"
 
     # rows() slicing preserves shapes and aliases the same underlying chunks.
     sub_v = vision.rows(256)
@@ -1629,7 +1631,7 @@ def test_glm54_vision_and_decoder_scratch_graph_buffer_pool_aliasing():
 
 
 def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch, tmp_path):
-    """prepare_rank allocates VisionScratch and DecoderScratch inside scratch_pool() via one GraphBufferPool."""
+    """prepare_rank aliases VisionScratch+DecoderScratch in scratch_pool() and releases owners before retire() without DCP."""
     from contextlib import contextmanager
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.glm54 import bootstrap
@@ -1663,6 +1665,7 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
 
     class _FakeCoreStorage:
         peer_storage = None
+        graph_pool = SimpleNamespace(id=0)
 
         @contextmanager
         def transient(self, *, allow_pinned: bool = False):
@@ -1685,10 +1688,38 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
             self.cursors.append(c)
             return c
 
-    stop = RuntimeError("stop after declaration scratch allocation")
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def register_scratch(self, *a, **kw):
+            return None
+
+        def tune(self, *a, **kw):
+            events.append(("session_tune",))
+            return {"selection_counts": {}}
+
+        def close(self):
+            return None
+
+    class _FakeArena:
+        nbytes = 0
+
+        def release_preparation(self):
+            events.append(("arena_release_preparation",))
+
+    fake_session = _FakeSession()
+    stop = RuntimeError("stop after scratch_pool.retire")
 
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda *a, **kw: (_ for _ in ()).throw(stop),
+    )
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -1705,7 +1736,7 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
         bootstrap.ModelWeights,
         "load",
         lambda *a, **kw: SimpleNamespace(
-            config=cfg, vision=object(), allocated_bytes=0, host_embedding_owner=None
+            config=cfg, vision=object(), head=object(), allocated_bytes=0, host_embedding_owner=None
         ),
     )
     monkeypatch.setattr(
@@ -1713,6 +1744,7 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
         "allocate",
         lambda *a, **kw: SimpleNamespace(
             backing=torch.empty(1),
+            decoder=object(),
             memory_capacity=torch.zeros(2, dtype=torch.int64),
             clear_for_preparation=lambda: None,
         ),
@@ -1727,18 +1759,11 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
     monkeypatch.setattr(bootstrap.StateCommands, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
     monkeypatch.setattr(bootstrap.CompletionOutputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
     monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
-    monkeypatch.setattr(
-        bootstrap,
-        "RecordedPreparationSession",
-        lambda *a, **kw: SimpleNamespace(
-            __enter__=lambda self=None: None,
-            register_scratch=lambda *a, **kw: None,
-            close=lambda: None,
-        ),
-    )
+    monkeypatch.setattr(bootstrap, "RecordedPreparationSession", lambda *a, **kw: fake_session)
     monkeypatch.setattr(bootstrap, "register_benchmark_state", lambda *a, **kw: None)
-    monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: SimpleNamespace(nbytes=0))
+    monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: _FakeArena())
     monkeypatch.setattr(bootstrap, "GraphBufferPool", _FakeGraphBufferPool)
+    monkeypatch.setattr(bootstrap.PromptScoring, "allocate", lambda *a, **kw: None)
     monkeypatch.setattr(
         bootstrap.VisionInputs,
         "allocate",
@@ -1752,29 +1777,54 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
     monkeypatch.setattr(
         bootstrap,
         "VisionState",
-        lambda *a, **kw: (events.append(("vision_state", fake_scratch_pool.depth)) or SimpleNamespace()),
+        lambda *a, **kw: (events.append(("vision_state", fake_scratch_pool.depth)) or SimpleNamespace(validate_prefill=None)),
+    )
+    monkeypatch.setattr(bootstrap, "PATCH_CAPACITIES", (64,))
+    monkeypatch.setattr(bootstrap, "VisionMetadata", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(
+        bootstrap,
+        "PreparedVision",
+        lambda *a, **kw: SimpleNamespace(functional=lambda *, session: None),
+    )
+    monkeypatch.setattr(bootstrap, "PreparedVisionGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "DecoderMetadata", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap, "PreparedGlm54Stack", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedBatch", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedResume", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedMaintenance", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "_projection_activation_mode", lambda *a, **kw: "auto")
+    monkeypatch.setattr(
+        bootstrap,
+        "release_preparation_session_owners",
+        lambda sess: events.append(("release_preparation_session_owners", sess is fake_session)),
     )
 
     def _record_vision(patches, device, *, buffers=None):
         recorded_buffers.append(("vision", buffers, fake_scratch_pool.depth))
-        return SimpleNamespace()
+        return SimpleNamespace(rows=lambda cap: SimpleNamespace())
 
     def _record_decoder(tokens, blocks, mode, device, **kw):
         recorded_buffers.append((mode, kw.get("buffers"), fake_scratch_pool.depth))
-        if mode == "decode":
-            raise stop
-        return SimpleNamespace()
+        return SimpleNamespace(rows=lambda cap, m, *, sample_rows: SimpleNamespace())
 
     monkeypatch.setattr(bootstrap.VisionScratch, "allocate", _record_vision)
     monkeypatch.setattr(bootstrap.DecoderScratch, "allocate", _record_decoder)
     monkeypatch.setattr(bootstrap, "reset_failed_preparation_graphs", lambda *a, **kw: None)
 
+    from dataclasses import replace
+
     prep_cfg = bootstrap.PreparationConfig(
-        parameters=bootstrap._default_parameters(),
+        parameters=replace(
+            bootstrap._default_parameters(),
+            max_concurrency=1,
+            prefill_chunk=64,
+            compiled_forwards=False,
+        ),
         devices=(0,),
         chat_template={"path": "unused"},
     )
-    with pytest.raises(RuntimeError, match="stop after declaration scratch allocation"):
+    with pytest.raises(RuntimeError, match="stop after scratch_pool.retire"):
         bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, core_storage=_FakeCoreStorage())
 
     # Permanent vision inputs/state must allocate OUTSIDE scratch_pool().
@@ -1792,3 +1842,94 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
     assert prefill_buf is decode_buf
     assert vision_buf is not prefill_buf
     assert fake_scratch_pool.depth == 0
+
+    # Even on non-DCP exports (dcp_ctx is None), session tuning owners MUST be released
+    # after arena.release_preparation() and strictly BEFORE scratch_pool.retire().
+    assert fake_scratch_pool.retired is True
+    tune_i = events.index(("session_tune",))
+    arena_i = events.index(("arena_release_preparation",))
+    owners_i = events.index(("release_preparation_session_owners", True))
+    retire_i = events.index(("retire_scratch_pool",))
+    assert tune_i < arena_i < owners_i < retire_i
+
+
+def test_glm54_decoder_ops_do_not_retain_scratch_tensors_in_prepared_call_owners(monkeypatch):
+    """PreparedGlmNsaLatentCacheWriter, PreparedAllReduceRMSNorm, and PreparedAllReduceAdd omit scratch from owners."""
+    from types import SimpleNamespace
+    import b12x.comm.pcie as pcie_mod
+    from b12x.preparation import PreparedCall
+    from hyperflare_recipes.components import collectives as coll_mod
+    from hyperflare_recipes.components import sparse_mla as sm_mod
+
+    captured_requests: list[object] = []
+
+    class _FakePlan:
+        def request(self, **kw):
+            req = SimpleNamespace(**kw)
+            captured_requests.append(req)
+            return req
+
+    # 1. PreparedGlmNsaLatentCacheWriter keeps only cache in PreparedCall.owners (not latent/k_pe/slots).
+    monkeypatch.setattr(sm_mod.sparse_mla, "plan_glm_nsa_cache_writer", lambda *a, **kw: _FakePlan())
+    monkeypatch.setattr(sm_mod, "declare", lambda session, reqs, **kw: None)
+    latent = torch.zeros((16, 512), dtype=torch.bfloat16)
+    k_pe = torch.zeros((16, 64), dtype=torch.bfloat16)
+    cache = torch.zeros((4, 64, 656), dtype=torch.uint8)
+    slots = torch.zeros((16,), dtype=torch.int32)
+    sm_mod.PreparedGlmNsaLatentCacheWriter(latent, k_pe, cache, slots, session=object(), name="writer")
+    writer_call = captured_requests[-1].prepare_call(SimpleNamespace(run=lambda *a, **kw: None))
+    assert isinstance(writer_call, PreparedCall)
+    assert len(writer_call.owners) == 1 and writer_call.owners[0] is cache
+    owner_ids = {id(owner) for owner in writer_call.owners}
+    assert id(latent) not in owner_ids and id(k_pe) not in owner_ids and id(slots) not in owner_ids
+
+    # 2. PreparedAllReduceRMSNorm and PreparedAllReduceAdd keep only runtime in PreparedCall.owners.
+    fake_runtime = SimpleNamespace(
+        world_size=2,
+        algorithm="oneshot",
+        single_channel=True,
+        exchange_group=object(),
+        plan=lambda *a, **kw: _FakePlan(),
+    )
+    monkeypatch.setattr(coll_mod, "declare", lambda session, reqs, **kw: None)
+    monkeypatch.setattr(coll_mod.PreparedAllReduceRMSNorm, "fits", staticmethod(lambda rt, src: True))
+    monkeypatch.setattr(coll_mod.PreparedAllReduceAdd, "fits", staticmethod(lambda rt, src: True))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda grp: [0, 1])
+    monkeypatch.setattr(
+        pcie_mod,
+        "oneshot_prepare_fused_call",
+        lambda state, **kw: PreparedCall(run=lambda: None, owners=tuple(kw.get("owners", ()))),
+    )
+
+    src = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    res = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    weight = torch.ones((6144,), dtype=torch.bfloat16)
+    out = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    addend = torch.zeros((16, 6144), dtype=torch.bfloat16)
+
+    coll_mod.PreparedAllReduceRMSNorm(
+        src,
+        res,
+        weight,
+        out,
+        eps=1e-5,
+        runtime=fake_runtime,
+        session=object(),
+        coordinator=None,
+        name="ar_rmsnorm",
+        input_addend=addend,
+    )
+    rmsnorm_call = captured_requests[-1].prepare_call(SimpleNamespace())
+    assert rmsnorm_call.owners == (fake_runtime,)
+
+    coll_mod.PreparedAllReduceAdd(
+        src,
+        res,
+        runtime=fake_runtime,
+        session=object(),
+        coordinator=None,
+        name="ar_add",
+        input_addend=addend,
+    )
+    add_call = captured_requests[-1].prepare_call(SimpleNamespace())
+    assert add_call.owners == (fake_runtime,)

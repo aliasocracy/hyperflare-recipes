@@ -167,8 +167,11 @@ class MLAScratch:
             query_residual=buf(tokens, Q_LORA_RANK),
             latent_input=projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK],
             k_pe_input=projected[:, Q_LORA_RANK + KV_LORA_RANK :],
-            latent=buf(tokens, KV_LORA_RANK),
-            k_pe=buf(tokens, QK_ROPE_HEAD_DIM),
+            # plan_glm_nsa_cache_writer captures kv_c and k_pe in Plan._materialize
+            # for the lifetime of the plan. Keep these two small buffers outside
+            # GraphBufferPool so they cannot pin shared BF16 chunks across retire().
+            latent=alloc((tokens, KV_LORA_RANK), dtype=torch.bfloat16, device=device),
+            k_pe=alloc((tokens, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device),
             query=buf(tokens, heads, QK_HEAD_DIM),
             absorbed_query=buf(tokens, heads, ABSORBED_HEAD_DIM),
             attended=buf(tokens, heads, KV_LORA_RANK),
