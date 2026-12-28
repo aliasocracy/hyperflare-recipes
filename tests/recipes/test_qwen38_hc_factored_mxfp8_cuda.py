@@ -903,6 +903,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
     monkeypatch.setattr(gdn_mod, "PreparedGDN", _FakeAttn)
     monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _FakeMoe)
     monkeypatch.setattr(ple_mod, "PreparedPLE", _FakePLE)
+    monkeypatch.setattr(ple_mod, "_supports_fused_ple_triton", lambda *_a, **_kw: True)
     monkeypatch.setattr(emb_mod, "PreparedEmbedding", lambda *_a, **_kw: SimpleNamespace())
     monkeypatch.setattr(sampling_mod, "PreparedCompletion", lambda *_a, **_kw: SimpleNamespace(prepare=lambda: None))
     monkeypatch.setattr(coll_mod, "PreparedAllReduce", lambda *_a, **_kw: SimpleNamespace())
