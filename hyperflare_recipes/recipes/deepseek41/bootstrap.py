@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 
 import torch
+from b12x.preparation import get_active_sm_count
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prefill_capacity import (
@@ -2360,7 +2361,7 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
     )
 
     if (world not in _DCP_WORLD_SIZES
-            or torch.cuda.get_device_properties(device).multi_processor_count < DCP_A2A_REQUIRED_SMS):
+            or int(get_active_sm_count(device)) < DCP_A2A_REQUIRED_SMS):
         return None
     return create_all_gather_runtime(
         group, device, max_rows=5 * max_kv_shard_rows,

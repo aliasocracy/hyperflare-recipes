@@ -18,7 +18,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from b12x.attention import mla_compress
 from b12x.gemm import wo_projection
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, get_active_sm_count
 from b12x.quantization import mla_norm_mxfp8, mxfp8
 
 from hyperflare_recipes.components import sm103_projection
@@ -2122,7 +2122,7 @@ class PreparedCompressor:
             record_numeric_tensor(w_gates)
             n_a, hidden = int(w_values.shape[0]), int(w_values.shape[1])
             n_b = int(w_gates.shape[0])
-            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            sm_count = int(get_active_sm_count(device))
             split_k = dual_tc_split_k(n_a, n_b, hidden, p_tokens, sm_count=sm_count)
             flags = persistent_zeros((dual_tc_flags_numel(n_a, n_b),), torch.uint32, device)
             # Precompile on the active CUDA context so native export captures the cubin.

@@ -1117,10 +1117,7 @@ def test_prepared_decoder_row_shard_attention_layer_routing_and_kv_runtime(monke
         ds_bootstrap, "create_all_gather_runtime",
         lambda group, dev, *, max_rows, columns, ipc=None: ag_calls.append((max_rows, columns)) or f"ag_{max_rows}_{columns}",
     )
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties",
-        lambda dev: SimpleNamespace(multi_processor_count=188),
-    )
+    monkeypatch.setattr(ds_bootstrap, "get_active_sm_count", lambda _dev: 188)
     coord_local = SimpleNamespace(spans_hosts=False)
     coord_remote = SimpleNamespace(spans_hosts=True)
     storage = SimpleNamespace(peer_storage="ipc")

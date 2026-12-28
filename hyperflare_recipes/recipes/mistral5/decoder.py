@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, get_active_sm_count
 
 from hyperflare_recipes.components import side_streams, sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
@@ -603,7 +603,7 @@ def _decoder_moe_reserve_sms(
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
     if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":
-        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        sm_count = int(get_active_sm_count(device))
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
 
