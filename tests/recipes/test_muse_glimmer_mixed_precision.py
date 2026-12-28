@@ -446,6 +446,125 @@ def test_tensor_fp8_load_head_row_alignment_and_nvfp4_embed_cpu(monkeypatch):
         loader._load_tensor_fp8_group(("lm_head",), row_ranges=((0, 192),), row_alignment=0)
 
 
+def test_draft_head_quantization_parameters_and_wiring_cpu(tmp_path, monkeypatch):
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from hyperflare_recipes.components import vocabulary as vocab_mod
+    from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+    from hyperflare_recipes.recipes.muse_glimmer import dflash as glimmer_dflash
+    from hyperflare_recipes.recipes.muse_glimmer.recipe import _draft_head_bytes
+
+    base_cp = RECIPE.checkpoints[0]
+    r3_dir = tmp_path / "r3"
+    r3_dir.mkdir()
+    (r3_dir / "config.json").write_text(
+        json.dumps(_base_config(mixed_qad=True, embed_mode="nvfp4", lm_head_mode="fp8", kv_algo="FP8"))
+    )
+    r3_cp = inspect_replacement(r3_dir, base_cp)
+    assert r3_cp.lm_head_format == "fp8"
+
+    r2_dir = tmp_path / "r2"
+    r2_dir.mkdir()
+    (r2_dir / "config.json").write_text(
+        json.dumps(_base_config(mixed_qad=True, embed_mode="bf16", lm_head_mode="bf16", kv_algo="FP8"))
+    )
+    r2_cp = inspect_replacement(r2_dir, base_cp)
+    assert r2_cp.lm_head_format == "bf16"
+
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    (meta_dir / "config.json").write_text(
+        json.dumps(_base_config(mixed_qad=False, embed_mode="w4a16", lm_head_mode="w4a16", kv_algo=None))
+    )
+    meta_cp = inspect_replacement(meta_dir, base_cp)
+    assert meta_cp.lm_head_format == "w4a16_nvfp4"
+
+    params_nvfp4 = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    params_mxfp8 = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="mxfp8"),
+    )
+
+    # Round 3 (FP8 lm_head) accepts --draft-head-quantization nvfp4 and rejects mxfp8.
+    params_nvfp4.validate(ParameterContext(recipe=RECIPE, checkpoint=r3_cp, world_size=2, root=params_nvfp4))
+    with pytest.raises(UsageError, match="--draft-head-quantization mxfp8 requires"):
+        params_mxfp8.validate(ParameterContext(recipe=RECIPE, checkpoint=r3_cp, world_size=2, root=params_mxfp8))
+
+    # Meta checkpoint (W4A16_NVFP4 lm_head) rejects redundant nvfp4 draft head.
+    with pytest.raises(UsageError, match="already W4A16_NVFP4"):
+        params_nvfp4.validate(ParameterContext(recipe=RECIPE, checkpoint=meta_cp, world_size=2, root=params_nvfp4))
+
+    # Round 2 (BF16 lm_head) accepts nvfp4 with or without --online-mxfp8, and rejects mxfp8 + --online-mxfp8.
+    params_mxfp8.validate(ParameterContext(recipe=RECIPE, checkpoint=r2_cp, world_size=2, root=params_mxfp8))
+    params_online_nvfp4 = replace(
+        params_nvfp4,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True),
+    )
+    params_online_nvfp4.validate(ParameterContext(recipe=RECIPE, checkpoint=r2_cp, world_size=2, root=params_online_nvfp4))
+    params_online_mxfp8 = replace(
+        params_mxfp8,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True),
+    )
+    with pytest.raises(UsageError, match="redundant with --online-mxfp8"):
+        params_online_mxfp8.validate(ParameterContext(recipe=RECIPE, checkpoint=r2_cp, world_size=2, root=params_online_mxfp8))
+
+    # Speculation=None rejects --draft-head-quantization.
+    params_no_spec = replace(params_nvfp4, speculation=None)
+    with pytest.raises(UsageError, match="positive learned draft depth"):
+        params_no_spec.validate(ParameterContext(recipe=RECIPE, checkpoint=r3_cp, world_size=2, root=params_no_spec))
+
+    # Verify adjust_weights_bytes accounts for the exact per-rank NVFP4 draft head footprint.
+    for world in (1, 2):
+        base_bytes = RECIPE.weights_bytes(r3_cp, world, RECIPE.parameters)
+        nvfp4_bytes = RECIPE.weights_bytes(r3_cp, world, params_nvfp4)
+        assert nvfp4_bytes == base_bytes + _draft_head_bytes("nvfp4", world)
+
+    # Verify SpeculativePreparation threads weights.draft_head + "a16" while keeping weights.head untouched.
+    seen_dflash: list[tuple[object, str | None]] = []
+
+    def fake_dflash_init(self, *args, **kwargs):
+        seen_dflash.append((kwargs.get("head"), kwargs.get("head_activation_mode")))
+
+    monkeypatch.setattr(glimmer_dflash.DFlash2Preparation, "__init__", fake_dflash_init)
+    fp8_head = TensorFP8Weight(packed=object(), input_scale=torch.ones((), dtype=torch.float32))
+    nvfp4_head = NVFP4LinearWeight.__new__(NVFP4LinearWeight)
+    object.__setattr__(nvfp4_head, "activation_global_scale", None)
+
+    w_with_draft = SimpleNamespace(
+        embedding=None, head=fp8_head, draft_head=nvfp4_head, config=SimpleNamespace(vocabulary=202048)
+    )
+    w_without_draft = SimpleNamespace(
+        embedding=None, head=fp8_head, draft_head=None, config=SimpleNamespace(vocabulary=202048)
+    )
+    glimmer_dflash.SpeculativePreparation(w_with_draft, None, None, None, None, embedding_runtime=None)
+    glimmer_dflash.SpeculativePreparation(w_without_draft, None, None, None, None, embedding_runtime=None)
+    assert seen_dflash == [(nvfp4_head, "a16"), (fp8_head, "auto")]
+
+    # Verify load_head_pair forwards norm_channel_importance(draft_norm) to nvfp4_draft_projection for FP8 head.
+    captured: dict[str, object] = {}
+
+    def fake_nvfp4_proj(weight, *, rows_per_chunk=1024, channel_importance=None):
+        captured["weight"] = weight
+        captured["channel_importance"] = channel_importance
+        return nvfp4_head
+
+    monkeypatch.setattr(vocab_mod, "nvfp4_draft_projection", fake_nvfp4_proj)
+    loader = GlimmerLoader.__new__(GlimmerLoader)
+    loader.__dict__["quantization"] = {"lm_head": {"quant_algo": "FP8"}}
+    loader._sources = {"lm_head.weight_scale": torch.ones(())}
+    loader.load_linear_group = lambda *args, **kwargs: fp8_head
+    draft_norm = torch.full((128,), 2.0, dtype=torch.bfloat16)
+    draft_norm[7] = 8.0
+    head_out, draft_out = loader.load_head_pair(
+        0, 192, 192, online_mxfp8=False, draft_head_quantization="nvfp4", draft_norm=draft_norm
+    )
+    assert head_out is fp8_head and draft_out is nvfp4_head
+    assert captured["weight"] is fp8_head
+    torch.testing.assert_close(captured["channel_importance"], vocab_mod.norm_channel_importance(draft_norm))
+
+
 def test_stage_and_commit_window_calibrated_fp8_scales_cpu():
     window = 4
     heads, dim = 1, 8
@@ -727,4 +846,100 @@ def test_round3_nvfp4_embed_and_tensor_fp8_head_cuda(tmp_path):
         assert torch.isfinite(out).all()
         assert torch.allclose(out.float(), ref, rtol=0.05, atol=0.05)
         if head_w is head_tp2_r1:
+            assert torch.equal(out[:, 64:], torch.zeros_like(out[:, 64:]))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@torch.no_grad()
+def test_round3_nvfp4_draft_head_from_tensor_fp8_cuda(tmp_path):
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.linear import QuantizedProjection
+    from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+
+    device = torch.device("cuda:0")
+    vocab, hidden = 192, 256
+    torch.manual_seed(23)
+    head_fp8 = (torch.randn((vocab, hidden)) * 0.6).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+    head_w_scale = torch.tensor(0.00488, dtype=torch.float32)
+    head_i_scale = torch.tensor(0.145, dtype=torch.float32)
+
+    save_file(
+        {
+            "lm_head.weight": head_fp8,
+            "lm_head.weight_scale": head_w_scale,
+            "lm_head.input_scale": head_i_scale,
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    qlayers = {"lm_head": {"quant_algo": "FP8"}}
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "kv_cache_quant_algo": "FP8",
+                    "quantized_layers": qlayers,
+                }
+            }
+        )
+    )
+    tiny_cfg = ModelConfig(
+        text={"hidden_size": hidden, "vocab_size": vocab},
+        quantization=qlayers,
+        kv_cache_quant_algo="FP8",
+    )
+    draft_norm = torch.full((hidden,), 2.0, dtype=torch.bfloat16, device=device)
+    draft_norm[[3, 19, 65, 131]] = 10.0
+
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    with GlimmerLoader(manifest, device, prefixes=("lm_head.",)) as loader:
+        first1, last1, width1 = tiny_cfg.vocabulary_partition(TensorParallelShard(0, 1))
+        head_tp1, draft_tp1 = loader.load_head_pair(
+            first1, last1, width1, draft_head_quantization="nvfp4", draft_norm=draft_norm
+        )
+        first2, last2, width2 = tiny_cfg.vocabulary_partition(TensorParallelShard(1, 2))
+        head_tp2_r1, draft_tp2_r1 = loader.load_head_pair(
+            first2, last2, width2, draft_head_quantization="nvfp4", draft_norm=draft_norm
+        )
+
+    assert isinstance(head_tp1, TensorFP8Weight)
+    assert isinstance(draft_tp1, NVFP4LinearWeight)
+    assert draft_tp1.out_features == width1 == 192
+    assert draft_tp1.activation_global_scale is None
+    assert projection_activation_mode(draft_tp1) == "a16"
+
+    assert isinstance(head_tp2_r1, TensorFP8Weight)
+    assert isinstance(draft_tp2_r1, NVFP4LinearWeight)
+    assert draft_tp2_r1.out_features == width2 == 128
+    assert draft_tp2_r1.activation_global_scale is None
+
+    for draft_w, ref_slice, is_tp2_r1 in (
+        (draft_tp1, head_fp8, False),
+        (draft_tp2_r1, torch.cat([head_fp8[128:192], torch.zeros((64, hidden), dtype=torch.float8_e4m3fn)], dim=0), True),
+    ):
+        rows = 16
+        x = (torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 1.5).contiguous()
+        out = torch.full((rows, draft_w.out_features), float("nan"), dtype=torch.bfloat16, device=device)
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            proj = QuantizedProjection(
+                x, draft_w, out, session=session, name=f"test_r3_draft_nvfp4_{draft_w.out_features}", activation_mode="a16"
+            )
+            proj(x)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                proj(x)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        ref = (x.float() @ (ref_slice.to(device).float() * float(head_w_scale.item())).t())
+        assert torch.isfinite(out).all()
+        cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0).item()
+        assert cos > 0.99, f"expected NVFP4 draft head cosine > 0.99, got {cos:.4f}"
+        if is_tp2_r1:
             assert torch.equal(out[:, 64:], torch.zeros_like(out[:, 64:]))

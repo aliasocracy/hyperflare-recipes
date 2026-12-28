@@ -54,6 +54,7 @@ class ModelWeights:
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    draft_head: object | None = None
     vision: object | None = None
     steering: SteeringSidecarV2 | None = None
     scale_scratch: tuple = ()
@@ -68,6 +69,7 @@ class ModelWeights:
         progress=None,
         core_storage=None,
         draft_snapshot=None,
+        draft_head_quantization: str | None = None,
         vision: bool = False,
         steering_sidecar: str | Path | None = None,
         expected_steering_sha256: str | None = None,
@@ -75,6 +77,10 @@ class ModelWeights:
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
+        if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(f"unsupported Muse-Glimmer draft_head_quantization: {draft_head_quantization!r}")
+        if draft_head_quantization is not None and draft_snapshot is None:
+            raise ValueError("Muse-Glimmer draft_head_quantization requires a resolved draft checkpoint")
         if draft_snapshot is not None:
             from .draft_config import DraftConfig
             config = replace(config, draft=DraftConfig.load(draft_snapshot, config))
@@ -94,21 +100,30 @@ class ModelWeights:
                     "Muse-Glimmer --steering-sidecar contents changed during preparation: "
                     f"expected SHA-256 {expected_steering_sha256}, loaded {loaded_sha256}"
                 )
-        with transient_storage_context(core_storage), GlimmerLoader(
-            manifest, device, prefixes=(PREFIX + ".", "lm_head."), progress=progress
-        ) as loader:
-            embedding = loader.load_embedding(config, shard)
-            norm = loader.load_tensor(PREFIX + ".norm.weight", dtype=torch.bfloat16)
-            head = loader.load_head(first, last, width, online_mxfp8=online_mxfp8)
-            head_rows = head.shape[0] if isinstance(head, torch.Tensor) else head.out_features
-            if head_rows != width:
-                raise ValueError("The Glimmer head must match the padded vocabulary partition")
-            layers = tuple(loader.load_layer(i, config, shard) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:
             from .draft_weights import load_draft
             with transient_storage_context(core_storage):
                 draft = load_draft(draft_snapshot, config.draft, device, shard, progress=progress)
+        with transient_storage_context(core_storage), GlimmerLoader(
+            manifest, device, prefixes=(PREFIX + ".", "lm_head."), progress=progress
+        ) as loader:
+            embedding = loader.load_embedding(config, shard)
+            norm = loader.load_tensor(PREFIX + ".norm.weight", dtype=torch.bfloat16)
+            head, draft_head = loader.load_head_pair(
+                first,
+                last,
+                width,
+                online_mxfp8=online_mxfp8,
+                draft_head_quantization=draft_head_quantization,
+                draft_norm=None if draft is None else draft.norm,
+            )
+            head_rows = head.shape[0] if isinstance(head, torch.Tensor) else head.out_features
+            if head_rows != width:
+                raise ValueError("The Glimmer head must match the padded vocabulary partition")
+            if draft_head is not None and draft_head.out_features != width:
+                raise ValueError("The Glimmer draft head must match the padded vocabulary partition")
+            layers = tuple(loader.load_layer(i, config, shard) for i in range(config.layers))
         vision_weights = None
         if vision:
             from .vision import VisionWeights
@@ -124,6 +139,7 @@ class ModelWeights:
             layers,
             allocated_tensor_bytes(device) - before,
             draft=draft,
+            draft_head=draft_head,
             vision=vision_weights,
             steering=steering,
         )
@@ -176,23 +192,59 @@ class GlimmerLoader(DirectWeightLoader):
 
     def load_head(self, first, last, width, *, online_mxfp8: bool = False):
         """Both ranks need the same output width, including the final vocabulary tail."""
+        head, _ = self.load_head_pair(first, last, width, online_mxfp8=online_mxfp8)
+        return head
+
+    def load_head_pair(
+        self,
+        first,
+        last,
+        width,
+        *,
+        online_mxfp8: bool = False,
+        draft_head_quantization: str | None = None,
+        draft_norm: torch.Tensor | None = None,
+    ):
+        """Load the target lm_head shard and optionally build a quantized draft proposal head."""
+        if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(f"unsupported Muse-Glimmer draft_head_quantization: {draft_head_quantization!r}")
         if "lm_head" in self.quantization:
             if online_mxfp8:
                 raise ValueError("lm_head is already quantized; --online-mxfp8 requires a BF16 lm_head")
-            return self.load_linear_group(
+            head = self.load_linear_group(
                 ("lm_head",),
                 row_ranges=((first, last),),
                 row_alignment=width,
                 scale_name=self.scale_name(("lm_head",)),
             )
+            if draft_head_quantization is None:
+                return head, None
+            if draft_head_quantization == "mxfp8":
+                raise ValueError("--draft-head-quantization mxfp8 requires an unquantized BF16 lm_head")
+            from hyperflare_recipes.components.vocabulary import norm_channel_importance, nvfp4_draft_projection
+
+            importance = None if draft_norm is None else norm_channel_importance(draft_norm)
+            return head, nvfp4_draft_projection(head, channel_importance=importance)
         if self.linear_format("lm_head") != "bfloat16":
             raise ValueError("unquantized lm_head must be stored in BF16")
+        if draft_head_quantization == "mxfp8" and online_mxfp8:
+            raise ValueError("--draft-head-quantization mxfp8 is redundant with --online-mxfp8 on a BF16 lm_head")
         head_bf16 = self.load_padded_tensor("lm_head.weight", rows=(first, first + width), temporary=online_mxfp8)
+        draft_head = None
+        if draft_head_quantization == "nvfp4":
+            from hyperflare_recipes.components.vocabulary import norm_channel_importance, nvfp4_draft_head
+
+            importance = None if draft_norm is None else norm_channel_importance(draft_norm)
+            draft_head = nvfp4_draft_head(head_bf16, channel_importance=importance)
+        elif draft_head_quantization == "mxfp8":
+            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+
+            draft_head = mxfp8_draft_head(head_bf16)
         if online_mxfp8:
             head = quantize_bf16_linear_as_mxfp8(head_bf16, retain_scale_rows=False, rows_per_chunk=1024)
             del head_bf16
-            return head
-        return head_bf16
+            return head, draft_head
+        return head_bf16, draft_head
 
     def load_embedding(self, config, shard):
         """Load BF16 embeddings directly or dequantize NVFP4/W4A16_NVFP4 rows in bounded chunks."""
