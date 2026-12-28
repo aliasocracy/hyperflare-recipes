@@ -1282,3 +1282,13 @@
     GB10; full Qwen3.8 safetensors checkpoints and discrete SM120/SM103 hardware
     were unavailable on the test host. Close once exported-core serving on
     SM121 and CUDA runs on SM120/SM103 pass.
+
+[ ] Qualify GLM-5.4 `VisionScratch` / `DecoderScratch` `GraphBufferPool`
+    aliasing inside `CoreStorage.scratch_pool()` (`hyperflare_recipes/recipes/glm54/bootstrap.py`)
+    through full `RadixArk/GLM-5.4-NVFP4` multimodal `ignition export`,
+    checkpoint-backed `tests/recipes/test_glm54_vision_cuda.py`, and live
+    `flare run CORE` serving on SM121 and discrete SM120/SM103. Verified so
+    far on GB10 (SM121): synthetic CUDA aliasing + CUDAGraph parity and
+    production-capacity `CoreStorage.scratch_pool().retire()` GPU memory A/B;
+    `RadixArk/GLM-5.4-NVFP4` safetensors were absent on the test host. Close
+    once full multimodal export and live serving pass.
