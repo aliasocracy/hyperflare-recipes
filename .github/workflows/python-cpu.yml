@@ -247,6 +247,7 @@ jobs:
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
+            tests/components/test_bf16_nvfp4_batch_staging.py \
             tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU prefill-routing regressions
         env:
