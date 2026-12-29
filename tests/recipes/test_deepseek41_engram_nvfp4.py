@@ -1923,12 +1923,23 @@ def test_nvfp4_fused_triton_quantizer_cuda_parity_and_validation(tmp_path: Path)
         assert torch.equal(tri_w8, tri_w32)
         assert torch.equal(tri_s8, tri_s32)
 
-        # MSE matches the CPU reference to float32 tie-breaking precision.
-        recon_ref = dequantize_nvfp4_rows_cpu(ref_w, ref_s)
-        recon_gpu = dequantize_nvfp4_rows_cpu(tri_w8.cpu(), tri_s8.cpu())
-        mse_ref = float(((ref_f32 - recon_ref) ** 2).mean().item())
-        mse_gpu = float(((ref_f32 - recon_gpu) ** 2).mean().item())
-        assert abs(mse_gpu - mse_ref) <= max(1e-7, 1e-5 * mse_ref)
+        # Separate edge rows (zero, tiny subnormal, clamped outlier) from normal rows so
+        # the clamped 114,688.0 row cannot inflate chunk-wide MSE and mask normal-row or
+        # multi-CTA (pid > 0) parity errors.
+        tri_w8_cpu = tri_w8.cpu()
+        tri_s8_cpu = tri_s8.cpu()
+        normal_start = 3 if n_rows >= 7 else 0
+        if normal_start > 0:
+            assert torch.equal(tri_w8_cpu[:normal_start], ref_w[:normal_start])
+            assert torch.equal(tri_s8_cpu[:normal_start], ref_s[:normal_start])
+
+        recon_ref = dequantize_nvfp4_rows_cpu(ref_w[normal_start:], ref_s[normal_start:])
+        recon_gpu = dequantize_nvfp4_rows_cpu(tri_w8_cpu[normal_start:], tri_s8_cpu[normal_start:])
+        row_mse_ref = ((ref_f32[normal_start:] - recon_ref) ** 2).mean(dim=-1)
+        row_mse_gpu = ((ref_f32[normal_start:] - recon_gpu) ** 2).mean(dim=-1)
+        torch.testing.assert_close(row_mse_gpu, row_mse_ref, rtol=1e-5, atol=1e-7)
+        assert (tri_s8_cpu[normal_start:] != ref_s[normal_start:]).float().mean().item() < 1e-3
+        assert (tri_w8_cpu[normal_start:] != ref_w[normal_start:]).float().mean().item() < 1e-3
 
         # Non-contiguous view matches contiguous slice.
         if n_rows >= 13:
