@@ -36,6 +36,13 @@
     `test_ovis_ocr3_megakernel_torch_compile_fullgraph` before qualifying
     quantized serving. See `docs/models/ovis_ocr3.md` for BF16 serving.
 
+[ ] Qualify remaining Gemma 4 E4B audio checkpoints (`gemma-4-e4b`,
+    `gemma-4-e4b-nvfp4`) end to end via real-checkpoint `ignition export` and
+    live `flare run` serving (`gemma-4-e2b` real-checkpoint SM120 export and
+    live serving pass against `NVIDIA/hyperflare-inference#1318`), and evaluate
+    multi-turn audio support and bucketed audio graph capacities (e.g. 5 s /
+    15 s / 30 s).
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
     Gemma 4 (including single-token Triton GeGLU MoE route-binning elision
@@ -172,13 +179,15 @@
     seeds 119 or 1234 and unchanged sampling defaults produce different text using
     step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
 
-[ ] Validate compiler-owned temporaries in complete GLM, Kimi, MiMo V2, and Muse
-    Spark exports (MiMo V2 and Muse Spark are migrated off GraphBufferPool and
-    covered by CPU and non-checkpoint CUDA tests; checkpoint-gated CUDA and full
-    GPU export qualification remain). Migrate Step 5, Ergo Parallax, and Muse
-    Glimmer from graph-buffer pools, then validate complete exports. Exercise
-    native text/image transitions, speculative rollback, and full graph catalogs
-    with tensor parallelism. Measure fixed memory and KV capacity. See
+[ ] Validate compiler-owned temporaries in complete GLM, Kimi, Step, MiMo V2,
+    and Muse Spark exports (Step 5 is migrated off graph-buffer pools with
+    component-stubbed CPU tests; MiMo V2 and Muse Spark are migrated off
+    GraphBufferPool and covered by CPU and non-checkpoint CUDA tests;
+    checkpoint-gated CUDA and full GPU export qualification remain). Migrate
+    Ergo Parallax and Muse Glimmer from graph-buffer pools, then validate
+    complete exports. Exercise native text/image transitions, speculative
+    rollback, and full graph catalogs with tensor parallelism. Measure fixed
+    memory and KV capacity. See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
 [ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split
@@ -1272,6 +1281,56 @@
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
 
+[ ] Qualify Mistral 5 LCM weight-partition annotations (`annotate_mistral5_weights`
+    and `annotate_pixtral_vision_weights` in `hyperflare_recipes/recipes/mistral5/`)
+    through isolated `origin/main` unified `ignition export --tp 1,2 --fail-on-divergence`
+    and `--tp 1,2,4 --fail-on-divergence` plus live `flare run --verify-weights` serving
+    on discrete SM120 and SM103 hardware (and isolated SM121 `origin/main`). CPU
+    byte-exact partition tests pass on `origin/main`, and a combined-stack 2x DGX Spark
+    (SM121) unified `TP=1 + TP=2` export (`gb10-tp1+tp2-202612240758`) plus live `flare run`
+    verification passed with 0 divergences (`57.80 GiB` vs `112.52 GiB` unannotated).
+    Close once isolated `origin/main` and SM120/SM103/TP=4 unified exports and live
+    serving checks pass without divergence or regression.
+
+PreparedIsoCastAttention component (`hyperflare_recipes/components/isocast_attention.py`):
+- [ ] Qualify PreparedIsoCastAttention on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoCast KV cache compression.
+
+[ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
+    (1) `tests/components/test_ring_commit_cuda.py` with qualification-enabled
+    Heliopause on discrete SM103 and SM121 hardware, (2) a Layer-3 TP=4
+    `DeepSeek-V4.1-Flash-1214` `ignition export` and live `flare run CORE`
+    serving check exercising the ring-commit path, and (3) standalone multi-GPU
+    dispatch on a non-zero CUDA device (`cuda:1`). Close once byte parity,
+    staging reuse after commit, stable replay allocations, non-zero device
+    dispatch, and live serving verification pass across all targets.
+
+[ ] Qualify Mistral 5 bound-graph Blackwell PDL, single-pass `PreparedRMSNorm`
+    routed normalization, dead `scale_rows` store elimination
+    (`WRITE_SCALE_ROWS=False`), and `PreparedGatedRMSNorm` IEEE-754 MXFP8
+    quantization through Layer-3 `ignition export` and live `flare run CORE`
+    serving checks across remaining model variants, architectures, and shared
+    callers. Verified so far: SM120 TP=1 `nemochonk-nano` isolated Layer-3
+    `ignition export` and `flare run CORE` matched prefill (`278..36,806`
+    tokens) and decode (`C=1/4/8`) A/B checks with node-level `nsys`
+    verification, SM121 Layer-2 CUDA parity at 48 and 40 active SMs, and SM120
+    Layer-2 CUDA parity across the Mistral 5 and `PreparedGatedRMSNorm` suites.
+    Remaining unqualified surfaces: `nemochonk-flash`, SM103 and SM121 exported
+    cores, and exported-core checks for the other five recipes using
+    `hyperflare_recipes/components/gated_norm.py`
+    (`hyperflare_recipes/components/gated_delta.py`, `recipes/glm53/kda.py`,
+    `recipes/kimi3/kda.py`, `recipes/nemotron_h/mamba.py`, and
+    `recipes/ovis_ocr3/decoder.py`). Close once exported-core parity and live
+    `flare run CORE` latency checks pass across `nemochonk-flash`, SM103,
+    SM121, and the shared `PreparedGatedRMSNorm` callers.
+
+[ ] Wire per-position 3D speculative grammar masks (`grammar_masks` and
+    `grammar_mask_count`) into target recipes, host/device contract
+    negotiation, and `--direct` count population, then complete Layer-3
+    exported-core `ignition export` + `flare run` qualification with grammar
+    enabled (component-level 3D target scoring, `PreparedDraftDistribution`,
+    and `PreparedStochasticVerification` hardening are implemented).
+
 [ ] Qualify single-launch GDN speculative commit on SM121
     (`hyperflare_recipes/components/gdn_recovery.py`, `PreparedGDNCommit`)
     through full `ignition export` and live `flare run CORE` speculative
@@ -1293,3 +1352,13 @@
     interleaved cold-DRAM ABBA benchmarks; complete `Qwen3.8-Flash` safetensors
     weights were absent on the GB10 test host. Close once full exported-core
     serving passes on SM121 and SM120.
+
+[ ] Qualify GLM-5.4 `VisionScratch` / `DecoderScratch` `GraphBufferPool`
+    aliasing inside `CoreStorage.scratch_pool()` (`hyperflare_recipes/recipes/glm54/bootstrap.py`)
+    through full `RadixArk/GLM-5.4-NVFP4` multimodal `ignition export`,
+    checkpoint-backed `tests/recipes/test_glm54_vision_cuda.py`, and live
+    `flare run CORE` serving on SM121 and discrete SM120/SM103. Verified so
+    far on GB10 (SM121): synthetic CUDA aliasing + CUDAGraph parity and
+    production-capacity `CoreStorage.scratch_pool().retire()` GPU memory A/B;
+    `RadixArk/GLM-5.4-NVFP4` safetensors were absent on the test host. Close
+    once full multimodal export and live serving pass.
