@@ -990,19 +990,21 @@ def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
                          f" and an 8-aligned output row count, got {tuple(weight.shape)}")
     if type(chunk_rows) is not int or chunk_rows < 1:
         raise ValueError("Q8_0 conversion requires a positive integer chunk_rows")
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError("Q8_0 conversion requires finite BF16 weights")
     rows, columns = weight.shape
     per_row = columns // 32
     blocks = torch.empty((rows, per_row, 34), dtype=torch.uint8, device=weight.device)
+    all_source_finite = torch.ones((), dtype=torch.bool, device=weight.device)
+    all_scale_finite = torch.ones((), dtype=torch.bool, device=weight.device)
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         count = stop - start
         source = weight[start:stop].float().reshape(count, per_row, 32)
         amax = source.abs().amax(-1)
+        # torch.amax propagates both NaN and +Inf, so checking the 32x-smaller amax
+        # avoids a full-matrix HBM pass over weight while preserving exact nonfinite detection.
+        all_source_finite = all_source_finite & torch.isfinite(amax).all()
         scale = (amax / 127).to(torch.float16)
-        if not bool(torch.isfinite(scale).all()):
-            raise ValueError("Q8_0 conversion requires block scales representable in FP16")
+        all_scale_finite = all_scale_finite & torch.isfinite(scale).all()
         stored = scale.float()
         divisor = torch.where(stored > 0, stored, torch.ones_like(stored))
         scaled = source / divisor[..., None]
@@ -1010,6 +1012,11 @@ def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
         values = torch.where(stored[..., None] > 0, values, torch.zeros_like(values))
         blocks[start:stop, ..., :2] = scale.view(torch.uint8).reshape(count, per_row, 2)
         blocks[start:stop, ..., 2:] = values.to(torch.int8).view(torch.uint8)
+    source_ok, scale_ok = torch.stack((all_source_finite, all_scale_finite)).tolist()
+    if not source_ok:
+        raise ValueError("Q8_0 conversion requires finite BF16 weights")
+    if not scale_ok:
+        raise ValueError("Q8_0 conversion requires block scales representable in FP16")
     return pack_weight(blocks, recipe="q8_0", allocate=persistent_empty if allocate is None else allocate)
 
 
@@ -1438,16 +1445,12 @@ class DirectWeightLoader:
         scales = []
         for suffix in ("weight_scale", "input_scale"):
             scalar = self._sources[f"{prefixes[0]}.{suffix}"]
-            if scalar.dtype != torch.float32 or scalar.numel() != 1:
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
             scale = (torch.empty if suffix == "weight_scale" else empty)(
                 scalar.shape, dtype=torch.float32, device=self.device)
             self._copy(scale, scalar)
             scales.append(scale)
         self._session.flush()
-        for suffix, scale in zip(("weight_scale", "input_scale"), scales, strict=True):
-            if not bool((torch.isfinite(scale) & (scale > 0)).all()):
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
+        # _tensor_fp8_calibration(prefixes[0]) already validated finite positive FP32 scalars on CPU.
         weight_scale, input_scale = (scale.reshape(()) for scale in scales)
         from ignition.preparation import provenance
 

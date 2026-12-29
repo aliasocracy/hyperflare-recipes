@@ -313,8 +313,18 @@ def test_mxfp8_scale_exponents_validation_cpu() -> None:
     with pytest.raises(ValueError, match="powers of two"):
         mxfp8_scale_exponents(torch.tensor([[1.5]], dtype=torch.float32), validate=True)
 
+    with pytest.raises(ValueError, match="powers of two"):
+        mxfp8_scale_exponents(torch.tensor([[-2.0]], dtype=torch.float32), validate=True)
+
     with pytest.raises(ValueError, match="outside normal E8M0 range"):
         mxfp8_scale_exponents(torch.tensor([[0.0]], dtype=torch.float32), validate=True)
+
+    with pytest.raises(ValueError, match="outside normal E8M0 range"):
+        mxfp8_scale_exponents(torch.tensor([[float("inf")]], dtype=torch.float32), validate=True)
+
+    # Non-power-of-two error takes precedence when both violations occur in one tensor.
+    with pytest.raises(ValueError, match="powers of two"):
+        mxfp8_scale_exponents(torch.tensor([[0.0, 1.5]], dtype=torch.float32), validate=True)
 
 
 def test_load_routed_experts_padded_slice_cpu() -> None:

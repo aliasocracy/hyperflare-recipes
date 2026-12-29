@@ -253,9 +253,12 @@ def mxfp8_scale_exponents(scale: torch.Tensor, *, validate: bool = True) -> torc
     bits = scale_f32.view(torch.int32)
     exp = (bits >> 23) & 0xFF
     if validate:
-        if not bool(torch.all((bits & 0x807FFFFF) == 0).item()):
+        bad_mantissa = ((bits & 0x807FFFFF) != 0).any()
+        bad_exp = ((exp < 1) | (exp > 254)).any()
+        is_bad_mantissa, is_bad_exp = torch.stack((bad_mantissa, bad_exp)).tolist()
+        if is_bad_mantissa:
             raise ValueError("MXFP8 qscale_weight values must be positive powers of two")
-        if not bool(torch.all((exp >= 1) & (exp <= 254)).item()):
+        if is_bad_exp:
             raise ValueError("MXFP8 qscale_weight exponent lies outside normal E8M0 range [1, 254]")
     return exp.to(torch.uint8)
 
