@@ -111,11 +111,11 @@ class ModelWeights:
                 from hyperflare_recipes.components.sm103 import is_sm103
 
                 require_draft_experts_supported(loader.quantization, sm103=is_sm103(device))
-            names = [f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight"]
-            for name in names:
+            names = (f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight")
+            for name, tensor in zip(names, loader.load_tensors(names), strict=True):
                 path, attribute = name.rsplit(".", 1)
                 setattr(tree.get_submodule(path), attribute,
-                        torch.nn.Parameter(loader.load_tensor(name), requires_grad=False))
+                        torch.nn.Parameter(tensor, requires_grad=False))
             head = loader.load_linear("lm_head", rows=shard.partition(tree.lm_head.out_features, alignment=64))
             if isinstance(head, torch.Tensor):
                 tree.lm_head.weight = torch.nn.Parameter(head, requires_grad=False)
@@ -338,9 +338,20 @@ class GlmWeightLoader(DirectWeightLoader):
             (f"{prefix}.kv_b_proj",), row_ranges=(self.shard.partition(64 * 512, alignment=512),),
             retain_scale_rows=True)
         result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=head_channels, temporary=temporary_o_proj)
-        for name in ("q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight",
-                     "indexer.k_norm.bias", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate"):
-            result[name] = self.load_tensor(f"{prefix}.{name}")
+        norm_names = (
+            "q_a_layernorm.weight",
+            "kv_a_layernorm.weight",
+            "indexer.k_norm.weight",
+            "indexer.k_norm.bias",
+            "indexer.index_kpool_compress_ape",
+            "indexer.index_kpool_compress_gate",
+        )
+        for name, tensor in zip(
+            norm_names,
+            self.load_tensors(tuple(f"{prefix}.{name}" for name in norm_names)),
+            strict=True,
+        ):
+            result[name] = tensor
         return result
 
     def _load_kda(self, prefix):
@@ -372,13 +383,20 @@ class GlmWeightLoader(DirectWeightLoader):
                 row_ranges=(channels,) * 3 + (heads, None))
             result["g_a_proj"] = self._projection(f"{prefix}.g_a_proj")
         result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=channels)
-        result["A_log"] = self.load_tensor(f"{prefix}.A_log", extent=slice(*heads))
-        result["dt_bias"] = self.load_tensor(f"{prefix}.dt_bias", extent=slice(*channels))
-        result["o_norm.weight"] = self.load_tensor(f"{prefix}.o_norm.weight")
-        result["conv1d.weight"] = persistent_cat([
-            self.load_tensor(f"{prefix}.{name}_conv1d.weight", extent=slice(*channels), temporary=True)
+        self._require_open()
+        a_log = self._queue_tensor(f"{prefix}.A_log", extent=slice(*heads))
+        dt_bias = self._queue_tensor(f"{prefix}.dt_bias", extent=slice(*channels))
+        o_norm = self._queue_tensor(f"{prefix}.o_norm.weight")
+        conv_parts = tuple(
+            self._queue_tensor(f"{prefix}.{name}_conv1d.weight", extent=slice(*channels), temporary=True)
             for name in ("q", "k", "v")
-        ]).squeeze(1)
+        )
+        self._session.flush()
+        result["A_log"] = a_log
+        result["dt_bias"] = dt_bias
+        result["o_norm.weight"] = o_norm
+        result["conv1d.weight"] = persistent_cat(conv_parts).squeeze(1)
+        del conv_parts
         return result
 
     def _a4_prefill_enabled(self) -> bool:
@@ -407,8 +425,7 @@ class GlmWeightLoader(DirectWeightLoader):
 
         csf = (self.trellismx is None
                and expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf")
-        router = self.load_tensor(f"{prefix}.gate.weight")
-        correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias")
+        router, correction = self.load_tensors((f"{prefix}.gate.weight", f"{prefix}.gate.e_score_correction_bias"))
         experts = (
             tiered_packer.load_or_ingest(
                 layer - 3, lambda: self.load_experts(layer, scale_scratch=scale_scratch), device=self.device,
@@ -489,24 +506,39 @@ class GlmWeightLoader(DirectWeightLoader):
 
     def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
         prefix = self._layer(45)
-        return MTPWeights(
-            self.load_attention(45, temporary_o_proj=temporary_draft_proj),
-            self.load_mlp(45, scale_scratch=scale_scratch),
-            {
-                name: self.load_tensor(f"{prefix}.{name}.weight", temporary=temporary_draft_proj and name == "eh_proj")
-                for name in ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm")
-            },
-        )
+        attention = self.load_attention(45, temporary_o_proj=temporary_draft_proj)
+        mlp = self.load_mlp(45, scale_scratch=scale_scratch)
+        names = ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm")
+        self._require_open()
+        tensors = {
+            name: self._queue_tensor(f"{prefix}.{name}.weight", temporary=temporary_draft_proj and name == "eh_proj")
+            for name in names
+        }
+        self._session.flush()
+        return MTPWeights(attention, mlp, tensors)
 
     def load_residual(self, layer):
         import torch
 
         prefix = self._layer(layer)
+        names = (
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "hc_attn_base",
+            "hc_attn_fn",
+            "hc_attn_scale",
+            "hc_ffn_base",
+            "hc_ffn_fn",
+            "hc_ffn_scale",
+        )
         # mHC parameters execute in FP32; converting once lets every prepared graph variant share them.
-        return {name: self.load_tensor(f"{prefix}.{name}", dtype=torch.float32 if name.startswith("hc_") else None)
-                for name in (
-            "input_layernorm.weight", "post_attention_layernorm.weight",
-            "hc_attn_base", "hc_attn_fn", "hc_attn_scale", "hc_ffn_base", "hc_ffn_fn", "hc_ffn_scale")}
+        self._require_open()
+        queued = {
+            name: self._queue_tensor(f"{prefix}.{name}", dtype=torch.float32 if name.startswith("hc_") else None)
+            for name in names
+        }
+        self._session.flush()
+        return queued
 
 
 def require_draft_experts_supported(quantization, *, sm103):

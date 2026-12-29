@@ -150,6 +150,7 @@ def test_load_mlp_classifies_experts_without_rejecting_a_declaration(monkeypatch
     loader, chosen = selection_loader(monkeypatch, layer, declaration, activation)
     for name in ("load_tensor", "load_linear_group", "_projection"):
         monkeypatch.setattr(loader, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(loader, "load_tensors", lambda names, **kwargs: (None,) * len(names))
     mlp = loader.load_mlp(layer)
     assert chosen == [expected]
     assert mlp.experts_a4_prefill is a4_prefill
@@ -236,6 +237,7 @@ def test_glm_explicit_sm103_a16_disables_a4_prefill_while_preserving_component_g
     loader, chosen = selection_loader(monkeypatch, 3, NVIDIA_CSF, "a16")
     for name in ("load_tensor", "load_linear_group", "_projection"):
         monkeypatch.setattr(loader, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(loader, "load_tensors", lambda names, **kwargs: (None,) * len(names))
     mlp = loader.load_mlp(3)
     assert chosen == ["load_nvfp4_experts"]
     assert mlp.experts_a4_prefill is False
@@ -570,3 +572,274 @@ def test_plain_scale_nvfp4_experts_preserve_packed_weights(manifest, layer, worl
                              (packed["w2_block_scales"], scales["down_proj"])):
         expected = swizzle_block_scale(expected.cuda())
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_glm_weight_loader_batches_non_projection_flushes_and_preserves_values(monkeypatch):
+    """Verify every batched non-projection load path in GlmWeightLoader uses one flush and preserves values."""
+    shard = TensorParallelShard(1, 2)
+    heads = shard.partition(64)
+    channels = shard.partition(8192, alignment=128)
+    gen = torch.Generator().manual_seed(6101)
+
+    def rand(shape, dtype=torch.bfloat16):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.25).to(dtype)
+
+    p_idx = f"{TEXT_PREFIX}.layers.0"
+    p_kda = f"{TEXT_PREFIX}.layers.1"
+    p_moe = f"{TEXT_PREFIX}.layers.3"
+    p_mtp = f"{TEXT_PREFIX}.layers.45"
+
+    sources = {
+        # Indexed attention norms (6 tensors -> 1 flush)
+        f"{p_idx}.self_attn.q_a_layernorm.weight": rand((16,)),
+        f"{p_idx}.self_attn.kv_a_layernorm.weight": rand((16,)),
+        f"{p_idx}.self_attn.indexer.k_norm.weight": rand((16,)),
+        f"{p_idx}.self_attn.indexer.k_norm.bias": rand((16,)),
+        f"{p_idx}.self_attn.indexer.index_kpool_compress_ape": rand((16,)),
+        f"{p_idx}.self_attn.indexer.index_kpool_compress_gate": rand((16,)),
+        # KDA non-projections (6 tensors -> 1 flush)
+        f"{p_kda}.self_attn.A_log": rand((64,), dtype=torch.float32),
+        f"{p_kda}.self_attn.dt_bias": rand((8192,), dtype=torch.float32),
+        f"{p_kda}.self_attn.o_norm.weight": rand((128,)),
+        f"{p_kda}.self_attn.q_conv1d.weight": rand((8192, 1, 4)),
+        f"{p_kda}.self_attn.k_conv1d.weight": rand((8192, 1, 4)),
+        f"{p_kda}.self_attn.v_conv1d.weight": rand((8192, 1, 4)),
+        # MoE router + correction (2 tensors -> 1 flush)
+        f"{p_moe}.mlp.gate.weight": rand((16, 32)),
+        f"{p_moe}.mlp.gate.e_score_correction_bias": rand((16,), dtype=torch.float32),
+        # Residual + mHC (8 tensors -> 1 flush)
+        f"{p_idx}.input_layernorm.weight": rand((32,)),
+        f"{p_idx}.post_attention_layernorm.weight": rand((32,)),
+        f"{p_idx}.hc_attn_base": rand((4,)),
+        f"{p_idx}.hc_attn_fn": rand((4,)),
+        f"{p_idx}.hc_attn_scale": rand((4,)),
+        f"{p_idx}.hc_ffn_base": rand((4,)),
+        f"{p_idx}.hc_ffn_fn": rand((4,)),
+        f"{p_idx}.hc_ffn_scale": rand((4,)),
+        # MTP norms + eh_proj (6 tensors -> 1 flush)
+        f"{p_mtp}.enorm.weight": rand((32,)),
+        f"{p_mtp}.hnorm.weight": rand((32,)),
+        f"{p_mtp}.eh_proj.weight": rand((32, 64)),
+        f"{p_mtp}.input_layernorm.weight": rand((32,)),
+        f"{p_mtp}.post_attention_layernorm.weight": rand((32,)),
+        f"{p_mtp}.shared_head.norm.weight": rand((32,)),
+    }
+
+    loader = object.__new__(GlmWeightLoader)
+    DirectWeightLoader.__init__(loader, SimpleNamespace(), "cpu")
+    loader.shard = shard
+    loader.layer_types = ["indexed_attention", "linear_attention"] + ["linear_attention"] * 43
+    loader.__dict__["quantization"] = {f"{p_moe}.mlp.experts": PLAIN_NVFP4}
+    loader.expert_activation = "a4"
+
+    pending: list[tuple[torch.Tensor, torch.Tensor]] = []
+    flush_count = 0
+    temp_flags: dict[str, bool] = {}
+
+    def _flush():
+        nonlocal flush_count
+        flush_count += 1
+        for dst, src in pending:
+            dst.copy_(src)
+        pending.clear()
+
+    def _queue_tensor(name, *, dtype=None, extent=None, temporary=False):
+        src = sources[name]
+        if extent is not None:
+            src = src[extent]
+        out_dtype = src.dtype if dtype is None else dtype
+        dst = torch.empty(src.shape, dtype=out_dtype)
+        temp_flags[name] = bool(temporary)
+        pending.append((dst, src.to(out_dtype)))
+        return dst
+
+    loader._session = SimpleNamespace(flush=_flush)
+    monkeypatch.setattr(loader, "_queue_tensor", _queue_tensor)
+    monkeypatch.setattr(loader, "load_tensor", lambda name, **kw: (_ for _ in ()).throw(AssertionError(name)))
+    monkeypatch.setattr(glm_weights, "persistent_cat", lambda parts, dim=0: torch.cat(list(parts), dim=dim))
+    for stub_name in ("_projection", "_load_group_projection", "_load_mixed_projection", "load_linear", "load_linear_group"):
+        monkeypatch.setattr(loader, stub_name, lambda *a, **kw: "proj")
+    monkeypatch.setattr(loader, "linear_format", lambda _p: "bfloat16")
+    monkeypatch.setattr(loader, "load_experts", lambda *a, **kw: "experts")
+
+    # 1. load_residual: 8 tensors -> 1 flush, hc_* cast to FP32.
+    flush_count = 0
+    res = loader.load_residual(0)
+    assert flush_count == 1
+    assert torch.equal(res["input_layernorm.weight"], sources[f"{p_idx}.input_layernorm.weight"])
+    assert torch.equal(res["post_attention_layernorm.weight"], sources[f"{p_idx}.post_attention_layernorm.weight"])
+    for key in ("hc_attn_base", "hc_attn_fn", "hc_attn_scale", "hc_ffn_base", "hc_ffn_fn", "hc_ffn_scale"):
+        assert res[key].dtype == torch.float32
+        assert torch.equal(res[key], sources[f"{p_idx}.{key}"].float())
+
+    # 2. Indexed load_attention norms: 6 tensors -> 1 flush.
+    flush_count = 0
+    attn_idx = loader.load_attention(0)
+    assert flush_count == 1
+    for key in ("q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight",
+                "indexer.k_norm.bias", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate"):
+        assert torch.equal(attn_idx[key], sources[f"{p_idx}.self_attn.{key}"])
+
+    # 3. KDA non-projections: 6 tensors (3 persistent + 3 temporary conv1d) -> 1 flush.
+    flush_count = 0
+    attn_kda = loader.load_attention(1)
+    assert flush_count == 1
+    assert torch.equal(attn_kda["A_log"], sources[f"{p_kda}.self_attn.A_log"][slice(*heads)])
+    assert torch.equal(attn_kda["dt_bias"], sources[f"{p_kda}.self_attn.dt_bias"][slice(*channels)])
+    assert torch.equal(attn_kda["o_norm.weight"], sources[f"{p_kda}.self_attn.o_norm.weight"])
+    exp_conv = torch.cat(
+        [sources[f"{p_kda}.self_attn.{n}_conv1d.weight"][slice(*channels)] for n in ("q", "k", "v")],
+        dim=0,
+    ).squeeze(1)
+    assert torch.equal(attn_kda["conv1d.weight"], exp_conv)
+    assert temp_flags[f"{p_kda}.self_attn.A_log"] is False
+    assert temp_flags[f"{p_kda}.self_attn.dt_bias"] is False
+    assert temp_flags[f"{p_kda}.self_attn.o_norm.weight"] is False
+    for n in ("q", "k", "v"):
+        assert temp_flags[f"{p_kda}.self_attn.{n}_conv1d.weight"] is True
+
+    # 4. load_mlp router + correction: 2 tensors -> 1 flush.
+    flush_count = 0
+    mlp = loader.load_mlp(3)
+    assert flush_count == 1
+    assert torch.equal(mlp.router, sources[f"{p_moe}.mlp.gate.weight"])
+    assert torch.equal(mlp.correction, sources[f"{p_moe}.mlp.gate.e_score_correction_bias"])
+
+    # 5. load_mtp norms + eh_proj: 6 tensors -> 1 flush (temporary only on eh_proj when requested).
+    monkeypatch.setattr(loader, "load_attention", lambda *a, **kw: {"attn": True})
+    monkeypatch.setattr(loader, "load_mlp", lambda *a, **kw: "mlp")
+    for temp_draft in (False, True):
+        flush_count = 0
+        mtp = loader.load_mtp(None, temporary_draft_proj=temp_draft)
+        assert flush_count == 1
+        for key in ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm"):
+            assert torch.equal(mtp.tensors[key], sources[f"{p_mtp}.{key}.weight"])
+            assert temp_flags[f"{p_mtp}.{key}.weight"] is (temp_draft and key == "eh_proj")
+
+
+@cuda
+def test_glm_weight_loader_batched_flushes_on_disk_cuda(tmp_path, monkeypatch):
+    """Exercise real on-disk safetensors DirectWeightLoader batching in GlmWeightLoader."""
+    from safetensors.torch import save_file
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    shard = TensorParallelShard(1, 2)
+    heads = shard.partition(64)
+    channels = shard.partition(8192, alignment=128)
+
+    config = {
+        "model_type": "glm5_next",
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "text_config": {
+            "hidden_size": 4096,
+            "num_hidden_layers": 45,
+            "intermediate_size": 12288,
+            "moe_intermediate_size": 2048,
+            "n_routed_experts": 288,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 3,
+            "num_attention_heads": 64,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 256,
+            "qk_rope_head_dim": 0,
+            "v_head_dim": 256,
+            "linear_num_heads": 64,
+            "linear_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "swiglu_limit": 10.0,
+            "hc_mult": 4,
+            "layer_types": ["indexed_attention"] + ["linear_attention"] * 44,
+        },
+    }
+    gen = torch.Generator().manual_seed(6201)
+
+    def rand(shape, dtype=torch.bfloat16):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.25).to(dtype)
+
+    p0 = f"{TEXT_PREFIX}.layers.0"
+    p1 = f"{TEXT_PREFIX}.layers.1"
+    p3 = f"{TEXT_PREFIX}.layers.3"
+    p45 = f"{TEXT_PREFIX}.layers.45"
+    tensors = {
+        f"{p0}.self_attn.q_a_layernorm.weight": rand((1536,)),
+        f"{p0}.self_attn.kv_a_layernorm.weight": rand((512,)),
+        f"{p0}.self_attn.indexer.k_norm.weight": rand((128,)),
+        f"{p0}.self_attn.indexer.k_norm.bias": rand((128,)),
+        f"{p0}.self_attn.indexer.index_kpool_compress_ape": rand((128,)),
+        f"{p0}.self_attn.indexer.index_kpool_compress_gate": rand((128,)),
+        f"{p0}.input_layernorm.weight": rand((4096,)),
+        f"{p0}.post_attention_layernorm.weight": rand((4096,)),
+        f"{p0}.hc_attn_base": rand((4,)),
+        f"{p0}.hc_attn_fn": rand((4,)),
+        f"{p0}.hc_attn_scale": rand((4,)),
+        f"{p0}.hc_ffn_base": rand((4,)),
+        f"{p0}.hc_ffn_fn": rand((4,)),
+        f"{p0}.hc_ffn_scale": rand((4,)),
+        f"{p1}.self_attn.A_log": rand((64,), dtype=torch.float32),
+        f"{p1}.self_attn.dt_bias": rand((8192,), dtype=torch.float32),
+        f"{p1}.self_attn.o_norm.weight": rand((128,)),
+        f"{p1}.self_attn.q_conv1d.weight": rand((8192, 1, 4)),
+        f"{p1}.self_attn.k_conv1d.weight": rand((8192, 1, 4)),
+        f"{p1}.self_attn.v_conv1d.weight": rand((8192, 1, 4)),
+        f"{p3}.mlp.gate.weight": rand((288, 4096)),
+        f"{p3}.mlp.gate.e_score_correction_bias": rand((288,), dtype=torch.float32),
+        f"{p45}.enorm.weight": rand((4096,)),
+        f"{p45}.hnorm.weight": rand((4096,)),
+        f"{p45}.eh_proj.weight": rand((4096, 8192)),
+        f"{p45}.input_layernorm.weight": rand((4096,)),
+        f"{p45}.post_attention_layernorm.weight": rand((4096,)),
+        f"{p45}.shared_head.norm.weight": rand((4096,)),
+    }
+    ckpt = tmp_path / "glm53_batched"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps(config))
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(tensors, str(ckpt / shard_name))
+    (ckpt / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: shard_name for k in sorted(tensors)}})
+    )
+    manifest = inspect_indexed_checkpoint(ckpt)
+
+    with GlmWeightLoader(manifest, device, shard=shard) as loader:
+        flushes = 0
+        orig_flush = loader._session.flush
+
+        def _counted_flush():
+            nonlocal flushes
+            flushes += 1
+            return orig_flush()
+
+        loader._session.flush = _counted_flush
+        for stub_name in ("_projection", "_load_group_projection", "_load_mixed_projection", "load_linear", "load_linear_group"):
+            monkeypatch.setattr(loader, stub_name, lambda *a, **kw: "proj")
+        monkeypatch.setattr(loader, "linear_format", lambda _p: "bfloat16")
+        monkeypatch.setattr(loader, "load_experts", lambda *a, **kw: "experts")
+        loader.__dict__["quantization"] = {f"{p3}.mlp.experts": PLAIN_NVFP4}
+
+        res = loader.load_residual(0)
+        attn0 = loader.load_attention(0)
+        attn1 = loader.load_attention(1)
+        mlp3 = loader.load_mlp(3)
+        monkeypatch.setattr(loader, "load_attention", lambda *a, **kw: {"attn": True})
+        monkeypatch.setattr(loader, "load_mlp", lambda *a, **kw: "mlp")
+        mtp = loader.load_mtp(None, temporary_draft_proj=False)
+        assert flushes == 5
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(res["input_layernorm.weight"].cpu(), tensors[f"{p0}.input_layernorm.weight"])
+    assert torch.equal(res["hc_attn_base"].cpu(), tensors[f"{p0}.hc_attn_base"].float())
+    assert torch.equal(attn0["indexer.index_kpool_compress_gate"].cpu(), tensors[f"{p0}.self_attn.indexer.index_kpool_compress_gate"])
+    assert torch.equal(attn1["A_log"].cpu(), tensors[f"{p1}.self_attn.A_log"][slice(*heads)])
+    assert torch.equal(attn1["dt_bias"].cpu(), tensors[f"{p1}.self_attn.dt_bias"][slice(*channels)])
+    exp_conv = torch.cat(
+        [tensors[f"{p1}.self_attn.{n}_conv1d.weight"][slice(*channels)] for n in ("q", "k", "v")],
+        dim=0,
+    ).squeeze(1)
+    assert torch.equal(attn1["conv1d.weight"].cpu(), exp_conv)
+    assert torch.equal(mlp3.router.cpu(), tensors[f"{p3}.mlp.gate.weight"])
+    assert torch.equal(mlp3.correction.cpu(), tensors[f"{p3}.mlp.gate.e_score_correction_bias"])
+    assert torch.equal(mtp.tensors["eh_proj"].cpu(), tensors[f"{p45}.eh_proj.weight"])
