@@ -666,7 +666,11 @@ def _write_local_ring_kv_kernel(
     tl.store(local_v_ptr + dst_off, v, mask=mask)
 
 
-@triton.jit(do_not_specialize=["step_idx", "lk_row_stride", "lk_slot_stride"])
+# Keep only ``step_idx`` unspecialized (varies 0..MAX_DEPTH-1 across launches);
+# ``lk_row_stride`` and ``lk_slot_stride`` are 256-aligned constants on contiguous
+# ``LocalMTPPool`` buffers, so ``tt.divisibility=16`` enables 128-bit pipelined
+# ``cp.async.cg.shared.global`` loads instead of 16-bit scalar ``ld.global.b16``.
+@triton.jit(do_not_specialize=["step_idx"])
 def _local_window_mqa_bf16_kernel(
     qkv_ptr,             # [B, Q_SIZE + 512] BF16 (reads Q and K/V for step_idx)
     local_k_ptr,         # [state_rows, WINDOW_SIZE, 256] BF16
