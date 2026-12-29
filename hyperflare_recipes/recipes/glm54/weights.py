@@ -898,8 +898,10 @@ class Glm54WeightLoader(DirectWeightLoader):
                     up_src, gate_src, down_src = expert_sources[start + b]
                     self._copy(up_gate[b, :local], up_src[first:last])
                     self._copy(up_gate[b, padded : padded + local], gate_src[first:last])
-                    down_target = down[b] if down_stage is None else down_stage[b]
-                    self._copy(down_target, down_src[:, first:last])
+                    self._copy(
+                        down[b] if down_stage is None else down_stage[b],
+                        down_src[:, first:last],
+                    )
                 self._session.flush()
                 if down_stage is not None:
                     down[:n, :, :local].copy_(down_stage[:n])
@@ -941,7 +943,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             if not bool(torch.isfinite(amaxes).all()):
                 bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
                 raise ValueError(f"{prefix}.{ids[bad_index]}: contains nonfinite BF16 weights")
-            del up_gate, down, down_stage, amaxes, packed, blocks
+            del up_gate, down, down_stage, amaxes, amax13, amax2, gain13, gain2, inv13, inv2, packed, blocks
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
 

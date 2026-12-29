@@ -1945,8 +1945,10 @@ class DirectWeightLoader:
                     else:
                         self._copy(up_gate[b, :local], sources["up"][expert, first:last])
                         self._copy(up_gate[b, padded:padded + local], sources["gate"][expert, first:last])
-                    down_target = down[b] if down_stage is None else down_stage[b]
-                    self._copy(down_target, sources["down"][expert, :, first:last])
+                    self._copy(
+                        down[b] if down_stage is None else down_stage[b],
+                        sources["down"][expert, :, first:last],
+                    )
                 self._session.flush()
                 if down_stage is not None:
                     down[:n, :, :local].copy_(down_stage[:n])
@@ -1980,7 +1982,7 @@ class DirectWeightLoader:
             if not bool(torch.isfinite(amaxes).all()):
                 bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
                 raise ValueError(f"{prefix}: expert {ids[bad_index]} contains nonfinite BF16 weights")
-            del up_gate, down, down_stage, amaxes, packed, blocks
+            del up_gate, down, down_stage, amaxes, amax13, amax2, gain13, gain2, inv13, inv2, packed, blocks
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
         return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
