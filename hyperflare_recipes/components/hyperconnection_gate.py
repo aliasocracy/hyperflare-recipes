@@ -4,9 +4,8 @@
 
 """Prepared gate projection and stream mean with caller-owned outputs."""
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
-import os
 
 import torch
 import triton
@@ -36,7 +35,7 @@ from b12x.preparation.types import DeviceIdentity, plan_from_handle, require_pre
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
 from hyperflare_recipes.components.linear import UnquantizedProjection
-from hyperflare_recipes.components.native_operator import NativeConfig, load_b12x_symbol
+from hyperflare_recipes.components.native_operator import NativeConfig
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGateInputs
 from ignition.preparation.triton import warmup_triton
@@ -524,23 +523,17 @@ def supports_triton_gate(
     )
 
 
-def _capture_autotune_effort() -> str:
-    capture = load_b12x_symbol("b12x.preparation._efficiency", "capture_autotune_effort")
-    if callable(capture):
-        return AutotuneEffort(capture()).value
-    return AutotuneEffort(os.environ.get("B12X_AUTOTUNE_EFFORT", "default")).value
-
-
 def _session_autotune_effort(session) -> str:
-    if session is not None:
-        for attr in ("autotune_effort", "_autotune_effort"):
-            effort = getattr(session, attr, None)
-            if effort is not None:
-                return AutotuneEffort(getattr(effort, "value", effort)).value
-        autotune = getattr(session, "autotune", None)
-        if isinstance(autotune, bool) and not autotune:
-            return AutotuneEffort.OFF.value
-    return _capture_autotune_effort()
+    if session is None:
+        return AutotuneEffort.OFF.value
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return AutotuneEffort.OFF.value
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return AutotuneEffort(getattr(effort, "value", effort)).value
+    return AutotuneEffort.DEFAULT.value if autotune is True else AutotuneEffort.OFF.value
 
 
 def _unwrap_device_identity(device) -> DeviceIdentity | None:
@@ -551,7 +544,7 @@ def _unwrap_device_identity(device) -> DeviceIdentity | None:
     identity = getattr(device, "identity", None)
     if isinstance(identity, DeviceIdentity):
         return identity
-    if hasattr(device, "compute_capability"):
+    if hasattr(device, "compute_capability") and hasattr(device, "sm_count"):
         return device
     return None
 
@@ -564,7 +557,7 @@ class HyperconnectionGateQuery:
     rank: int
     hidden: int
     streams: int = 4
-    autotune_effort: str = field(default_factory=_capture_autotune_effort)
+    autotune_effort: str = "default"
 
 
 def _validate_hyperconnection_gate_query(query, device) -> None:
@@ -629,19 +622,16 @@ def _gate_parameter_space(query: HyperconnectionGateQuery, device) -> ParameterS
     identity = _unwrap_device_identity(device)
     cap = None if identity is None else identity.compute_capability
     default_tactic = _gate_default_tactic(query, identity)
-    default_evict = (
-        bool(default_tactic[2])
-        if default_tactic[0] == "triton"
-        else bool(cap == (12, 1) or query.rows >= 4096)
-    )
+    if cap == (12, 1):
+        def _is_default_efficient(assignment) -> bool:
+            tactic = assignment["tactic"]
+            if tactic == default_tactic or tactic == ("b12x", "default"):
+                return True
+            return tactic[0] == "triton" and bool(tactic[2])
 
-    def _is_default_efficient(assignment) -> bool:
-        tactic = assignment["tactic"]
-        if tactic == default_tactic or tactic == ("b12x", "default"):
-            return True
-        return tactic[0] == "triton" and bool(tactic[2]) == default_evict
-
-    predicates = (_is_default_efficient,) if cap == (12, 1) else ()
+        predicates = (_is_default_efficient,)
+    else:
+        predicates = ()
     return ParameterSpace.create(
         _HYPERCONNECTION_GATE_KNOBS,
         values={"tactic": _gate_tactics(query, identity)},
