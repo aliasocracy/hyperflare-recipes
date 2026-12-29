@@ -446,23 +446,11 @@ def test_ovis_ocr3_megakernel_parity_and_reduced_grid_clamp(
         if full_res is None:
             full_res, full_state, full_k, full_v = res_run, state_run, k_run, v_run
         else:
-            grid_atol = 6.5e-2
-            grid_rtol = 3e-2
-            grid_kv_atol = 0.26 if kv_fp8 else 6.5e-2
-            grid_kv_rtol = 0.13 if kv_fp8 else 3e-2
-            torch.testing.assert_close(res_run.float(), full_res.float(), atol=grid_atol, rtol=grid_rtol)
-            for seq in range(batch_size):
-                sr = int(problem["state_rows"][seq].item())
-                row_a = state_run[sr]
-                row_b = full_state[sr]
-                for gi in range(ovis_mg.NUM_GDN_LAYERS):
-                    ro = gdn_offsets[18 + gi]
-                    rec_a = row_a[ro : ro + 16 * 128 * 128 * 4].view(torch.float32)
-                    rec_b = row_b[ro : ro + 16 * 128 * 128 * 4].view(torch.float32)
-                    torch.testing.assert_close(rec_a, rec_b, atol=1e-2, rtol=1e-2)
+            assert torch.equal(res_run, full_res), f"reduced grid {grid_ctas} diverged from {full_ctas}"
+            assert torch.equal(state_run, full_state), f"reduced grid {grid_ctas} state diverged from {full_ctas}"
             for fi in range(ovis_mg.NUM_FULL_LAYERS):
-                torch.testing.assert_close(k_run[fi].float(), full_k[fi].float(), atol=grid_kv_atol, rtol=grid_kv_rtol)
-                torch.testing.assert_close(v_run[fi].float(), full_v[fi].float(), atol=grid_kv_atol, rtol=grid_kv_rtol)
+                assert torch.equal(k_run[fi], full_k[fi]), f"reduced grid {grid_ctas} K[{fi}] diverged"
+                assert torch.equal(v_run[fi], full_v[fi]), f"reduced grid {grid_ctas} V[{fi}] diverged"
 
 
 def test_ovis_ocr3_megakernel_cuda_graph_cooperative_policy():
@@ -614,16 +602,20 @@ def test_ovis_ocr3_single_layer_tight_parity(active_layer: int):
         torch.testing.assert_close(v_run[fi].float(), ref_v[fi].float(), atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8-fp8kv"])
-def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
-    """Compare eager and fullgraph Inductor decode using the same weights and KV history."""
+@pytest.mark.parametrize(
+    ("is_mxfp8", "kv_fp8"),
+    [(False, False), (True, False), (True, True)],
+    ids=["bf16", "mxfp8-bf16kv", "mxfp8-fp8kv"],
+)
+def test_ovis_ocr3_megakernel_torch_compile_fullgraph(is_mxfp8: bool, kv_fp8: bool):
+    """Verify repeatable bitwise parity between eager and fullgraph Inductor decode."""
     device = torch.device("cuda", 0)
     batch_size = 1
     problem = _make_synthetic_problem(
         device,
         batch_size=batch_size,
-        is_mxfp8=quantized,
-        kv_fp8=quantized,
+        is_mxfp8=is_mxfp8,
+        kv_fp8=kv_fp8,
         history_lens=(133,),
         fresh_flags=(False,),
     )
@@ -652,22 +644,44 @@ def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
         )
         return res_buf
 
-    res_eager = problem["residual"].clone()
-    st_eager = problem["pool"].backing.clone()
-    scr_eager = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
-    k_eager = tuple(k.clone() for k in problem["k_caches"])
-    v_eager = tuple(v.clone() for v in problem["v_caches"])
-    run_once(res_eager, st_eager, scr_eager, *k_eager, *v_eager)
+    def fresh_inputs():
+        return (
+            problem["residual"].clone(),
+            problem["pool"].backing.clone(),
+            tuple(k.clone() for k in problem["k_caches"]),
+            tuple(v.clone() for v in problem["v_caches"]),
+        )
 
-    res_comp = problem["residual"].clone()
-    st_comp = problem["pool"].backing.clone()
-    scr_comp = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
-    k_comp = tuple(k.clone() for k in problem["k_caches"])
-    v_comp = tuple(v.clone() for v in problem["v_caches"])
+    def make_poisoned_scratch():
+        # Only the 256-byte cooperative barrier region requires initial zeroing;
+        # poison the remaining scratch (including per-split FP32 partial buffers)
+        # with 0xFF (NaN) to verify overwrite-before-read across repeated launches.
+        scr = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
+        scr[256:].fill_(0xFF)
+        return scr
+
     compiled_fn = torch.compile(run_once, fullgraph=True)
-    compiled_fn(res_comp, st_comp, scr_comp, *k_comp, *v_comp)
+    scr_eager = make_poisoned_scratch()
+    scr_comp = make_poisoned_scratch()
+
+    res_eager_0, st_eager_0, k_eager_0, v_eager_0 = fresh_inputs()
+    run_once(res_eager_0, st_eager_0, scr_eager, *k_eager_0, *v_eager_0)
     torch.cuda.synchronize(device)
-    torch.testing.assert_close(res_comp.float(), res_eager.float(), atol=6.5e-2, rtol=3e-2)
+    assert torch.isfinite(res_eager_0).all()
+
+    for _ in range(5):
+        res_eager, st_eager, k_eager, v_eager = fresh_inputs()
+        run_once(res_eager, st_eager, scr_eager, *k_eager, *v_eager)
+        res_comp, st_comp, k_comp, v_comp = fresh_inputs()
+        compiled_fn(res_comp, st_comp, scr_comp, *k_comp, *v_comp)
+        torch.cuda.synchronize(device)
+        assert torch.equal(res_eager, res_eager_0)
+        assert torch.equal(st_eager, st_eager_0)
+        assert torch.equal(res_comp, res_eager_0)
+        assert torch.equal(st_comp, st_eager_0)
+        for fi in range(ovis_mg.NUM_FULL_LAYERS):
+            assert torch.equal(k_comp[fi], k_eager_0[fi])
+            assert torch.equal(v_comp[fi], v_eager_0[fi])
 
 
 def test_ovis_ocr3_vision_sm120_fp8_attn():

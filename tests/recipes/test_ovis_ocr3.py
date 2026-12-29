@@ -293,10 +293,16 @@ def test_ovis_ocr3_megakernel_cooperative_sm_contract(monkeypatch):
     assert ovis_mg.MEGAKERNEL_MIN_COMPUTE_SMS == 1
     assert ovis_mg.COOPERATIVE_GRID_POLICY == "clamp_largest_axis"
 
-    # Scratch layout and split count are independent of GPU SM count.
+    # Scratch layout and split count are independent of GPU SM count, and reserve
+    # per-split partial buffers for deterministic o_proj and down_proj reduction.
     for batch_size in (1, 2, 4, 8):
+        layout = ovis_mg.megakernel_scratch_layout(batch_size)
         assert ovis_mg.megakernel_scratch_layout(batch_size, 376) == ovis_mg.megakernel_scratch_layout(batch_size, 2)
-        assert ovis_mg.megakernel_scratch_layout(batch_size) == ovis_mg.megakernel_scratch_layout(batch_size, 80)
+        assert layout == ovis_mg.megakernel_scratch_layout(batch_size, 80)
+        assert layout["o_fp32"] % 256 == 0
+        assert layout["down_fp32"] % 256 == 0
+        assert layout["down_fp32"] - layout["o_fp32"] >= batch_size * ovis_mg.O_SPLIT_K * ovis_mg.HIDDEN * 4
+        assert layout["split_o"] - layout["down_fp32"] >= batch_size * ovis_mg.DOWN_SPLIT_K * ovis_mg.HIDDEN * 4
 
     # optimal_num_ctas sizes to active SMs * min(2, blocks_per_sm) across SKUs and Green Context partitions.
     for active_sms, bps, expected_ctas in (
