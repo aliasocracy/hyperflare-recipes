@@ -404,7 +404,14 @@
     and finite under `0xff` NaN poisoning, with zero buffer-name exemptions) and
     `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, 24/24 graphs across
     2,161 ranges / 3,924.63 MiB; 23 bitwise exact and `prefill2048` verified via
-    multi-trial bitwise digest overlap). See
+    multi-trial bitwise digest overlap), and compiled + DFlash2 `muse_glimmer`
+    (`Muse-Glimmer-1.5-30B-NVFP4`, `--max-concurrency 2 --prefill-chunk-size 512
+    --autotune-effort off`, 31/31 active graphs across 10,249 ranges / 10,205
+    filled / 2,089.90 MiB per pass, all 31/31 bitwise exact with 0
+    nondeterministic buffers and 0 errors). Harness fixes for `qwen38_dense`
+    `Path` snapshots and multi-hop discrete-buffer disambiguation landed in
+    #877; live GPU re-runs of `qwen3.5-0.8b` and `Qwen4-35B-A3B-NVFP4-Hybrid` +
+    DFlash2 remain open alongside remaining recipes and `world_size > 1`. See
     NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
@@ -777,19 +784,34 @@
     export and serving parity complete.
 
 [ ] Qualify the remaining CPU-tested-only `--target-head-quantization mxfp8`
-    configurations (`qwen4-35b-a3b`, classic MTP `--speculative-method mtp`,
-    `--prompt-logprobs`, multimodal `qwen3.8-flash` once #640 lands, and
-    SM120/SM103 GPUs). Post-#211 SM121 (GB10) TP1 language-only export and live
-    `flare run` serving of `Qwen3.8-Flash-Next-FP4-Local` with
+    configurations (`--prompt-logprobs` once the `CoreStorage.transient()` MXFP8
+    workspace pin tracked in #328 lands, multimodal `qwen3.8-flash` once #640
+    lands, and discrete SM120/SM103 GPUs). Qualified on SM121 (GB10) TP1:
+    (1) post-#211 language-only `Qwen3.8-Flash-Next-FP4-Local` with
     `--target-head-quantization mxfp8 --speculative-method dflash2
     --prefill-chunk-size 4096 --max-concurrency 4 --language-model-only
-    --autotune-effort off` (with #862) passed `flare inspect` (`98 GiB` core,
+    --autotune-effort off` (with #862), passing `flare inspect` (`98 GiB` core,
     `59` graphs, `73,352 MiB` fixed mappings) and 8/8 chat requests (`3/3`
     exact greedy final answers, `ttft=258.8 ms` uncached / `73.8-75.4 ms`
     prefix-cached, `itl=11.96-13.29 ms/tok`, minor 76 vs 77 reasoning-token
     variance at `temperature=0`; `7,641`-token prompt exact recall; `C=4` batch
-    `74.6 tok/s`; `424/557` = `76.1%` DFlash2 acceptance; clean `SIGTERM` exit).
-    Close when each remaining supported target passes exported-core qualification.
+    `74.6 tok/s`; `424/557` = `76.1%` DFlash2 acceptance; clean `SIGTERM` exit);
+    (2) full-multimodal `local-inference-lab/Qwen4-35B-A3B-NVFP4` (`2dcbb0bfb2aa`,
+    `--max-concurrency 2 --prefill-chunk-size 1024 --autotune-effort off`) with
+    `--speculative-method dflash2 --target-head-quantization mxfp8`
+    (`RadixArk/Qwen4-35B-A3B-Dflash2`), passing `flare inspect` and live `flare
+    run` (`15.7 s` startup, `1,518` kernels, `33` graphs, `22.5 GiB` GPU weights
+    + `19.1 GiB` RAM PLE, coherent greedy replies with finite generation
+    logprobs and minor MoE reasoning-length variance at `temperature=0`,
+    `140/187` = `74.9%` DFlash2 acceptance across `41` rounds, clean `SIGTERM`
+    exit); and (3) full-multimodal `local-inference-lab/Qwen4-35B-A3B-NVFP4`
+    with `--speculative-method mtp --mtp-expert-quantization nvfp4
+    --target-head-quantization mxfp8`, passing `flare inspect` (`42 GiB` core,
+    `2,077` kernels, `33` graphs) and live `flare run` (`15.5 s` startup,
+    `22.6 GiB` GPU weights + `19.1 GiB` RAM PLE, exact greedy content parity
+    across repeat with finite generation logprobs, `88/131` = `67.2%` MTP
+    acceptance across `61` rounds, clean `SIGTERM` exit). Close when each
+    remaining supported target passes exported-core qualification.
 
 [ ] Run discrete SM120 and SM103 non-regression checks for the `M=33..64` PDL
     decode hyperconnection wiring (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
