@@ -260,8 +260,8 @@ def test_tether_dyn_conv_k2_prepare_emit_prev_false_compiled_and_cudagraph_cuda(
     rows = b * k_blk
     groups = d // gs
     normed = torch.randn((rows, d), dtype=torch.bfloat16, device=device)
-    dyn = torch.randn((rows, groups, 2), dtype=torch.bfloat16, device=device)
-    base = torch.randn((groups, 2), dtype=torch.bfloat16, device=device)
+    dyn = torch.randn((rows, 4 * groups), dtype=torch.bfloat16, device=device)
+    base = torch.randn((2, 2, d), dtype=torch.bfloat16, device=device)
 
     def run_prepare(n, dy, ba):
         out = torch.empty_like(n)

@@ -199,8 +199,8 @@ def test_tether_dyn_conv_k2_prepare_wrap_triton_has_no_aliased_mutated_operands(
         blk_pre_norm=torch.ones(d, dtype=torch.bfloat16),
         blk_tanh_adj_gate=torch.ones(d, dtype=torch.bfloat16),
         mlp_pre_norm=torch.ones(d, dtype=torch.bfloat16),
-        attention_conv={"base": torch.ones((4, 2), dtype=torch.bfloat16)},
-        mlp_conv={"base": torch.ones((4, 2), dtype=torch.bfloat16)},
+        attention_conv={"base": torch.ones((2, 2, d), dtype=torch.bfloat16)},
+        mlp_conv={"base": torch.ones((2, 2, d), dtype=torch.bfloat16)},
     )
     tw = SimpleNamespace(
         hc_norm=torch.ones((4, h), dtype=torch.bfloat16),
@@ -220,8 +220,8 @@ def test_tether_dyn_conv_k2_prepare_wrap_triton_has_no_aliased_mutated_operands(
         cross=lambda normed, **kw: torch.zeros_like(normed),
         gdn=None,
         blk_adj=None,
-        conv_a_proj=lambda normed: torch.zeros((rows, 4, 2), dtype=torch.bfloat16),
-        conv_m_proj=lambda normed: torch.zeros((rows, 4, 2), dtype=torch.bfloat16),
+        conv_a_proj=lambda normed: torch.zeros((rows, 4 * (d // cfg.conv_group_size)), dtype=torch.bfloat16),
+        conv_m_proj=lambda normed: torch.zeros((rows, 4 * (d // cfg.conv_group_size)), dtype=torch.bfloat16),
         blk_qkv=lambda x: torch.zeros((rows, 3 * d), dtype=torch.bfloat16),
         blk_o=lambda x: torch.zeros((rows, d), dtype=torch.bfloat16),
         mlp=lambda x: torch.zeros((rows, d), dtype=torch.bfloat16),
