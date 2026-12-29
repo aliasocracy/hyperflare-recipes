@@ -736,10 +736,14 @@ class PLETable:
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
                     float(scale.float().item()), prefetch_mailbox=prefetch_mailbox,
                     allow_bf16_norms=allow_bf16_norms)
-            except BaseException:
-                if prefetch_mailbox is not None:
-                    prefetch_mailbox.close()
-                mailbox.close()
+            except BaseException as exc:
+                for resource in (prefetch_mailbox, mailbox):
+                    if resource is None:
+                        continue
+                    try:
+                        resource.close()
+                    except Exception as close_exc:
+                        exc.add_note(f"rollback close failure: {close_exc!r}")
                 raise
             stage.update(f"{table_bytes / (1 << 30):.1f} GiB table")
         return table
@@ -787,9 +791,26 @@ class PLETable:
                     compressed_vocabulary=self.config["vocab_size"], tables=[table])
 
     def close(self):
-        if self.prefetch_mailbox is not None:
-            self.prefetch_mailbox.close()
-        self.mailbox.close()
+        primary = None
+        if self.prefetch_mailbox is not None and not getattr(self, "_prefetch_closed", False):
+            try:
+                self.prefetch_mailbox.close()
+            except BaseException as exc:
+                primary = exc
+            else:
+                self._prefetch_closed = True
+        if not getattr(self, "_mailbox_closed", False):
+            try:
+                self.mailbox.close()
+            except BaseException as exc:
+                if primary is None:
+                    primary = exc
+                else:
+                    primary.add_note(f"secondary close failure: {exc!r}")
+            else:
+                self._mailbox_closed = True
+        if primary is not None:
+            raise primary
 
 
 @dataclass(frozen=True)

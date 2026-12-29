@@ -285,8 +285,11 @@ class TetherPLEChannel:
             if channel.staging_bytes != expected:
                 raise ValueError(f"Tether PLE allocated {channel.staging_bytes} device bytes, expected {expected}")
             return channel
-        except BaseException:
-            mailbox.close()
+        except BaseException as exc:
+            try:
+                mailbox.close()
+            except Exception as close_exc:
+                exc.add_note(f"rollback close failure: {close_exc!r}")
             raise
 
     @property
@@ -324,7 +327,9 @@ class TetherPLEChannel:
         return t0
 
     def close(self) -> None:
-        self.mailbox.close()
+        if not getattr(self, "_mailbox_closed", False):
+            self.mailbox.close()
+            self._mailbox_closed = True
 
 
 @dataclass
@@ -343,8 +348,26 @@ class CombinedPLETable:
         return {**self.target.events(), **self.tether.events()}
 
     def close(self) -> None:
-        self.tether.close()
-        self.target.close()
+        primary = None
+        if not getattr(self, "_tether_closed", False):
+            try:
+                self.tether.close()
+            except BaseException as exc:
+                primary = exc
+            else:
+                self._tether_closed = True
+        if not getattr(self, "_target_closed", False):
+            try:
+                self.target.close()
+            except BaseException as exc:
+                if primary is None:
+                    primary = exc
+                else:
+                    primary.add_note(f"secondary close failure: {exc!r}")
+            else:
+                self._target_closed = True
+        if primary is not None:
+            raise primary
 
 
 class PreparedTetherPLEInactiveHook:

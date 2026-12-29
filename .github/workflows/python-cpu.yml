@@ -400,6 +400,7 @@ jobs:
             tests/recipes/test_qwen38_dense_nvfp4.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
+            tests/recipes/test_qwen38_ple_close.py \
             tests/recipes/test_qwen38_dense_dflash.py \
             tests/recipes/test_qwen38_dense_variants.py \
             tests/recipes/test_qwen38_dense_vision.py \
