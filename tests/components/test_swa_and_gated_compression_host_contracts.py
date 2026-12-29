@@ -85,6 +85,7 @@ def test_swa_and_gated_compression_eager_device_scoping(monkeypatch):
         yield
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
     monkeypatch.setattr(torch.cuda, "device", record_device)
 
     target = torch.device("cuda", 2)
@@ -247,3 +248,63 @@ def test_gated_compression_host_validation_rejects_invalid_layouts_and_overlaps(
     ss_overlap = state[:, extent * width - 4 : 2 * extent * width - 4].view(4, extent, width)
     assert gc_mod._tensors_overlap(sv_shared, ss_overlap) is True
     assert gc_mod._tensors_overlap(sv_shared[:-1], sv_shared[1:]) is True
+
+
+def test_symbolic_symint_broadcast_row_and_slot_strides_fail_closed():
+    """Broadcast/overlapping outer strides must fail closed for symbolic SymInt dimensions while concrete <= 1 passes."""
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        dev = torch.device("cuda:0")
+        sym_tokens = env.create_unbacked_symint()
+        pos = torch.empty((sym_tokens,), dtype=torch.int64, device=dev)
+        req = torch.empty((sym_tokens,), dtype=torch.int32, device=dev)
+        pt = torch.empty((2, 4), dtype=torch.int32, device=dev)
+        lens = torch.empty((sym_tokens,), dtype=torch.int32, device=dev)
+        broadcast_idx = torch.empty((1, 128), dtype=torch.int32, device=dev).expand(sym_tokens, 128)
+        with pytest.raises(ValueError, match="row stride"):
+            swa_mod.build_swa_slots(
+                pos,
+                req,
+                pt,
+                page_size=64,
+                window_size=128,
+                extra_selected_indices=broadcast_idx,
+                extra_selected_lengths=lens,
+            )
+
+        # Concrete tokens == 0 and tokens == 1 with stride(0) == 0 still pass cleanly.
+        for concrete_t in (0, 1):
+            c_idx = torch.empty((1, 128), dtype=torch.int32, device=dev).expand(concrete_t, 128)
+            c_lens = torch.empty((concrete_t,), dtype=torch.int32, device=dev)
+            out_i, out_l = swa_mod.build_swa_slots(
+                torch.empty((concrete_t,), dtype=torch.int64, device=dev),
+                torch.empty((concrete_t,), dtype=torch.int32, device=dev),
+                pt,
+                page_size=64,
+                window_size=128,
+                extra_selected_indices=c_idx,
+                extra_selected_lengths=c_lens,
+            )
+            assert out_i.shape == (concrete_t, 128) and out_l.shape == (concrete_t,)
+
+        # Symbolic slot count in gated_compression must fail closed on broadcast state_values/state_scores.
+        sym_slots = env.create_unbacked_symint()
+        torch._check(sym_slots > 0)
+        broadcast_sv = torch.empty((1, 8, 256), dtype=torch.float32, device=dev).expand(sym_slots, 8, 256)
+        broadcast_ss = torch.empty((1, 8, 256), dtype=torch.float32, device=dev).expand(sym_slots, 8, 256)
+        meta = SimpleNamespace(
+            requests=torch.empty((4,), dtype=torch.int32, device=dev),
+            positions=torch.empty((4,), dtype=torch.int64, device=dev),
+            starts=torch.empty((2,), dtype=torch.int64, device=dev),
+            query_start_loc=torch.empty((3,), dtype=torch.int32, device=dev),
+            state_rows=torch.empty((2,), dtype=torch.int64, device=dev),
+        )
+        vals = torch.empty((4, 256), dtype=torch.float32, device=dev)
+        scores = torch.empty((4, 256), dtype=torch.float32, device=dev)
+        ape = torch.empty((4, 256), dtype=torch.float32, device=dev)
+        out = torch.empty((4, 128), dtype=torch.bfloat16, device=dev)
+        counts = torch.empty((2,), dtype=torch.int32, device=dev)
+        with pytest.raises(ValueError, match="outer stride"):
+            gc_mod.pool_gated(vals, scores, ape, broadcast_sv, broadcast_ss, meta, out, ratio=4)
+        with pytest.raises(ValueError, match="outer stride"):
+            gc_mod.commit_gated(vals, scores, broadcast_sv, broadcast_ss, meta, counts)

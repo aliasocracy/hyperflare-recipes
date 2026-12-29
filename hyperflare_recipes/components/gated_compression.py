@@ -114,8 +114,33 @@ def _is_fake_or_tracing(*tensors: torch.Tensor) -> bool:
     )
 
 
+def _cuda_is_available() -> bool:
+    return torch.cuda.is_available()
+
+
+@torch.compiler.assume_constant_result
+def _has_cuda_device(device_index: int | None) -> bool:
+    if not _cuda_is_available():
+        return False
+    count = torch.cuda.device_count()
+    if device_index is None:
+        return count > 0
+    return 0 <= device_index < count
+
+
 def _launch_device_context(device: torch.device, *tensors: torch.Tensor):
-    if device.type != "cuda" or _is_fake_or_tracing(*tensors) or not torch.cuda.is_available():
+    from torch._subclasses.fake_tensor import is_fake
+
+    if device.type != "cuda" or not _has_cuda_device(device.index):
+        return contextlib.nullcontext()
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(device)
+    unwrapped = tuple(_unwrap_functional(t) for t in tensors if isinstance(t, torch.Tensor))
+    if (
+        get_proxy_mode() is not None
+        or detect_fake_mode(unwrapped) is not None
+        or any(is_fake(t) or getattr(t, "is_meta", False) for t in unwrapped)
+    ):
         return contextlib.nullcontext()
     return torch.cuda.device(device)
 
@@ -181,8 +206,7 @@ def _check_inner_contiguous(tensor: torch.Tensor, name: str) -> int:
         if isinstance(size, int):
             expected *= size
     if (
-        isinstance(tensor.shape[0], int)
-        and tensor.shape[0] > 1
+        not statically_known_true(tensor.shape[0] <= 1)
         and isinstance(tensor.stride(0), int)
         and tensor.stride(0) < expected
     ):
