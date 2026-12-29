@@ -61,17 +61,27 @@ def _qsa_gate_mask_bf16_kernel(
     tl.store(out_ptrs, gated)
 
 
-def _is_fake_or_tracing(*tensors: torch.Tensor) -> bool:
-    from torch._guards import detect_fake_mode
-    from torch._subclasses.fake_tensor import FakeTensor
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+def _cuda_is_available() -> bool:
+    return torch.cuda.is_available()
 
-    return (
-        torch.compiler.is_compiling()
-        or get_proxy_mode() is not None
-        or detect_fake_mode() is not None
-        or any(isinstance(t, FakeTensor) or getattr(t, "is_meta", False) for t in tensors)
-    )
+
+@torch.compiler.assume_constant_result
+def _has_cuda_device(device_index: int | None) -> bool:
+    if not _cuda_is_available():
+        return False
+    count = torch.cuda.device_count()
+    if device_index is None:
+        return count > 0
+    return 0 <= device_index < count
+
+
+def _unwrap_tensor(value: torch.Tensor) -> torch.Tensor:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+
+    inner = value
+    while isinstance(inner, FunctionalTensor):
+        inner = inner.from_functional()
+    return inner
 
 
 def _validate_inputs(
@@ -142,8 +152,21 @@ def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
     )
 
 
-def _launch_device_context(device: torch.device, *tensors: torch.Tensor):
-    if device.type != "cuda" or _is_fake_or_tracing(*tensors) or not torch.cuda.is_available():
+def _launch_device_context(device: torch.device, *args: torch.Tensor | None):
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import is_fake
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if device.type != "cuda" or not _has_cuda_device(device.index):
+        return contextlib.nullcontext()
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(device)
+    tensors = tuple(_unwrap_tensor(arg) for arg in args if isinstance(arg, torch.Tensor))
+    if (
+        get_proxy_mode() is not None
+        or detect_fake_mode(tensors) is not None
+        or any(is_fake(arg) or getattr(arg, "is_meta", False) for arg in tensors)
+    ):
         return contextlib.nullcontext()
     return torch.cuda.device(device)
 

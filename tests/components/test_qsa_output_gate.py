@@ -327,6 +327,7 @@ def test_qsa_gate_mask_launch_device_context(monkeypatch):
 
     monkeypatch.setattr(torch, "empty", lambda shape, dtype, device: _StubCudaTensor(shape, dtype, device))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "device", _FakeCudaDevice)
     monkeypatch.setattr(torch.library, "wrap_triton", fake_wrap_triton)
 
@@ -601,6 +602,7 @@ def test_qsa_gate_mask_symbolic_symint_and_faketensor_skips_cuda_device_context(
     from hyperflare_recipes.components import qsa_output_gate as qog
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
 
     def forbid_cuda_device(dev):
         raise AssertionError(f"torch.cuda.device({dev}) must not be called during FakeTensor tracing")
@@ -635,8 +637,9 @@ def test_qsa_gate_mask_symbolic_symint_and_faketensor_skips_cuda_device_context(
 
 
 def test_qsa_gate_mask_launch_device_context_enters_cuda_device_when_eager(monkeypatch):
-    """Real eager CUDA execution still scopes launches to the operand's CUDA device."""
+    """Real eager CUDA execution and in-range Dynamo compilation scope launches to the operand device."""
     import contextlib
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
     from hyperflare_recipes.components import qsa_output_gate as qog
 
     entered: list[torch.device] = []
@@ -646,7 +649,11 @@ def test_qsa_gate_mask_launch_device_context_enters_cuda_device_when_eager(monke
         entered.append(dev)
         yield
 
+    def forbid_device(dev):
+        raise AssertionError(f"torch.cuda.device({dev}) must not be entered")
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "device", record_device)
 
     target = torch.device("cuda", 1)
@@ -658,3 +665,32 @@ def test_qsa_gate_mask_launch_device_context_enters_cuda_device_when_eager(monke
     with qog._launch_device_context(torch.device("cpu")):
         pass
     assert entered == []
+
+    # Escaped FakeTensor and FunctionalTensor-wrapped FakeTensor skip torch.cuda.device outside Dynamo.
+    with FakeTensorMode():
+        fake_c1 = torch.empty((4,), dtype=torch.bfloat16, device=target)
+    monkeypatch.setattr(torch.cuda, "device", forbid_device)
+    with qog._launch_device_context(target, fake_c1):
+        pass
+    with FunctionalTensorMode():
+        wrapped = FunctionalTensor.to_functional(fake_c1)
+        with qog._launch_device_context(target, wrapped):
+            pass
+
+    # Under Dynamo: unavailable CUDA and out-of-range ordinals skip torch.cuda.device,
+    # while an in-range ordinal enters torch.cuda.device(target).
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with qog._launch_device_context(target, fake_c1):
+        pass
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with qog._launch_device_context(target, fake_c1):
+        pass
+
+    entered.clear()
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", record_device)
+    with qog._launch_device_context(target, fake_c1):
+        assert entered == [target]
+    assert entered == [target]
