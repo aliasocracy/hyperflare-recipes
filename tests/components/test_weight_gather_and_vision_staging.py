@@ -2864,3 +2864,131 @@ def test_uncoalesced_weight_gather_real_dma_tp_cuda(world_size: int, tmp_path):
         nprocs=world_size,
         join=True,
     )
+
+
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "_compact_wob_last_rank_kernel",
+        "_fused_unpack_wob_kernel",
+        "_fused_unpack_woa_kernel",
+        "_fused_unpack_qb_kernel",
+    ],
+)
+def test_weight_gather_non_views3_sm120_ptx_evict_first_and_v4(kernel_name: str):
+    """Offline SM120 PTX check: non-views3 weight-gather unpackers stream loads with 128-bit evict_first and write-back stores."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+
+    import triton.compiler
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    if kernel_name == "_compact_wob_last_rank_kernel":
+        fn = weight_gather._compact_wob_last_rank_kernel
+        signature = {"SRC": "*i32", "DST": "*i32"}
+        constexprs = {
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_VALS_I32": 3932160,
+            "LAST_VALS_I32": 2621440,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_wob_kernel":
+        fn = weight_gather._fused_unpack_wob_kernel
+        signature = {"SRC_VALS": "*i32", "SRC_SC": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "FULL_COLS_I32": 2048,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_KTILES": 64,
+            "RANK_VALS_STRIDE_I32": 4055040,
+            "RANK_SC_STRIDE_I32": 4055040,
+            "SC_LAST_DELTA_I32": -1310720,
+            "BLOCK_I32": 256,
+        }
+    elif kernel_name == "_fused_unpack_woa_kernel":
+        fn = weight_gather._fused_unpack_woa_kernel
+        signature = {
+            "W1_VALS": "*i32",
+            "W1_SC": "*i32",
+            "W2_VALS": "*i32",
+            "W2_SC": "*i32",
+            "DST_VALS": "*i32",
+            "DST_SC": "*i32",
+        }
+        constexprs = {
+            "WORLD": 3,
+            "O_GROUPS": 8,
+            "LOCAL_GROUPS": 3,
+            "W1_GROUPS": 2,
+            "O_RANK": 1024,
+            "GROUP_WIDTH_I32": 1024,
+            "M_TILES": 8,
+            "K_TILES": 32,
+            "W1_VALS_STRIDE_I32": 2162688,
+            "W1_SC_STRIDE_I32": 2162688,
+            "W2_VALS_STRIDE_I32": 1081344,
+            "W2_SC_STRIDE_I32": 1081344,
+            "W1_SC_LAST_DELTA_I32": 0,
+            "W2_SC_LAST_DELTA_I32": 0,
+            "ROWS_PER_CTA": 16,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_qb_kernel":
+        fn = weight_gather._fused_unpack_qb_kernel
+        signature = {"SRC_PACKED": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "FULL_Q_ROWS": 32768,
+            "LOCAL_Q_ROWS": 11008,
+            "Q_K_I32": 320,
+            "FULL_Q_MTILES": 256,
+            "LOCAL_Q_MTILES": 86,
+            "Q_KTILES": 10,
+            "VALS_I32_PER_RANK": 3522560,
+            "LAST_VALS_I32": 3440640,
+            "RANK_STRIDE_I32": 3632640,
+            "ROWS_PER_CTA": 32,
+            "BLOCK_I32": 512,
+        }
+    else:
+        raise AssertionError(kernel_name)
+
+    compiled = triton.compiler.compile(
+        ASTSource(
+            fn=fn,
+            signature=signature,
+            constexprs=constexprs,
+            attrs={(i,): [["tt.divisibility", 16]] for i in range(len(signature))},
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.metadata.shared == 0
+
+    ptx = compiled.asm["ptx"]
+    assert "L2::evict_first" in ptx
+
+    evict_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
+    normal_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" not in line]
+    v4_loads = [line for line in evict_loads if ".v4.b32" in line or ".b128" in line]
+    evict_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
+    normal_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" not in line]
+    v4_stores = [line for line in normal_stores if ".v4.b32" in line or ".b128" in line]
+
+    assert len(evict_loads) > 0, f"{kernel_name}: expected evict_first ld.global ops"
+    assert len(normal_loads) == 0, f"{kernel_name}: expected all source loads to stream with evict_first, got {len(normal_loads)}"
+    assert len(evict_stores) == 0, f"{kernel_name}: expected live DST stores to stay write-back, got {len(evict_stores)} evict_first stores"
+    if constexprs["BLOCK_I32"] == 512:
+        assert len(v4_loads) > 0, f"{kernel_name}: expected 128-bit v4.b32 evict_first loads at BLOCK_I32=512"
+        assert len(v4_stores) > 0, f"{kernel_name}: expected 128-bit v4.b32 write-back stores at BLOCK_I32=512"

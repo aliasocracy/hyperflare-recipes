@@ -234,7 +234,7 @@ def _compact_wob_last_rank_kernel(
         for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
             mask = idx < LAST_COLS_I32
-            v = tl.load(SRC + src_base + idx, mask=mask)
+            v = tl.load(SRC + src_base + idx, mask=mask, eviction_policy="evict_first")
             tl.store(DST + dst_base + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
@@ -246,7 +246,7 @@ def _compact_wob_last_rank_kernel(
             for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < last_sc_i32
-                v = tl.load(SRC + src_base + idx, mask=mask)
+                v = tl.load(SRC + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST + dst_base + idx, v, mask=mask)
 
 
@@ -289,7 +289,7 @@ def _compact_last_rank_source(
                 LAST_KTILES=last_k_tiles,
                 FULL_VALS_I32=full_v_bytes // 4,
                 LAST_VALS_I32=last_v_bytes // 4,
-                BLOCK_I32=256,
+                BLOCK_I32=512,
                 num_warps=4,
             )
         else:
@@ -815,14 +815,14 @@ def _fused_unpack_wob_kernel(
                 for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = (idx < LAST_COLS_I32) & ((c0 + idx) < FULL_COLS_I32)
-                    v = tl.load(SRC_VALS + src_base + idx, mask=mask)
+                    v = tl.load(SRC_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
             else:
                 src_base = r * RANK_VALS_STRIDE_I32 + row * LOCAL_COLS_I32
                 for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = (idx < LOCAL_COLS_I32) & ((c0 + idx) < FULL_COLS_I32)
-                    v = tl.load(SRC_VALS + src_base + idx, mask=mask)
+                    v = tl.load(SRC_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
@@ -838,14 +838,14 @@ def _fused_unpack_wob_kernel(
                     for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = (idx < last_sc_i32) & ((k0_i32 + idx) < full_sc_i32)
-                        v = tl.load(SRC_SC + src_base + idx, mask=mask)
+                        v = tl.load(SRC_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
                 else:
                     src_base = r * RANK_SC_STRIDE_I32 + tile * local_sc_i32
                     for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = (idx < local_sc_i32) & ((k0_i32 + idx) < full_sc_i32)
-                        v = tl.load(SRC_SC + src_base + idx, mask=mask)
+                        v = tl.load(SRC_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -893,7 +893,7 @@ def _fused_unpack_woa_kernel(
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < total_i32
-                v = tl.load(W1_VALS + src_base + idx, mask=mask)
+                v = tl.load(W1_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         else:
             lg2 = lg - W1_GROUPS
@@ -901,7 +901,7 @@ def _fused_unpack_woa_kernel(
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < total_i32
-                v = tl.load(W2_VALS + src_base + idx, mask=mask)
+                v = tl.load(W2_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         sc_idx = pid - vals_ctas
@@ -919,7 +919,7 @@ def _fused_unpack_woa_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(W1_SC + src_base + idx, mask=mask)
+                    v = tl.load(W1_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
                 lg2 = lg - W1_GROUPS
@@ -928,7 +928,7 @@ def _fused_unpack_woa_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(W2_SC + src_base + idx, mask=mask)
+                    v = tl.load(W2_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -964,7 +964,7 @@ def _fused_unpack_qb_kernel(
             for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < Q_K_I32
-                v = tl.load(SRC_PACKED + src_base + idx, mask=mask)
+                v = tl.load(SRC_PACKED + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         mt = pid - vals_ctas
@@ -978,7 +978,7 @@ def _fused_unpack_qb_kernel(
             for off in tl.static_range(0, tile_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < tile_i32
-                v = tl.load(SRC_PACKED + src_base + idx, mask=mask)
+                v = tl.load(SRC_PACKED + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -1937,7 +1937,7 @@ def _copy_unpack_qb_packed(
             LAST_VALS_I32=last_v_bytes // 4,
             RANK_STRIDE_I32=(v_bytes + s_bytes) // 4,
             ROWS_PER_CTA=rows_per_cta,
-            BLOCK_I32=256,
+            BLOCK_I32=512,
             num_warps=4,
         )
         return

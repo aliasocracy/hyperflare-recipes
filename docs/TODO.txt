@@ -1227,6 +1227,19 @@
     Close once cross-host RoCE replay, exported-core serving, and
     cross-architecture CUDA runs pass without regression.
 
+[ ] Qualify `hyperflare_recipes/components/weight_gather.py` non-`views3`
+    streaming weight-gather unpackers (`_compact_wob_last_rank_kernel`,
+    `_fused_unpack_wob_kernel`, `_fused_unpack_woa_kernel`, and
+    `_fused_unpack_qb_kernel` with `eviction_policy="evict_first"` source loads
+    and write-back destination stores, plus `BLOCK_I32=512` 128-bit
+    vectorization on `_compact_wob_last_rank_kernel` and
+    `_fused_unpack_qb_kernel`) through Layer-2 multi-rank TP CUDA tests
+    (`FLARE_RUN_TP_CUDA_TESTS=1`) and Layer-3 `ignition export` + live
+    `flare run CORE` DeepSeek V4.1 TP3/TP4 row-sharded prefill serving on
+    discrete SM120 and SM103 hardware, plus interleaved cold-L2 A/B/B/A timings
+    on SM120/SM103. Close once multi-rank exported-core serving and
+    cross-architecture CUDA runs pass without regression.
+
 [ ] Qualify `eviction_policy="evict_first"` streaming transfers in
     `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
     `_commit_swa_ring_kernel`, and `_commit_spec_swa_ring_kernel`) through
