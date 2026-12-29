@@ -32,14 +32,17 @@ _BLOCK_K = 64
 _CONFIG = triton.Config({}, num_warps=8, num_stages=3)
 # Calls above this row count compose FlashInfer's kernels; decode keeps b12x's fused launches.
 MIN_ROWS = 256
-_SPLIT_WEIGHTS: dict[int, torch.Tensor] = {}
+_SPLIT_WEIGHTS: dict[int, tuple[weakref.ref[torch.Tensor], int, torch.Tensor]] = {}
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
 
 
 # FlashInfer's mHC launches build on first use, so compiled forwards see the composition as one operator
-# that reads its inputs and writes the residual, mixes and normalized input.
-@torch.library.custom_op("flare::sm103_composed_mhc", mutates_args=("residual", "post", "comb", "normalized"))
+# that reads its inputs and writes the residual, mixes, normalized output, and work buffers.
+@torch.library.custom_op(
+    "flare::sm103_composed_mhc",
+    mutates_args=("residual", "post", "comb", "normalized", "dot", "squares", "collapsed"),
+)
 def _composed(inputs: list[torch.Tensor], residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
               normalized: torch.Tensor, dot: torch.Tensor, squares: torch.Tensor,
               collapsed: torch.Tensor, handle: int) -> None:
@@ -80,16 +83,28 @@ def _project(Residual, Fn, Dot, Sqrsum, rows, K: tl.constexpr, SPLITS: tl.conste
     tl.store(Sqrsum + split * rows + tokens, squares, mask=live)
 
 
-def _split_weights(fn):
+def _split_weights(fn: torch.Tensor) -> torch.Tensor:
     """BF16 high (rows 0..31) and low (rows 32..63) parts of the FP32 projection, padded to 32 mixes;
-    one tensor shared by every call on ``fn``."""
-    key = fn.data_ptr()
-    if key not in _SPLIT_WEIGHTS:
-        padded = torch.zeros((32, fn.shape[1]), dtype=torch.float32, device=fn.device)
-        padded[:24] = fn
-        high = padded.to(torch.bfloat16)
-        _SPLIT_WEIGHTS[key] = torch.cat((high, (padded - high.float()).to(torch.bfloat16)), 0).contiguous()
-    return _SPLIT_WEIGHTS[key]
+    one tensor shared by every call on ``fn`` while ``fn`` stays alive and unmodified."""
+    key = id(fn)
+    version = fn._version
+    entry = _SPLIT_WEIGHTS.get(key)
+    if entry is not None:
+        ref, cached_version, cached = entry
+        if ref() is fn and cached_version == version:
+            return cached
+    padded = torch.zeros((32, fn.shape[1]), dtype=torch.float32, device=fn.device)
+    padded[:24] = fn
+    high = padded.to(torch.bfloat16)
+    split = torch.cat((high, (padded - high.float()).to(torch.bfloat16)), 0).contiguous()
+
+    def _evict(dead_ref: weakref.ref[torch.Tensor], cache_key: int = key) -> None:
+        current = _SPLIT_WEIGHTS.get(cache_key)
+        if current is not None and current[0] is dead_ref:
+            _SPLIT_WEIGHTS.pop(cache_key, None)
+
+    _SPLIT_WEIGHTS[key] = (weakref.ref(fn, _evict), version, split)
+    return split
 
 
 class ComposedMHC:
