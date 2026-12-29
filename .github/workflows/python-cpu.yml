@@ -385,7 +385,8 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_kimi31_draft_kv_dtype.py \
             tests/recipes/test_kimi31_dspark_dcp.py \
-            tests/recipes/test_draft_and_mimo_weights_batch.py
+            tests/recipes/test_draft_and_mimo_weights_batch.py \
+            tests/recipes/test_kimi_dspark_weights_batch.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
