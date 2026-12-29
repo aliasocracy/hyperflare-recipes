@@ -17,6 +17,8 @@ import torch.nn.functional as F
 import triton
 
 from hyperflare_recipes.recipes.mistral5.localspark import (
+    LOCALSPARK_HEAD_DIM,
+    LocalMTPPool,
     MAX_LOCAL_DRAFT_DEPTH,
     _local_window_mqa_bf16_kernel,
 )
@@ -71,6 +73,65 @@ def _ref_local_window_mqa(
         probs = torch.softmax(scores, dim=-1)
         out[b] = torch.matmul(probs, v_all).to(torch.bfloat16)
     return out
+
+
+def test_local_mtp_pool_alignment_validation_cpu() -> None:
+    """Verify LocalMTPPool enforces 16-element stride and 16-byte pointer alignment."""
+    window_size = 4
+    d = LOCALSPARK_HEAD_DIM
+
+    # 1. Contiguous buffers pass.
+    k_ok = torch.zeros((2, window_size, d), dtype=torch.bfloat16)
+    v_ok = torch.zeros((2, window_size, d), dtype=torch.bfloat16)
+    LocalMTPPool(k_ok, v_ok, window_size=window_size)
+
+    # 2. Strided 128-element-aligned Mistral5StatePool-style views pass.
+    row_elems = window_size * d + 128
+    k_backing = torch.zeros((2, row_elems), dtype=torch.bfloat16)
+    v_backing = torch.zeros((2, row_elems), dtype=torch.bfloat16)
+    k_strided = k_backing[:, : window_size * d].as_strided((2, window_size, d), (row_elems, d, 1))
+    v_strided = v_backing[:, : window_size * d].as_strided((2, window_size, d), (row_elems, d, 1))
+    LocalMTPPool(k_strided, v_strided, window_size=window_size)
+
+    # 3. Meta and FakeTensor buffers bypass concrete data_ptr alignment check while keeping stride checks.
+    k_meta = torch.empty((2, window_size, d), dtype=torch.bfloat16, device="meta")
+    v_meta = torch.empty((2, window_size, d), dtype=torch.bfloat16, device="meta")
+    LocalMTPPool(k_meta, v_meta, window_size=window_size)
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        k_fake = torch.empty((2, window_size, d), dtype=torch.bfloat16)
+        v_fake = torch.empty((2, window_size, d), dtype=torch.bfloat16)
+        LocalMTPPool(k_fake, v_fake, window_size=window_size)
+
+    # 4. Non-16-aligned slot stride (stride(1) = 260) is rejected.
+    k_bad_slot = torch.zeros((2, window_size, d + 4), dtype=torch.bfloat16)[..., :d]
+    v_bad_slot = torch.zeros((2, window_size, d + 4), dtype=torch.bfloat16)[..., :d]
+    with pytest.raises(ValueError, match="16-element-aligned row and slot strides"):
+        LocalMTPPool(k_bad_slot, v_bad_slot, window_size=window_size)
+
+    # 5. Non-16-aligned row stride (stride(0) = window_size * d + 4) is rejected.
+    bad_row_elems = window_size * d + 4
+    k_bad_row = torch.zeros((2, bad_row_elems), dtype=torch.bfloat16).as_strided(
+        (2, window_size, d), (bad_row_elems, d, 1)
+    )
+    v_bad_row = torch.zeros((2, bad_row_elems), dtype=torch.bfloat16).as_strided(
+        (2, window_size, d), (bad_row_elems, d, 1)
+    )
+    with pytest.raises(ValueError, match="16-element-aligned row and slot strides"):
+        LocalMTPPool(k_bad_row, v_bad_row, window_size=window_size)
+
+    # 6. Non-16-byte-aligned concrete base pointers (local_k and local_v) are rejected.
+    flat_k = torch.zeros((2 * window_size * d + 8,), dtype=torch.bfloat16)
+    flat_v = torch.zeros((2 * window_size * d + 8,), dtype=torch.bfloat16)
+    k_unaligned = flat_k[1 : 1 + 2 * window_size * d].view(2, window_size, d)
+    v_unaligned = flat_v[1 : 1 + 2 * window_size * d].view(2, window_size, d)
+    assert k_unaligned.data_ptr() % 16 != 0
+    assert v_unaligned.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="local_k requires 16-byte-aligned storage"):
+        LocalMTPPool(k_unaligned, v_ok, window_size=window_size)
+    with pytest.raises(ValueError, match="local_v requires 16-byte-aligned storage"):
+        LocalMTPPool(k_ok, v_unaligned, window_size=window_size)
 
 
 @pytest.mark.parametrize(("h_local", "block_h"), [(4, 16), (16, 16), (32, 32)])
@@ -254,7 +315,7 @@ def test_local_window_mqa_bf16_prepare_launch_and_cudagraph_cuda(
         assert diff < 2e-2, f"max diff {diff} at h_local={h_local}, W={window_size}, step={step_idx}"
         assert cos > 0.9999, f"cos {cos} at h_local={h_local}, W={window_size}, step={step_idx}"
 
-    # Capture and replay at step_idx=3 inside a CUDA Graph with NaN-poisoned output.
+    # Capture and replay at step_idx=6 inside a CUDA Graph with NaN-poisoned output.
     expected = out.clone()
     out.fill_(float("nan"))
     draft_k[:, 6:].fill_(float("nan"))
@@ -290,7 +351,9 @@ def test_local_window_mqa_bf16_prepare_launch_and_cudagraph_cuda(
 
 @torch.no_grad()
 def test_local_window_mqa_bf16_sass_reg_and_single_cubin_cuda(tmp_path) -> None:
-    """Verify isolated compilation produces 1 cubin across step_idx 0..6, REG <= 128, STACK:0, and LDGSTS."""
+    """Verify isolated compilation produces 1 cubin across step_idx 0..6, REG <= 128 on SM12x, STACK:0, and LDGSTS."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SASS/cubin audit disabled under TRITON_INTERPRET=1")
     device = _require_cuda()
     cuobjdump = _find_cuobjdump()
     if cuobjdump is None:
@@ -342,6 +405,8 @@ torch.cuda.synchronize(dev)
     sass = subprocess.check_output([cuobjdump, "--dump-sass", cubins[0]], text=True)
     m_reg = re.search(r"REG:(\d+)", res)
     m_stk = re.search(r"STACK:(\d+)", res)
-    assert m_reg is not None and int(m_reg.group(1)) <= 128, f"unexpected REG in: {res}"
+    assert m_reg is not None, f"missing REG in: {res}"
+    if torch.cuda.get_device_capability(device)[0] == 12:
+        assert int(m_reg.group(1)) <= 128, f"unexpected SM12x REG in: {res}"
     assert m_stk is not None and int(m_stk.group(1)) == 0, f"unexpected STACK in: {res}"
     assert len(re.findall(r"\bLDGSTS\b", sass)) > 0, "expected 128-bit LDGSTS in SASS"

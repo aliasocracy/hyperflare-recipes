@@ -29,6 +29,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession, get_active_sm_count
@@ -156,6 +158,23 @@ class LocalMTPPool:
             raise ValueError(
                 f"LocalMTPPool requires unit head-dimension stride, got stride {self.local_k.stride()}"
             )
+        if self.local_k.stride(0) % 16 != 0 or self.local_k.stride(1) % 16 != 0:
+            raise ValueError(
+                f"LocalMTPPool requires 16-element-aligned row and slot strides, "
+                f"got stride {self.local_k.stride()}"
+            )
+        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            for name, tensor in (("local_k", self.local_k), ("local_v", self.local_v)):
+                if (
+                    not tensor.is_meta
+                    and not is_fake(tensor)
+                    and tensor.numel() > 0
+                    and tensor.data_ptr() % 16 != 0
+                ):
+                    raise ValueError(
+                        f"LocalMTPPool {name} requires 16-byte-aligned storage, "
+                        f"got data_ptr={tensor.data_ptr()}"
+                    )
         if int(self.local_k.shape[0]) < 1:
             raise ValueError("LocalMTPPool requires at least one state row")
         if int(self.local_k.shape[1]) != self.window_size:
@@ -667,9 +686,11 @@ def _write_local_ring_kv_kernel(
 
 
 # Keep only ``step_idx`` unspecialized (varies 0..MAX_DEPTH-1 across launches);
-# ``lk_row_stride`` and ``lk_slot_stride`` are 256-aligned constants on contiguous
-# ``LocalMTPPool`` buffers, so ``tt.divisibility=16`` enables 128-bit pipelined
-# ``cp.async.cg.shared.global`` loads instead of 16-bit scalar ``ld.global.b16``.
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` (covering both contiguous buffers and 128-element / 256-byte
+# row-strided ``Mistral5StatePool`` views) plus 16-byte-aligned base pointers, so
+# ``tt.divisibility=16`` enables 128-bit pipelined ``cp.async.cg.shared.global``
+# loads instead of 16-bit scalar ``ld.global.b16``.
 @triton.jit(do_not_specialize=["step_idx"])
 def _local_window_mqa_bf16_kernel(
     qkv_ptr,             # [B, Q_SIZE + 512] BF16 (reads Q and K/V for step_idx)
