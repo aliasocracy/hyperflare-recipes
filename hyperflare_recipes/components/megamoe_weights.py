@@ -187,19 +187,27 @@ def load_shared_fp8_planes(loader, prefix, *, hidden_size, intermediate_size,
             or intermediate_size <= 0 or hidden_size % 128 or intermediate_size % 128
             or len(projection_names) != 3 or len(set(projection_names)) != 3):
         raise ValueError("shared MegaMoE weights require 128-aligned widths and native block-FP8 scales")
-    weights, scales = [], []
+    specs, names = [], []
     for index, projection in enumerate(projection_names):
         rows, columns = (hidden_size, intermediate_size) if index == 2 else (intermediate_size, hidden_size)
         name = prefix + "." + projection
-        weight = loader.load_tensor(name + ".weight", temporary=True)
-        scale = loader.load_tensor(name + "." + scale_name, temporary=True)
-        if (weight.dtype != torch.float8_e4m3fn or weight.shape != (rows, columns)
-                or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
-                or scale.shape != ((rows + block_m - 1) // block_m, (columns + block_k - 1) // block_k)):
+        weight_name = name + ".weight"
+        scale_key = name + "." + scale_name
+        weight_src = loader._sources[weight_name]
+        scale_src = loader._sources[scale_key]
+        if (weight_src.dtype != torch.float8_e4m3fn or weight_src.shape != (rows, columns)
+                or scale_src.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+                or scale_src.shape != ((rows + block_m - 1) // block_m, (columns + block_k - 1) // block_k)):
             raise ValueError(f"shared FP8 checkpoint geometry or scale format mismatch: {name}")
-        weights.append(weight)
-        scales.append(scale.view(torch.uint8).repeat_interleave(block_m, dim=0)[:rows]
-                      .repeat_interleave(block_k // 32, dim=1)[:, :columns // 32].contiguous())
+        specs.append((rows, columns))
+        names.extend((weight_name, scale_key))
+    loaded = loader.load_tensors(tuple(names), temporary=True)
+    weights = loaded[0::2]
+    scales = [
+        scale.view(torch.uint8).repeat_interleave(block_m, dim=0)[:rows]
+        .repeat_interleave(block_k // 32, dim=1)[:, :columns // 32].contiguous()
+        for scale, (rows, columns) in zip(loaded[1::2], specs, strict=True)
+    ]
     return SharedFp8Planes(torch.cat(weights[:2]), torch.cat(scales[:2]), weights[2], scales[2])
 
 
