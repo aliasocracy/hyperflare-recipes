@@ -395,8 +395,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         )
         if page_bytes(model_config) != FP8_PAGE_BYTES:
             raise ValueError("Qwen dense checkpoint KV geometry differs from the NVFP4 page budget")
-        if torch.cuda.get_device_capability(device) != (12, 0):
-            raise ValueError("Qwen dense --kv-cache-dtype nvfp4 requires SM120")
+        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            raise ValueError("Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121")
         model_config = replace(model_config, kv_cache_dtype=config.kv_cache_dtype)
     torch.cuda.set_device(device)
     draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None

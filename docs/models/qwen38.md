@@ -223,11 +223,12 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   block of 16 channels in eight data bytes and one scale byte. A 128-token
   page and its saved partial page each use 2,359,296 bytes instead of
   4,194,304. Recurrent state and DFlash2 draft rings retain their precision.
-  Planning and preparation restrict NVFP4 to SM120: qualification of the
-  256-channel writer, BF16 query path and separate output gate is specific
+  Planning and preparation restrict NVFP4 to SM120 and SM121: qualification of
+  the 256-channel writer, BF16 query path and separate output gate is specific
   to each GPU architecture. Preparation checks both b12x readers before
-  loading weights. Neither checkpoint is GPU-qualified with NVFP4 target KV;
-  see [docs/TODO.txt](../TODO.txt).
+  loading weights. Synthetic 256-channel compiled attention transitions are
+  verified on SM121; neither full checkpoint is GPU-qualified with NVFP4 target
+  KV; see [docs/TODO.txt](../TODO.txt).
 - **Speculation (`incoai/Qwen3.8-27B-DFlash2`):** BF16 draft tapping target
   layers 5/19/33/47/61 before final norm, sharing target embedding/head;
   defaults to 7 drafts (max 15 via `--mtp-draft-tokens`), 128 physical target

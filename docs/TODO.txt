@@ -648,7 +648,7 @@
     CPU lowered-storage DAG tests cover all fork/join paths; remove this entry
     once live compiled GPU/TP CUDA-graph replay is confirmed on hardware.
 
-[ ] Qualify `--kv-cache-dtype nvfp4` on SM120 for `qwen3.8-27b` and
+[ ] Qualify `--kv-cache-dtype nvfp4` on SM120 and SM121 for `qwen3.8-27b` and
     `qwen3.8-27b-qad`, including `--online-mxfp8` on QAD. Remove when
     256-channel numerical parity, compiled replay across prefill and decode
     variants, and exported-core serving pass for both checkpoints. Keep other

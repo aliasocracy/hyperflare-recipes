@@ -397,14 +397,14 @@ VISION_BYTES_08B = VISION_TOWER_BYTES_08B + VISION_INPUT_BYTES
 
 @dataclass(frozen=True)
 class _DenseKvCacheDtypeParameters(KvCacheDtypeParameters):
-    """The dense 256-channel writer and both readers target SM120 only."""
+    """The dense 256-channel writer and both readers target SM120 and SM121."""
 
     dtype: str = param(
         "fp8", flag="--kv-cache-dtype", metavar="DTYPE", choices_attr="supported_dtypes",
         enabled_fn=lambda group, _: len(group.supported_dtypes) > 1,
         scope=ParameterScope.DEPLOYMENT, default_label="fp8",
         manifest_key="kv_cache_dtype", dict_key="kv_cache_dtype",
-        help="target KV storage; nvfp4 requires SM120 and reduces page bytes by 43.75%",
+        help="target KV storage; nvfp4 requires SM120 or SM121 and reduces page bytes by 43.75%",
         status_label=lambda value: f"KV cache {value.upper()}" if value != "fp8" else None,
     )
 
@@ -548,8 +548,8 @@ class Qwen38DenseParameters(RecipeParameters):
                 raise UsageError(
                     f"{context.alias}: --kv-cache-dtype nvfp4 requires a Qwen3.8-27B compatible checkpoint"
                 )
-            if context.gpus and any(gpu.capability != (12, 0) for gpu in context.gpus):
-                raise UsageError("Qwen dense --kv-cache-dtype nvfp4 requires SM120")
+            if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121")
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
                 f"{context.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B or Qwen3.5-9B compatible checkpoint;"

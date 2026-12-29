@@ -238,8 +238,8 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
 
     device = torch.device("cuda:0")
     nvfp4 = kv_cache_dtype == "nvfp4"
-    if nvfp4 and torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("Qwen dense NVFP4 target KV requires SM120")
+    if nvfp4 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("Qwen dense NVFP4 target KV requires SM120 or SM121")
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = (Path(os.environ["FLARE_QWEN38_DENSE_SNAPSHOT"])
         if checkpoint == "qwen3.8-27b" and os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT")

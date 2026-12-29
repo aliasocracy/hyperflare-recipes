@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 dense Qwen attention parity across a shared NVFP4 page history."""
+"""SM120/SM121 dense Qwen attention parity across a shared NVFP4 page history."""
 
 from functools import partial
 import os
@@ -21,7 +21,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 from tests.components.test_paged_nvfp4_cuda import _dequantize_nvfp4_4o6k, _sdpa_reference
 
-pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned SM120 GPU")
+pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned SM120/SM121 GPU")
 
 
 def _weights(device, packing):
@@ -108,8 +108,8 @@ def _poison_graph(pool, stream, device):
 @torch.no_grad()
 def test_dense_nvfp4_compiled_attention_transitions(packing):
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("Qwen dense NVFP4 target KV requires SM120")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("Qwen dense NVFP4 target KV requires SM120 or SM121")
     with torch.random.fork_rng(devices=[0]):
         torch.manual_seed(375)
         weights = _weights(device, packing)

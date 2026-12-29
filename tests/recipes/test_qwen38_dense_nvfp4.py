@@ -187,11 +187,11 @@ def test_unsupported_checkpoint_stops_before_device_and_weight_loading(tmp_path,
 
 
 @pytest.mark.parametrize("alias", ["qwen3.8-27b", "qwen3.8-27b-qad"])
-def test_dense_help_requires_sm120_for_nvfp4(alias, capsys):
+def test_dense_help_requires_sm120_or_sm121_for_nvfp4(alias, capsys):
     with pytest.raises(SystemExit) as help_exit:
         parse_args(["export", alias, "--help"], recipes=recipes())
     assert help_exit.value.code == 0
-    assert "nvfp4 requires SM120" in " ".join(capsys.readouterr().out.split())
+    assert "nvfp4 requires SM120 or SM121" in " ".join(capsys.readouterr().out.split())
 
 
 def test_unsupported_architecture_and_precision_fail_closed(capsys):
@@ -204,9 +204,11 @@ def test_unsupported_architecture_and_precision_fail_closed(capsys):
     assert spec.default_label == "fp8"
 
     for alias in ("qwen3.8-27b", "qwen3.8-27b-qad"):
-        for capability in ((10, 3), (12, 1)):
-            with pytest.raises(UsageError, match="Qwen dense --kv-cache-dtype nvfp4 requires SM120"):
-                _plan(alias, "--kv-cache-dtype", "nvfp4", capability=capability)
+        sm121_plan = _plan(alias, "--kv-cache-dtype", "nvfp4", capability=(12, 1))
+        assert sm121_plan.parameters.kv_cache_dtype.dtype == "nvfp4"
+        assert sm121_plan.costs.page_bytes == 4_194_304 * 9 // 16
+        with pytest.raises(UsageError, match="Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121"):
+            _plan(alias, "--kv-cache-dtype", "nvfp4", capability=(10, 3))
     with pytest.raises(SystemExit) as failure:
         _plan("qwen3.8-27b", "--kv-cache-dtype", "int4")
     assert failure.value.code == 2 and "--kv-cache-dtype" in capsys.readouterr().err
@@ -215,7 +217,7 @@ def test_unsupported_architecture_and_precision_fail_closed(capsys):
             RECIPE.parameters, kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="int4")))
 
 
-def test_bootstrap_rejects_sm121_for_nvfp4(tmp_path, model, monkeypatch):
+def test_bootstrap_rejects_sm103_and_allows_sm121_for_nvfp4(tmp_path, model, monkeypatch):
     text = dict(model.text, num_attention_heads=24, num_hidden_layers=64,
                 layer_types=model.layers[:64], model_type="qwen3_5_text", hidden_act="silu",
                 attention_bias=False, intermediate_size=17408, linear_conv_kernel_dim=4,
@@ -227,16 +229,23 @@ def test_bootstrap_rejects_sm121_for_nvfp4(tmp_path, model, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps(raw))
     params = replace(RECIPE.parameters, vision=None, kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="nvfp4"))
     config = bootstrap.PreparationConfig(parameters=params, draft_snapshot=tmp_path)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
-    with pytest.raises(ValueError, match="Qwen dense --kv-cache-dtype nvfp4 requires SM120"):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    with pytest.raises(ValueError, match="Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121"):
         bootstrap.prepare(tmp_path, config, core_storage=None)
 
+    # SM121 passes the capability gate and proceeds into weight/manifest inspection.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
+    with pytest.raises(Exception) as exc_info:
+        bootstrap.prepare(tmp_path, config, core_storage=None)
+    assert "requires SM120" not in str(exc_info.value)
 
-def test_sm120_prefill_query_dtype_stays_bfloat16_for_nvfp4(monkeypatch):
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
+def test_sm12x_prefill_query_dtype_stays_bfloat16_for_nvfp4(monkeypatch, capability):
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.qwen38_dense.decoder import _attention_query_dtype
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     source = torch.empty((128, 5120), dtype=torch.bfloat16)
     metadata = SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32))
     assert _attention_query_dtype(source, metadata, "prefill", 256) == torch.float8_e4m3fn
