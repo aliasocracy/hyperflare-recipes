@@ -306,6 +306,9 @@ def test_model_weights_load_online_mxfp8_scope_forwarding(monkeypatch):
         def load_tensor(self, name):
             return torch.ones((hidden,), dtype=torch.bfloat16)
 
+        def load_tensors(self, names):
+            return tuple(self.load_tensor(name) for name in names)
+
     dflash_calls = []
     dspark_calls = []
     mxfp8_head_calls = []

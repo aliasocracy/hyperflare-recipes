@@ -313,6 +313,7 @@ jobs:
             tests/recipes/test_muse_glimmer_mixed_precision.py \
             tests/recipes/test_muse_glimmer_fusions.py \
             tests/recipes/test_glm53_weights.py \
+            tests/recipes/test_inkling2_weights_batch.py \
             tests/recipes/test_glm53_kda_projections.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_glm53_draft_norm.py \
