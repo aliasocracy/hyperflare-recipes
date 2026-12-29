@@ -141,7 +141,7 @@ class PreparedGlmNsaLatentCacheWriter:
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: PreparedCall(
                 run=lambda: state.run(latent, k_pe, cache, slots),
-                owners=(latent, k_pe, cache, slots))),))
+                owners=(cache,))),))
 
     def rebind_cache(self, cache):
         """Bind replacement paged storage before capture."""
