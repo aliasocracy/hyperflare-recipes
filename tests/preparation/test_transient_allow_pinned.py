@@ -624,6 +624,7 @@ def test_step5_decoder_layer_packs_qkvg_and_sparse_norms_while_keeping_mxfp8_gat
         return torch.ones(src.shape, dtype=src.dtype if dtype is None else dtype)
 
     loader.load_tensor = stub_load_tensor
+    loader._queue_tensor = stub_load_tensor
 
     layer = loader.load_layer(0)
     # qkvg (8+8+8+2+8+4+4+2 = 44 rows) allocated persistently; gate_up (16 rows) kept temporary for MXFP8 conversion.
@@ -776,6 +777,7 @@ def test_muse_spark_bf16_residual_gates_load_directly_as_fp32(monkeypatch):
         return torch.ones((8,), dtype=dtype)
 
     loader.load_tensor = stub_load_tensor
+    loader._queue_tensor = stub_load_tensor
     loader.load_linear_group = lambda prefixes, row_ranges=None: torch.zeros((4, 8), dtype=torch.bfloat16)
     loader.load_linear = lambda prefix, rows=None, columns=None: torch.zeros((4, 8), dtype=torch.bfloat16)
     loader.load_experts = lambda layer: "experts"
