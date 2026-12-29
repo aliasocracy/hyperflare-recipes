@@ -305,7 +305,8 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
 
     spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
     assert len(spec) == 6
-    assert spec[5] == (2 if rank > 256 else 3)
+    assert spec[1]["BM"] == (16 if rank > 256 else 32)
+    assert spec[5] == 3
 
     src_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
     comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
@@ -384,11 +385,13 @@ def test_layer1_ple_combine_down_no_norm_r320_smem_and_cudagraph():
     down_weight = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.02
 
     spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
-    assert spec[5] == 2
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 3
     from ignition.preparation.triton import warmup_triton
 
+    ple_kernel, ple_cfg = combine_mod._PLE_COMBINE_DOWN_KERNELS[spec[5]]
     compiled = warmup_triton(
-        combine_mod._ple_combine_down_factored_split4_s2.fn,
+        ple_kernel.fn,
         (
             residual,
             convolved,
@@ -402,8 +405,8 @@ def test_layer1_ple_combine_down_no_norm_r320_smem_and_cudagraph():
             rows,
         ),
         spec[0],
-        num_warps=combine_mod._PLE_COMBINE_DOWN_STAGES2_CONFIG.num_warps,
-        num_stages=combine_mod._PLE_COMBINE_DOWN_STAGES2_CONFIG.num_stages,
+        num_warps=ple_cfg.num_warps,
+        num_stages=ple_cfg.num_stages,
         **spec[1],
     )
     assert int(compiled.metadata.shared) <= hw_smem
@@ -547,3 +550,68 @@ def test_sm121_hc_gate_emit_mxfp8_packed_parity_and_graph_replay(hidden: int, ra
     deq_got = _dequant_from_raw(q_got, sr_got)
     deq_ref = _dequant_from_raw(ref_enc.values, sr_ref_u8)
     torch.testing.assert_close(deq_got, deq_ref, atol=5e-2, rtol=5e-2)
+
+
+def test_layer1_ple_combine_down_no_norm_r320_sass_zero_spills():
+    """R=320 H=2560 BM=16 cubin compiles with zero stack/spill traffic on GPU."""
+    import os
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from ignition.preparation.triton import warmup_triton
+    from hyperflare_recipes.components import hyperconnection_combine as combine_mod
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SASS check requires Triton JIT compiler")
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.isfile(cuobjdump):
+        pytest.skip("cuobjdump not available")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rows, hidden, rank, down_rows, streams, eps = 2048, 2560, 320, 336, 4, 1e-6
+    active_rows = rank + 4
+    gain = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    down_weight = torch.zeros((down_rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert spec[1]["BM"] == 16
+    ple_kernel, ple_cfg = combine_mod._PLE_COMBINE_DOWN_KERNELS[spec[5]]
+    compiled = warmup_triton(
+        ple_kernel.fn,
+        (
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams), dtype=torch.bfloat16, device=device),
+            gain,
+            down_weight,
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams), dtype=torch.float32, device=device),
+            torch.empty((rows, streams, active_rows), dtype=torch.float32, device=device),
+            rows,
+        ),
+        spec[0],
+        num_warps=ple_cfg.num_warps,
+        num_stages=ple_cfg.num_stages,
+        **spec[1],
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(compiled.asm["cubin"])
+        f.flush()
+        ru = subprocess.run(
+            [cuobjdump, "--dump-resource-usage", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        sass = subprocess.run(
+            [cuobjdump, "--dump-sass", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    m_stk = re.search(r"STACK:(\d+)", ru)
+    assert m_stk is not None and int(m_stk.group(1)) == 0, ru
+    ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+    assert sum(1 for o in ops if o.startswith("LDL")) == 0
+    assert sum(1 for o in ops if o.startswith("STL")) == 0

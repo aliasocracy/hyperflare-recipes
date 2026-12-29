@@ -517,11 +517,15 @@ def test_prepared_decoder_layer01_wiring_with_real_ple_metadata_and_fail_closed(
 def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
     import hyperflare_recipes.components.hyperconnection_combine as combine_mod
 
-    # 99 KiB (SM120/SM121): R=320 selects num_stages=2 directly; R=256 keeps num_stages=3 with fallback to 2.
-    assert combine_mod._ple_combine_down_stage_candidates(320, 101376) == (2,)
+    # R=320 selects BM=16 so num_stages=3 fits inside 99 KiB (SM120/SM121) without register spills;
+    # explicit BM=32 still skips num_stages=3 below 128 KiB opt-in SMEM.
+    assert combine_mod._ple_combine_down_block_m(320) == 16
+    assert combine_mod._ple_combine_down_block_m(256) == 32
+    assert combine_mod._ple_combine_down_stage_candidates(320, 101376) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(320, 101376, block_m=32) == (2,)
     assert combine_mod._ple_combine_down_stage_candidates(256, 101376) == (3, 2)
     # 228 KiB (SM103): both R=256 and R=320 keep num_stages=3 first.
-    assert combine_mod._ple_combine_down_stage_candidates(320, 232448) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(320, 232448, block_m=32) == (3, 2)
     assert combine_mod._ple_combine_down_stage_candidates(256, None) == (3, 2)
 
     tokens, hidden = 64, 2560
@@ -555,9 +559,16 @@ def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
         )
         return spec, attempts
 
-    # Case 1: SM120/SM121 (101,376 B) + R=320 directly compiles only num_stages=2 (57,600 B).
-    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 111104, 2: 57600})
-    assert attempts == [2]
+    # Case 1: SM120/SM121 (101,376 B) + R=320 uses BM=16 and fits num_stages=3 (96,768 B <= 101,376 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 96768, 2: 49408})
+    assert attempts == [3]
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 3
+
+    # Case 1b: SM120/SM121 + R=320 falls back 3 -> 2 if a compiler build exceeds hw_smem at stages=3.
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 105472, 2: 49408})
+    assert attempts == [3, 2]
+    assert spec[1]["BM"] == 16
     assert spec[5] == 2
 
     # Case 2: SM120/SM121 (101,376 B) + R=256 keeps num_stages=3 when it fits (90,624 B).
@@ -629,3 +640,75 @@ def test_ple_combine_down_launcher_dispatches_stage_wrapper_and_validates_spec(m
         launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 4))
     with pytest.raises(ValueError, match="5- or 6-element spec"):
         launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts))  # type: ignore[arg-type]
+
+
+def test_ple_combine_down_r320_bm16_sm120_ptx_zero_spills():
+    import os
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    bm = combine_mod._ple_combine_down_block_m(320)
+    assert bm == 16
+    ptxas = shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
+    sig = {
+        "RESIDUAL": "*bf16",
+        "CONVOLVED": "*bf16",
+        "VALUE": "*bf16",
+        "SIG_GATE": "*bf16",
+        "GAIN": "*fp32",
+        "DOWN_W": "*bf16",
+        "OUT": "*bf16",
+        "INV_RMS": "*fp32",
+        "PARTIAL": "*fp32",
+        "ROWS": "i32",
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(9)}
+    for num_stages in (3, 2):
+        compiled = triton_compile(
+            ASTSource(
+                fn=combine_mod._ple_combine_down_factored_split4_kernel,
+                signature=sig,
+                constexprs={
+                    "EPS": 1e-6,
+                    "H": 2560,
+                    "S": 4,
+                    "DOWN_ROWS": 336,
+                    "OUT_ROWS": 324,
+                    "BM": bm,
+                    "BK": 64,
+                    "CHECK_M": False,
+                    "R": 320,
+                },
+                attrs=attrs,
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4, "num_stages": num_stages},
+        )
+        assert int(compiled.metadata.shared) <= 101376, compiled.metadata.shared
+        ptx = compiled.asm["ptx"]
+        assert "ld.local" not in ptx and "st.local" not in ptx
+        if os.path.isfile(ptxas):
+            with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+                tf.write(ptx)
+                tf.flush()
+                res = subprocess.run(
+                    [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            if res.returncode == 0:
+                match = re.search(
+                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+                    res.stderr,
+                )
+                assert match is not None, res.stderr
+                assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr
