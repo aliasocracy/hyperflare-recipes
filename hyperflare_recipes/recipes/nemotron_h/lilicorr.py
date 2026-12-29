@@ -90,34 +90,59 @@ def _lattice_combine_states_kernel(
     tl.store(Out + row * H + cols, acc, mask=mask)
 
 
+def _lattice_attention_launch_config(seq_pad: int, head_dim: int) -> tuple[int, int]:
+    """Return ``(block_q, num_warps)`` for ``_lattice_attention_kernel``.
+
+    At ``SEQ_PAD >= 128`` and ``HEAD_DIM >= 128`` (for example, 15 draft slots
+    x 8 candidates = 120 tokens at ``block_size=16``, ``HEAD_DIM=128``),
+    materializing full ``[128, 128]`` Q, K, V, and FP32 score tiles in a 4-warp
+    CTA overflows the 255-register limit and spills to local memory. Tiling Q
+    into 32-row blocks with 8 warps keeps registers spill-free and expands CTA
+    parallelism across SMs, while smaller ``(seq_pad, head_dim)`` shapes remain
+    on the untiled 4-warp path.
+    """
+    if seq_pad >= 128 and head_dim >= 128:
+        return 32, 8
+    return seq_pad, 4
+
+
 @triton.jit
 def _lattice_attention_kernel(
     QKV, Bias, Out,
     qkv_row_stride, bias_h_stride, out_row_stride,
     SEQ: tl.constexpr, SEQ_PAD: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
     HEADS: tl.constexpr, HEAD_DIM: tl.constexpr,
     SCALE: tl.constexpr,
 ):
     """Fused full self-attention with relative-slot bias directly over packed [B*SEQ, 3*H*D] QKV."""
     b = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
-    q_offs = tl.arange(0, SEQ_PAD)
+    kv_offs = tl.arange(0, SEQ_PAD)
     d_offs = tl.arange(0, HEAD_DIM)
-    q_valid = q_offs < SEQ
-    row_ptrs = (b * SEQ + q_offs[:, None].to(tl.int64)) * qkv_row_stride
+    kv_valid = kv_offs < SEQ
+    if BLOCK_Q == SEQ_PAD:
+        q_offs = kv_offs
+        q_valid = kv_valid
+    else:
+        q_offs = tl.program_id(2) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        q_valid = q_offs < SEQ
+
+    q_row_ptrs = (b * SEQ + q_offs[:, None].to(tl.int64)) * qkv_row_stride
+    kv_row_ptrs = (b * SEQ + kv_offs[:, None].to(tl.int64)) * qkv_row_stride
     q_col = h * HEAD_DIM + d_offs[None, :]
     k_col = (HEADS + h) * HEAD_DIM + d_offs[None, :]
     v_col = (2 * HEADS + h) * HEAD_DIM + d_offs[None, :]
-    q = tl.load(QKV + row_ptrs + q_col, mask=q_valid[:, None], other=0.0)
-    k = tl.load(QKV + row_ptrs + k_col, mask=q_valid[:, None], other=0.0)
-    v = tl.load(QKV + row_ptrs + v_col, mask=q_valid[:, None], other=0.0)
+    q = tl.load(QKV + q_row_ptrs + q_col, mask=q_valid[:, None], other=0.0)
+    k = tl.load(QKV + kv_row_ptrs + k_col, mask=kv_valid[:, None], other=0.0)
+    v = tl.load(QKV + kv_row_ptrs + v_col, mask=kv_valid[:, None], other=0.0)
 
-    bias_ptrs = Bias + h * bias_h_stride + q_offs[:, None].to(tl.int64) * SEQ + q_offs[None, :].to(tl.int64)
-    bias_mask = q_valid[:, None] & q_valid[None, :]
+    bias_ptrs = Bias + h * bias_h_stride + q_offs[:, None].to(tl.int64) * SEQ + kv_offs[None, :].to(tl.int64)
+    bias_mask = q_valid[:, None] & kv_valid[None, :]
     bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
     scores = tl.dot(q, tl.trans(k)).to(tl.float32) * SCALE + bias
-    scores = tl.where(q_valid[None, :], scores, -float("inf"))
+    scores = tl.where(kv_valid[None, :], scores, -float("inf"))
     row_max = tl.max(scores, axis=1)
     weights = tl.exp(scores - row_max[:, None])
     probs = (weights / tl.sum(weights, axis=1)[:, None]).to(tl.bfloat16)
@@ -261,13 +286,16 @@ class _LatticeLayer:
         if self.use_fused_attn and qkv.dtype == torch.bfloat16 and qkv.is_contiguous():
             attended = torch.empty_like(residual)
             seq_pad = max(16, triton.next_power_of_2(self.seq_len))
-            torch.library.wrap_triton(_lattice_attention_kernel)[(b, h)](
+            block_q, num_warps = _lattice_attention_launch_config(seq_pad, self.head_dim)
+            q_tiles = triton.cdiv(self.seq_len, block_q)
+            torch.library.wrap_triton(_lattice_attention_kernel)[(b, h, q_tiles)](
                 qkv, bias, attended,
                 qkv.stride(0), bias.stride(1), attended.stride(0),
                 SEQ=self.seq_len, SEQ_PAD=seq_pad,
+                BLOCK_Q=block_q,
                 HEADS=h, HEAD_DIM=self.head_dim,
                 SCALE=1.0 / math.sqrt(self.head_dim),
-                num_warps=4, enable_fp_fusion=False,
+                num_warps=num_warps, enable_fp_fusion=False,
             )
         else:
             qkv_view = qkv.view(b, -1, 3, h, hidden // h)

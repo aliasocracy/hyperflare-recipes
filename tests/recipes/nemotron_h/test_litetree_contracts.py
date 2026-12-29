@@ -898,3 +898,73 @@ def test_gumbel_argmax_packed_part_sm120_ptx_emits_evict_first():
     assert any(
         "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
     )
+
+
+def test_lattice_attention_q_tiled_launch_config_and_sm120_ptx_no_spills():
+    import os
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.recipes.nemotron_h import lilicorr as lc
+
+    assert lc._lattice_attention_launch_config(128, 128) == (32, 8)
+    assert lc._lattice_attention_launch_config(128, 64) == (128, 4)
+    assert lc._lattice_attention_launch_config(64, 128) == (64, 4)
+    assert lc._lattice_attention_launch_config(32, 128) == (32, 4)
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    block_q, num_warps = lc._lattice_attention_launch_config(128, 128)
+    compiled = triton_compile(
+        ASTSource(
+            fn=lc._lattice_attention_kernel,
+            signature={
+                "QKV": "*bf16",
+                "Bias": "*bf16",
+                "Out": "*bf16",
+                "qkv_row_stride": "i32",
+                "bias_h_stride": "i32",
+                "out_row_stride": "i32",
+            },
+            constexprs={
+                "SEQ": 120,
+                "SEQ_PAD": 128,
+                "BLOCK_Q": block_q,
+                "HEADS": 8,
+                "HEAD_DIM": 128,
+                "SCALE": 1.0 / (128.0 ** 0.5),
+            },
+            attrs={
+                (0,): [["tt.divisibility", 16]],
+                (1,): [["tt.divisibility", 16]],
+                (2,): [["tt.divisibility", 16]],
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": num_warps, "num_stages": 2, "enable_fp_fusion": False},
+    )
+    ptx = compiled.asm["ptx"]
+    assert "ld.local" not in ptx and "st.local" not in ptx
+
+    ptxas = shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
+    if os.path.isfile(ptxas):
+        with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+            tf.write(ptx)
+            tf.flush()
+            res = subprocess.run(
+                [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if res.returncode == 0:
+            match = re.search(
+                r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+                res.stderr,
+            )
+            assert match is not None, res.stderr
+            assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr

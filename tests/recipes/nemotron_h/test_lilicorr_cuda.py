@@ -269,3 +269,117 @@ def test_fused_lattice_draft_walk_matches_sequential_proposals(batch):
         torch.testing.assert_close(block_fused["support_probabilities"][t], sup_probs, rtol=1e-5, atol=1e-6)
         drafts_ref[:, t].copy_(sampled_buf)
         prev = sampled_buf.clone()
+
+
+@pytest.mark.parametrize(
+    "batch,seq,heads,head_dim",
+    [
+        (1, 120, 8, 128),
+        (4, 120, 8, 128),
+        (2, 128, 8, 128),
+        (2, 112, 8, 64),
+        (2, 56, 8, 128),
+    ],
+)
+@torch.no_grad()
+def test_lattice_attention_q_tiled_parity_graph_and_sass(batch, seq, heads, head_dim):
+    import math
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import triton
+    from hyperflare_recipes.recipes.nemotron_h.lilicorr import (
+        _lattice_attention_kernel,
+        _lattice_attention_launch_config,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    hidden = heads * head_dim
+    seq_pad = max(16, triton.next_power_of_2(seq))
+    block_q, num_warps = _lattice_attention_launch_config(seq_pad, head_dim)
+    q_tiles = triton.cdiv(seq, block_q)
+    scale = 1.0 / math.sqrt(head_dim)
+
+    torch.manual_seed(900 + batch * 17 + seq + head_dim)
+    qkv = torch.randn((batch * seq, 3 * hidden), device=device, dtype=torch.bfloat16) * 0.25
+    bias = torch.randn((1, heads, seq, seq), device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.empty((batch * seq, hidden), device=device, dtype=torch.bfloat16)
+
+    def _run():
+        return _lattice_attention_kernel[(batch, heads, q_tiles)](
+            qkv,
+            bias,
+            out,
+            qkv.stride(0),
+            bias.stride(1),
+            out.stride(0),
+            SEQ=seq,
+            SEQ_PAD=seq_pad,
+            BLOCK_Q=block_q,
+            HEADS=heads,
+            HEAD_DIM=head_dim,
+            SCALE=scale,
+            num_warps=num_warps,
+            enable_fp_fusion=False,
+        )
+
+    compiled = _run()
+    torch.cuda.synchronize(device)
+
+    def _sdpa_ref(qkv_in: torch.Tensor, bias_in: torch.Tensor) -> torch.Tensor:
+        view = qkv_in.view(batch, seq, 3, heads, head_dim)
+        q_t, k_t, v_t = (view[:, :, i].transpose(1, 2) for i in range(3))
+        return (
+            F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=bias_in)
+            .transpose(1, 2)
+            .reshape(batch * seq, hidden)
+        )
+
+    expected = _sdpa_ref(qkv, bias)
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=2e-3)
+
+    # Stream-synced CUDA graph capture and replay with mutated inputs.
+    capture_stream = torch.cuda.Stream(device=device)
+    capture_stream.wait_stream(torch.cuda.current_stream(device))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(capture_stream):
+        with torch.cuda.graph(graph, stream=capture_stream):
+            _run()
+    capture_stream.synchronize()
+
+    qkv.normal_(std=0.25)
+    bias.normal_(std=0.25)
+    out.fill_(float("nan"))
+    torch.cuda.current_stream(device).synchronize()
+    alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    with torch.cuda.stream(capture_stream):
+        graph.replay()
+    capture_stream.synchronize()
+    assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+    torch.testing.assert_close(out, _sdpa_ref(qkv, bias), rtol=1e-2, atol=2e-3)
+
+    # Verify zero stack spills on the tiled production (SEQ_PAD=128, HEAD_DIM=128) cubin.
+    if seq_pad >= 128 and head_dim >= 128:
+        cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+        if os.path.isfile(cuobjdump):
+            with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+                f.write(compiled.asm["cubin"])
+                f.flush()
+                ru = subprocess.run(
+                    [cuobjdump, "--dump-resource-usage", f.name],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                sass = subprocess.run(
+                    [cuobjdump, "--dump-sass", f.name],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            m_stk = re.search(r"STACK:(\d+)", ru)
+            assert m_stk is not None and int(m_stk.group(1)) == 0, ru
+            ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+            assert sum(1 for o in ops if o.startswith("LDL")) == 0
+            assert sum(1 for o in ops if o.startswith("STL")) == 0
