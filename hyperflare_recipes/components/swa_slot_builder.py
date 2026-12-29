@@ -6,10 +6,15 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import triton
 import triton.language as tl
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from ignition.preparation.triton import warmup_triton
 
@@ -116,6 +121,32 @@ def _validate_ring_capacity(ring_capacity: int, window_size: int) -> int:
     return ring_capacity
 
 
+def _is_fake_or_tracing(*tensors: torch.Tensor) -> bool:
+    return (
+        torch.compiler.is_compiling()
+        or get_proxy_mode() is not None
+        or detect_fake_mode() is not None
+        or any(isinstance(t, FakeTensor) or getattr(t, "is_meta", False) for t in tensors)
+    )
+
+
+def _launch_device_context(device: torch.device, *tensors: torch.Tensor):
+    if device.type != "cuda" or _is_fake_or_tracing(*tensors) or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
+
+
+def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
+    while torch._is_functional_tensor(tensor):
+        torch._sync(tensor)
+        tensor = torch._from_functional_tensor(tensor)
+    elem = getattr(tensor, "elem", None)
+    while isinstance(elem, torch.Tensor):
+        tensor = elem
+        elem = getattr(tensor, "elem", None)
+    return tensor
+
+
 def _validate_swa_operands(
     positions: torch.Tensor,
     requests: torch.Tensor,
@@ -126,7 +157,7 @@ def _validate_swa_operands(
     page_size: int,
     window_size: int,
     ring_capacity: int,
-) -> tuple[int, int]:
+) -> tuple[int | torch.SymInt, int]:
     _validate_positive_int("page_size", page_size)
     _validate_positive_int("window_size", window_size)
     _validate_ring_capacity(ring_capacity, window_size)
@@ -136,7 +167,7 @@ def _validate_swa_operands(
             f"SWA slot builder positions must be contiguous 1D int64 or int32, "
             f"got {tuple(positions.shape)} {positions.dtype}"
         )
-    tokens = int(positions.shape[0])
+    tokens = positions.shape[0]
     if (
         requests.shape != (tokens,)
         or requests.dtype not in (torch.int32, torch.int64)
@@ -169,6 +200,15 @@ def _validate_swa_operands(
             f"with unit inner stride, got {tuple(extra_selected_indices.shape)} {extra_selected_indices.dtype}"
         )
     if (
+        statically_known_true(tokens > 1)
+        and isinstance(extra_selected_indices.stride(0), int)
+        and extra_selected_indices.stride(0) < extra_selected_indices.shape[1]
+    ):
+        raise ValueError(
+            f"SWA slot builder extra_selected_indices row stride ({extra_selected_indices.stride(0)}) "
+            f"must be >= width ({extra_selected_indices.shape[1]})"
+        )
+    if (
         extra_selected_lengths.shape != (tokens,)
         or extra_selected_lengths.dtype != torch.int32
         or not extra_selected_lengths.is_contiguous()
@@ -191,6 +231,7 @@ def _validate_swa_operands(
 
 
 def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    tensor = _unwrap_functional(tensor)
     start = tensor.data_ptr()
     if tensor.numel() == 0:
         return start, start
@@ -216,12 +257,19 @@ def _launch_swa_slot_builder(
     window_size: int,
     ring_capacity: int,
 ) -> None:
-    tokens = int(positions.shape[0])
-    if tokens == 0:
+    tokens = positions.shape[0]
+    if statically_known_true(tokens == 0):
         return
     out_width = int(extra_selected_indices.shape[1])
     block_w = _block_width(out_width)
-    with torch.cuda.device(positions.device):
+    with _launch_device_context(
+        positions.device,
+        positions,
+        requests,
+        page_tables,
+        extra_selected_indices,
+        extra_selected_lengths,
+    ):
         _swa_slot_builder_kernel[(tokens,)](
             positions,
             requests,
@@ -281,7 +329,16 @@ def _build_swa_slots_fake(
     window_size: int,
     ring_capacity: int,
 ) -> None:
-    pass
+    _validate_swa_operands(
+        positions,
+        requests,
+        page_tables,
+        extra_selected_indices,
+        extra_selected_lengths,
+        page_size=page_size,
+        window_size=window_size,
+        ring_capacity=ring_capacity,
+    )
 
 
 def build_swa_slots(
@@ -313,7 +370,7 @@ def build_swa_slots(
         raise ValueError(
             f"SWA slot builder positions must be contiguous 1D int64 or int32, got {tuple(positions.shape)}"
         )
-    tokens = int(positions.shape[0])
+    tokens = positions.shape[0]
     if max_window is not None:
         _validate_positive_int("max_window", max_window)
         if max_window < window_size:
@@ -344,7 +401,9 @@ def build_swa_slots(
         ring_capacity=ring_capacity,
     )
 
-    if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+    if not _is_fake_or_tracing(
+        positions, requests, page_tables, extra_selected_indices, extra_selected_lengths
+    ):
         inputs = (positions, requests, page_tables)
         if _spans_overlap(extra_selected_indices, extra_selected_lengths):
             raise ValueError("SWA slot builder outputs extra_selected_indices and extra_selected_lengths must not overlap")
@@ -456,7 +515,7 @@ class PreparedSwaSlotBuilder:
         self.extra_selected_indices = extra_selected_indices
         self.extra_selected_lengths = extra_selected_lengths
 
-        if warmup and self.device is not None:
+        if warmup and self.device is not None and not _is_fake_or_tracing():
             self._warmup()
 
     def _warmup(self) -> None:
@@ -467,7 +526,7 @@ class PreparedSwaSlotBuilder:
         page_tables = torch.empty((1, 1), dtype=torch.int32, device=self.device)
         indices = torch.empty((1, self.max_window), dtype=torch.int32, device=self.device)
         lengths = torch.empty((1,), dtype=torch.int32, device=self.device)
-        with torch.cuda.device(self.device):
+        with _launch_device_context(self.device, positions, requests, page_tables, indices, lengths):
             warmup_triton(
                 _swa_slot_builder_kernel,
                 (
