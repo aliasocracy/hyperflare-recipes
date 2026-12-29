@@ -100,7 +100,8 @@ def _collect_plans(*operators):
         elif isinstance(op, PreparedGlmMoe):
             plans.extend(_projection_plans(op.router_projection))
             plans.append(op.routing.plan)
-            plans.append(op.experts.plan)
+            if getattr(op.experts, "plan", None) is not None:
+                plans.append(op.experts.plan)
             if getattr(op.experts, "scale_plan", None) is not None:
                 plans.append(op.experts.scale_plan)
             plans.extend(_collect_plans(op.shared))
@@ -636,7 +637,7 @@ class PreparedGlmLayer:
 
     def __call__(self, source, metadata, carry=None, *, records=None, pos_sh=None, attn_weights=None,
                  weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None,
-                 num_valid_tokens=None, token_scale=None):
+                 num_valid_tokens=None, token_scale=None, return_residual=False):
         if self.has_carry:
             if carry is None:
                 raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
@@ -729,14 +730,18 @@ class PreparedGlmLayer:
         out = mlp if self.post is None else self.post(mlp, mlp_residual, mlp_post, mlp_comb)
         carry_out = (mlp_residual, mlp_post, mlp_comb) if self.post is None else None
         if pending_next_w is not None:
-            return out, carry_out, pending_next_w
-        return out, carry_out
+            result = (out, carry_out, pending_next_w)
+        else:
+            result = (out, carry_out)
+        if return_residual:
+            return (*result, attention_residual)
+        return result
 
     def forward_pipelined(self, incoming, metadata, *, meta_a=None, meta_b=None,
                           pos_a=None, pos_b=None, pending_mlp_b=None, records=None,
                           attn_weights=None, weight_gather=None, next_layer_index=None,
                           pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None, full_scale=None,
-                          mlp_valid_tokens=None):
+                          mlp_valid_tokens=None, on_residual=None):
         """Execute one layer over row-sharded microbatches with a single ordered DMA channel."""
         if channel_token is None:
             channel_token = torch.empty(1, dtype=torch.int32, device=incoming[0].device)
@@ -747,13 +752,13 @@ class PreparedGlmLayer:
                 incoming, metadata, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens, on_residual=on_residual)
         if self.row_shard_mla:
             return self._forward_pipelined_row_shard_mla(
                 incoming, metadata, pos_a=pos_a, pos_b=pos_b, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens, on_residual=on_residual)
         if self.has_carry:
             mlp_a, prev_res_a, prev_post_a, prev_comb_a, prev_res_b, prev_post_b, prev_comb_b = incoming
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(mlp_a, prev_res_a, prev_post_a, prev_comb_a)
@@ -766,6 +771,8 @@ class PreparedGlmLayer:
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(src_a)
             p_ag_a = self.cr_attention_gather_a.start(norm_a_sh, channel_token, dependencies=(norm_a_sh,))
             res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+        if on_residual is not None:
+            on_residual((res_a, res_b))
         norm_a = self.cr_attention_gather_a.finish(p_ag_a, norm_b_sh)
 
         if self.module.block_type == "linear_attention":
@@ -823,7 +830,7 @@ class PreparedGlmLayer:
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None, on_residual=None):
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
@@ -860,6 +867,8 @@ class PreparedGlmLayer:
                 p_sinit = self.cr_sinit_gather.start(sinit_sh, channel_token, dependencies=(raw_g_a,))
                 r2, p2, k2, n2 = self.attention_hc(src_2)
                 r3, p3, k3, n3 = self.attention_hc(src_3)
+            if on_residual is not None:
+                on_residual((r0, r1, r2, r3))
             norm_b_sh = torch.cat((n2, n3), dim=0)
             q_carries = ((r0, p0, k0), (r1, p1, k1), (r2, p2, k2), (r3, p3, k3))
         else:
@@ -885,6 +894,8 @@ class PreparedGlmLayer:
                 sinit_sh = self.attention.pack_initial_state(metadata)
                 p_sinit = self.cr_sinit_gather.start(sinit_sh, channel_token, dependencies=(raw_g_a,))
                 res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+            if on_residual is not None:
+                on_residual((res_a, res_b))
 
         # Shared 4-phase KDA segment core (Phases 1a, 1b, 2a overlapped on aux).
         p_w1a = (
@@ -984,7 +995,7 @@ class PreparedGlmLayer:
     def _forward_pipelined_row_shard_mla(self, incoming, metadata, *, pos_a, pos_b, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None, on_residual=None):
         if self.mlp_quarters:
             if self.has_carry:
                 mlp_0, mlp_1, mlp_2, c0, c1, c2, c3 = incoming
@@ -1006,6 +1017,8 @@ class PreparedGlmLayer:
                 p_cache_a = self.cr_cache_gather_a.start(cache_a_sh, channel_token, dependencies=(cache_a_sh,))
                 r2, p2, k2, n2 = self.attention_hc(src_2)
                 r3, p3, k3, n3 = self.attention_hc(src_3)
+            if on_residual is not None:
+                on_residual((r0, r1, r2, r3))
             norm_b_sh = torch.cat((n2, n3), dim=0)
             q_carries = ((r0, p0, k0), (r1, p1, k1), (r2, p2, k2), (r3, p3, k3))
             qres_b, idxq_b, win_b, cache_b_sh = self.attention.project_shard(norm_b_sh)
@@ -1030,6 +1043,8 @@ class PreparedGlmLayer:
                 absorbed_a = self.attention.prepare_query_shard(qres_a, weights=attn_weights)
                 p_cache_a = self.cr_cache_gather_a.start(cache_a_sh, channel_token, dependencies=(absorbed_a,))
                 res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+            if on_residual is not None:
+                on_residual((res_a, res_b))
             qres_b, idxq_b, win_b, cache_b_sh = self.attention.project_shard(norm_b_sh)
             cache_a_full = self.cr_cache_gather_a.finish(p_cache_a, cache_b_sh)
             cache_b_full = self._sync_gather(self.cache_gather_b, cache_b_sh, channel_token, dependencies=(cache_a_full,))

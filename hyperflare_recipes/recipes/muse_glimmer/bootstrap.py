@@ -100,6 +100,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.enabled
 
     @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
     def draft_body_quantization(self) -> str | None:
         return self.parameters.draft_quantization.draft_body_quantization
 
@@ -138,6 +142,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.dflash and self.draft_snapshot is None:
             raise ValueError("Muse-Glimmer DFlash-2 requires a resolved draft checkpoint")
+        if self.draft_head_quantization is not None and not self.dflash:
+            raise ValueError("Muse-Glimmer draft head quantization requires enabled DFlash-2 speculation")
         _ = self.speculative_round_shapes
 
     @property
@@ -228,6 +234,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         progress=progress,
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
+        draft_head_quantization=config.draft_head_quantization,
         vision=config.vision,
         steering_sidecar=config.steering_sidecar,
         expected_steering_sha256=config.expected_steering_sha256,
@@ -315,6 +322,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
                     **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
                     **({"online_mxfp8": True} if config.online_mxfp8 else {}),
+                    **(
+                        {"draft_head_quantization": config.draft_head_quantization}
+                        if config.draft_head_quantization is not None
+                        else {}
+                    ),
                     **(
                         {"draft_body_quantization": config.draft_body_quantization}
                         if config.draft_body_quantization is not None
@@ -460,7 +472,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         modes = serving_modes(config.dflash, config.mtp_only)
         for enabled in modes:
             suffix = "-no-mtp" if config.dflash and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled else replace(weights, draft=None, draft_head=None)
             for kind, mode, sizes in prefill_modes(prefills, () if enabled else reversed(batches), scoring):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
@@ -577,7 +589,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             suffix = "-no-mtp" if config.dflash and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled else replace(weights, draft=None, draft_head=None)
             for capacity in reversed(batches):
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(
@@ -780,6 +792,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 "norm",
                 "head",
                 "draft",
+                *(("draft_head",) if weights.draft_head is not None else ()),
                 "vision",
                 *(("steering",) if weights.steering is not None else ()),
             ),

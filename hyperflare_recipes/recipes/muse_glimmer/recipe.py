@@ -72,9 +72,21 @@ _BF16_TO_MXFP8_HEAD_SAVINGS = _HEAD_ELEMS * (64 - 33) // 32
 _IMAGE_SLOT_BYTES = VISION_FEATURES * VISION_WIDTH * 2
 
 
+def _draft_head_bytes(fmt: str, world_size: int) -> int:
+    """Per-rank persistent bytes for a quantized Muse-Glimmer draft proposal head."""
+    local_rows = ((202048 + world_size - 1) // world_size + 63) // 64 * 64
+    padded_rows = (local_rows + 127) // 128 * 128
+    if fmt == "nvfp4":
+        return local_rows * (6656 // 2) + padded_rows * (6656 // 16) + 4
+    if fmt == "mxfp8":
+        return local_rows * 6656 + local_rows * (6656 // 32) + padded_rows * (6656 // 32)
+    raise ValueError(f"unsupported Muse-Glimmer draft head format: {fmt!r}")
+
+
 @dataclass(frozen=True)
 class MuseGlimmerCheckpoint(Checkpoint):
     bf16_lm_head: bool = False
+    lm_head_format: str = "w4a16_nvfp4"
     bf16_draft: bool = False
     online_quantized_device_bytes: MappingProxyType = MappingProxyType({})
 
@@ -129,9 +141,13 @@ class MuseGlimmerParameters(RecipeParameters):
     )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(inherit_dflash2_draft_body=False)
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("nvfp4", "mxfp8"),
         draft_body_choices=("nvfp4",),
         draft_body_methods=("dflash2",),
         default_method="dflash2",
+        draft_head_help_extra=(
+            " (adds ~721 MiB / world_size persistent VRAM for nvfp4 or ~1.3 GiB / world_size for mxfp8)"
+        ),
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
@@ -172,10 +188,42 @@ class MuseGlimmerParameters(RecipeParameters):
             raise UsageError(
                 "--online-mxfp8 requires a Muse-Glimmer checkpoint with an unquantized BF16 lm_head"
             )
+        draft_head_fmt = self.draft_quantization.draft_head_quantization
+        if draft_head_fmt is not None:
+            head_fmt = getattr(
+                context.checkpoint,
+                "lm_head_format",
+                "bf16" if getattr(context.checkpoint, "bf16_lm_head", False) else "w4a16_nvfp4",
+            )
+            if draft_head_fmt == "nvfp4" and head_fmt == "w4a16_nvfp4":
+                raise UsageError(
+                    "--draft-head-quantization nvfp4 is redundant because this checkpoint's lm_head is already W4A16_NVFP4"
+                )
+            if draft_head_fmt == "mxfp8":
+                if head_fmt != "bf16":
+                    raise UsageError(
+                        "--draft-head-quantization mxfp8 requires a Muse-Glimmer checkpoint with an unquantized BF16 lm_head"
+                    )
+                if self.online_mxfp8.enabled:
+                    raise UsageError(
+                        "--draft-head-quantization mxfp8 is redundant with --online-mxfp8 on a BF16 lm_head"
+                    )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        draft_head_fmt = self.draft_quantization.draft_head_quantization
+        if (
+            draft_head_fmt is not None
+            and self.speculation is not None
+            and self.speculation.draft_tokens > 0
+            and context.world_size
+        ):
+            weights_bytes += _draft_head_bytes(draft_head_fmt, context.world_size)
+        return weights_bytes
 
     def pinned_steering_sidecar_sha256(self) -> str | None:
         """Return and pin the SHA-256 hex digest of --steering-sidecar for this plan."""
@@ -219,7 +267,7 @@ class MuseGlimmerParameters(RecipeParameters):
         return entries
 
 
-def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool]:
+def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool, str]:
     quant = cfg.quantization
     embed_bf16 = (PREFIX + ".embed_tokens") not in quant
     expansion_bytes = 0 if embed_bf16 else _EMBEDDING_EXPANSION
@@ -227,11 +275,16 @@ def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool]:
     head_entry = quant.get("lm_head")
     bf16_lm_head = head_entry is None
     if bf16_lm_head:
+        lm_head_format = "bf16"
         text_bytes += _HEAD_ELEMS * (64 - 18) // 32
     elif head_entry.get("quant_algo") == "MXFP8":
+        lm_head_format = "mxfp8"
         text_bytes += _HEAD_ELEMS * (34 - 18) // 32
     elif head_entry.get("quant_algo") == "FP8":
+        lm_head_format = "fp8"
         text_bytes += _HEAD_ELEMS * (33 - 18) // 32 + _TENSOR_FP8_HEAD_EXTRA_BYTES
+    else:
+        lm_head_format = "w4a16_nvfp4"
     for layer in range(cfg.layers):
         base = f"{PREFIX}.layers.{layer}.self_attn"
         if quant[f"{base}.q_proj"].get("quant_algo") == "MXFP8":
@@ -244,7 +297,7 @@ def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool]:
             fc1 = quant.get(f"model.vision_tower.layers.{layer}.mlp.fc1")
             if fc1 is not None and fc1.get("quant_algo") == "MXFP8":
                 vision_delta += _VISION_FC1_LAYER_ELEMS * (34 - 18) // 32
-    return text_bytes + _DRAFT_BYTES, expansion_bytes, vision_delta, bf16_lm_head
+    return text_bytes + _DRAFT_BYTES, expansion_bytes, vision_delta, bf16_lm_head, lm_head_format
 
 
 def _ranks_with_vision_delta(ranks, delta: int):
@@ -265,7 +318,7 @@ def inspect_replacement(metadata, replacement):
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
     has_vision = cfg.vision is not None
-    device_bytes, expansion_bytes, vision_delta, bf16_lm_head = _estimated_device_bytes(cfg)
+    device_bytes, expansion_bytes, vision_delta, bf16_lm_head, lm_head_format = _estimated_device_bytes(cfg)
     assistant_config = metadata / "assistant" / "config.json"
     bf16_draft = False
     if assistant_config.is_file():
@@ -289,7 +342,7 @@ def inspect_replacement(metadata, replacement):
             else MappingProxyType({})
         ),
     )
-    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head, bf16_draft=bf16_draft)
+    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head, lm_head_format=lm_head_format, bf16_draft=bf16_draft)
 
 
 def prepare(
