@@ -221,6 +221,9 @@ def ergo_residual_norm(
         if x_sf.shape != (rows, hidden // 128) or x_sf.dtype != torch.int32:
             raise ValueError("Ergo residual norm x_sf must be [rows, hidden // 128] int32")
         write_shared_sf = shared_sf is not None
+        shared_sf_arg = (
+            shared_sf if write_shared_sf else torch.empty((1,), dtype=x_sf.dtype, device=x_sf.device)
+        )
         torch.library.wrap_triton(_ergo_residual_norm_mxfp8_kernel)[(rows,)](
             branch,
             shared if has_shared else branch,
@@ -234,7 +237,7 @@ def ergo_residual_norm(
             next_input,
             x_fp8,
             x_sf,
-            shared_sf if write_shared_sf else x_sf,
+            shared_sf_arg,
             branch.stride(0),
             shared.stride(0) if has_shared else branch.stride(0),
             residual.stride(0),
@@ -243,8 +246,8 @@ def ergo_residual_norm(
             x_fp8.stride(0),
             x_sf.stride(0),
             x_sf.stride(1),
-            shared_sf.stride(0) if write_shared_sf else x_sf.stride(0),
-            shared_sf.stride(1) if write_shared_sf else x_sf.stride(1),
+            shared_sf.stride(0) if write_shared_sf else 0,
+            shared_sf.stride(1) if write_shared_sf else 0,
             hidden_size=hidden,
             eps=float(eps),
             HAS_SHARED=has_shared,

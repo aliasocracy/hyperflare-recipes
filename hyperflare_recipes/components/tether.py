@@ -2021,7 +2021,11 @@ class PreparedTetherDraft:
             if layer.conv_a_proj is not None:
                 dyn_a = layer.conv_a_proj(normed)
                 x_a = torch.empty_like(normed)
-                prev_slot = torch.empty_like(normed) if has_adj else x_a
+                prev_slot = (
+                    torch.empty_like(normed)
+                    if has_adj
+                    else torch.empty((1,), dtype=x_a.dtype, device=x_a.device)
+                )
                 torch.library.wrap_triton(_tether_dyn_conv_k2_prepare_kernel)[(rows,)](
                     normed, dyn_a, lw.attention_conv["base"], x_a, prev_slot,
                     k_blk, d, groups, gs, has_adj, num_warps=warps_d,
@@ -2072,8 +2076,9 @@ class PreparedTetherDraft:
             if layer.conv_m_proj is not None:
                 dyn_m = layer.conv_m_proj(normed)
                 x_m = torch.empty_like(normed)
+                prev_slot_m = torch.empty((1,), dtype=x_m.dtype, device=x_m.device)
                 torch.library.wrap_triton(_tether_dyn_conv_k2_prepare_kernel)[(rows,)](
-                    normed, dyn_m, lw.mlp_conv["base"], x_m, x_m,
+                    normed, dyn_m, lw.mlp_conv["base"], x_m, prev_slot_m,
                     k_blk, d, groups, gs, False, num_warps=warps_d,
                 )
                 mlp_out = layer.mlp(x_m)

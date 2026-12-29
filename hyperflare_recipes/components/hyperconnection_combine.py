@@ -1569,10 +1569,15 @@ def launch_tiled_combine_down_no_norm(
             *cn_tail_args,
             **cn_options,
         )
+    inj_out_arg = (
+        torch.empty((1,), dtype=bottleneck.dtype, device=bottleneck.device)
+        if next_injection is None
+        else next_injection
+    )
     torch.library.wrap_triton(red_kernel)[red_grid](
         partial,
         bottleneck,
-        bottleneck if next_injection is None else next_injection,
+        inj_out_arg,
         tokens,
         **red_options,
     )
@@ -1819,10 +1824,15 @@ def launch_tiled_combine_down(
         gate.stride(0),
         **cn_options,
     )
+    inj_out_arg = (
+        torch.empty((1,), dtype=bottleneck.dtype, device=bottleneck.device)
+        if next_injection is None
+        else next_injection
+    )
     torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
         partial,
         bottleneck,
-        bottleneck if next_injection is None else next_injection,
+        inj_out_arg,
         tokens,
         **red_options,
     )
