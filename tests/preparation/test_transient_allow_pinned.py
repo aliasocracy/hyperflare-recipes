@@ -809,6 +809,14 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
         def __exit__(self, *exc):
             return False
 
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            if extents is None:
+                extents = (None,) * len(names)
+            return tuple(
+                self.load_tensor(name, extent=extent, temporary=temporary)
+                for name, extent in zip(names, extents, strict=True)
+            )
+
         def load_tensor(self, name, *, extent=None, temporary=False):
             vision_loads.append((name, temporary))
             if name == "visual.patch_embed.proj.weight":
