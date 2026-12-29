@@ -676,6 +676,8 @@ def _pack_1bit_csf_native_matrix_numpy(scales_u8):
     inline_cap = 64
     pkt_bytes = hdr_off + 16 + inline_cap * 4
     pkts = np.zeros((total_ntiles, pkt_bytes), dtype=np.uint8)
+    idx_dtype = np.int32 if shape_n * 256 < (1 << 31) else np.int64
+    row_indices = np.arange(shape_n, dtype=idx_dtype)[:, None]
 
     nt_chunks = []
     kb_chunks = []
@@ -685,21 +687,22 @@ def _pack_1bit_csf_native_matrix_numpy(scales_u8):
         sub = arr[e]  # [N, K//32] uint8
         min_v = int(sub.min())
         max_v = int(sub.max())
-        best_cov = np.full((shape_n,), -1, dtype=np.int32)
-        best_base = np.zeros((shape_n,), dtype=np.uint8)
-        for b in range(min_v, max_v + 1):
-            if b < 255:
-                cov = ((sub == np.uint8(b)) | (sub == np.uint8(b + 1))).sum(axis=-1, dtype=np.int32)
-            else:
-                cov = (sub == np.uint8(255)).sum(axis=-1, dtype=np.int32)
-            better = cov > best_cov
-            best_cov = np.where(better, cov, best_cov)
-            best_base = np.where(better, np.uint8(b), best_base)
+        if min_v == max_v:
+            best_base = np.full((shape_n,), min_v, dtype=np.uint8)
+        else:
+            # Single-pass per-row histogram over [min_v, max_v]. For span >= 2,
+            # cov(max_v - 1) = hist[max_v - 1] + hist[max_v] >= hist[max_v] = cov(max_v),
+            # so smallest-b tie-breaking never selects max_v; argmax over adjacent pairs
+            # in [min_v, max_v - 1] is bit-identical to scanning b in range(min_v, max_v + 1).
+            span = max_v - min_v + 1
+            flat = (row_indices * span + (sub.astype(idx_dtype) - min_v)).ravel()
+            hist = np.bincount(flat, minlength=shape_n * span).reshape(shape_n, span)
+            pair_cov = hist[:, :-1] + hist[:, 1:]
+            best_base = (min_v + np.argmax(pair_cov, axis=-1)).astype(np.uint8)
 
         base_col = best_base[:, None]
         is_base = sub == base_col
         is_plus1 = (base_col < np.uint8(255)) & (sub == (base_col + np.uint8(1)))
-        sel_bit = is_plus1.astype(np.uint8)
         is_exc = ~(is_base | is_plus1)
 
         nt_start = e * n_tiles
@@ -707,29 +710,27 @@ def _pack_1bit_csf_native_matrix_numpy(scales_u8):
         pkts[nt_start:nt_stop, :128] = (
             best_base.reshape(n_tiles, 4, 32).transpose(0, 2, 1).reshape(n_tiles, 128)
         )
-        sel_kb = sel_bit.reshape(n_tiles, 4, 32, k_tiles, 4).astype(np.uint16)
+        sel_kb = is_plus1.view(np.uint8).reshape(n_tiles, 4, 32, k_tiles, 4)
         nibs = (
             sel_kb[..., 0]
-            | (sel_kb[..., 1] << np.uint16(1))
-            | (sel_kb[..., 2] << np.uint16(2))
-            | (sel_kb[..., 3] << np.uint16(3))
+            | (sel_kb[..., 1] << np.uint8(1))
+            | (sel_kb[..., 2] << np.uint8(2))
+            | (sel_kb[..., 3] << np.uint8(3))
         )
-        bits16 = (
-            nibs[:, 0]
-            | (nibs[:, 1] << np.uint16(4))
-            | (nibs[:, 2] << np.uint16(8))
-            | (nibs[:, 3] << np.uint16(12))
-        )
-        pkts[nt_start:nt_stop, 128:hdr_off] = (
-            np.ascontiguousarray(bits16.transpose(0, 2, 1)).view(np.uint8).reshape(n_tiles, k_tiles * 64)
-        )
+        lo_bytes = nibs[:, 0] | (nibs[:, 1] << np.uint8(4))
+        hi_bytes = nibs[:, 2] | (nibs[:, 3] << np.uint8(4))
+        bits_view = pkts[nt_start:nt_stop, 128:hdr_off].reshape(n_tiles, k_tiles, 32, 2)
+        bits_view[..., 0] = lo_bytes.transpose(0, 2, 1)
+        bits_view[..., 1] = hi_bytes.transpose(0, 2, 1)
 
-        exc_row, exc_col = np.nonzero(is_exc)
-        if exc_row.size > 0:
+        flat_exc = np.flatnonzero(is_exc)
+        if flat_exc.size > 0:
+            exc_row = flat_exc // k32
+            exc_col = flat_exc % k32
             ntile = nt_start + (exc_row // 128)
             kb = exc_col // 4
             local = ((exc_row & 31) << 4) | (((exc_row & 127) >> 5) << 2) | (exc_col & 3)
-            vals = sub[exc_row, exc_col].astype(np.uint32)
+            vals = sub.ravel()[flat_exc].astype(np.uint32)
             rec = (kb.astype(np.uint32) << np.uint32(24)) | (vals << np.uint32(16)) | local.astype(np.uint32)
             nt_chunks.append(ntile)
             kb_chunks.append(kb)
