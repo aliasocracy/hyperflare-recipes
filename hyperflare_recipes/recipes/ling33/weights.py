@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,28 +82,107 @@ class _CheckpointReader:
             self._handles[path] = handle
         return handle.get_slice(name)
 
-    def load(self, name: str, *, temporary: bool = True) -> torch.Tensor:
+    def load_many(
+        self,
+        specs: Sequence[tuple[str, object | None]],
+        *,
+        temporary: bool = True,
+    ) -> tuple[torch.Tensor, ...]:
+        if not specs:
+            return ()
         if self._direct is not None:
-            return self._direct.load_tensor(name, temporary=temporary)
-        return self._cpu_slice(name)[:]
-
-    def load_rows(
-        self, name: str, start: int, end: int, *, temporary: bool = True
-    ) -> torch.Tensor:
-        if self._direct is not None:
-            return self._direct.load_tensor(
-                name, extent=slice(start, end), temporary=temporary
+            return self._direct.load_tensors(
+                tuple(name for name, _ in specs),
+                extents=tuple(extent for _, extent in specs),
+                temporary=temporary,
             )
-        return self._cpu_slice(name)[start:end]
+        out: list[torch.Tensor] = []
+        for name, extent in specs:
+            sl = self._cpu_slice(name)
+            out.append(sl[:] if extent is None else sl[extent])
+        return tuple(out)
 
-    def load_cols(
-        self, name: str, start: int, end: int, *, temporary: bool = True
-    ) -> torch.Tensor:
-        if self._direct is not None:
-            return self._direct.load_tensor(
-                name, extent=(slice(None), slice(start, end)), temporary=temporary
-            )
-        return self._cpu_slice(name)[:, start:end]
+    def load_experts_direct(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        mlp_prefix: str,
+        e_start: int,
+        e_local: int,
+        inter: int,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+        """Populate persistent ``w1``/``w2`` and return temporary per-expert scale tensors."""
+        us_list: list[torch.Tensor] = []
+        gs_list: list[torch.Tensor] = []
+        ds_list: list[torch.Tensor] = []
+        if e_local <= 0:
+            return us_list, gs_list, ds_list
+
+        direct = self._direct
+        if direct is not None:
+            direct._require_open()
+            for le in range(e_local):
+                ep = f"{mlp_prefix}.experts.{e_start + le}"
+                for dest, name in (
+                    (w1[le, :inter], f"{ep}.up_proj.weight"),
+                    (w1[le, inter:], f"{ep}.gate_proj.weight"),
+                    (w2[le], f"{ep}.down_proj.weight"),
+                ):
+                    source = direct._sources[name]
+                    if source.dtype != dest.dtype or source.shape != dest.shape:
+                        raise ValueError(
+                            f"{name}: expected {dest.dtype} {tuple(dest.shape)} "
+                            f"Block-FP8 expert weight, got {source.dtype} {tuple(source.shape)}"
+                        )
+                    direct._copy(dest, source, numeric=False)
+                us_list.append(
+                    direct._queue_tensor(f"{ep}.up_proj.weight_scale_inv", temporary=True)
+                )
+                gs_list.append(
+                    direct._queue_tensor(f"{ep}.gate_proj.weight_scale_inv", temporary=True)
+                )
+                ds_list.append(
+                    direct._queue_tensor(f"{ep}.down_proj.weight_scale_inv", temporary=True)
+                )
+            direct._session.flush()
+            return us_list, gs_list, ds_list
+
+        chunk_size = 16
+        for chunk_start in range(0, e_local, chunk_size):
+            chunk_end = min(e_local, chunk_start + chunk_size)
+            specs: list[tuple[str, object | None]] = []
+            for le in range(chunk_start, chunk_end):
+                ep = f"{mlp_prefix}.experts.{e_start + le}"
+                specs.extend(
+                    (
+                        (f"{ep}.up_proj.weight", None),
+                        (f"{ep}.up_proj.weight_scale_inv", None),
+                        (f"{ep}.gate_proj.weight", None),
+                        (f"{ep}.gate_proj.weight_scale_inv", None),
+                        (f"{ep}.down_proj.weight", None),
+                        (f"{ep}.down_proj.weight_scale_inv", None),
+                    )
+                )
+            loaded = self.load_many(specs, temporary=True)
+            for offset, le in enumerate(range(chunk_start, chunk_end)):
+                ep = f"{mlp_prefix}.experts.{e_start + le}"
+                base = offset * 6
+                for dest, src, name in (
+                    (w1[le, :inter], loaded[base], f"{ep}.up_proj.weight"),
+                    (w1[le, inter:], loaded[base + 2], f"{ep}.gate_proj.weight"),
+                    (w2[le], loaded[base + 4], f"{ep}.down_proj.weight"),
+                ):
+                    if src.dtype != dest.dtype or src.shape != dest.shape:
+                        raise ValueError(
+                            f"{name}: expected {dest.dtype} {tuple(dest.shape)} "
+                            f"Block-FP8 expert weight, got {src.dtype} {tuple(src.shape)}"
+                        )
+                    dest.copy_(src)
+                us_list.append(loaded[base + 1])
+                gs_list.append(loaded[base + 3])
+                ds_list.append(loaded[base + 5])
+            del loaded
+        return us_list, gs_list, ds_list
 
 
 def _align_up(value: int, align: int = BLOCK_SIZE) -> int:
@@ -225,14 +305,15 @@ def _load_linear(
         if row_slice is not None:
             r0, r1 = row_slice
             if r0 < r1:
-                w = loader.load_rows(w_key, r0, r1)
-                s = (
-                    loader.load_rows(
-                        s_key, r0 // BLOCK_SIZE, (r1 + BLOCK_SIZE - 1) // BLOCK_SIZE
+                w_ext: object | None = slice(r0, r1)
+                if is_fp8:
+                    s_ext: object | None = slice(
+                        r0 // BLOCK_SIZE, (r1 + BLOCK_SIZE - 1) // BLOCK_SIZE
                     )
-                    if is_fp8
-                    else None
-                )
+                    w, s = loader.load_many(((w_key, w_ext), (s_key, s_ext)))
+                else:
+                    (w,) = loader.load_many(((w_key, w_ext),))
+                    s = None
             else:
                 cols = loader.shape(w_key)[1]
                 w = torch.zeros(
@@ -252,14 +333,16 @@ def _load_linear(
         elif col_slice is not None:
             c0, c1 = col_slice
             if c0 < c1:
-                w = loader.load_cols(w_key, c0, c1)
-                s = (
-                    loader.load_cols(
-                        s_key, c0 // BLOCK_SIZE, (c1 + BLOCK_SIZE - 1) // BLOCK_SIZE
+                w_ext = (slice(None), slice(c0, c1))
+                if is_fp8:
+                    s_ext = (
+                        slice(None),
+                        slice(c0 // BLOCK_SIZE, (c1 + BLOCK_SIZE - 1) // BLOCK_SIZE),
                     )
-                    if is_fp8
-                    else None
-                )
+                    w, s = loader.load_many(((w_key, w_ext), (s_key, s_ext)))
+                else:
+                    (w,) = loader.load_many(((w_key, w_ext),))
+                    s = None
             else:
                 rows = loader.shape(w_key)[0]
                 w = torch.zeros(
@@ -277,8 +360,11 @@ def _load_linear(
                     else None
                 )
         else:
-            w = loader.load(w_key)
-            s = loader.load(s_key) if is_fp8 else None
+            if is_fp8:
+                w, s = loader.load_many(((w_key, None), (s_key, None)))
+            else:
+                (w,) = loader.load_many(((w_key, None),))
+                s = None
 
         if not is_fp8:
             w = w.to(torch.bfloat16)
@@ -324,39 +410,47 @@ def _load_fused_linears(
     ws: list[torch.Tensor] = []
     ss: list[torch.Tensor] = []
     with transient_storage_context(active_core_storage()):
+        empty_slice = row_slice is not None and row_slice[0] >= row_slice[1]
+        loaded_iter = None
+        if not empty_slice:
+            specs: list[tuple[str, object | None]] = []
+            w_ext = slice(*row_slice) if row_slice is not None else None
+            s_ext = (
+                slice(
+                    row_slice[0] // BLOCK_SIZE,
+                    (row_slice[1] + BLOCK_SIZE - 1) // BLOCK_SIZE,
+                )
+                if row_slice is not None
+                else None
+            )
+            for pref in prefixes:
+                specs.append((f"{pref}.weight", w_ext))
+                if is_fp8:
+                    specs.append((f"{pref}.weight_scale_inv", s_ext))
+            loaded_iter = iter(loader.load_many(specs))
+
         for pref in prefixes:
             w_key = f"{pref}.weight"
-            s_key = f"{pref}.weight_scale_inv"
-            if row_slice is not None:
-                r0, r1 = row_slice
-                if r0 < r1:
-                    w = loader.load_rows(w_key, r0, r1)
-                    s = (
-                        loader.load_rows(
-                            s_key, r0 // BLOCK_SIZE, (r1 + BLOCK_SIZE - 1) // BLOCK_SIZE
-                        )
-                        if is_fp8
-                        else None
-                    )
-                else:
-                    cols = loader.shape(w_key)[1]
-                    w = torch.zeros(
-                        (0, cols),
-                        dtype=torch.float8_e4m3fn if is_fp8 else torch.bfloat16,
+            if empty_slice:
+                cols = loader.shape(w_key)[1]
+                w = torch.zeros(
+                    (0, cols),
+                    dtype=torch.float8_e4m3fn if is_fp8 else torch.bfloat16,
+                    device=loader.device,
+                )
+                s = (
+                    torch.zeros(
+                        (0, cols // BLOCK_SIZE),
+                        dtype=torch.float32,
                         device=loader.device,
                     )
-                    s = (
-                        torch.zeros(
-                            (0, cols // BLOCK_SIZE),
-                            dtype=torch.float32,
-                            device=loader.device,
-                        )
-                        if is_fp8
-                        else None
-                    )
+                    if is_fp8
+                    else None
+                )
             else:
-                w = loader.load(w_key)
-                s = loader.load(s_key) if is_fp8 else None
+                assert loaded_iter is not None
+                w = next(loaded_iter)
+                s = next(loaded_iter) if is_fp8 else None
 
             if pad_each_rows_to is not None and w.shape[0] < pad_each_rows_to:
                 w_pad = torch.zeros(
@@ -375,6 +469,7 @@ def _load_fused_linears(
             if is_fp8 and s is not None:
                 ss.append(s.to(torch.float32))
             del w, s
+        del loaded_iter
         if not is_fp8:
             result: BlockFP8Weight | torch.Tensor = persistent_cat(ws, dim=0)
         else:
@@ -449,37 +544,134 @@ class Ling33WeightLoader:
         )
         with _CheckpointReader(manifest, device) as loader:
             with transient_storage_context(active_core_storage()):
-                emb_tmp = loader.load("model.word_embeddings.weight").to(torch.bfloat16)
-                norm_tmp = loader.load("model.norm.weight").to(torch.bfloat16)
-                raw_head = loader.load_rows(
-                    "lm_head.weight", vocab_r0, min(vocab_r1, cfg.vocab_size)
-                ).to(torch.bfloat16)
+                emb_raw, norm_raw, head_raw = loader.load_many(
+                    (
+                        ("model.word_embeddings.weight", None),
+                        ("model.norm.weight", None),
+                        ("lm_head.weight", slice(vocab_r0, min(vocab_r1, cfg.vocab_size))),
+                    )
+                )
+                emb_tmp = emb_raw.to(torch.bfloat16)
+                norm_tmp = norm_raw.to(torch.bfloat16)
+                raw_head = head_raw.to(torch.bfloat16)
                 embedding = persistent_copy(emb_tmp.contiguous())
                 norm = persistent_copy(norm_tmp.contiguous())
                 head = persistent_zeros(
                     (vocab_local, cfg.hidden_size), torch.bfloat16, device
                 )
                 head[: raw_head.shape[0]].copy_(raw_head)
-                del emb_tmp, norm_tmp, raw_head
+                del emb_raw, norm_raw, head_raw, emb_tmp, norm_tmp, raw_head
 
             layers: list[Ling33LayerWeights] = []
             for idx, kind in enumerate(cfg.layer_types):
                 if progress is not None and idx % 8 == 0:
                     progress(f"Loading Ling-3.3-flash layer {idx}/{cfg.num_layers}")
                 prefix = f"model.layers.{idx}"
-                with transient_storage_context(active_core_storage()):
-                    in_ln_tmp = loader.load(f"{prefix}.input_layernorm.weight").to(
-                        torch.bfloat16
+                ap = f"{prefix}.attention"
+                mp = f"{prefix}.mlp"
+                is_moe = idx >= cfg.first_k_dense_replace
+                has_mla_g = kind != "kda" and loader.has(f"{ap}.g_proj.weight")
+                has_expert_bias = is_moe and loader.has(f"{mp}.gate.expert_bias")
+
+                # Load all small non-projection tensors for this layer in one batched flush.
+                small_specs: list[tuple[str, object | None]] = [
+                    (f"{prefix}.input_layernorm.weight", None),
+                    (f"{prefix}.post_attention_layernorm.weight", None),
+                ]
+                if kind == "kda":
+                    small_specs.extend(
+                        (
+                            (f"{ap}.b_proj.weight", slice(h_start, h_end)),
+                            (f"{ap}.q_conv1d.weight", slice(kda_r0, kda_r1)),
+                            (f"{ap}.k_conv1d.weight", slice(kda_r0, kda_r1)),
+                            (f"{ap}.v_conv1d.weight", slice(kda_r0, kda_r1)),
+                            (f"{ap}.A_log", slice(h_start, h_end)),
+                            (f"{ap}.dt_bias", slice(kda_r0, kda_r1)),
+                            (f"{ap}.o_norm.weight", None),
+                        )
                     )
-                    post_ln_tmp = loader.load(
-                        f"{prefix}.post_attention_layernorm.weight"
-                    ).to(torch.bfloat16)
-                    in_ln = persistent_copy(in_ln_tmp.contiguous())
-                    post_ln = persistent_copy(post_ln_tmp.contiguous())
-                    del in_ln_tmp, post_ln_tmp
+                else:
+                    ip = f"{ap}.indexer"
+                    small_specs.extend(
+                        (
+                            (f"{ap}.q_a_layernorm.weight", None),
+                            (f"{ap}.kv_a_layernorm.weight", None),
+                            (f"{ap}.w_kc", slice(h_start, h_end)),
+                            (f"{ap}.w_vc", slice(h_start, h_end)),
+                        )
+                    )
+                    if has_mla_g:
+                        small_specs.append((f"{ap}.g_proj.weight", slice(h_start, h_end)))
+                    small_specs.extend(
+                        (
+                            (f"{ip}.wq_b.weight", None),
+                            (f"{ip}.wk.weight", None),
+                            (f"{ip}.wk_gate.weight", None),
+                            (f"{ip}.wk_gate_ape", None),
+                            (f"{ip}.k_norm.weight", None),
+                            (f"{ip}.k_norm.bias", None),
+                            (f"{ip}.weights_proj.weight", None),
+                        )
+                    )
+                if is_moe:
+                    small_specs.append((f"{mp}.gate.weight", None))
+                    if has_expert_bias:
+                        small_specs.append((f"{mp}.gate.expert_bias", None))
+
+                router_w: torch.Tensor | None = None
+                expert_bias: torch.Tensor | None = None
+                with transient_storage_context(active_core_storage()):
+                    small_vals = loader.load_many(small_specs)
+                    it = iter(small_vals)
+                    in_ln = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                    post_ln = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                    if kind == "kda":
+                        b_proj = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        q_conv = next(it).squeeze(1).to(torch.bfloat16)
+                        k_conv = next(it).squeeze(1).to(torch.bfloat16)
+                        v_conv = next(it).squeeze(1).to(torch.bfloat16)
+                        convolution = persistent_cat((q_conv, k_conv, v_conv), dim=0)
+                        a_log = persistent_copy(next(it).to(torch.float32).contiguous())
+                        dt_bias = persistent_copy(next(it).to(torch.float32).contiguous())
+                        o_norm = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        del q_conv, k_conv, v_conv
+                    else:
+                        q_a_ln_p = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        kv_a_ln_p = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        w_kc_p = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        w_vc_p = persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                        g_p = (
+                            persistent_copy(next(it).to(torch.bfloat16).contiguous())
+                            if has_mla_g
+                            else None
+                        )
+                        indexer_w = CSAIndexerWeights(
+                            wq_b=persistent_copy(next(it).to(torch.bfloat16).contiguous()),
+                            wk=persistent_copy(next(it).to(torch.bfloat16).contiguous()),
+                            wk_gate=persistent_copy(next(it).to(torch.bfloat16).contiguous()),
+                            wk_gate_ape=persistent_copy(
+                                next(it).to(torch.bfloat16).contiguous()
+                            ),
+                            k_norm_weight=persistent_copy(
+                                next(it).to(torch.bfloat16).contiguous()
+                            ),
+                            k_norm_bias=persistent_copy(
+                                next(it).to(torch.bfloat16).contiguous()
+                            ),
+                            weights_proj=persistent_copy(
+                                next(it).to(torch.bfloat16).contiguous()
+                            ),
+                        )
+                    if is_moe:
+                        router_w = persistent_copy(next(it).to(torch.float32).contiguous())
+                        expert_bias = (
+                            persistent_copy(next(it).to(torch.float32).contiguous())
+                            if has_expert_bias
+                            else None
+                        )
+                    del it, small_vals
 
                 if kind == "kda":
-                    ap = f"{prefix}.attention"
                     qkv_proj = _load_fused_linears(
                         loader,
                         (f"{ap}.q_proj", f"{ap}.k_proj", f"{ap}.v_proj"),
@@ -491,48 +683,6 @@ class Ling33WeightLoader:
                     g_proj = _load_linear(
                         loader, f"{ap}.g_proj", row_slice=(kda_r0, kda_r1)
                     )
-                    with transient_storage_context(active_core_storage()):
-                        b_tmp = loader.load_rows(
-                            f"{ap}.b_proj.weight", h_start, h_end
-                        ).to(torch.bfloat16)
-                        q_conv = (
-                            loader.load_rows(f"{ap}.q_conv1d.weight", kda_r0, kda_r1)
-                            .squeeze(1)
-                            .to(torch.bfloat16)
-                        )
-                        k_conv = (
-                            loader.load_rows(f"{ap}.k_conv1d.weight", kda_r0, kda_r1)
-                            .squeeze(1)
-                            .to(torch.bfloat16)
-                        )
-                        v_conv = (
-                            loader.load_rows(f"{ap}.v_conv1d.weight", kda_r0, kda_r1)
-                            .squeeze(1)
-                            .to(torch.bfloat16)
-                        )
-                        a_log_tmp = loader.load_rows(f"{ap}.A_log", h_start, h_end).to(
-                            torch.float32
-                        )
-                        dt_bias_tmp = loader.load_rows(
-                            f"{ap}.dt_bias", kda_r0, kda_r1
-                        ).to(torch.float32)
-                        o_norm_tmp = loader.load(f"{ap}.o_norm.weight").to(
-                            torch.bfloat16
-                        )
-                        b_proj = persistent_copy(b_tmp.contiguous())
-                        convolution = persistent_cat((q_conv, k_conv, v_conv), dim=0)
-                        a_log = persistent_copy(a_log_tmp.contiguous())
-                        dt_bias = persistent_copy(dt_bias_tmp.contiguous())
-                        o_norm = persistent_copy(o_norm_tmp.contiguous())
-                        del (
-                            b_tmp,
-                            q_conv,
-                            k_conv,
-                            v_conv,
-                            a_log_tmp,
-                            dt_bias_tmp,
-                            o_norm_tmp,
-                        )
                     o_proj = _load_linear(
                         loader, f"{ap}.o_proj", col_slice=(kda_r0, kda_r1)
                     )
@@ -548,7 +698,6 @@ class Ling33WeightLoader:
                         o_proj=o_proj,
                     )
                 else:
-                    ap = f"{prefix}.attention"
                     qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
                     q_a_proj = _load_linear(loader, f"{ap}.q_a_proj")
                     q_b_proj = _load_linear(
@@ -563,68 +712,6 @@ class Ling33WeightLoader:
                             cfg.kv_lora_rank + cfg.qk_rope_head_dim, BLOCK_SIZE
                         ),
                     )
-                    with transient_storage_context(active_core_storage()):
-                        q_a_ln_tmp = loader.load(f"{ap}.q_a_layernorm.weight").to(
-                            torch.bfloat16
-                        )
-                        kv_a_ln_tmp = loader.load(f"{ap}.kv_a_layernorm.weight").to(
-                            torch.bfloat16
-                        )
-                        w_kc_tmp = loader.load_rows(f"{ap}.w_kc", h_start, h_end).to(
-                            torch.bfloat16
-                        )
-                        w_vc_tmp = loader.load_rows(f"{ap}.w_vc", h_start, h_end).to(
-                            torch.bfloat16
-                        )
-                        g_tmp = (
-                            loader.load_rows(f"{ap}.g_proj.weight", h_start, h_end).to(
-                                torch.bfloat16
-                            )
-                            if loader.has(f"{ap}.g_proj.weight")
-                            else None
-                        )
-                        ip = f"{ap}.indexer"
-                        idx_wq_b = loader.load(f"{ip}.wq_b.weight").to(torch.bfloat16)
-                        idx_wk = loader.load(f"{ip}.wk.weight").to(torch.bfloat16)
-                        idx_wkg = loader.load(f"{ip}.wk_gate.weight").to(torch.bfloat16)
-                        idx_ape = loader.load(f"{ip}.wk_gate_ape").to(torch.bfloat16)
-                        idx_knw = loader.load(f"{ip}.k_norm.weight").to(torch.bfloat16)
-                        idx_knb = loader.load(f"{ip}.k_norm.bias").to(torch.bfloat16)
-                        idx_wp = loader.load(f"{ip}.weights_proj.weight").to(
-                            torch.bfloat16
-                        )
-                        indexer_w = CSAIndexerWeights(
-                            wq_b=persistent_copy(idx_wq_b.contiguous()),
-                            wk=persistent_copy(idx_wk.contiguous()),
-                            wk_gate=persistent_copy(idx_wkg.contiguous()),
-                            wk_gate_ape=persistent_copy(idx_ape.contiguous()),
-                            k_norm_weight=persistent_copy(idx_knw.contiguous()),
-                            k_norm_bias=persistent_copy(idx_knb.contiguous()),
-                            weights_proj=persistent_copy(idx_wp.contiguous()),
-                        )
-                        q_a_ln_p = persistent_copy(q_a_ln_tmp.contiguous())
-                        kv_a_ln_p = persistent_copy(kv_a_ln_tmp.contiguous())
-                        w_kc_p = persistent_copy(w_kc_tmp.contiguous())
-                        w_vc_p = persistent_copy(w_vc_tmp.contiguous())
-                        g_p = (
-                            persistent_copy(g_tmp.contiguous())
-                            if g_tmp is not None
-                            else None
-                        )
-                        del (
-                            q_a_ln_tmp,
-                            kv_a_ln_tmp,
-                            w_kc_tmp,
-                            w_vc_tmp,
-                            g_tmp,
-                            idx_wq_b,
-                            idx_wk,
-                            idx_wkg,
-                            idx_ape,
-                            idx_knw,
-                            idx_knb,
-                            idx_wp,
-                        )
                     dense = _load_linear(
                         loader,
                         f"{ap}.dense",
@@ -643,8 +730,7 @@ class Ling33WeightLoader:
                         indexer=indexer_w,
                     )
 
-                mp = f"{prefix}.mlp"
-                if idx < cfg.first_k_dense_replace:
+                if not is_moe:
                     mlp: DenseMLPWeights | MoELayerWeights = DenseMLPWeights(
                         gate_up_proj=_load_fused_linears(
                             loader,
@@ -661,20 +747,7 @@ class Ling33WeightLoader:
                         valid_intermediate=dense_local,
                     )
                 else:
-                    with transient_storage_context(active_core_storage()):
-                        router_tmp = loader.load(f"{mp}.gate.weight").to(torch.float32)
-                        bias_tmp = (
-                            loader.load(f"{mp}.gate.expert_bias").to(torch.float32)
-                            if loader.has(f"{mp}.gate.expert_bias")
-                            else None
-                        )
-                        router_w = persistent_copy(router_tmp.contiguous())
-                        expert_bias = (
-                            persistent_copy(bias_tmp.contiguous())
-                            if bias_tmp is not None
-                            else None
-                        )
-                        del router_tmp, bias_tmp
+                    assert router_w is not None
                     shared_expert = DenseMLPWeights(
                         gate_up_proj=_load_fused_linears(
                             loader,
@@ -762,25 +835,28 @@ class Ling33WeightLoader:
             torch.float32,
             self.device,
         )
-        for le in range(e_local):
-            ep = f"{mlp_prefix}.experts.{e_start + le}"
-            with transient_storage_context(active_core_storage()):
-                # FlashInfer SM12x FC1 expects [:inter]=up_proj, [inter:2*inter]=gate_proj,
-                # and K-major scales [K // 128, N // 128].
-                uw = loader.load(f"{ep}.up_proj.weight")
-                us = loader.load(f"{ep}.up_proj.weight_scale_inv").float()
-                gw = loader.load(f"{ep}.gate_proj.weight")
-                gs = loader.load(f"{ep}.gate_proj.weight_scale_inv").float()
-                dw = loader.load(f"{ep}.down_proj.weight")
-                ds = loader.load(f"{ep}.down_proj.weight_scale_inv").float()
-                w1_sf_e = torch.cat((us, gs), dim=0).transpose(0, 1).contiguous()
-                w2_sf_e = ds.transpose(0, 1).contiguous()
-                w1[le, :inter].copy_(uw)
-                w1[le, inter:].copy_(gw)
-                w1_sf[le].copy_(w1_sf_e)
-                w2[le].copy_(dw)
-                w2_sf[le].copy_(w2_sf_e)
-                del uw, us, gw, gs, dw, ds, w1_sf_e, w2_sf_e
+        with transient_storage_context(active_core_storage()):
+            # FlashInfer SM12x FC1 expects [:inter]=up_proj, [inter:2*inter]=gate_proj,
+            # and K-major scales [K // 128, N // 128].
+            us_list, gs_list, ds_list = loader.load_experts_direct(
+                w1, w2, mlp_prefix, e_start, e_local, inter
+            )
+            if e_local > 0:
+                us_all = torch.stack(us_list, dim=0).float()
+                gs_all = torch.stack(gs_list, dim=0).float()
+                ds_all = torch.stack(ds_list, dim=0).float()
+                w1_sf.copy_(
+                    torch.cat((us_all, gs_all), dim=1).transpose(1, 2).contiguous()
+                )
+                w2_sf.copy_(ds_all.transpose(1, 2).contiguous())
+                del us_all, gs_all, ds_all
+            us_list.clear()
+            gs_list.clear()
+            ds_list.clear()
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        for tensor in (w1, w2, w1_sf, w2_sf):
+            record_numeric_tensor(tensor)
         return BlockFP8ExpertsWeights(
             w1_weight=w1,
             w1_weight_sf=w1_sf,

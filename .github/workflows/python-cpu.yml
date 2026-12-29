@@ -323,6 +323,7 @@ jobs:
             tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_glm54_dcp4.py \
             tests/recipes/test_ling33_recipe.py \
+            tests/recipes/test_ling33_weights_batch.py \
             tests/recipes/test_glm54_swa_ring_ptx.py \
             tests/recipes/test_glm54_swa_ring_cuda.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
