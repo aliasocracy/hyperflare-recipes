@@ -27,11 +27,16 @@ The route is bounded to single-row (``rows == 1``), short-inner
 (``256 <= K <= 512``, multiple of 128), wide-output (``16384 <= N <= 1048576``),
 contiguous 16-byte-aligned BF16 projections with a contiguous 16-byte-aligned
 BF16 bias on compute capabilities ``(12, 0)`` (SM120) and ``(12, 1)`` (SM121).
-When autotuning is disabled (``--autotune-effort off``), SM120 keeps the fixed
-``(BN=64, BK=128, num_warps=4, num_stages=3)`` ``_decode_gemv`` configuration
-and SM121 stays on ``b12x.gemm.bf16_gemv``. Every unbiased projection,
-multi-row projection, large-K head, and SM103 or other architecture keeps
-``b12x``'s plan unchanged.
+``DecodeGemvQuery.autotune_effort`` governs candidate enumeration: under
+``effort="default"`` on SM121 for measured geometries (``K in {256, 512}``,
+``N <= 201024``), the contract prunes to a four-tactic Pareto frontier (three
+Triton kernels plus ``"torch"``), while ``effort="audit"``, explicit overrides,
+SM120, SM103, ``device=None``, ``K=384``, and ``N > 201024`` retain the full
+legal tactic set. When autotuning is disabled (``--autotune-effort off``),
+SM120 keeps the fixed ``(BN=64, BK=128, num_warps=4, num_stages=3)``
+``_decode_gemv`` configuration and SM121 stays on ``b12x.gemm.bf16_gemv``.
+Every unbiased projection, multi-row projection, large-K head, and SM103 or
+other architecture keeps ``b12x``'s plan unchanged.
 
 All backends accumulate in FP32 and add the bias in FP32 before BF16 output
 rounding, matching ``b12x``'s order. Because the reduction order differs from
@@ -64,10 +69,9 @@ from b12x.preparation import (
     load_programs,
     program_cache,
 )
-from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import DeviceIdentity
 
-from .native_operator import NativeConfig, _tactic
+from .native_operator import NativeConfig, _tactic, load_b12x_symbol
 
 # Bounded to the single-row, short-inner, biased proposal vocabulary correction
 # geometry on SM120 and SM121.
@@ -380,7 +384,13 @@ def decode_gemv_kernel_and_schedule(query: DecodeGemvQuery, tactic: tuple):
 
 
 def _default_autotune_effort() -> str:
-    return capture_autotune_effort().value
+    capture = load_b12x_symbol("b12x.preparation", "capture_autotune_effort")
+    if capture is None:
+        capture = load_b12x_symbol("b12x.preparation._efficiency", "capture_autotune_effort")
+    if capture is None:
+        return AutotuneEffort.DEFAULT.value
+    effort = capture()
+    return getattr(effort, "value", str(effort))
 
 
 def _device_identity(device) -> DeviceIdentity | None:

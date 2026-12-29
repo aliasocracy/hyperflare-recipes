@@ -588,3 +588,13 @@ def test_decode_gemv_effort_context_capture_validation_and_compile_job_dedup():
         )
         with pytest.raises(ValueError, match="autotune_effort"):
             DECODE_GEMV_CONTRACT.validate_query(bad_q, None)
+
+
+def test_decode_gemv_default_autotune_effort_lazy_fallback(monkeypatch):
+    import hyperflare_recipes.components.decode_gemv as dg
+
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    monkeypatch.setattr(dg, "load_b12x_symbol", lambda _mod, _sym=None: None)
+    assert dg._default_autotune_effort() == "default"
+    q = DecodeGemvQuery(rows=1, in_features=256, out_features=201024, has_bias=True)
+    assert q.autotune_effort == "default"
