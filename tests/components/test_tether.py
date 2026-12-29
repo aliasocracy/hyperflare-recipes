@@ -123,6 +123,10 @@ def test_tether_cross_attention_contract_choices_defaults_and_off_effort():
 
                         def_choices = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query_def, dev_arg)]
                         aud_choices = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query_aud, dev_arg)]
+                        off_choices_direct = [
+                            cfg for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(replace(query_def, autotune_effort="off"), dev_arg)
+                        ]
+                        assert off_choices_direct == [NativeConfig(expected_default)]
                         assert def_choices[0] == expected_default
                         assert aud_choices[0] == expected_default
                         assert set(aud_choices) == set(expected_legal)
@@ -168,7 +172,33 @@ def test_tether_cross_attention_contract_exposes_all_splits_in_audit_and_prunes_
     assert total_default == 16  # down from 30 across the 6 buckets
 
 
-def test_tether_cross_attention_compile_payload_dedups_across_batches_and_effort():
+def test_tether_cross_attention_compile_payload_dedups_across_batches_and_effort(monkeypatch):
+    from b12x.preparation import plan_compile_jobs
+
+    # Environment variables must never override query defaults (Charter Principle 10).
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    assert _query().autotune_effort == "default"
+
+    # Session effort fails closed on None / autotune=False (even when _autotune_effort is DEFAULT).
+    assert module._session_tether_autotune_effort(None) == "off"
+    assert module._session_tether_autotune_effort(object()) == "off"
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=True)) == "default"
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=False)) == "off"
+    assert (
+        module._session_tether_autotune_effort(
+            SimpleNamespace(autotune=False, _autotune_effort=AutotuneEffort.DEFAULT)
+        )
+        == "off"
+    )
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=False, autotune_effort="default")) == "off"
+    assert (
+        module._session_tether_autotune_effort(
+            SimpleNamespace(autotune=True, _autotune_effort=AutotuneEffort.OFF)
+        )
+        == "off"
+    )
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=True, autotune_effort="audit")) == "audit"
+
     sm121_48 = DetectedDevice(
         0,
         DeviceIdentity(vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="NVIDIA GB10"),
@@ -186,9 +216,53 @@ def test_tether_cross_attention_compile_payload_dedups_across_batches_and_effort
     # All 6 batch buckets and all 3 efforts collapse to 1 canonical compile payload.
     assert len(payloads) == 1
 
-    # Reject invalid autotune_effort.
-    with pytest.raises(ValueError, match="autotune_effort"):
-        TETHER_CROSS_ATTN_CONTRACT.validate_query(_query(autotune_effort="invalid"), sm121_48)
+    # End-to-end CompileJob deduplication through PreparedTetherCrossAttention.plan and plan_compile_jobs.
+    cfg = _tether_config()
+    dev = torch.device("cpu")
+    k_cache = torch.zeros((1, 64, 2, 256), dtype=torch.float8_e4m3fn, device=dev)
+    v_cache = torch.zeros_like(k_cache)
+    qsa_state = SimpleNamespace(main_k_cache=k_cache, main_v_cache=v_cache)
+    layer_weights = SimpleNamespace(
+        ctx_q_norm=torch.zeros((256,), dtype=torch.bfloat16, device=dev),
+        ctx_q_proj=torch.zeros((2048, 2048), dtype=torch.bfloat16, device=dev),
+        ctx_o_proj=torch.zeros((2048, 2048), dtype=torch.bfloat16, device=dev),
+    )
+    k_descale = torch.ones((1,), dtype=torch.float32, device=dev)
+    v_descale = torch.ones((1,), dtype=torch.float32, device=dev)
+    inv_freq = torch.ones((32,), dtype=torch.float32, device=dev)
+    monkeypatch.setattr(module, "_tether_projection", lambda *args, **kwargs: (lambda x: x))
+    monkeypatch.setattr(module, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(module, "register_finalizer", lambda session, fn: None)
+
+    unique_jobs = set()
+    total_audit_pairs = 0
+    for batch in (1, 2, 4, 6, 8, 16):
+        op = PreparedTetherCrossAttention(
+            layer_weights,
+            qsa_state,
+            k_descale,
+            v_descale,
+            cfg,
+            batch=batch,
+            k_blk=7,
+            inv_freq=inv_freq,
+            max_cache_pages=128,
+            examples={},
+            session=SimpleNamespace(autotune=True, autotune_effort="audit"),
+            name=f"tether.b{batch}",
+            workspace=None,
+        )
+        for _k, c in TETHER_CROSS_ATTN_CONTRACT.choices(op.query, sm121_48):
+            total_audit_pairs += 1
+            for job in plan_compile_jobs(op.plan, c, sm121_48):
+                unique_jobs.add(job)
+    assert total_audit_pairs == 30
+    assert len(unique_jobs) == 5
+
+    # Reject invalid autotune_effort (including enum instance and wrong case).
+    for bad_effort in ("invalid", "DEFAULT", AutotuneEffort.DEFAULT):
+        with pytest.raises(ValueError, match="autotune_effort"):
+            TETHER_CROSS_ATTN_CONTRACT.validate_query(_query(autotune_effort=bad_effort), sm121_48)
 
 
 def test_tether_cross_attention_contract_json_roundtrip_and_overrides():

@@ -6,8 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, replace
-import os
+from dataclasses import dataclass, fields, replace
 from types import SimpleNamespace
 
 import torch
@@ -35,7 +34,7 @@ from hyperflare_recipes.components.candidate_selector import PreparedCandidateSe
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import PreparedMLP
-from hyperflare_recipes.components.native_operator import NativeConfig, load_b12x_symbol, native_plan
+from hyperflare_recipes.components.native_operator import NativeConfig, native_plan
 from hyperflare_recipes.components.shortlist_topk import (
     can_shortlist_topk,
     shortlist_topk,
@@ -788,23 +787,17 @@ def _tether_legal_kv_splits(window: int) -> tuple[int, ...]:
     return tuple(splits for splits in _TETHER_KV_SPLIT_CANDIDATES if tiles % splits == 0)
 
 
-def _capture_tether_autotune_effort() -> str:
-    capture = load_b12x_symbol("b12x.preparation._efficiency", "capture_autotune_effort")
-    if callable(capture):
-        return AutotuneEffort(capture()).value
-    return AutotuneEffort(os.environ.get("B12X_AUTOTUNE_EFFORT", "default")).value
-
-
 def _session_tether_autotune_effort(session) -> str:
-    if session is not None:
-        for attr in ("autotune_effort", "_autotune_effort"):
-            effort = getattr(session, attr, None)
-            if effort is not None:
-                return AutotuneEffort(getattr(effort, "value", effort)).value
-        autotune = getattr(session, "autotune", None)
-        if isinstance(autotune, bool) and not autotune:
-            return AutotuneEffort.OFF.value
-    return _capture_tether_autotune_effort()
+    if session is None:
+        return AutotuneEffort.OFF.value
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return AutotuneEffort.OFF.value
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return AutotuneEffort(getattr(effort, "value", effort)).value
+    return AutotuneEffort.DEFAULT.value if autotune is True else AutotuneEffort.OFF.value
 
 
 def _unwrap_tether_device_identity(device) -> DeviceIdentity | None:
@@ -815,7 +808,7 @@ def _unwrap_tether_device_identity(device) -> DeviceIdentity | None:
     identity = getattr(device, "identity", None)
     if isinstance(identity, DeviceIdentity):
         return identity
-    if hasattr(device, "compute_capability"):
+    if hasattr(device, "compute_capability") and hasattr(device, "sm_count"):
         return device
     return None
 
@@ -835,7 +828,7 @@ class TetherCrossAttentionQuery:
     kv_dtype: str
     k_strides: tuple[int, int, int]
     v_strides: tuple[int, int, int]
-    autotune_effort: str = field(default_factory=_capture_tether_autotune_effort)
+    autotune_effort: str = "default"
 
     def __post_init__(self):
         if isinstance(self.k_strides, list):
@@ -898,30 +891,34 @@ def _tether_cross_attn_parameter_space(query: TetherCrossAttentionQuery, device)
     cap = None if identity is None else tuple(identity.compute_capability)
     legal = _tether_cross_attn_splits(query)
     default = _tether_default_kv_splits(query, identity)
+    ordered = (default, *(splits for splits in legal if splits != default))
     raw_sms = None if identity is None else getattr(identity, "sm_count", None)
     sms = raw_sms if (type(raw_sms) is int and raw_sms > 0) else None
     max_legal = max(legal)
     base_ctas = query.batch * query.kv_heads
 
-    def _is_default_efficient(assignment) -> bool:
-        splits = int(assignment["tactic"])
-        if splits == default or sms is None:
-            return True
-        total_ctas = base_ctas * splits
-        min_ctas = max(1, sms // 2)
-        max_ctas = 4 * sms
-        if min_ctas <= total_ctas <= max_ctas:
-            return True
-        if splits == max_legal and base_ctas * max_legal < min_ctas:
-            return True
-        if splits == 1 and base_ctas > max_ctas:
-            return True
-        return False
+    if cap == (12, 1) and sms is not None:
+        def _is_default_efficient(assignment) -> bool:
+            splits = int(assignment["tactic"])
+            if splits == default:
+                return True
+            total_ctas = base_ctas * splits
+            min_ctas = max(1, sms // 2)
+            max_ctas = 4 * sms
+            if min_ctas <= total_ctas <= max_ctas:
+                return True
+            if splits == max_legal and base_ctas * max_legal < min_ctas:
+                return True
+            if splits == 1 and base_ctas > max_ctas:
+                return True
+            return False
 
-    predicates = (_is_default_efficient,) if (cap == (12, 1) and sms is not None) else ()
+        predicates = (_is_default_efficient,)
+    else:
+        predicates = ()
     return ParameterSpace.create(
         _TETHER_CROSS_ATTN_KNOBS,
-        values={"tactic": _tether_cross_attn_tactics(query, identity)},
+        values={"tactic": ordered},
         efficiency_predicates=predicates,
         autotune_effort=query.autotune_effort,
     )
