@@ -214,10 +214,13 @@ class QSAScratch:
         q_heads: int = 24,
         kv_heads: int = 2,
         hidden_size: int = 2560,
+        buffers=None,
     ) -> QSAScratch:
         if tokens <= 0:
             raise ValueError("QSA token capacity must be positive")
         def zeros(*shape, dtype=torch.bfloat16):
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
             return torch.zeros(shape, device=device, dtype=dtype)
         local_q, local_kv = q_heads // world_size, max(1, kv_heads // world_size)
         q_width, kv_width = local_q * 512, local_kv * 256

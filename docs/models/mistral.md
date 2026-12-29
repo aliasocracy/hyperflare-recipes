@@ -234,10 +234,17 @@
   (`nemochonk-nano`) and verified at Layer-2 SM120 CUDA on TP1 and TP2
   (`vocabulary_parallel`, DCP `world=2`, and `stream_overlap`); TP > 1 live
   `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
-  cross-node RoCE TP, `nemochonk-flash-pruned-mxfp4` (declared TP4 non-SM103 /
-  TP1, TP2, TP4 SM103; SM121 / RoCE TP2 unqualified), and SM103/SM121 resident
-  and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  cross-node RoCE TP, and
+  SM103/SM121 resident and offload execution are declared but unqualified
+  (tracked in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
+  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
+  partitions for cross-deployment deduplication; isolated `origin/main` unified
+  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
+  in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
+  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
+  partitions for cross-deployment deduplication; isolated `origin/main` unified
+  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
+  in [`docs/TODO.txt`](../TODO.txt)).
 
 ## LocalSpark MTP
 
