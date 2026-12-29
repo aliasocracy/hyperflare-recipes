@@ -244,3 +244,105 @@ def test_image_sliding_mask_matches_transformers_create_masks_for_vision_model()
     )
     hf_allowed = masks["sliding_attention"][0, 0] == 0
     assert torch.equal(ours, hf_allowed)
+
+
+def test_image_sliding_attention_contract_sm121_effort_pruning_and_invariants():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from b12x.preparation import AutotuneEffort, DetectedDevice, DeviceIdentity
+    from hyperflare_recipes.components.native_operator import NativeConfig
+    from hyperflare_recipes.components.selected_attention import tensor_facts
+
+    contract = module.CONTRACT
+    assert contract.query_schema_version == 2
+    assert contract.candidate_contract_version == 2
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 170, "rtx5090")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 132, "b200")
+
+    def _make_query(kv_dtype, *, head_dim=256, page_size=128, window=1024, effort="default"):
+        q = torch.zeros((1024, 32, head_dim), dtype=torch.bfloat16)
+        k = torch.zeros((16, page_size, 8, head_dim), dtype=kv_dtype)
+        v = torch.zeros_like(k)
+        pt = torch.zeros((1, 16), dtype=torch.int32)
+        pos = torch.arange(1024, dtype=torch.int64)
+        span = torch.full((1024,), -1, dtype=torch.int32)
+        req = torch.zeros((1024,), dtype=torch.int32)
+        kd = torch.ones((1,), dtype=torch.float32)
+        vd = torch.ones((1,), dtype=torch.float32)
+        out = torch.empty_like(q)
+        return module.Query(
+            operands=tuple(tensor_facts(t) for t in (q, k, v, pt, pos, span, req, kd, vd, out)),
+            window=window,
+            softmax_scale=head_dim ** -0.5,
+            autotune_effort=effort,
+        )
+
+    for kv_dtype, expected_sm121_def, expected_sm121_default, expected_other_count in (
+        (
+            torch.float8_e4m3fn,
+            {(32, 64, 4, 1), (32, 32, 4, 2), (64, 32, 4, 2)},
+            (32, 64, 4, 1),
+            6,
+        ),
+        (
+            torch.bfloat16,
+            {(32, 32, 4, 2), (32, 32, 4, 1)},
+            (32, 32, 4, 2),
+            5,
+        ),
+    ):
+        q_def = _make_query(kv_dtype, effort="default")
+        q_aud = replace(q_def, autotune_effort="audit")
+        q_off = replace(q_def, autotune_effort="off")
+
+        # Compile payload strips autotune_effort so off/default/audit share identical cubins.
+        assert module._compile_payload(q_def) == module._compile_payload(q_aud) == module._compile_payload(q_off)
+        assert "autotune_effort" not in module._compile_payload(q_def)
+
+        # SM121 (bare or DetectedDevice) prunes dominated tactics under default and keeps full audit space.
+        for dev in (sm121, DetectedDevice(ordinal=0, identity=sm121)):
+            default_cfg = contract.default_config(q_def, dev)
+            assert default_cfg == NativeConfig(expected_sm121_default)
+            def_choices = [cfg for _, cfg in contract.choices(q_def, dev)]
+            aud_choices = [cfg for _, cfg in contract.choices(q_aud, dev)]
+            assert default_cfg in def_choices
+            assert {c.tactic for c in def_choices} == expected_sm121_def
+            assert len(aud_choices) == expected_other_count
+            assert set(def_choices) <= set(aud_choices)
+
+            # ParameterSpace.knobs stays effort-invariant so replace(space, autotune_effort=...) works.
+            space_def = contract.parameter_space(q_def, dev)
+            space_aud = contract.parameter_space(q_aud, dev)
+            assert space_def.knobs == space_aud.knobs
+            assert len(list(replace(space_def, autotune_effort="audit").configurations())) == expected_other_count
+
+            # Audit-only tactics remain valid explicit overrides on default queries.
+            for cfg in aud_choices:
+                contract.validate_config(q_def, cfg, dev)
+
+        # SM120, SM103, device=None, DetectedDevice(identity=None) keep full unpruned choices & original default.
+        for dev in (sm120, sm103, None, DetectedDevice(ordinal=None, identity=None)):
+            assert contract.default_config(q_def, dev) == NativeConfig((32, 32, 4, 2))
+            assert len(list(contract.choices(q_def, dev))) == expected_other_count
+
+        # Unmeasured head_dim / page_size / window on SM121 keep full unpruned choices & original default.
+        for unmeasured in (
+            _make_query(kv_dtype, head_dim=128),
+            _make_query(kv_dtype, page_size=64),
+            _make_query(kv_dtype, window=2048),
+        ):
+            assert contract.default_config(unmeasured, sm121) == NativeConfig((32, 32, 4, 2))
+            assert len(list(contract.choices(unmeasured, sm121))) == expected_other_count
+
+    # Invalid autotune_effort fails closed.
+    for bad in ("DEFAULT", "fast", AutotuneEffort.DEFAULT):
+        with pytest.raises(ValueError, match="autotune_effort"):
+            contract.validate_query(_make_query(torch.float8_e4m3fn, effort=bad), sm121)  # type: ignore[arg-type]
+
+    # _session_autotune_effort resolves session attributes cleanly.
+    assert module._session_autotune_effort(None) == "default"
+    assert module._session_autotune_effort(SimpleNamespace(autotune=False)) == "off"
+    assert module._session_autotune_effort(SimpleNamespace(autotune_effort="audit")) == "audit"
+    assert module._session_autotune_effort(SimpleNamespace(_autotune_effort=AutotuneEffort.OFF)) == "off"

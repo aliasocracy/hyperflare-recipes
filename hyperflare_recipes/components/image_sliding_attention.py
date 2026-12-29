@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import functools
 import math
 
@@ -14,8 +14,14 @@ import torch
 import triton
 import triton.language as tl
 from b12x.preparation import (
+    AutotuneEffort,
     CompileJob,
+    DetectedDevice,
+    DeviceIdentity,
+    Knob,
+    ParameterSpace,
     PreparedCall,
+    TuningContract,
     attach_programs,
     compile_only_launches,
     launch_triton,
@@ -30,7 +36,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 _BOUND_OPERAND = object()
 
-from .native_operator import native_contract, native_plan
+from .native_operator import NativeConfig, native_plan
 from .selected_attention import metadata_tensor, tensor_facts
 
 
@@ -218,6 +224,7 @@ class Query:
     operands: tuple
     window: int
     softmax_scale: float
+    autotune_effort: str = AutotuneEffort.DEFAULT.value
 
     @property
     def tokens(self) -> int:
@@ -256,6 +263,51 @@ class Query:
         return self.num_q_heads // self.num_kv_heads
 
 
+# GB10 SM121 silicon-verified Pareto default sets at Gemma 4 HEAD_DIM=256,
+# PAGE_SIZE=128, WINDOW in (512, 1024): prunes tactics that lose by 23%..76%
+# across all measured Gemma 4 multimodal prefill shapes while preserving full
+# legal spaces under effort="audit", SM120, SM103, device=None, and other shapes.
+_SM121_MEASURED_WINDOWS = frozenset((512, 1024))
+_SM121_FP8_DEFAULT_TACTIC = (32, 64, 4, 1)
+_SM121_FP8_DEFAULT_TACTICS = frozenset(((32, 64, 4, 1), (32, 32, 4, 2), (64, 32, 4, 2)))
+_SM121_BF16_DEFAULT_TACTICS = frozenset(((32, 32, 4, 2), (32, 32, 4, 1)))
+
+
+def _unwrap_device_identity(
+    device: DeviceIdentity | DetectedDevice | None,
+) -> DeviceIdentity | None:
+    if isinstance(device, DetectedDevice):
+        return device.identity
+    return device
+
+
+def _session_autotune_effort(session) -> str:
+    if session is None:
+        return AutotuneEffort.DEFAULT.value
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return AutotuneEffort.OFF.value
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return AutotuneEffort(getattr(effort, "value", str(effort))).value
+    return AutotuneEffort.DEFAULT.value
+
+
+def _is_sm121_measured(
+    query: Query,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> bool:
+    identity = _unwrap_device_identity(device)
+    return (
+        identity is not None
+        and identity.compute_capability == (12, 1)
+        and query.head_dim == 256
+        and query.page_size == 128
+        and query.window in _SM121_MEASURED_WINDOWS
+    )
+
+
 @functools.cache
 def _tactics(query: Query) -> tuple[tuple[int, int, int, int], ...]:
     """Candidate (block_q, block_n, num_warps, num_stages) tactics within SM120 SMEM."""
@@ -269,12 +321,100 @@ def _tactics(query: Query) -> tuple[tuple[int, int, int, int], ...]:
     return tuple(t for t in raw if query.page_size % t[1] == 0)
 
 
-CONTRACT = native_contract(
+def _legal_tactics(query: Query) -> tuple[tuple[int, int, int, int], ...]:
+    values = _tactics(query)
+    if not values:
+        raise ValueError(f"flare.image_sliding_attention has no legal tactic for {query}")
+    return values
+
+
+def _validate_query(
+    query: object,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> None:
+    del device
+    if not isinstance(query, Query):
+        raise TypeError("flare.image_sliding_attention queries must be Query")
+    if type(query.autotune_effort) is not str or query.autotune_effort not in ("off", "default", "audit"):
+        raise ValueError(
+            f"image sliding attention autotune_effort must be one of 'off', 'default', 'audit', "
+            f"got {query.autotune_effort!r}"
+        )
+
+
+def _validate_config(
+    query: object,
+    config: object,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> None:
+    del device
+    if not isinstance(config, NativeConfig):
+        raise TypeError("flare.image_sliding_attention configs must be NativeConfig")
+    if config.tactic not in _legal_tactics(query):
+        raise ValueError(f"{config.tactic!r} is not a legal flare.image_sliding_attention tactic")
+
+
+def _default_config(
+    query: Query,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> NativeConfig:
+    legal = _legal_tactics(query)
+    is_bf16_kv = query.operands[1][2] == "bfloat16"
+    if not is_bf16_kv and _is_sm121_measured(query, device) and _SM121_FP8_DEFAULT_TACTIC in legal:
+        return NativeConfig(_SM121_FP8_DEFAULT_TACTIC)
+    return NativeConfig(legal[0])
+
+
+def _parameter_space(
+    query: Query,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> ParameterSpace:
+    legal = _legal_tactics(query)
+    is_bf16_kv = query.operands[1][2] == "bfloat16"
+    sm121_measured = _is_sm121_measured(query, device)
+    preferred = _SM121_BF16_DEFAULT_TACTICS if is_bf16_kv else _SM121_FP8_DEFAULT_TACTICS
+
+    def _is_default_efficient(assignment) -> bool:
+        if not sm121_measured:
+            return True
+        return assignment["tactic"] in preferred
+
+    return ParameterSpace.create(
+        _KNOBS,
+        values={"tactic": legal},
+        efficiency_predicates=(_is_default_efficient,),
+        autotune_effort=query.autotune_effort,
+    )
+
+
+_QUERY_FIELDS = frozenset(field.name for field in fields(Query))
+_KNOBS = (Knob(name="tactic", values=None),)
+
+CONTRACT = TuningContract(
     component_id="flare.image_sliding_attention",
-    query_type=Query,
-    tactics=_tactics,
+    query_schema_version=2,
+    config_schema_version=1,
+    query_fields=_QUERY_FIELDS,
+    config_fields=frozenset({"tactic"}),
+    encode_query=lambda query: {name: getattr(query, name) for name in _QUERY_FIELDS},
+    encode_config=NativeConfig.to_dict,
+    decode_config=NativeConfig.from_config,
+    validate_query=_validate_query,
+    validate_config=_validate_config,
+    default_config=_default_config,
+    knobs=_KNOBS,
+    parameters=_parameter_space,
+    materialize=lambda _query, _device, assignment: NativeConfig.from_config(assignment),
     semantic_version=5,
+    candidate_contract_version=2,
 )
+
+
+def _compile_payload(query: Query) -> dict[str, object]:
+    """Strip ``autotune_effort`` so off/default/audit share identical compiled Triton cubins."""
+    payload = CONTRACT.encode_query(query)
+    payload.pop("autotune_effort", None)
+    return payload
 
 
 def _kernel_args(tensors, query: Query, tactic: tuple[int, int, int, int]):
@@ -493,8 +633,9 @@ class PreparedImageSlidingAttention:
             operands=tuple(tensor_facts(t) for t in self.arguments),
             window=window,
             softmax_scale=float(softmax_scale),
+            autotune_effort=_session_autotune_effort(session),
         )
-        payload = CONTRACT.encode_query(query)
+        payload = _compile_payload(query)
         device = q.device
 
         def materialize(tactic):
