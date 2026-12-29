@@ -907,12 +907,22 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
     class _StubDraftLoader:
         def __init__(self, manifest, device, *, progress=None, progress_label=None):
             self.device = device
+            self._session = SimpleNamespace(flush=lambda: None)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
             return False
+
+        def _require_open(self):
+            return None
+
+        def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            if extent is None and not name.endswith(".attention_sink_bias") and not temporary:
+                draft_loads.append((name, False))
+                return torch.ones((64,), dtype=dtype or torch.bfloat16)
+            return self.load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
         def load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
             draft_loads.append((name, temporary))
@@ -922,10 +932,15 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
             cols = extent[1].stop - extent[1].start if extent[1].start is not None else 64
             return torch.ones((rows, cols), dtype=torch.bfloat16)
 
-        def load_tensors(self, names):
-            for name in names:
-                draft_loads.append((name, False))
-            return tuple(torch.ones((64,), dtype=torch.bfloat16) for _ in names)
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            if extents is None:
+                extents = (None,) * len(names)
+            return tuple(
+                self.load_tensor(name, extent=extent, temporary=temporary)
+                if extent is not None or temporary
+                else (draft_loads.append((name, False)) or torch.ones((64,), dtype=torch.bfloat16))
+                for name, extent in zip(names, extents, strict=True)
+            )
 
     def track_draft_cat(tensors, dim=0):
         out = torch.cat(tensors, dim=dim)
