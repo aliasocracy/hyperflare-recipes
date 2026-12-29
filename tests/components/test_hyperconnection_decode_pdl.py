@@ -1328,7 +1328,7 @@ def test_decode_pdl_recipe_session_and_runtime(monkeypatch, effort):
     monkeypatch.setattr(pdl, "sm120_consumer_pdl_enabled", lambda dev, default: True)
     warmups, launches, fixtures = [], [], []
     monkeypatch.setattr(pdl, "_get_compiled", lambda **kwargs: warmups.append(kwargs))
-    monkeypatch.setattr(pdl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(pdl, "current_cuda_stream", lambda *_args: None)
     monkeypatch.setattr(pdl, "run_compiled", lambda program, args: launches.append(program))
     for factory in ("compile_decode_combine_norm_pdl", "compile_decode_down_pdl", "compile_decode_gate_pdl"):
         monkeypatch.setattr(pdl, factory, lambda *args: args)
@@ -1579,7 +1579,7 @@ def cpu_decode_plans(monkeypatch):
     launches = []
     for factory in ("compile_decode_combine_norm_pdl", "compile_decode_down_pdl", "compile_decode_gate_pdl"):
         monkeypatch.setattr(pdl, factory, lambda *args: args)
-    monkeypatch.setattr(pdl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(pdl, "current_cuda_stream", lambda *_args: None)
     monkeypatch.setattr(pdl, "run_compiled", lambda program, args: launches.append(program))
     require = pdl.require_prepared
     monkeypatch.setattr(pdl, "require_prepared", lambda plan, component, device: require(plan, component))

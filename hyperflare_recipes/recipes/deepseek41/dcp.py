@@ -33,7 +33,7 @@ at ``ratio=1``), and 8 index-source layers (L2, L8, L14, L20, L24, L28, L32, L36
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import itertools
 import weakref
@@ -44,6 +44,8 @@ import triton
 import triton.language as tl
 
 from ignition.preparation.tuning import declare
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 
 from hyperflare_recipes.components.collectives import (
     PreparedDynamicDcpReconstruct,
@@ -709,20 +711,22 @@ def filter_expand_dcp_blocks_tensor(
             f"got {tuple(local_lengths.shape)} {local_lengths.dtype} on {local_lengths.device}"
         )
     validated_rank = _validate_dcp_rank(rank, w)
-    if device.type == "cuda" and (
-        torch.compiler.is_compiling()
-        or get_proxy_mode() is not None
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        if isinstance(validated_rank, torch.Tensor):
-            if validated_rank.device != device:
+    if device.type == "cuda":
+        tracing_or_compiling = torch.compiler.is_compiling() or get_proxy_mode() is not None
+        capturing = False
+        if not tracing_or_compiling:
+            with cuda_device_context(device, tensor=global_block_indices):
+                capturing = torch.cuda.is_current_stream_capturing()
+        if tracing_or_compiling or capturing:
+            if isinstance(validated_rank, torch.Tensor):
+                if validated_rank.device != device:
+                    raise RuntimeError(
+                        "filter_expand_dcp_blocks_tensor requires a device rank tensor during CUDA graph capture or AOT compilation"
+                    )
+            elif w > 1:
                 raise RuntimeError(
                     "filter_expand_dcp_blocks_tensor requires a device rank tensor during CUDA graph capture or AOT compilation"
                 )
-        elif w > 1:
-            raise RuntimeError(
-                "filter_expand_dcp_blocks_tensor requires a device rank tensor during CUDA graph capture or AOT compilation"
-            )
     if rows == 0 or num_blocks == 0:
         return (
             torch.full((rows, width), -1, dtype=torch.int32, device=device),
@@ -753,23 +757,29 @@ def filter_expand_dcp_blocks_tensor(
         # When HAS_LOCAL_LEN=False the kernel never dereferences local_lengths_ptr;
         # pass read-only gbi_c as a non-aliasing placeholder instead of mutable counts.
         len_t = local_lengths.contiguous() if has_len else gbi_c
-        torch.library.wrap_triton(_dcp_filter_expand_compact_kernel)[(rows,)](
-            gbi_c,
-            rank_t,
-            len_t,
-            out,
-            counts,
-            num_blocks,
-            gbi_c.stride(0),
-            out.stride(0),
-            WORLD=w,
-            GB=gb,
-            BS=bs,
-            HAS_LOCAL_LEN=has_len,
-            BLOCK_B=256,
-            FILL_BLK=1024,
-            num_warps=8,
+        launch_ctx = (
+            nullcontext()
+            if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+            else cuda_device_context(device, tensor=global_block_indices)
         )
+        with launch_ctx:
+            torch.library.wrap_triton(_dcp_filter_expand_compact_kernel)[(rows,)](
+                gbi_c,
+                rank_t,
+                len_t,
+                out,
+                counts,
+                num_blocks,
+                gbi_c.stride(0),
+                out.stride(0),
+                WORLD=w,
+                GB=gb,
+                BS=bs,
+                HAS_LOCAL_LEN=has_len,
+                BLOCK_B=256,
+                FILL_BLK=1024,
+                num_warps=8,
+            )
         return out, counts
     if not isinstance(validated_rank, torch.Tensor):
         return filter_expand_dcp_blocks(

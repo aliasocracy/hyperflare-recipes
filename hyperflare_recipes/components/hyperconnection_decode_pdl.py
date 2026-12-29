@@ -33,6 +33,8 @@ from dataclasses import dataclass, fields, replace
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -1556,7 +1558,7 @@ def compile_decode_combine_norm_pdl(
                 steer_rank=steer_rank, steer_oblique=steer_oblique,
             ),
             p_bf, p_bf, p_bf, p_bf_2, p_bf_2, p_f32, p_f32, p_f32, p_f32_4, p_f32_4, p_bf, p_bf,
-            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(),
+            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(dev_idx),
             compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 5, key_cn),
         )
 
@@ -1584,7 +1586,7 @@ def compile_decode_down_pdl(
         if down_variant == "m1":
             return b12x_compile(
                 DownM1Pdl(k, lowrank, has_next_injection, use_pdl, warps=down_warps),
-                p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 3, key_dn),
             )
         if down_variant == "dsmem16":
@@ -1593,7 +1595,7 @@ def compile_decode_down_pdl(
                     k, lowrank, has_next_injection,
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
-                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, key_dn),
             )
         if down_variant == "dsmem8":
@@ -1602,7 +1604,7 @@ def compile_decode_down_pdl(
                     k, lowrank, has_next_injection,
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
-                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 3, key_dn),
             )
         raise ValueError(f"unknown decode PDL down_variant {down_variant!r}")
@@ -1625,7 +1627,7 @@ def compile_decode_gate_pdl(
     with torch.cuda.device(dev_idx):
         return b12x_compile(
             GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=gate_warps, use_pdl=use_pdl),
-            p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(),
+            p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(dev_idx),
             compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, key_gt),
         )
 
@@ -1804,45 +1806,47 @@ def _launch_compiled_trio(
     use_m1: bool,
 ) -> None:
     rows = int(residual.shape[0])
+    target = torch.device(residual.device)
     G = cute.AddressSpace.gmem
-    st = current_cuda_stream()
-    p_norm_gain = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16)
-    p_f32_dummy = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=4)
-    run_compiled(
-        k_cn,
-        (
-            make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, shared_projected.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, shared_gate.data_ptr(), G, assumed_align=2),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            p_norm_gain,
-            p_norm_gain,
-            p_norm_gain,
-            p_f32_dummy,
-            p_f32_dummy,
-            make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
-            Float32(eps),
-            Int32(rows),
-            Int64(injection.stride(0)),
-            Int64(shared_gate.stride(0)),
-            st,
-        ),
-    )
-    _launch_compiled_down_gate(
-        k_dn,
-        k_gt,
-        rows=rows,
-        normalized=normalized,
-        w_down=w_down,
-        w_up=w_up,
-        bottleneck=bottleneck,
-        next_injection=next_injection,
-        block_input=block_input,
-        use_m1=use_m1,
-        stream=st,
-    )
+    with cuda_device_context(target, tensor=residual):
+        st = current_cuda_stream(target)
+        p_norm_gain = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16)
+        p_f32_dummy = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=4)
+        run_compiled(
+            k_cn,
+            (
+                make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, shared_projected.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, shared_gate.data_ptr(), G, assumed_align=2),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                p_norm_gain,
+                p_norm_gain,
+                p_norm_gain,
+                p_f32_dummy,
+                p_f32_dummy,
+                make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
+                Float32(eps),
+                Int32(rows),
+                Int64(injection.stride(0)),
+                Int64(shared_gate.stride(0)),
+                st,
+            ),
+        )
+        _launch_compiled_down_gate(
+            k_dn,
+            k_gt,
+            rows=rows,
+            normalized=normalized,
+            w_down=w_down,
+            w_up=w_up,
+            bottleneck=bottleneck,
+            next_injection=next_injection,
+            block_input=block_input,
+            use_m1=use_m1,
+            stream=st,
+        )
 
 
 def _launch_compiled_down_gate(
@@ -2473,43 +2477,45 @@ def _launch_compiled_steered_trio(
     use_m1: bool,
 ) -> None:
     rows = int(residual.shape[0])
+    target = torch.device(residual.device)
     G = cute.AddressSpace.gmem
-    st = current_cuda_stream()
-    run_compiled(
-        k_cn,
-        (
-            make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_basis.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_read_basis.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_strength.data_ptr(), G, assumed_align=4),
-            make_ptr(Float32, steer_token_scale.data_ptr(), G, assumed_align=4),
-            make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
-            Float32(eps),
-            Int32(rows),
-            Int64(injection.stride(0)),
-            Int64(injection.stride(0)),
-            st,
-        ),
-    )
-    _launch_compiled_down_gate(
-        k_dn,
-        k_gt,
-        rows=rows,
-        normalized=normalized,
-        w_down=w_down,
-        w_up=w_up,
-        bottleneck=bottleneck,
-        next_injection=next_injection,
-        block_input=block_input,
-        use_m1=use_m1,
-        stream=st,
-    )
+    with cuda_device_context(target, tensor=residual):
+        st = current_cuda_stream(target)
+        run_compiled(
+            k_cn,
+            (
+                make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_basis.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_read_basis.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_strength.data_ptr(), G, assumed_align=4),
+                make_ptr(Float32, steer_token_scale.data_ptr(), G, assumed_align=4),
+                make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
+                Float32(eps),
+                Int32(rows),
+                Int64(injection.stride(0)),
+                Int64(injection.stride(0)),
+                st,
+            ),
+        )
+        _launch_compiled_down_gate(
+            k_dn,
+            k_gt,
+            rows=rows,
+            normalized=normalized,
+            w_down=w_down,
+            w_up=w_up,
+            bottleneck=bottleneck,
+            next_injection=next_injection,
+            block_input=block_input,
+            use_m1=use_m1,
+            stream=st,
+        )
 
 
 @_mhc_decode_combine_mix_steer_pdl.register_fake

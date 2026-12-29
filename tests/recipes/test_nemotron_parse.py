@@ -353,11 +353,16 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
     assert np_ck.RADIO_FP8_QK_SCALE == 2.0
     assert np_ck.RADIO_FP8_V_SCALE == 4.0
 
+    # Non-CUDA devices fail closed before capability checks.
+    with pytest.raises(ValueError, match="requires a CUDA device"):
+        np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+
+    cuda_dev = torch.device("cuda:0")
     # Unsupported capabilities (outside SM120 and SM121) fail closed before importing flashinfer.
     for bad_cap in ((9, 0), (10, 3), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d, c=bad_cap: c)
         with pytest.raises(RuntimeError, match="requires SM120 or SM121"):
-            np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+            np_ck._get_radio_sm120_fp8_attn(cuda_dev)
 
     # Both SM120 and SM121 fail closed on missing symbol or missing valid_head_dim, and cache distinctly.
     monkeypatch.setattr(np_ck, "_CACHE", {})
@@ -367,13 +372,13 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
         empty_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
         monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", empty_mod)
         with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
-            np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+            np_ck._get_radio_sm120_fp8_attn(cuda_dev)
 
         old_sig_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
         old_sig_mod.compile_sm120_fmha_fp8_ragged_kernel = lambda in_dtype, out_dtype: None  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", old_sig_mod)
         with pytest.raises(RuntimeError, match="valid_head_dim"):
-            np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+            np_ck._get_radio_sm120_fp8_attn(cuda_dev)
 
     compiled_calls = []
 
@@ -391,12 +396,12 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
     monkeypatch.setattr(np_ck, "_CACHE", {})
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
-    sm120_fn = np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
-    assert np_ck._get_radio_sm120_fp8_attn(torch.device("cpu")) is sm120_fn
+    sm120_fn = np_ck._get_radio_sm120_fp8_attn(cuda_dev)
+    assert np_ck._get_radio_sm120_fp8_attn(cuda_dev) is sm120_fn
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
-    sm121_fn = np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
-    assert np_ck._get_radio_sm120_fp8_attn(torch.device("cpu")) is sm121_fn
+    sm121_fn = np_ck._get_radio_sm120_fp8_attn(cuda_dev)
+    assert np_ck._get_radio_sm120_fp8_attn(cuda_dev) is sm121_fn
     assert sm120_fn != sm121_fn
     assert compiled_calls == [("compiled", (12, 0), 16, 128), ("compiled", (12, 1), 16, 128)]
 
