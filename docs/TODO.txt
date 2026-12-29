@@ -54,10 +54,12 @@
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
-[ ] Apply single-token Triton route-binning elision to shared
-    `PreparedBF16Experts` (`hyperflare_recipes/components/bf16_experts.py`,
-    used by `muse_spark`) once open `components/bf16_experts.py` PRs settle
-    and Muse Spark SM120/SM121 qualification is available.
+[ ] Qualify `PreparedBF16Experts` single-token route-binning elision
+    (`hyperflare_recipes/components/bf16_experts.py`, used by `muse_spark` and
+    `glm54`) through full `ignition export` and `flare run` decode latency
+    checks on SM120 and SM121 once Muse Spark and GLM-5.4 BF16-expert
+    checkpoints are available. Close when exported-core serving completes
+    without numerical or decode-latency regression.
 
 [ ] Qualify standalone resident `deepseek-v4.1-flash` TP3 end to end with
     at most 100 GiB per rank: export the core and serve it with `flare run`.
