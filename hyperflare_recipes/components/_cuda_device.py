@@ -36,6 +36,27 @@ def cuda_device_context(device, *, tensor: object | None = None):
     return torch.cuda.device(dev)
 
 
+def same_operand_device(
+    *operands: object | None,
+    op_name: str,
+) -> tuple[torch.device | None, object | None]:
+    """Validate that all tensor-like operands share one device and return ``(device, first_tensor)``."""
+    target: torch.device | None = None
+    first_tensor: object | None = None
+    for operand in operands:
+        if operand is None or not hasattr(operand, "device"):
+            continue
+        dev = torch.device(operand.device)
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", int(torch.cuda.current_device()))
+        if target is None:
+            target = dev
+            first_tensor = operand
+        elif dev != target:
+            raise ValueError(f"{op_name} requires all operands on {target}, got {dev}")
+    return target, first_tensor
+
+
 def resolve_cuda_target(
     device,
     *operands: object | None,

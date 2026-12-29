@@ -31,6 +31,8 @@ import weakref
 import torch
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from b12x.attention import qsa
 from b12x.attention.qsa import run_sharded_attention as _run_attention
 from b12x.preparation import PreparedCall
@@ -99,10 +101,12 @@ def sharded_prefill_max_rows(*, prefill_chunk_size: int, world_size: int) -> int
 def _launch(kernel, grid, args, **meta):
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        torch.library.wrap_triton(kernel)[grid](*args, **meta)
-    else:
-        kernel[grid](*args, **meta)
+    device, first_tensor = same_operand_device(*args, op_name="qsa_sharded._launch")
+    with cuda_device_context(device, tensor=first_tensor):
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            torch.library.wrap_triton(kernel)[grid](*args, **meta)
+        else:
+            kernel[grid](*args, **meta)
 
 
 @triton.jit
@@ -786,11 +790,19 @@ class PreparedShardedQSA:
         if self.mode == "row":
             send.view(torch.int32).copy_(selection.group_ids)
         else:
-            _pack_group_candidates_kernel[(self.local_rows,)](
-                selection.group_ids, selection.scores, send.view(torch.int32), self.rank_tensor,
-                PAGE_GROUPS=COMPRESSED_PAGE_SIZE, WORLD=self.world_size, TOPK=GROUP_BUDGET,
-                num_warps=8,
+            device, first_tensor = same_operand_device(
+                selection.group_ids,
+                selection.scores,
+                send,
+                self.rank_tensor,
+                op_name="PreparedShardedQSA.run_select",
             )
+            with cuda_device_context(device, tensor=first_tensor):
+                _pack_group_candidates_kernel[(self.local_rows,)](
+                    selection.group_ids, selection.scores, send.view(torch.int32), self.rank_tensor,
+                    PAGE_GROUPS=COMPRESSED_PAGE_SIZE, WORLD=self.world_size, TOPK=GROUP_BUDGET,
+                    num_warps=8,
+                )
 
     def run_attend(self, reads, output, workspace):
         (
