@@ -811,9 +811,7 @@ class Glm54WeightLoader(DirectWeightLoader):
         """Quantize per-expert BF16 weights into NVFP4 W4A16 (optionally with CSF scales)."""
         import torch
         from b12x.moe import fused_moe as moe
-        from flashinfer import fp4_quantize
         from hyperflare_recipes.components.sm103 import is_sm103
-        from hyperflare_recipes.components.weights import _bf16_nvfp4_stage_batch_size
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         text = self.config.text_config
@@ -877,73 +875,30 @@ class Glm54WeightLoader(DirectWeightLoader):
                     )
             expert_sources.append((up_src, gate_src, down_src))
 
-        batch_size = _bf16_nvfp4_stage_batch_size(count, hidden_size, local, padded)
-        if batch_size > 0:
-            up_gate = torch.zeros((batch_size, 2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
-            down = torch.zeros((batch_size, hidden_size, padded), dtype=torch.bfloat16, device=self.device)
-            down_stage = (
-                torch.empty((batch_size, hidden_size, local), dtype=torch.bfloat16, device=self.device)
-                if local < padded
-                else None
+        def _copy_expert(b: int, expert_idx: int, up_gate, down, down_stage) -> None:
+            up_src, gate_src, down_src = expert_sources[expert_idx]
+            self._copy(up_gate[b, :local], up_src[first:last])
+            self._copy(up_gate[b, padded : padded + local], gate_src[first:last])
+            self._copy(
+                down[b] if down_stage is None else down_stage[b],
+                down_src[:, first:last],
             )
-            amaxes = torch.empty((count, 2), dtype=torch.float32, device=self.device)
-            tiny = torch.finfo(torch.float32).tiny
-            stream = torch.cuda.current_stream(self.device)
-            stream.synchronize()
 
-            for start in range(0, count, batch_size):
-                end = min(count, start + batch_size)
-                n = end - start
-                for b in range(n):
-                    up_src, gate_src, down_src = expert_sources[start + b]
-                    self._copy(up_gate[b, :local], up_src[first:last])
-                    self._copy(up_gate[b, padded : padded + local], gate_src[first:last])
-                    self._copy(
-                        down[b] if down_stage is None else down_stage[b],
-                        down_src[:, first:last],
-                    )
-                self._session.flush()
-                if down_stage is not None:
-                    down[:n, :, :local].copy_(down_stage[:n])
-                amax13 = up_gate[:n].abs().amax(dim=(1, 2)).float()
-                amax2 = down[:n].abs().amax(dim=(1, 2)).float()
-                amaxes[start:end, 0].copy_(amax13)
-                amaxes[start:end, 1].copy_(amax2)
-                gain13 = torch.where(amax13 > 0, (amax13 / (448.0 * 6.0)).clamp_min(tiny), 1.0)
-                gain2 = torch.where(amax2 > 0, (amax2 / (448.0 * 6.0)).clamp_min(tiny), 1.0)
-                inv13 = gain13.reciprocal()
-                inv2 = gain2.reciprocal()
-                g13[start:end].copy_(gain13)
-                g2[start:end].copy_(gain2)
-                for b in range(n):
-                    out_index = start + b
-                    packed, blocks = fp4_quantize(
-                        up_gate[b],
-                        inv13[b : b + 1],
-                        sf_vec_size=16,
-                        sf_use_ue8m0=False,
-                        is_sf_swizzled_layout=not sm103,
-                        nvfp4_4over6=None,
-                    )
-                    w13[out_index].copy_(packed)
-                    s13[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                    packed, blocks = fp4_quantize(
-                        down[b],
-                        inv2[b : b + 1],
-                        sf_vec_size=16,
-                        sf_use_ue8m0=False,
-                        is_sf_swizzled_layout=not sm103,
-                        nvfp4_4over6=None,
-                    )
-                    w2[out_index].copy_(packed)
-                    s2[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                if end < count:
-                    stream.synchronize()
-
-            if not bool(torch.isfinite(amaxes).all()):
-                bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
-                raise ValueError(f"{prefix}.{ids[bad_index]}: contains nonfinite BF16 weights")
-            del up_gate, down, down_stage, amaxes, amax13, amax2, gain13, gain2, inv13, inv2, packed, blocks
+        self._stage_and_quantize_bf16_experts_as_nvfp4(
+            count=count,
+            hidden_size=hidden_size,
+            local=local,
+            padded=padded,
+            w13=w13,
+            w2=w2,
+            s13=s13,
+            s2=s2,
+            g13=g13,
+            g2=g2,
+            copy_expert=_copy_expert,
+            is_sf_swizzled_layout=not sm103,
+            nonfinite_error=lambda bad_index: f"{prefix}.{ids[bad_index]}: contains nonfinite BF16 weights",
+        )
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
 

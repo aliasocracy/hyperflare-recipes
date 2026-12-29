@@ -1070,11 +1070,8 @@ def _bf16_nvfp4_stage_batch_size(
     hidden_size: int,
     local: int,
     padded: int,
-    *,
-    budget_bytes: int = _BF16_NVFP4_STAGE_BUDGET_BYTES,
-    max_batch: int = _BF16_NVFP4_MAX_BATCH_EXPERTS,
 ) -> int:
-    """Choose the number of BF16 experts staged per transfer batch within ``budget_bytes``."""
+    """Choose the number of BF16 experts staged per transfer batch within the staging budget."""
     if count <= 0:
         return 0
     # When local == padded, down transfers directly into the contiguous down buffer;
@@ -1082,8 +1079,16 @@ def _bf16_nvfp4_stage_batch_size(
     stage_cols = 3 * padded + (local if local < padded else 0)
     per_expert_bytes = 2 * hidden_size * stage_cols
     if per_expert_bytes <= 0:
-        return min(count, max_batch)
-    return min(count, max_batch, max(1, budget_bytes // per_expert_bytes))
+        return min(count, _BF16_NVFP4_MAX_BATCH_EXPERTS)
+    return min(count, _BF16_NVFP4_MAX_BATCH_EXPERTS, max(1, _BF16_NVFP4_STAGE_BUDGET_BYTES // per_expert_bytes))
+
+
+def _bf16_batch_amax(tensor):
+    """Per-expert abs-max without allocating a full-batch ``.abs()`` temporary."""
+    import torch
+
+    lo, hi = torch.aminmax(tensor.flatten(1), dim=1)
+    return torch.maximum(hi, -lo).float()
 
 
 class DirectWeightLoader:
@@ -1871,7 +1876,6 @@ class DirectWeightLoader:
         caller-owned scale expansion buffers.
         """
         import torch
-        from flashinfer import fp4_quantize
         from b12x.moe import fused_moe as moe
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -1920,74 +1924,126 @@ class DirectWeightLoader:
         s13 = scale_empty((count, 2 * padded, hidden_size // 16), dtype=torch.float8_e4m3fn, device=self.device)
         s2 = scale_empty((count, hidden_size, padded // 16), dtype=torch.float8_e4m3fn, device=self.device)
         g13, g2 = (scale_empty((count,), dtype=torch.float32, device=self.device) for _ in range(2))
-        batch_size = _bf16_nvfp4_stage_batch_size(count, hidden_size, local, padded)
-        if batch_size > 0:
-            up_gate = torch.zeros((batch_size, 2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
-            down = torch.zeros((batch_size, hidden_size, padded), dtype=torch.bfloat16, device=self.device)
-            down_stage = (
-                torch.empty((batch_size, hidden_size, local), dtype=torch.bfloat16, device=self.device)
-                if local < padded
-                else None
+        def _copy_expert(b: int, expert_idx: int, up_gate, down, down_stage) -> None:
+            expert = ids[expert_idx]
+            if fused:
+                # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
+                self._copy(up_gate[b, :local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
+                self._copy(up_gate[b, padded:padded + local], sources["gate_up"][expert, first:last])
+            else:
+                self._copy(up_gate[b, :local], sources["up"][expert, first:last])
+                self._copy(up_gate[b, padded:padded + local], sources["gate"][expert, first:last])
+            self._copy(
+                down[b] if down_stage is None else down_stage[b],
+                sources["down"][expert, :, first:last],
             )
-            amaxes = torch.empty((count, 2), dtype=torch.float32, device=self.device)
-            tiny = torch.finfo(torch.float32).tiny
-            stream = torch.cuda.current_stream(self.device)
-            stream.synchronize()
-            for start in range(0, count, batch_size):
-                end = min(count, start + batch_size)
-                n = end - start
-                for b in range(n):
-                    expert = ids[start + b]
-                    if fused:
-                        # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
-                        self._copy(up_gate[b, :local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
-                        self._copy(up_gate[b, padded:padded + local], sources["gate_up"][expert, first:last])
-                    else:
-                        self._copy(up_gate[b, :local], sources["up"][expert, first:last])
-                        self._copy(up_gate[b, padded:padded + local], sources["gate"][expert, first:last])
-                    self._copy(
-                        down[b] if down_stage is None else down_stage[b],
-                        sources["down"][expert, :, first:last],
-                    )
-                self._session.flush()
-                if down_stage is not None:
-                    down[:n, :, :local].copy_(down_stage[:n])
-                # Per-expert gain uses the local TP shard's amax because each rank transfers
-                # only its intermediate slice; multi-TP exports treat these experts as Opaque.
-                amax13 = up_gate[:n].abs().amax(dim=(1, 2)).float()
-                amax2 = down[:n].abs().amax(dim=(1, 2)).float()
-                amaxes[start:end, 0].copy_(amax13)
-                amaxes[start:end, 1].copy_(amax2)
-                gain13 = torch.where(amax13 > 0, (amax13 / (448 * 6)).clamp_min(tiny), 1.)
-                gain2 = torch.where(amax2 > 0, (amax2 / (448 * 6)).clamp_min(tiny), 1.)
-                inv13 = gain13.reciprocal()
-                inv2 = gain2.reciprocal()
-                g13[start:end].copy_(gain13)
-                g2[start:end].copy_(gain2)
-                for b in range(n):
-                    out_index = start + b
-                    packed, blocks = fp4_quantize(up_gate[b], inv13[b:b + 1],
-                        sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
-                        nvfp4_4over6=None)
-                    w13[out_index].copy_(packed)
-                    s13[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                    packed, blocks = fp4_quantize(down[b], inv2[b:b + 1],
-                        sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
-                        nvfp4_4over6=None)
-                    w2[out_index].copy_(packed)
-                    s2[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                # Direct transfers may use another stream; finish quantization before reusing staging.
-                if end < count:
-                    stream.synchronize()
-            if not bool(torch.isfinite(amaxes).all()):
-                bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
-                raise ValueError(f"{prefix}: expert {ids[bad_index]} contains nonfinite BF16 weights")
-            del up_gate, down, down_stage, amaxes, amax13, amax2, gain13, gain2, inv13, inv2, packed, blocks
+
+        self._stage_and_quantize_bf16_experts_as_nvfp4(
+            count=count,
+            hidden_size=hidden_size,
+            local=local,
+            padded=padded,
+            w13=w13,
+            w2=w2,
+            s13=s13,
+            s2=s2,
+            g13=g13,
+            g2=g2,
+            copy_expert=_copy_expert,
+            is_sf_swizzled_layout=True,
+            nonfinite_error=lambda bad_index: f"{prefix}: expert {ids[bad_index]} contains nonfinite BF16 weights",
+        )
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
         return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
+
+    def _stage_and_quantize_bf16_experts_as_nvfp4(
+        self,
+        *,
+        count: int,
+        hidden_size: int,
+        local: int,
+        padded: int,
+        w13,
+        w2,
+        s13,
+        s2,
+        g13,
+        g2,
+        copy_expert,
+        is_sf_swizzled_layout: bool,
+        nonfinite_error,
+    ) -> None:
+        """Stage BF16 experts in bounded batches and quantize directly into NVFP4 buffers."""
+        import torch
+        from flashinfer import fp4_quantize
+
+        batch_size = _bf16_nvfp4_stage_batch_size(count, hidden_size, local, padded)
+        if batch_size <= 0:
+            return
+        up_gate = torch.empty((batch_size, 2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
+        down = torch.empty((batch_size, hidden_size, padded), dtype=torch.bfloat16, device=self.device)
+        if local < padded:
+            up_gate[:, local:padded].zero_()
+            up_gate[:, padded + local:].zero_()
+            down[:, :, local:].zero_()
+            down_stage = torch.empty((batch_size, hidden_size, local), dtype=torch.bfloat16, device=self.device)
+        else:
+            down_stage = None
+        amaxes = torch.empty((count, 2), dtype=torch.float32, device=self.device)
+        tiny = torch.finfo(torch.float32).tiny
+        stream = torch.cuda.current_stream(self.device)
+        stream.synchronize()
+        for start in range(0, count, batch_size):
+            end = min(count, start + batch_size)
+            n = end - start
+            for b in range(n):
+                copy_expert(b, start + b, up_gate, down, down_stage)
+            self._session.flush()
+            if down_stage is not None:
+                down[:n, :, :local].copy_(down_stage[:n])
+            # Per-expert gain uses the local TP shard's amax because each rank transfers
+            # only its intermediate slice; multi-TP exports treat these experts as Opaque.
+            amax13 = _bf16_batch_amax(up_gate[:n])
+            amax2 = _bf16_batch_amax(down[:n])
+            amaxes[start:end, 0].copy_(amax13)
+            amaxes[start:end, 1].copy_(amax2)
+            gain13 = torch.where(amax13 > 0, (amax13 / (448 * 6)).clamp_min(tiny), 1.)
+            gain2 = torch.where(amax2 > 0, (amax2 / (448 * 6)).clamp_min(tiny), 1.)
+            inv13 = gain13.reciprocal()
+            inv2 = gain2.reciprocal()
+            g13[start:end].copy_(gain13)
+            g2[start:end].copy_(gain2)
+            for b in range(n):
+                out_index = start + b
+                packed, blocks = fp4_quantize(
+                    up_gate[b],
+                    inv13[b:b + 1],
+                    sf_vec_size=16,
+                    sf_use_ue8m0=False,
+                    is_sf_swizzled_layout=is_sf_swizzled_layout,
+                    nvfp4_4over6=None,
+                )
+                w13[out_index].copy_(packed)
+                s13[out_index].copy_(blocks.view(torch.float8_e4m3fn))
+                packed, blocks = fp4_quantize(
+                    down[b],
+                    inv2[b:b + 1],
+                    sf_vec_size=16,
+                    sf_use_ue8m0=False,
+                    is_sf_swizzled_layout=is_sf_swizzled_layout,
+                    nvfp4_4over6=None,
+                )
+                w2[out_index].copy_(packed)
+                s2[out_index].copy_(blocks.view(torch.float8_e4m3fn))
+            # Direct transfers may use another stream; finish quantization before reusing staging.
+            if end < count:
+                stream.synchronize()
+        if not bool(torch.isfinite(amaxes).all()):
+            bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
+            raise ValueError(nonfinite_error(bad_index))
 
     def load_mxfp8_experts(self, prefixes, *, hidden_size, intermediate_size,
                            intermediate_range=None, swiglu_limit=None,
