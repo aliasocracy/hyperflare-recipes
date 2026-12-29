@@ -208,13 +208,14 @@ class DFlash2Config:
         shard.partition(self.text["intermediate_size"], alignment=128)
 
 
-def draft_context_specs(config, shard):
+def draft_context_specs(config, shard, *, dtype=None):
     """Continuation storage for the drafter's accepted target KV rings."""
     import torch
 
+    kv_dtype = torch.float8_e4m3fn if dtype is None else dtype
     geometry = config.attention
     _, heads = geometry.local(shard)
     for layer in range(config.layers):
         for name, width in (("key", geometry.key_dim), ("value", geometry.value_dim)):
-            yield f"draft{layer}.{name}", (geometry.window, heads, width), torch.float8_e4m3fn
+            yield f"draft{layer}.{name}", (geometry.window, heads, width), kv_dtype
 

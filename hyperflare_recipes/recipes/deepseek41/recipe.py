@@ -36,15 +36,20 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import (
+    DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION,
+    TEXT_GEOMETRY, replicated_attention_bytes, token_embedding_rows,
+)
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
+    TRELLISMX_DUO_LAYOUTS,
     dcp_page_tokens,
     is_dcp_roce_topology,
     is_sm121_topology,
     validate_dcp_degree,
     validate_dcp_topology,
+    validate_trellismx_duo_layout,
 )
 
 
@@ -193,6 +198,14 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
         in_dict=False,
     )
+    shard_embed_tokens: bool = param(
+        False, flag="--shard-embed-tokens", group="advanced options", scope=ParameterScope.TARGET_WEIGHT,
+        help="partition GPU token embeddings by vocabulary row and reduce owner lookups across ranks",
+    )
+    zero_rep_attention: bool = param(
+        False, flag="--zero-rep-attention", group="advanced options", scope=ParameterScope.DEPLOYMENT,
+        help="gather encoder attention weights from decode shards on one host; requires --row-shard-attention",
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -278,6 +291,15 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
     )
+    trellismx_duo_layout: str | None = param(
+        None,
+        flag="--trellismx-duo-layout",
+        choices=TRELLISMX_DUO_LAYOUTS,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="share TrellisMX weights across LCM=2 deployments with 512-row local Engram projection",
+        status_label=lambda v: f"TrellisMX DUO layout ({v})" if v is not None else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -324,6 +346,8 @@ class DeepSeek41Parameters(RecipeParameters):
         )
 
     def __post_init__(self):
+        if type(self.shard_embed_tokens) is not bool or type(self.zero_rep_attention) is not bool:
+            raise TypeError("shard_embed_tokens and zero_rep_attention must be booleans")
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -339,6 +363,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or self.resident_max_concurrency < 1
         ):
             raise ValueError("resident_max_concurrency must be a positive integer")
+        if self.trellismx_duo_layout is not None and self.trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+            raise ValueError(
+                f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {self.trellismx_duo_layout!r}"
+            )
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -443,13 +471,19 @@ class DeepSeek41Parameters(RecipeParameters):
                 and _trellismx_sidecar_bytes(context.checkpoint) is not None
             )
         )
+        if self.trellismx_duo_layout is not None and not is_trellismx:
+            raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
         multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
-        return DeepSeek41TP3Policy.resolve(
+        is_discrete_sm120 = not gpus or all(
+            gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+            for gpu in gpus
+        )
+        policy = DeepSeek41TP3Policy.resolve(
             world_size=world,
             prefill_chunk_size=self.prefill_chunk,
             row_shard_prefill=self.row_shard_prefill,
@@ -463,14 +497,29 @@ class DeepSeek41Parameters(RecipeParameters):
             is_sm103=is_sm103,
             is_sm121=resolved_sm121,
             is_roce=resolved_roce,
+            is_discrete_sm120=is_discrete_sm120,
             tiered_offload=offload_enabled,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
+            lcm_shards=lcm_shards,
             trellismx=is_trellismx,
+            is_exl3=bool(context is not None and _is_exl3_checkpoint(context.checkpoint)),
             dcp=self.dcp_enabled,
             dcp_degree=self.dcp_degree,
+            trellismx_duo_layout=self.trellismx_duo_layout,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+        )
+        return self.embedding_placement(policy)
+
+    def embedding_placement(self, policy: DeepSeek41TP3Policy) -> DeepSeek41TP3Policy:
+        """An explicit device shard replaces only the automatic host token table."""
+        if not self.shard_embed_tokens or not policy.memory.embed_host:
+            return policy
+        return replace(
+            policy,
+            memory=replace(policy.memory, embed_host=False, embed_rows=False, shard_host_embed=False),
+            decode=replace(policy.decode, overlap_host_embed=False),
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -530,6 +579,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size in (2, 3, 4) and size % req_d == 0)
             else:
                 sizes = tuple(size for size in sizes if size in (2, 3, 4))
+        if self.trellismx_duo_layout is not None:
+            allow_tp1 = self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
+            allowed_duo = (1, 2) if allow_tp1 else (2,)
+            sizes = tuple(size for size in sizes if size in allowed_duo)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -621,6 +674,42 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --engram-presharded")
             if _is_exl3_checkpoint(context.checkpoint):
                 raise UsageError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
+        if self.zero_rep_attention and (
+            not self.row_shard_attention
+            or self.multi_host
+            or self.roce_ring
+            or self.roce_chain
+            or not self.stream_overlap.enabled
+        ):
+            raise UsageError("--zero-rep-attention requires --row-shard-attention with stream overlap on a single host")
+        if (
+            self.zero_rep_attention
+            and context.world_size is not None
+            and context.world_size >= 2
+        ):
+            from hyperflare_recipes.components.prefill_capacity import (
+                aligned_prefill_capacities,
+                row_shard_prefill_alignment,
+            )
+            from .attention_gather import has_zero_rep_attention_capacity
+
+            alignment = row_shard_prefill_alignment(
+                row_shard_prefill=self.row_shard_prefill,
+                world_size=context.world_size,
+                stream_overlap=self.stream_overlap.enabled,
+                supported_world_sizes=self.row_shard_prefill_world_sizes,
+            )
+            capacities = aligned_prefill_capacities(self.prefill_chunk, alignment=alignment)
+            if not has_zero_rep_attention_capacity(
+                capacities, context.world_size, stream_overlap=self.stream_overlap.enabled
+            ):
+                align = 2 * context.world_size * 128
+                raise UsageError(
+                    "--zero-rep-attention requires at least one DMA row-sharded prefill capacity "
+                    f"(>= 768 and divisible by {align})"
+                )
+        if self.shard_embed_tokens and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("--shard-embed-tokens requires the SM120 or SM121 tensor-parallel recipe")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -643,6 +732,42 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
             raise UsageError("--resident-max-concurrency cannot accompany --offload-max-concurrency")
+        if self.trellismx_duo_layout is not None:
+            duo_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            gpus = tuple(context.gpus or ())
+            gpu_hosts = {
+                host
+                for gpu in gpus
+                if (host := getattr(gpu, "host", None)) is not None
+            }
+            is_roce = is_dcp_roce_topology(
+                spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
+                roce_ring=self.roce_ring,
+                roce_chain=self.roce_chain,
+            )
+            is_discrete_sm120 = (
+                not gpus
+                or all(
+                    gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+                    for gpu in gpus
+                )
+            )
+            validate_trellismx_duo_layout(
+                trellismx_duo_layout=self.trellismx_duo_layout,
+                world_size=duo_world,
+                trellismx=_trellismx_sidecar_bytes(context.checkpoint) is not None,
+                is_exl3=_is_exl3_checkpoint(context.checkpoint),
+                is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
+                is_roce=is_roce,
+                is_discrete_sm120=is_discrete_sm120,
+                tiered_offload=self.tiered_moe_offload.enabled,
+                allow_tp1=self._is_unified_offload_export(context),
+                lcm_shards=getattr(context, "lcm_shards", None),
+                row_shard_prefill=self.row_shard_prefill,
+                row_shard_attention=self.row_shard_attention,
+                prefill_chunk_size=self.prefill_chunk,
+                error_cls=UsageError,
+            )
         if _preencoded_mxfp4_csf(context.checkpoint):
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
@@ -695,8 +820,11 @@ class DeepSeek41Parameters(RecipeParameters):
                         child_params,
                         row_shard_prefill=False,
                         row_shard_attention=False,
+                        zero_rep_attention=False,
                     )
                     strip_flags.extend(("--row-shard-prefill", "--row-shard-attention"))
+                    if self.zero_rep_attention:
+                        strip_flags.append("--zero-rep-attention")
             elif self.resident_max_concurrency is not None:
                 target_mc = int(self.resident_max_concurrency)
                 base_mc = int(child_params.max_concurrency)
@@ -862,9 +990,25 @@ class DeepSeek41Parameters(RecipeParameters):
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
         policy = self.resolve_policy(context) if context.world_size is not None else None
-        if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
-            weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
+        if exl3_estimate is None and policy is not None:
+            offload_credit = policy.memory.planner_host_offload_credit(
+                context.world_size,
+                per_rank_checkpoint_only=self.trellismx_duo_layout is not None,
+            )
+            if offload_credit:
+                weights_bytes = max(0, weights_bytes - offload_credit)
+        if self.shard_embed_tokens and context.world_size is not None:
+            # The base checkpoint estimate already divides total bytes by TP; EXL3 counts a full table.
+            vocab = TEXT_GEOMETRY["vocab_size"]
+            row_bytes = TEXT_GEOMETRY["hidden_size"] * 2
+            rows = token_embedding_rows(vocab, context.world_size, context.lcm_shards)
+            included = vocab * row_bytes if exl3_estimate is not None else vocab * row_bytes // context.world_size
+            weights_bytes += rows * row_bytes - included
         if self.row_shard_attention and context.world_size is not None:
+            if self.zero_rep_attention:
+                from .attention_gather import weight_gather_slab_bytes
+
+                return weights_bytes + weight_gather_slab_bytes(context.world_size)
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
@@ -890,6 +1034,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         else:
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
+        # Preserve the manifest of existing replicated exports, including target-weight reuse.
+        entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest

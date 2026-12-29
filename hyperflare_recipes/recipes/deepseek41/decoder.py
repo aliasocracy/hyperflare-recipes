@@ -40,7 +40,23 @@ from hyperflare_recipes.components.collectives import (
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    update_shared_expert_schedule_target_key,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
@@ -88,6 +104,7 @@ from hyperflare_recipes.components.weight_gather import (
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
@@ -108,7 +125,8 @@ from .attention import (
     normalize,
     query_dep_tensor,
 )
-from .config import DFly2Config
+from .attention_gather import PreparedAttentionGather
+from .config import DFly2Config, row_shard_attention_encoder_layers
 from .dcp import (
     DCP_GATHER_INDEXED_PAGE_SIZE,
     DCP_PREFILL_TILE_ROWS,
@@ -3324,6 +3342,52 @@ def _resolve_dcp_recon_index(attention, dcp_recon_index, device):
     return None
 
 
+@dataclass(frozen=True)
+class _DeepSeekMoEScheduleRunner:
+    """Keep attention, Engram and TP collectives out of the compiled MoE trial."""
+
+    router_projection: UnquantizedProjection
+    router: PreparedRouter
+    experts: PreparedRoutedExperts
+    shared: PreparedMLP
+    overlap_owner: ConcurrentSharedExpert | None
+    has_image_mask: bool
+    has_valid_tokens: bool
+
+    def _run_schedule(
+        self, source, *, schedule: str, num_valid_tokens=None, image_mask=None,
+        combine_output: bool = True, prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
+        order = schedule_launch_order(schedule)
+        overlap = None if order is None else self.overlap_owner
+        if order is not None and overlap is None:
+            raise ValueError(f"cannot run shared-expert schedule {schedule!r} without an overlap owner")
+        logits = self.router_projection(source)
+        after_route = schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+        if overlap is not None and not after_route:
+            pending = overlap.start(source, anchors=(logits,), launch_order=order)
+        router_kwargs = {}
+        if self.has_image_mask:
+            router_kwargs["image_mask"] = image_mask
+        if self.has_valid_tokens:
+            router_kwargs["num_valid_tokens"] = num_valid_tokens
+        route = self.router(logits, **router_kwargs)
+        if after_route:
+            pending = overlap.start(source, anchors=(logits, route.ids), launch_order=order)
+        prequant_kw = {} if prequant is None else {"prequant_a_values": prequant[0], "prequant_a_scales": prequant[1]}
+        routed = self.experts(
+            source, route.ids, route.weights, router_logits=logits, selected_logits=route.selected_logits,
+            image_mask=image_mask if self.has_image_mask else None, **prequant_kw,
+        )
+        if overlap is None:
+            if combine_output and getattr(self.shared, "supports_residual", False):
+                return self.shared(source, residual=routed)
+            shared = self.shared(source)
+        else:
+            shared = overlap.finish(pending, routed, launch_order=order)
+        return torch.add(routed, shared) if combine_output else (routed, shared)
+
+
 class PreparedLayer:
     hot_map = None
     steering = None
@@ -3421,6 +3485,7 @@ class PreparedLayer:
         row_shard_attn=False,
         shard_rows=None,
         replicated_attention=None,
+        attention_plane_gather=None,
         rank_row_splits=None,
         rank_row_offsets=None,
         runtime_weights=False,
@@ -3455,7 +3520,6 @@ class PreparedLayer:
         prefill_pol = self.policy.prefill
         decode_pol = self.policy.decode
         self.scratch, self.carry = s, carry
-        self.index = int(index)
         self.mode = mode
         self._mlp1_event_slot = _Mlp1EventSlot()
         self._ffn_a_event_slot = _Mlp1EventSlot()
@@ -3623,6 +3687,7 @@ class PreparedLayer:
         self.cr_kv_gather_0 = self.cr_kv_gather_1 = None
         self.kv_comp_views3 = False
         self._kv_views3_op_0 = self._kv_views3_op_1 = None
+        self.attention_plane_gather = attention_plane_gather
         if replicated_attention is not None and not (
             (self.row_shard_dma and self.pipelined_attn in ("full", "mla_wo"))
             or (self.row_shard_roce and self.row_shard_attn)
@@ -4054,6 +4119,7 @@ class PreparedLayer:
             replicated_weights=attn_rep_weights,
             rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
             runtime_weights=bool(runtime_weights and self.row_shard_attention),
+            dynamic_weights=attention_plane_gather is not None,
             shard_rows=self.shard_rows if self.row_shard_attn else None,
             runtime=runtime if (self.row_shard_attn or (dcp_context is not None and self.row_shard_attention)) else None,
             coordinator=coordinator if (self.row_shard_attn or (dcp_context is not None and self.row_shard_attention)) else None,
@@ -4080,6 +4146,11 @@ class PreparedLayer:
             if self.attn_fused_mhc is not None:
                 self.attn_fused_mhc.dense_projection = self.attention.projections["qkv_a"]
         self.hot_map = getattr(weights.experts, "hot_map", None)
+        self._overlap_owner = None
+        self._schedule_handle = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
+        self._split_shared_after_route = False
+        self.has_image_mask = self.image_mask is not None
         device = s.attention.output.device
         dtype = s.attention.output.dtype
         if self.persistent_decode is not None:
@@ -4735,6 +4806,7 @@ class PreparedLayer:
                         accept_external_encoded=ffn_shared_encoded is not None,
                         stage_strided_external_a=bool(self._strided_ffn_a_requested and not shared_native_strided_a),
                     )
+                    self.shared_expert_schedule = self.concurrent_shared.schedule
             self.mlp_reduce = None
             if self.is_asym_row_shard:
                 rs_in_0 = (
@@ -4852,6 +4924,8 @@ class PreparedLayer:
             )
             self.ffn_compute_plans = ffn_compute_plans
             attn_parallel = list(self.attention.plans())
+            if self.attention_plane_gather is not None:
+                attn_parallel.extend(self.attention_plane_gather.plans())
             if getattr(self.attention_hc, "plan", None) is not None:
                 attn_parallel.append(self.attention_hc.plan)
             if self.attn_quantizer_plan is not None:
@@ -5657,14 +5731,9 @@ class PreparedLayer:
                 round_silu=False,
                 activation_mode="auto",
             )
-            self.concurrent_shared = None
-            self._split_shared_after_route = False
-            if (
-                mode in ("decode", "verify", "draft")
-                and s.ffn_hc.normalized.shape[0] <= 128
-                and workspace.overlap
-            ):
-                rows = s.ffn_hc.normalized.shape[0]
+            rows = s.ffn_hc.normalized.shape[0]
+            use_split_down = False
+            if mode in ("decode", "verify", "draft") and rows <= 128 and workspace.overlap:
                 use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
                 up_proj = getattr(self.shared, "up_projection", None)
                 sh1_out = getattr(up_proj, "out_features", 0)
@@ -5681,8 +5750,13 @@ class PreparedLayer:
                 # router_projection drains L2 before routed MoE evicts it
                 # while leaving 12 SMs free for _route_topk and dispatch;
                 # wider TP=3 SH1 (N=1536 -> 96 CTAs) launches after routing.
-                self._split_shared_after_route = bool(
-                    use_split_down and not is_sm121_subwave_sh1
+                self._split_shared_after_route = bool(use_split_down and not is_sm121_subwave_sh1)
+                default_defer = False if use_split_down else (rows <= 4 or rows > 64)
+                self.shared_expert_schedule = default_shared_expert_schedule(
+                    overlap=True,
+                    defer_launch=default_defer,
+                    split_down=use_split_down,
+                    split_after_route=self._split_shared_after_route,
                 )
                 decode_shared_stream = None
                 if use_split_down and device.type == "cuda" and torch.cuda.is_available():
@@ -5696,19 +5770,19 @@ class PreparedLayer:
                     decode_shared_stream = side_streams.side_stream(
                         cuda_dev, "ds41-decode-shared", low_priority=True
                     )
-                self.concurrent_shared = ConcurrentSharedExpert(
+                self._overlap_owner = ConcurrentSharedExpert(
                     self.shared,
                     parallel_plans=(self.router.plan, self.experts.plan),
                     session=session,
                     workspace=workspace,
-                    defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
+                    defer_launch=default_defer,
                     **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
                 )
             elif (
                 mode == "prefill"
                 and device.type == "cuda"
                 and prefill_pol.prefill_shared_overlap
-                and s.ffn_hc.normalized.shape[0] <= 128
+                and rows <= 128
                 and isinstance(workspace, ScratchArena)
                 and workspace.overlap
             ):
@@ -5725,7 +5799,8 @@ class PreparedLayer:
                     )
                     if p is not None
                 )
-                self.concurrent_shared = ConcurrentSharedExpert(
+                self.shared_expert_schedule = default_shared_expert_schedule(overlap=True, defer_launch=False)
+                self._overlap_owner = ConcurrentSharedExpert(
                     self.shared,
                     parallel_plans=m128_shared_parallel,
                     session=session,
@@ -5733,6 +5808,7 @@ class PreparedLayer:
                     defer_launch=False,
                     stream=side_streams.side_stream(device, "ds41-prefill-shared"),
                 )
+            self.concurrent_shared = self._overlap_owner
             if use_padded_dma:
                 self.mlp_reduce = PreparedAllReduce(
                     mlp_in, mlp_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_reduce"
@@ -5773,6 +5849,11 @@ class PreparedLayer:
                     name=name + ".post",
                 )
             )
+
+            if self._overlap_owner is not None and session_autotune_enabled(session):
+                self._register_shared_expert_schedule(
+                    session, weights.experts, reserve_sms=reserve_sms, split_down=use_split_down
+                )
 
         if self.attention_hc is not None:
             self.attention_hc.functional()
@@ -5843,15 +5924,134 @@ class PreparedLayer:
             self.router.functional(session=session)
         if self.experts is not None:
             self.experts.functional(session=session)
-        if self.concurrent_shared is None:
-            if self.shared is not None:
-                self.shared.functional(session=session)
-        else:
+        if self.shared is not None and (self.concurrent_shared is None or self._schedule_handle is not None):
+            self.shared.functional(session=session)
+        if self.concurrent_shared is not None:
             self.concurrent_shared.functional(session=session)
         if self.post is not None:
             self.post.functional()
-        self.has_image_mask = self.image_mask is not None
         register_finalizer(session, self.release_examples)
+
+    def _register_shared_expert_schedule(self, session, weights, *, reserve_sms, split_down):
+        is_offloaded = (
+            getattr(weights.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_tiered_routed_experts", False)
+            or self.hot_map is not None
+        )
+        if is_offloaded or getattr(self.experts, "prequantized_input", False):
+            return
+
+        scratch = self.scratch
+        source = scratch.ffn_hc.normalized
+        self._schedule_rows, self._schedule_hidden = source.shape
+        self._schedule_device = source.device
+        sh_intermediate = int(scratch.shared.intermediate.shape[-1])
+        signature = {
+            "recipe": "deepseek41",
+            "cls": "PreparedLayer",
+            "mode": self.mode,
+            "num_experts": int(scratch.router_logits.shape[-1]),
+            "top_k": int(scratch.router.ids.shape[-1]),
+            "routed_intermediate": int(getattr(weights.experts, "intermediate_size", sh_intermediate)),
+            "world_size": int(self.world_size),
+            "reserve_sms": 0 if reserve_sms is None else int(reserve_sms),
+            "split_mhc": self.split_mhc,
+            "has_image_mask": self.has_image_mask,
+            "has_num_valid_tokens": self.has_valid_tokens,
+            "shared_supports_residual": bool(getattr(self.shared, "supports_residual", False)),
+            "swiglu_limit": getattr(self.shared, "swiglu_limit", None),
+            "experts_format": weight_format_signature(weights.experts),
+            "shared_gate_up_format": weight_format_signature(getattr(weights.shared, "gate_up", None)),
+            "shared_down_format": weight_format_signature(getattr(weights.shared, "down", None)),
+            "router_dtype": str(getattr(weights.router, "dtype", None)),
+        }
+
+        initial_io = self._schedule_io()
+
+        def schedule_key(combine_output, prequant_mxfp8):
+            return make_shared_expert_schedule_key(
+                hidden=self._schedule_hidden,
+                sh_intermediate=sh_intermediate,
+                routed_signature={**signature, "combine_output": combine_output, "prequant_mxfp8": prequant_mxfp8},
+                rows=self._schedule_rows,
+                device=self._schedule_device,
+                split_down=split_down,
+            )
+
+        self._schedule_handle = register_shared_expert_schedule_target(
+            session,
+            key=schedule_key(*initial_io),
+            default_schedule=self.shared_expert_schedule,
+            make_trial=self._build_schedule_trial,
+            apply_schedule=self.apply_shared_expert_schedule,
+            plan_signature=self._schedule_plan_digest,
+        )
+        if self._schedule_handle is not None:
+            # Layer linking determines the epilogue. The finalized mHC producer determines the expert inputs.
+            def finalize_schedule_key():
+                final_io = self._schedule_io()
+                if self._schedule_handle is not None and final_io != initial_io:
+                    update_shared_expert_schedule_target_key(session, self._schedule_handle, key=schedule_key(*final_io))
+
+            register_finalizer(session, finalize_schedule_key)
+
+    def _schedule_io(self) -> tuple[bool, bool]:
+        combine_output = (
+            not self.defer_mlp_reduce
+            and not self.defer_ffn_sinkhorn
+            and self.steering is None
+            and not getattr(self.mlp_reduce, "fused_addend", False)
+            and self.full_pad_tokens == self.tokens
+        )
+        producer = self.ffn_fused_mhc if self.ffn_fused_mhc is not None else self.ffn_hc
+        return combine_output, self.split_mhc and producer.emit_mxfp8
+
+    def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="router",
+            router=self.router,
+            experts=self.experts,
+            shared=self.shared,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        runner = _DeepSeekMoEScheduleRunner(
+            self.router_projection, self.router, self.experts, self.shared, self._overlap_owner,
+            self.has_image_mask, self.has_valid_tokens,
+        )
+        image_mask = (
+            torch.zeros(self._schedule_rows, dtype=torch.bool, device=self._schedule_device)
+            if self.has_image_mask else None
+        )
+        combine_output, prequant_mxfp8 = self._schedule_io()
+        prequant = None
+        if prequant_mxfp8:
+            prequant = (
+                torch.empty((self._schedule_rows, self._schedule_hidden), dtype=torch.uint8, device=self._schedule_device),
+                torch.empty((self._schedule_rows, self._schedule_hidden // 32), dtype=torch.uint8, device=self._schedule_device),
+            )
+        return build_moe_schedule_trial(
+            runner,
+            tokens=self._schedule_rows,
+            hidden=self._schedule_hidden,
+            device=self._schedule_device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=self.has_valid_tokens,
+            signature_kind="prefill" if self.mode == "prefill" else "decode",
+            run_kwargs={"combine_output": combine_output, "image_mask": image_mask, "prequant": prequant},
+        )
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the shared branch and its routing dependency before compilation."""
+        bind_shared_expert_schedule(self, schedule)
+        self._split_shared_after_route = schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+        if self.concurrent_shared is not None:
+            self.shared = None
 
     def release_examples(self):
         self.prefill_shared_preinit_scatter = bool(
@@ -5898,7 +6098,8 @@ class PreparedLayer:
             and getattr(self.attention, "global_kv", None) is not None
         )
         self.scratch = self.metadata = self.image_mask = None
-        if self.concurrent_shared is not None:
+        # Kernel tuning releases declarations before the serial and overlap trials run.
+        if self.concurrent_shared is not None and self._schedule_handle is None:
             self.shared = None
 
     def __call__(
@@ -7093,6 +7294,8 @@ class PreparedLayer:
                     _kick_src_b(qb_anchor)
                 else:
                     _kick_src_b(dep_tensor)
+                if getattr(self, "attention_plane_gather", None) is not None:
+                    return {"q_b_weight": shard_inputs.weights["q_b_full"]}, {"output_weight": shard_inputs.weights["output_full"]}
                 qb_kw = {} if cur_weights is None else {"q_b_weight": cur_weights.q_b}
                 wo_kw = {} if cur_weights is None else {"output_weight": cur_weights.output}
                 return qb_kw, wo_kw
@@ -9905,6 +10108,16 @@ class PreparedLayer:
         dcp_recon_index=None,
     ):
         if getattr(self, "row_shard_dma", False):
+            if getattr(self, "attention_plane_gather", None) is not None:
+                if shard_inputs is None:
+                    raise ValueError("encoder weight gather requires shard inputs")
+                # A anchors a deferred B reduction. Completed halves are a pair
+                # of residuals or two four-tensor hyperconnection records.
+                dependencies = (incoming[0],)
+                if not self.pipelined_attn_hc and incoming[len(incoming) // 2] is not None:
+                    dependencies += (incoming[len(incoming) // 2],)
+                gathered = self.attention_plane_gather(dependencies=dependencies)
+                shard_inputs = replace(shard_inputs, weights=gathered)
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
                 incoming,
                 pre_mix,
@@ -10950,6 +11163,153 @@ def resolve_fused_feedback(
     )
 
 
+class _VocabEmbedding:
+    def __init__(self, lookup, reduce, first, rows, vocab):
+        self.lookup, self.reduce, self.first, self.rows, self.vocab = lookup, reduce, first, rows, vocab
+
+    def __call__(self, *, token_ids, num_rows=None):
+        local = token_ids - self.first
+        valid = (token_ids >= 0) & (token_ids < self.vocab)
+        owned = valid & (local >= 0) & (local < self.rows)
+        # Keep invalid live IDs invalid for the device lookup, even inside the padded final atom.
+        safe = torch.where(valid, local.clamp(0, self.rows - 1), -1)
+        values = self.lookup(token_ids=safe, num_rows=num_rows)
+        if self.reduce is None:
+            return values
+        return self.reduce(values.masked_fill_(~owned.view(-1, 1), 0))
+
+
+def prepare_token_embedding(weights, ids, output, *, runtime, coordinator, session, name, num_rows=None, examples=None):
+    sharded = getattr(weights, "shard_embed_tokens", False) and weights.shard.world_size > 1
+    if sharded and (runtime is None or runtime.world_size != weights.shard.world_size):
+        raise ValueError("sharded token embedding requires a matching TP reduction channel")
+    lookup = PreparedEmbedding(weights.embedding, ids, output, num_rows=num_rows, session=session,
+                               name=name).functional(session=session, dynamic_inputs=True)
+    rows = weights.embedding.shape[0]
+    if not sharded:
+        text = getattr(getattr(weights, "config", None), "text", None)
+        vocab = text.get("vocab_size") if isinstance(text, dict) else None
+        if vocab is not None and rows > vocab:
+            first = persistent_copy(torch.tensor([0], dtype=ids.dtype, device=ids.device))
+            record_numeric_tensor(first)
+            return _VocabEmbedding(lookup, None, first, rows, vocab)
+        return lookup
+    vocab = weights.config.text["vocab_size"]
+    reduced = declaration_tensor(examples, "embedding.reduce", output.shape, output.dtype, output.device)
+    reduce = collectives.PreparedChunkedAllReduce(
+        output, reduced, runtime=runtime, coordinator=coordinator, session=session,
+        name=name + ".reduce").functional(session=session)
+    # Compiled forwards are shared across ranks, so the offset must be a local device binding.
+    first = persistent_copy(torch.tensor([weights.shard.rank * rows], dtype=ids.dtype, device=ids.device))
+    record_numeric_tensor(first)
+    return _VocabEmbedding(lookup, reduce, first, rows, vocab)
+
+
+def _can_gather_encoder_attention(weights, decoder_start):
+    if (not decoder_start or len(weights.layers) < decoder_start
+            or len(row_shard_attention_encoder_layers(weights.config)) != decoder_start):
+        return False
+    layers = weights.layers[:decoder_start]
+    return is_gatherable_ds41_attention(layers) and all(
+        isinstance(layer.attention.get("sink"), torch.Tensor) for layer in layers
+    )
+
+
+def _require_encoder_attention_gather(weights):
+    if not _can_gather_encoder_attention(weights, weights.config.decoder_start):
+        raise ValueError("zero_rep_attention requires MXFP8 projections and sinks for every encoder layer")
+
+
+def build_dma_shard_attention_inputs(
+    decoder,
+    metadata,
+    indices,
+    *,
+    include_page_table: bool | None = None,
+    slice_page_table: bool = True,
+):
+    """Build rank-local DMA ShardAttentionInputs shared by eager, stem, and monolithic forwards."""
+    ra, rb = decoder.shard_rows_a, decoder.shard_rows_b
+    rank_slot = getattr(decoder, "_shard_rank", None)
+    if getattr(decoder, "is_asym_row_shard", False):
+        h_s = decoder.half_tokens
+        s0_s = decoder._rank_row_offset
+        st_s = decoder.shard_tokens
+
+        def _shard_pair(tensor, *, realized=False):
+            base = tensor if realized else torch.ops.flare.snapshot(tensor)
+            return base[s0_s : s0_s + st_s], base[h_s + s0_s : h_s + s0_s + st_s]
+
+    elif rank_slot is not None:
+        rank_h = rank_slot.handle
+        world_s = decoder.world_size
+        st_s = decoder.shard_tokens
+
+        def _shard_pair(tensor, *, realized=False):
+            base = tensor if realized else torch.ops.flare.snapshot(tensor)
+            v = base.view(2, world_s, st_s, *tensor.shape[1:])
+            return v[0].select(0, rank_h), v[1].select(0, rank_h)
+
+    else:
+
+        def _shard_pair(tensor, *, realized=False):
+            return torch.index_select(tensor, 0, ra), torch.index_select(tensor, 0, rb)
+
+    angles_realized = bool(getattr(indices, "angles_realized", False))
+    sh_angles = {
+        key: _shard_pair(val, realized=angles_realized)
+        for key, val in (indices.angles or {}).items()
+        if key[1] == 0
+    }
+    sh_idx_len = sh_comp_len = sh_pt = sh_req_ids = active_a = None
+    if 2 in indices.ratios:
+        from hyperflare_recipes.components.compressed_mla import (
+            supports_request_ids as _compressed_mla_supports_request_ids,
+        )
+
+        r2 = indices.ratios[2]
+        sh_idx_len = _shard_pair(r2.index_lengths, realized=True)
+        sh_comp_len = _shard_pair(r2.lengths, realized=True)
+        sh_req_ids = (
+            torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
+            torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
+        )
+        if include_page_table is None:
+            needs_req_pt = any(
+                getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
+                or getattr(getattr(layer, "attention", None), "use_request_page_table", False)
+                for layer in decoder.layers[: decoder.weights.config.decoder_start]
+            )
+            emit_pt = not _compressed_mla_supports_request_ids() or not needs_req_pt
+        else:
+            emit_pt = include_page_table
+        if emit_pt:
+            if slice_page_table:
+                pt_a = _slice_shard_page_table(metadata.token_page_table, decoder.shard_tokens, ra)
+                pt_b = (
+                    pt_a
+                    if pt_a.stride() == (0, 1)
+                    else _slice_shard_page_table(metadata.token_page_table, decoder.shard_tokens, rb)
+                )
+                sh_pt = (pt_a, pt_b)
+            else:
+                sh_pt = (
+                    torch.index_select(metadata.token_page_table, 0, ra),
+                    torch.index_select(metadata.token_page_table, 0, rb),
+                )
+        active_a = r2.lengths[: decoder.half_tokens].amax().view(1)
+    return ShardAttentionInputs(
+        window_indices=_shard_pair(indices.window_indices, realized=False),
+        window_lengths=_shard_pair(indices.window_lengths, realized=True),
+        angles=sh_angles,
+        index_lengths=sh_idx_len,
+        compressed_lengths=sh_comp_len,
+        page_table=sh_pt,
+        request_ids=sh_req_ids,
+        active_width_a=active_a,
+    )
+
+
 class PreparedDecoder:
     host_rows = None
     packing = None
@@ -10983,6 +11343,7 @@ class PreparedDecoder:
         examples=None,
         suffix_runtime=None,
         kv_runtime=None,
+        weight_runtime=None,
         encoder_only=False,
         row_shard_prefill=False,
         row_shard_attention=False,
@@ -11093,6 +11454,12 @@ class PreparedDecoder:
                 self.output_scratch = Scratch.allocate(128, *key[1:])
                 if examples is not None:
                     examples[key] = self.output_scratch
+        runtime_can_ar = runtime is not None and (
+            _dma_ar_max_bytes(runtime) > 0
+            if _is_dma_runtime(runtime)
+            else bool(getattr(runtime, "all_reduce_capable", True))
+        )
+        embed_runtime = runtime if runtime_can_ar else (suffix_runtime if suffix_runtime is not None else runtime)
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
         self.dfly2_indices = (
@@ -11304,6 +11671,9 @@ class PreparedDecoder:
         self.world_size = world
         self.half_tokens = encoder_tokens // 2
         rep_attn = getattr(weights, "replicated_attention", None)
+        gather_planes = bool(row_shard_attention and self.row_shard_dma and not roce_overlap and weight_runtime is not None)
+        if gather_planes:
+            _require_encoder_attention_gather(weights)
         has_r2_comp = bool(
             self.row_shard_dma
             and any("compressor" in layer.attention and ratios[i] == 2 for i, layer in enumerate(weights.layers[:decoder_start]))
@@ -11325,8 +11695,7 @@ class PreparedDecoder:
             attn_wv = getattr(scratch.attention, "window_values", None)
             self.row_shard_attention = (
                 bool(row_shard_attention)
-                and rep_attn is not None
-                and all(i in rep_attn for i in range(decoder_start))
+                and (gather_planes or (rep_attn is not None and all(i in rep_attn for i in range(decoder_start))))
                 and attn_wv is not None
                 and PreparedGatherShards.fits(
                     runtime, attn_wv[:base_st], attn_wv[: self.half_tokens]
@@ -11442,14 +11811,13 @@ class PreparedDecoder:
                 weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
             )
         if self.host_rows is None:
-            self.embedding = PreparedEmbedding(
-                weights.embedding,
-                self.safe_tokens,
-                scratch.embedding,
-                num_rows=metadata.live_counts[:1],
-                session=session,
-                name=name + ".embedding",
-            ).functional(session=session, dynamic_inputs=True)
+            # The prefill DMA channel can be reduce-scatter only. The suffix channel
+            # supports full reductions, chunked to its decode capacity.
+            self.embedding = prepare_token_embedding(
+                weights, self.safe_tokens, scratch.embedding, runtime=embed_runtime,
+                coordinator=coordinator, num_rows=metadata.live_counts[:1], session=session,
+                name=name + ".embedding", examples=examples,
+            )
 
         rep_has_full = (
             rep_attn is not None
@@ -11476,6 +11844,7 @@ class PreparedDecoder:
             raise ValueError("replicated_attention is missing q_b_full/output_full while zero_rep_attention=False")
         self.zero_rep_attention = (
             self.row_shard_attention
+            and not gather_planes
             and is_gatherable_ds41_attention(weights.layers[:decoder_start])
             and (rep_sink_only or mem_pol.zero_rep_attention)
         )
@@ -11737,8 +12106,15 @@ class PreparedDecoder:
                 else None
             )
             layer_rep_attn = None
+            layer_gather = None
             if self.row_shard_attention and layer_row_shard_dma and pipelined_attn in ("full", "mla_wo"):
-                if self.zero_rep_attention:
+                if gather_planes:
+                    layer_gather = PreparedAttentionGather(
+                        layer.attention, weights.config.text["o_groups"], runtime=weight_runtime, session=session,
+                        coordinator=coordinator, name=f"{name}.layer{index}.attention.gather", examples=examples,
+                    )
+                    layer_rep_attn = layer_gather.template(examples)
+                elif self.zero_rep_attention:
                     layer_rep_attn = {
                         **attn_template,
                         "sink_full": weights.replicated_attention[index]["sink_full"],
@@ -11895,6 +12271,7 @@ class PreparedDecoder:
                 row_shard_roce=layer_row_shard_roce,
                 row_shard_attn=layer_row_shard_roce_attn,
                 shard_rows=shared_shard_rows if (layer_row_shard_dma or layer_row_shard_roce) else None,
+                attention_plane_gather=layer_gather,
                 replicated_attention=layer_rep_attn,
                 rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
                 rank_row_offsets=self.rank_row_offsets if self.is_asym_row_shard else None,
@@ -11961,6 +12338,9 @@ class PreparedDecoder:
                     if cr is not None
                 )
                 for prev_plan in prev_plans:
+                    if layer_gather is not None:
+                        for plan in layer_gather.plans():
+                            workspace.register_parallel(prev_plan, plan)
                     if prepared_layer.engram is not None and getattr(prepared_layer.engram, "mix_plan", None) is not None:
                         workspace.register_parallel(prev_plan, prepared_layer.engram.mix_plan)
                     if prepared_layer.engram is not None and getattr(prepared_layer.engram, "projection_half", None) is not None:
@@ -12565,6 +12945,7 @@ class PreparedDecoder:
             rt is not None
             and self.mode in ("decode", "verify")
             and getattr(rt, "supports_early_embed_prefetch", False)
+            and getattr(self.weights, "replicated_embedding", True)
             and emb_weight is not None
         )
 
@@ -12600,11 +12981,11 @@ class PreparedDecoder:
 
     def _embed_incoming(self, metadata, *, offload_runtime=None, draft_ctx=None, draft_surv=None, skip_embed_prefetch=False):
         dev = metadata.token_ids.device
-        tokens = (
-            metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
-            if self.vision is not None
-            else metadata.token_ids
-        )
+        tokens = metadata.token_ids
+        if self.vision is not None:
+            vocab = (self.weights.config.text["vocab_size"] if getattr(self.weights, "shard_embed_tokens", False)
+                     else self.weights.embedding.shape[0])
+            tokens = tokens.clamp(0, vocab - 1)
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
             if getattr(self, "shard_host_rows", False) and self.host_rows is not None:
@@ -12793,71 +13174,7 @@ class PreparedDecoder:
             incoming = (residual,)
         shard_inputs = None
         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
-            ra, rb = self.shard_rows_a, self.shard_rows_b
-            rank_slot = getattr(self, "_shard_rank", None)
-            if getattr(self, "is_asym_row_shard", False):
-                h_s = self.half_tokens
-                s0_s = self._rank_row_offset
-                st_s = self.shard_tokens
-
-                def _shard_pair(tensor, *, realized=False):
-                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
-                    return base[s0_s : s0_s + st_s], base[h_s + s0_s : h_s + s0_s + st_s]
-
-            elif rank_slot is not None:
-                rank_h = rank_slot.handle
-                world_s = self.world_size
-                st_s = self.shard_tokens
-
-                def _shard_pair(tensor, *, realized=False):
-                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
-                    v = base.view(2, world_s, st_s, *tensor.shape[1:])
-                    return v[0].select(0, rank_h), v[1].select(0, rank_h)
-
-            else:
-
-                def _shard_pair(tensor, *, realized=False):
-                    return torch.index_select(tensor, 0, ra), torch.index_select(tensor, 0, rb)
-
-            angles_realized = bool(getattr(indices, "angles_realized", False))
-            sh_angles = {key: _shard_pair(val, realized=angles_realized) for key, val in (indices.angles or {}).items() if key[1] == 0}
-            sh_idx_len = sh_comp_len = sh_pt = sh_req_ids = active_a = None
-            if 2 in indices.ratios:
-                from hyperflare_recipes.components.compressed_mla import (
-                    supports_request_ids as _compressed_mla_supports_request_ids,
-                )
-
-                r2 = indices.ratios[2]
-                sh_idx_len = _shard_pair(r2.index_lengths, realized=True)
-                sh_comp_len = _shard_pair(r2.lengths, realized=True)
-                sh_req_ids = (
-                    torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
-                    torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
-                )
-                needs_req_pt = any(
-                    getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
-                    or getattr(getattr(layer, "attention", None), "use_request_page_table", False)
-                    for layer in self.layers[: self.weights.config.decoder_start]
-                )
-                if not _compressed_mla_supports_request_ids() or not needs_req_pt:
-                    pt_a = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, ra)
-                    pt_b = (
-                        pt_a
-                        if pt_a.stride() == (0, 1)
-                        else _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, rb)
-                    )
-                    sh_pt = (pt_a, pt_b)
-                active_a = r2.lengths[: self.half_tokens].amax().view(1)
-            shard_inputs = ShardAttentionInputs(
-                window_indices=_shard_pair(indices.window_indices, realized=False),
-                window_lengths=_shard_pair(indices.window_lengths, realized=True),
-                angles=sh_angles,
-                index_lengths=sh_idx_len,
-                compressed_lengths=sh_comp_len,
-                page_table=sh_pt,
-                request_ids=sh_req_ids,
-                active_width_a=active_a,
-            )
+            shard_inputs = build_dma_shard_attention_inputs(self, metadata, indices)
         elif getattr(self, "row_shard_roce_attn", False) and isinstance(indices, AttentionGeometry):
             rs = self.shard_rows
             decoder_start_r = self.weights.config.decoder_start

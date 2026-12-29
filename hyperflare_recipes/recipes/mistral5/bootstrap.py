@@ -93,6 +93,7 @@ from ignition.components.sampling import (
 from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
@@ -163,7 +164,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    annotate_mistral5_weights,
+    inspect_mistral5_checkpoint,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -520,6 +526,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dense_quantization(self) -> str | None:
+        return self.parameters.dense_quantization.dense_quantization
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -654,6 +664,10 @@ class PreparationConfig(BasePreparationConfig):
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
+        if self.dense_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"dense_quantization must be None or 'mxfp8', got {self.dense_quantization!r}"
             )
         if self.lm_head_quantization not in (None, "bf12"):
             raise ValueError(
@@ -2798,6 +2812,9 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dense_quantization is not None:
+        tuning_payload["dense_quantization"] = config.dense_quantization
+        forward_namespace["dense_quantization"] = config.dense_quantization
     if config.packed_prefill:
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
@@ -3023,6 +3040,7 @@ def prepare_rank(
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
+                dense_quantization=config.dense_quantization,
                 lm_head_quantization=config.lm_head_quantization,
                 expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,
@@ -4220,6 +4238,12 @@ def _prepare_rank_body(
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
+    annotate_mistral5_weights(
+        weights,
+        vision=vision_weights,
+        lcm_shards=core_snapshot.current_lcm_shards(),
+        shares_resident_slabs=bool(tiered is not None and tiered.shares_resident_slabs),
+    )
     rebuild_weights = declare_weights(
         weight_roots,
         components=weight_components,

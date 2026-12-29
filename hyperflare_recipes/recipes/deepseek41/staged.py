@@ -90,6 +90,7 @@ from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from hyperflare_recipes.components.weight_gather import BOUND_NEXT_LAYER
 from .attention import AttentionGeometry, AttentionIndices, CompressionGeometry, ShardAttentionInputs
+from .bootstrap import FORWARD_NAMESPACE_KEYS
 from .decoder import (
     _PacedPendingMlpB,
     _collapse_and_normalize,
@@ -104,7 +105,7 @@ from .tp3_policy import DeepSeek41TP3Policy
 
 
 DEFAULT_ROW_SHARD_MAX_TOKENS = 6144
-_ALL_NS_EXCLUDE = ("steering", "tiered_moe_offload", "tiered_moe_weights")
+_ALL_NS_EXCLUDE = (*FORWARD_NAMESPACE_KEYS, "tiered_moe_offload", "tiered_moe_weights")
 
 
 def _short_sig_tag(signature_tuple) -> str:
@@ -1078,6 +1079,7 @@ def _engram_obj_sig(eng) -> tuple:
         bool(getattr(eng, "use_engram_quad_quant", False)),
         bool(getattr(eng, "supports_fused_post_mix_half", False)),
         int(getattr(eng, "proj_stream_k", 1)),
+        int(getattr(eng, "chunk_rows", 0)),
     )
 
 
@@ -1117,6 +1119,7 @@ def _layer_structural_signature(
         None if shared is None else type(shared).__name__,
         bool(getattr(shared, "supports_residual", False)),
         getattr(layer, "concurrent_shared", None) is not None,
+        getattr(layer, "shared_expert_schedule", None),
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
         bool(getattr(layer, "prefill_reuse_w1_scales", False)),
@@ -1212,6 +1215,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "persistent_incoming", False)),
         _persistent_decode_sig(getattr(layer, "persistent_decode", None)),
         _attention_sig(getattr(layer, "attention", None)),
+        *((layer.attention_plane_gather.layout,) if getattr(layer, "attention_plane_gather", None) is not None else ()),
         experts_sig,
         bool(is_aux),
         bool(is_deferred_aux),
@@ -5695,65 +5699,11 @@ class _RowShardStemStage:
 
         shard_inputs = None
         if getattr(decoder, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
-            ra, rb = decoder.shard_rows_a, decoder.shard_rows_b
-            rank_slot = getattr(decoder, "_shard_rank", None)
-            if getattr(decoder, "is_asym_row_shard", False):
-                h_s = decoder.half_tokens
-                s0_s = decoder._rank_row_offset
-                st_s = decoder.shard_tokens
+            from .decoder import build_dma_shard_attention_inputs
 
-                def _shard_pair(tensor, *, realized=False):
-                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
-                    return base[s0_s : s0_s + st_s], base[h_s + s0_s : h_s + s0_s + st_s]
-
-            elif rank_slot is not None:
-                rank_h = rank_slot.handle
-                world_s = decoder.world_size
-                st_s = decoder.shard_tokens
-
-                def _shard_pair(tensor, *, realized=False):
-                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
-                    v = base.view(2, world_s, st_s, *tensor.shape[1:])
-                    return v[0].select(0, rank_h), v[1].select(0, rank_h)
-
-            else:
-                def _shard_pair(tensor, *, realized=False):
-                    return torch.index_select(tensor, 0, ra), torch.index_select(tensor, 0, rb)
-
-            angles_realized = bool(getattr(indices, "angles_realized", False))
-            sh_angles = {
-                key: _shard_pair(val, realized=angles_realized)
-                for key, val in (indices.angles or {}).items()
-                if key[1] == 0
-            }
-            sh_idx_len = sh_comp_len = sh_pt = sh_req_ids = active_a = None
-            if 2 in indices.ratios:
-                from hyperflare_recipes.components.compressed_mla import (
-                    supports_request_ids as _compressed_mla_supports_request_ids,
-                )
-
-                r2 = indices.ratios[2]
-                sh_idx_len = _shard_pair(r2.index_lengths, realized=True)
-                sh_comp_len = _shard_pair(r2.lengths, realized=True)
-                sh_req_ids = (
-                    torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
-                    torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
-                )
-                if not _compressed_mla_supports_request_ids():
-                    sh_pt = (
-                        torch.index_select(metadata.token_page_table, 0, ra),
-                        torch.index_select(metadata.token_page_table, 0, rb),
-                    )
-                active_a = r2.lengths[: decoder.half_tokens].amax().view(1)
-            shard_inputs = ShardAttentionInputs(
-                window_indices=_shard_pair(indices.window_indices, realized=False),
-                window_lengths=_shard_pair(indices.window_lengths, realized=True),
-                angles=sh_angles,
-                index_lengths=sh_idx_len,
-                compressed_lengths=sh_comp_len,
-                page_table=sh_pt,
-                request_ids=sh_req_ids,
-                active_width_a=active_a,
+            include_pt = None if self.shard_layout is None else self.shard_layout.has_page_table
+            shard_inputs = build_dma_shard_attention_inputs(
+                decoder, metadata, indices, include_page_table=include_pt, slice_page_table=False
             )
 
         deferred_src_b = None
@@ -6581,6 +6531,11 @@ class _RowShardMonolithicEncoderBoundaryStage:
             cur_pending_w = start_l0(0, [source_metadata.token_ids], channel_token=weight_channel_token)
         incoming, pre_mix = _unpack_embed_incoming(decoder, source_metadata)
         indices = decoder.window_metadata(source_metadata)
+        shard_inputs = None
+        if getattr(decoder, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
+            from .decoder import build_dma_shard_attention_inputs
+
+            shard_inputs = build_dma_shard_attention_inputs(decoder, source_metadata, indices)
         has_image_mask = any(layer.has_image_mask for layer in decoder.layers)
         image_mask = torch.ops.flare.snapshot(source_metadata.token_ids >= 129280) if has_image_mask else None
         selection = ((None, None), None, None) if getattr(decoder, "row_shard_attention", False) else (None, None, None)
@@ -6613,6 +6568,8 @@ class _RowShardMonolithicEncoderBoundaryStage:
                 else:
                     engram_projected = torch.cat(st["chunks"], dim=0).view(incoming[0].shape[0], 25600)
             layer_kw: dict[str, object] = {}
+            if shard_inputs is not None:
+                layer_kw["shard_inputs"] = shard_inputs
             if index in decoder.ffn_engram_overlaps:
                 layer_kw["ffn_engram_overlaps"] = tuple(
                     (prep, cr_p, bound, engram_states[c], use_g)

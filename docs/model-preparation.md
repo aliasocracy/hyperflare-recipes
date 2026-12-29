@@ -179,7 +179,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   sharing automatically packs 2-tensor logical FP4 expert atoms while keeping
   per-TP CSF scales resident. `mistral5` explicitly rejects combining
   `--expert-scale-compression csf` with `--enable-offload` or
-  `--offload-extents-dir`.
+  `--offload-extents-dir`. Multi-TP `mistral5` exports (`--tp N1,N2,...`)
+  annotate text, MTP, Pixtral vision, and resident W4A8 QMMA routed-expert
+  tensors with LCM weight-partition descriptors (leaving packed routed-expert
+  buffers `Opaque` when resident slab sharing is active through
+  `--enable-offload` or `--offload-extents-dir`, or when
+  `--expert-scale-compression csf` is enabled).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
@@ -216,9 +221,9 @@ architecture, quirks, and qualification status):
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-2b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / Y (prefill) | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_08b` (`qwen3.5-0.8b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / N | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
-| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`) | 1*, 2*, 3, 4*, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--dcp`, `--dcp-degree`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
+| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`) | 1*, 2*, 3, 4*, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--trellismx-duo-layout`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--dcp`, `--dcp-degree`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
-| [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--draft-projection-quantization`, `--no-context-parallel` |
+| [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`, `glm-5.3-flash-trellismx`, `glm-5.3-flash-trellismx-2375-qec`) | 1, 2, 4 (FP4/NVFP4); 4 (TrellisMX v1); 2, 4 (2375-QEC) | 1,048,576 (256) | 32 / 4096 / 5 rect (128, `mtp`/`dflash2`) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--online-mxfp8`, `--draft-*-quantization`, `--no-context-parallel` |
 | [GLM 5.4](models/glm54.md) | `glm54` (`glm-5.4-nvfp4`) | 4, 8 | 1,048,576 (64) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--language-model-only`, `--paged-swa`, `--compress-expert-scales`, `--host-embedding`, `--draft-*-quantization`, `--native-dense-activations` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi31` (`kimi-k3.1-pro`) | 8, 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dflash2`) | Y / Y / Y | `--enable-offload`, `--dcp-size`, `--row-shard-prefill`, `--online-mxfp8`, `--online-mxfp8-scope`, `--draft-*-quantization` |
@@ -234,7 +239,7 @@ architecture, quirks, and qualification status):
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations`, `--steering-sidecar` |
 | [Ergo](models/ergo.md) | `ergo_parallax` (`ergo-parallax`) | 1 | 1,048,576 (128) | 8 / 4096 / 7 packed (64, b=64) | N / Y / N | SM103 GB300 single-GPU Parallax (`--sm103-split-tier`, `--sm103-config`, `--sm103-split-scale-max-clamp-delta`, `--sm103-split-scale-max-clamped-scales`, `--native-dense-activations`) |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (E2B/E4B/26B/31B) / Y / N | `--packed-prefill`, `--mixed-prefill`, `--language-model-only`, `--native-dense-activations` |
-| [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 | 1,048,576 (128) | 4 / 2048 / 7 packed (64, b=16, `dflash2`) | Y / Y / N | `--kv-cache-dtype`, `--language-model-only`, `--native-dense-activations`, `--online-mxfp8`, `--steering-sidecar` |
+| [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 | 1,048,576 (128) | 4 / 2048 / 7 packed (64, b=16, `dflash2`) | Y / Y / N | `--draft-head-quantization`, `--kv-cache-dtype`, `--language-model-only`, `--native-dense-activations`, `--online-mxfp8`, `--steering-sidecar` |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
 | [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`, `nemochonk-flash-pruned-mxfp4`, `mistral5-flash-pruned-mxfp4`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash); 4 (Pruned Flash; 1, 2, 4 SM103) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--packed-prefill`, `--mixed-prefill`, `--enable-offload`, `--expert-scale-compression`, `--gdp-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
 | [Dots.OCR](models/dots_ocr.md) | `dots_ocr` (`dots-ocr`) | 1 | 16,384 (128) | 32 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--language-model-only`, `--image-concurrency`, `--native-dense-activations` |

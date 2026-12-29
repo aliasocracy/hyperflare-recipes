@@ -351,7 +351,7 @@ class DraftScratch:
         return ()
 
 
-def _draft_templates(config, shard, scratch, device, *, examples=None):
+def _draft_templates(config, shard, scratch, device, *, examples=None, kv_dtype=torch.float8_e4m3fn):
     attention, text = config.attention, config.text
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
     coefficients_width = conv_channels(config)
@@ -374,8 +374,8 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
         attended=empty("attended", (tokens, heads, attention.value_dim)),
         partial=empty("partial", (tokens, hidden)),
         output=empty("output", (tokens, hidden)),
-        window_key=empty("window_key", (pages, PAGE_TOKENS, kv_heads, attention.key_dim), torch.float8_e4m3fn),
-        window_value=empty("window_value", (pages, PAGE_TOKENS, kv_heads, attention.value_dim), torch.float8_e4m3fn),
+        window_key=empty("window_key", (pages, PAGE_TOKENS, kv_heads, attention.key_dim), kv_dtype),
+        window_value=empty("window_value", (pages, PAGE_TOKENS, kv_heads, attention.value_dim), kv_dtype),
         mlp=SimpleNamespace(
             gate_up=empty("mlp.gate_up", (tokens, 2 * text["intermediate_size"] // shard.world_size)),
             intermediate=empty("mlp.intermediate", (tokens, text["intermediate_size"] // shard.world_size)),
@@ -494,7 +494,7 @@ class PreparedDraft:
                  coordinator, session, name, workspace, embedding, head,
                  output_multiplier, final_logit_softcapping, examples=None,
                  convolution_runtime=None, templates=None, attention_factory=DraftAttention,
-                 shortlist_only=False, shortlist_runtime=None,
+                 shortlist_only=False, shortlist_runtime=None, shortlist_top_k=None,
                  logit_slice: tuple[int, int] | None = None,
                  selector_softcap_mode="before_correction", valid_vocabulary=None,
                  embedding_norm_weight=None, head_activation_mode="a16"):
@@ -526,8 +526,16 @@ class PreparedDraft:
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
         self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
-        s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
-             if templates is None else templates)
+        if templates is None:
+            kv_dtype = (
+                pool.reserved_region("draft0.key").dtype
+                if (pool is not None and weights.draft.layers)
+                else torch.float8_e4m3fn
+            )
+            s = _draft_templates(weights.config.draft, weights.shard, scratch, embedding.device,
+                                 examples=examples, kv_dtype=kv_dtype)
+        else:
+            s = templates
         self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
             runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
@@ -541,7 +549,7 @@ class PreparedDraft:
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=scratch.block_size,
                 group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
-                coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
+                coordinator=coordinator, workspace=workspace) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
                 operation.functional(session=session)
             attention_kwargs = {"inverse": shared_inverse} if shared_inverse is not None else {}
@@ -562,9 +570,15 @@ class PreparedDraft:
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
                 _norm(layer.post_attention_norm, c.text["rms_norm_eps"]), conv["mlp_conv"], mlp, reduction))
         self.norm = _norm(weights.draft.norm, c.text["rms_norm_eps"])
+        from hyperflare_recipes.components.draft_sampling import DRAFT_CANDIDATES
+
         self.embedding_norm = (None if embedding_norm_weight is None
                                else _norm(embedding_norm_weight, c.text["rms_norm_eps"]))
-        self.top_k = c.text["dflash_config"]["selector_top_k"]
+        self.top_k = c.text["dflash_config"]["selector_top_k"] if shortlist_top_k is None else int(shortlist_top_k)
+        if not 1 <= self.top_k <= DRAFT_CANDIDATES:
+            raise ValueError(
+                f"DFlash2 shortlist top_k must be in [1, {DRAFT_CANDIDATES}], got {self.top_k}"
+            )
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
         head_hidden = s.hidden[:head_rows]
@@ -597,9 +611,11 @@ class PreparedDraft:
             self.shortlist_cols = 0
             self.shortlist_gather = None
         post_softcap = final_logit_softcapping if selector_softcap_mode == "after_correction" else None
+        selector_kwargs = {"workspace": workspace} if workspace is not None else {}
         self.selector = PreparedCandidateSelector(head_hidden.view(rows, output_positions, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
-            name=name + ".selector", post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
+            name=name + ".selector", **selector_kwargs,
+            post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
         self.block_size = scratch.block_size
         self.hidden_size = scratch.hidden_size
         self.vocabulary_size = valid_vocab

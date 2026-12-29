@@ -22,11 +22,12 @@ def _target_decoder(weights, tables, scratch, metadata, pool, *, compact_logits:
 class SpeculativePreparation(DFlash2Preparation):
     def __init__(self, weights, pool, requests, inputs, scratch, *, embedding_runtime, **kwargs):
         top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
+        draft_head = weights.head if getattr(weights, "draft_head", None) is None else weights.draft_head
         super().__init__(
             weights, pool, requests, inputs, scratch,
             decoder=partial(_target_decoder, embedding_runtime=embedding_runtime),
             embedding=weights.embedding,
-            head=weights.head,
+            head=draft_head,
             page_tokens=PAGE_TOKENS,
             gather_runtime=embedding_runtime,
             shortlist_runtime=embedding_runtime,
@@ -37,7 +38,7 @@ class SpeculativePreparation(DFlash2Preparation):
             shortlist_only=True,
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
-            head_activation_mode=projection_activation_mode(weights.head),
+            head_activation_mode=projection_activation_mode(draft_head),
             convolution_runtime=embedding_runtime,
             **kwargs,
         )

@@ -287,7 +287,8 @@ class DecoderScratch:
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
                  geometry: QwenGeometry = QWEN38_GEOMETRY,
-                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False):
+                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False,
+                 buffers=None):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -303,6 +304,8 @@ class DecoderScratch:
             hyperconnection_lowrank = g.hc_lowrank
 
         def zeros(*shape):
+            if buffers is not None:
+                return buffers.zeros(shape, torch.bfloat16)
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
         embedding = zeros(tokens, g.hidden_size)
         residual = zeros(tokens, g.residual_width)
@@ -311,25 +314,27 @@ class DecoderScratch:
         local_logits = zeros(sample_rows, g.vocab_size // world_size) if world_size > 1 else None
         block_input, block_output = zeros(tokens, g.hidden_size), zeros(tokens, g.hidden_size)
         projected = zeros(tokens, (hyperconnection_lowrank + 4 + 15) // 16 * 16)
-        ple = PLEScratch.allocate(tokens, device, hidden_size=g.hidden_size)
+        ple = PLEScratch.allocate(tokens, device, hidden_size=g.hidden_size, buffers=buffers)
         gdn = GDNScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
             hidden_size=g.hidden_size, key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
-            pack_ba=pack_gdn_ba,
+            pack_ba=pack_gdn_ba, buffers=buffers,
         )
         qsa = QSAScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
             q_heads=g.num_attention_heads, kv_heads=g.num_key_value_heads, hidden_size=g.hidden_size,
+            buffers=buffers,
         )
         moe = QwenMoeScratch.allocate(
             tokens, device, intermediate=g.moe_intermediate_size // world_size,
             output=block_output, hidden_size=g.hidden_size,
             num_experts=g.num_experts, top_k=g.num_experts_per_tok,
-            pack_router_and_gate=pack_router_and_gate,
+            pack_router_and_gate=pack_router_and_gate, buffers=buffers,
         )
         hc = HyperconnectionScratch.allocate(
             tokens, device, projected=projected, block_input=block_input,
             lowrank=hyperconnection_lowrank, hidden_size=g.hidden_size, full_lowrank=g.hc_lowrank,
+            buffers=buffers,
         )
         return cls(embedding, residual, hidden, sample_hidden, logits, hc, gdn, qsa, ple, moe, local_logits)
 

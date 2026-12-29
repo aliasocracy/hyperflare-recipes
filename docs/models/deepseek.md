@@ -116,10 +116,33 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     for text serving at TP4 on single-host SM120 PCIe (including direct-view
     aliasing); SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored prefill
     remain open in [docs/TODO.txt](../TODO.txt).
+  - `--shard-embed-tokens` (target-weight scope): partitions the GPU token
+    embedding table by vocabulary row on SM120 and SM121. The target and
+    drafter reduce lookup results across ranks. Device shards take precedence
+    over automatic host placement of the token table, without changing vision,
+    Markov or Engram placement. Unified exports pad the vocabulary to a common
+    multiple of the TP widths. Changing this layout requires a fresh weight
+    export. SM103 rejects the option.
+  - `--zero-rep-attention` (deployment scope): requires `--row-shard-attention`,
+    stream overlap, and at least one eligible single-host PCIe DMA row-sharded
+    prefill capacity. Eligible DMA prefill layers gather MXFP8 projections and
+    FP32 sinks from decode shards once for both halves. Without this flag,
+    automatic TP3 projection gathering retains the replicated sinks. Unified
+    exports strip the flag from offloaded entries. Both flags default to off;
+    multi-GPU qualification is tracked in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
+    deployments by projecting Engram locally in chunks of up to 512 rows.
+    Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
+    requires offload; TP2 permits resident or offloaded experts. Unified exports
+    require LCM=2. Omit `--row-shard-prefill`, `--row-shard-attention`, and
+    `--speculative-method dfly2`. Choose a prefill chunk size of at most 512
+    tokens or a multiple of 512. Export and native serving qualification on
+    96 GiB SM120 GPUs (TP2 resident with and without DCP=2, and TP1 and TP2
+    offload) is tracked in [docs/TODO.txt](../TODO.txt).
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on

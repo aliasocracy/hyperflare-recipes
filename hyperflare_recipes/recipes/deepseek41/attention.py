@@ -377,6 +377,7 @@ class ShardAttentionInputs:
     request_ids: tuple[torch.Tensor, torch.Tensor] | None = None
     active_width_a: torch.Tensor | None = None
     requests: torch.Tensor | None = None
+    weights: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -3013,6 +3014,7 @@ class PreparedAttention:
     mla_fused_q_rope = False
     mla_fuses_mxfp8_wo = False
     fused_mxfp8_wo = False
+    dynamic_weights = False
     split_swa_h24 = False
     use_request_page_table = False
     external_tail = False
@@ -3067,12 +3069,15 @@ class PreparedAttention:
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
                  external_tail=False, staged_rebase_window=None,
-                 dcp_context=None, dcp_gather_slot: int = 0):
+                 dcp_context=None, dcp_gather_slot: int = 0, dynamic_weights=False):
+        self.dynamic_weights = dynamic_weights
+        if dynamic_weights and shard_tokens is None:
+            raise ValueError("gathered weights require row-sharded DMA attention")
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
         self.dfly_target_layer = dfly_target_layer
-        self.runtime_weights = bool(runtime_weights)
+        self.runtime_weights = bool(runtime_weights or dynamic_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
 
@@ -4255,7 +4260,7 @@ class PreparedAttention:
             self.q_b_fused_rope = register_tc_gemv_rope(
                 q_b.plan, head_dim=512, rope_dim=64
             )
-        if (not self.q_b_fused_rope and not self.mla_fused_q_rope
+        if (not self.dynamic_weights and not self.q_b_fused_rope and not self.mla_fused_q_rope
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)):
             self.q_b_dense_rope = register_dense_gemm_rope(
@@ -4365,6 +4370,8 @@ class PreparedAttention:
         return tuple(plan for plan in result if plan is not None)
 
     def release_examples(self):
+        if self.dynamic_weights:
+            self.attention.sink = None
         self.scratch = self.metadata = self.replay_start = self.window_cache = None
         self.window_slots = self.window_indices = self.window_lengths = None
         self.lengths = self.active_width = self.index_lengths = self.page_table = None
@@ -4742,8 +4749,10 @@ class PreparedAttention:
         return win_idx, win_len, idx_sel, idx_len, pt_sh, req_sh
 
     def _run_mla_block(self, query_block, win_idx, win_len, *, idx_sel, idx_len, pt_sh, req_sh,
-                       window_cache, layer_angles, positions=None, indexed=None):
-        idx_kw = {} if indexed is None else {"indexed": indexed}
+                       window_cache, layer_angles, positions=None, indexed=None, sink=None):
+        overrides = {} if indexed is None else {"indexed": indexed}
+        if sink is not None:
+            overrides["sink"] = sink
         if getattr(self, "fused_mxfp8_wo", False):
             pos = self.token_offsets[: query_block.shape[0]] if positions is None else positions
             return self.attention(
@@ -4754,7 +4763,7 @@ class PreparedAttention:
                 window=window_cache,
                 positions=pos,
                 cos_sin_cache=layer_angles,
-                **idx_kw,
+                **overrides,
             )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
             wo_scratch = self.output_projection.allocate_scratch(query_block.device)
@@ -4764,7 +4773,7 @@ class PreparedAttention:
                 indexed_lengths=idx_len,
                 page_table=pt_sh,
                 window=window_cache,
-                **idx_kw,
+                **overrides,
                 **({"request_ids": req_sh} if req_sh is not None else {}),
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 wo_scratch=wo_scratch,
@@ -4777,7 +4786,7 @@ class PreparedAttention:
             indexed_lengths=idx_len,
             page_table=pt_sh,
             window=window_cache,
-            **idx_kw,
+            **overrides,
             **({"request_ids": req_sh} if req_sh is not None else {}),
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
@@ -4907,6 +4916,7 @@ class PreparedAttention:
         half_idx=None,
         row_slice=None,
         extra_deps=(),
+        sink=None,
     ):
         """Run tiled Sender-Push NVFP4 KV gather + PreparedCompressedMLA for large prefill chunks."""
         rows = int(query_block.shape[0])
@@ -4922,6 +4932,7 @@ class PreparedAttention:
                 else None
             )
             rank_idx = self.dcp_shards.index
+            sink_kw = {} if sink is None else {"sink": sink}
             group_ranks = getattr(self.dcp_shards, "group_ranks", None)
             world = self.dcp_degree
             tp_world = len(self._dcp_rank_offsets) if self._dcp_rank_offsets else world
@@ -4977,6 +4988,7 @@ class PreparedAttention:
                     indexed_lengths=idx_len[t : t + tile],
                     page_table=None,
                     window=window_cache,
+                    **sink_kw,
                     **({"q_angles": layer_angles[t : t + tile]} if self.mla_fused_q_rope else {}),
                 )
                 out[t : t + tile].copy_(tile_out)
@@ -5039,15 +5051,16 @@ class PreparedAttention:
         win_idx, win_len, idx_sel, idx_len, pt_sh, req_sh = self._resolve_shard_mla_inputs(
             metadata, selection, indices=indices, half_idx=half_idx, shard_rows=shard_rows, shard_inputs=shard_inputs,
         )
+        if self.dcp_prefill_recon and dcp_recon_kv is None:
+            raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
+        sink = shard_inputs.weights["sink_full"] if self.dynamic_weights else None
         if self.dcp_prefill_recon:
-            if dcp_recon_kv is None:
-                raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
             return self._run_mla_block(
                 query_shard, win_idx, win_len,
                 idx_sel=idx_sel, idx_len=idx_len, pt_sh=None, req_sh=None,
                 window_cache=window_cache, layer_angles=layer_angles,
                 positions=self.token_offsets[: self.shard_tokens],
-                indexed=dcp_recon_kv,
+                indexed=dcp_recon_kv, sink=sink,
             )
         if self.dcp_enabled:
             return self._dcp_run_tiled_mla(
@@ -5061,12 +5074,14 @@ class PreparedAttention:
                 layer_angles=layer_angles,
                 half_idx=half_idx,
                 extra_deps=(window_values_full, *extra_deps),
+                sink=sink,
             )
         return self._run_mla_block(
             query_shard, win_idx, win_len,
             idx_sel=idx_sel, idx_len=idx_len, pt_sh=pt_sh, req_sh=req_sh,
             window_cache=window_cache, layer_angles=layer_angles,
             positions=self.token_offsets[: self.shard_tokens],
+            sink=sink,
         )
 
     def supports_split_wo_wait(self) -> bool:

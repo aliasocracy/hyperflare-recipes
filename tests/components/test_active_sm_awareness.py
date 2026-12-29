@@ -403,6 +403,7 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
     # Verify top-level-importing production modules bind the exact public callable.
     for mod_name in (
         "hyperflare_recipes.components.dense_epilogues",
+        "hyperflare_recipes.components.ergo_split_down",
         "hyperflare_recipes.components.expert_overlap",
         "hyperflare_recipes.components.gdn_recovery",
         "hyperflare_recipes.components.hyperconnection_combine",
@@ -646,6 +647,133 @@ int main() {{
     cpp_file.write_text(harness, encoding="utf-8")
     subprocess.run([compiler, "-std=c++20", "-O2", str(cpp_file), "-o", str(exe_file)], check=True)
     subprocess.run([str(exe_file)], check=True)
+
+def test_ergo_split_down_run_prefill_down_forwards_dynamic_active_sm_count(monkeypatch):
+    """run_prefill_down resolves live get_active_sm_count per call without caching physical SMs."""
+    from hyperflare_recipes.components import ergo_split_down
+
+    sms_values = iter([144, 96])
+    seen_devs: list[object] = []
+    recorded_sms: list[int] = []
+
+    class _FakeMod:
+        def run_prefill_down(self, *args):
+            recorded_sms.append(args[-1])
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ergo_split_down,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), next(sms_values))[1],
+    )
+    monkeypatch.setattr(ergo_split_down, "_require_module", lambda: _FakeMod())
+
+    empty = torch.empty((1,), dtype=torch.uint8)
+    y_out = torch.empty((1, 8192), dtype=torch.bfloat16)
+    v_buf = torch.empty((256 * 512,), dtype=torch.float32)
+    kwargs = dict(
+        w_hbm=empty,
+        w_host=empty,
+        down_slot_map=empty,
+        s_base=empty,
+        s_delta=empty,
+        dense_act_val=torch.empty((128, 4096), dtype=torch.bfloat16),
+        sparse_meta=torch.empty((1, 258), dtype=torch.int32),
+        sparse_num_blocks=torch.empty((1,), dtype=torch.int32),
+        post_norm_w=torch.empty((8192,), dtype=torch.bfloat16),
+        topk_idx=torch.empty((1, 1), dtype=torch.int64),
+        topk_weights=torch.empty((1, 1), dtype=torch.float32),
+        slot_out=torch.empty((1, 1, 8192), dtype=torch.bfloat16),
+        sum_sq_buf=torch.empty((1, 1), dtype=torch.float32),
+        shared_out=None,
+        y_out=y_out,
+        block_m=128,
+        v_buf=v_buf,
+    )
+
+    ergo_split_down.run_prefill_down(**kwargs)
+    ergo_split_down.run_prefill_down(**kwargs)
+    assert recorded_sms == [144, 96]
+    assert seen_devs == [y_out.device, y_out.device]
+
+    # Explicit positive active_sms override bypasses get_active_sm_count; non-positive fails closed.
+    ergo_split_down.run_prefill_down(**kwargs, active_sms=64)
+    assert recorded_sms[-1] == 64
+    with pytest.raises(ValueError, match="active_sms"):
+        ergo_split_down.run_prefill_down(**kwargs, active_sms=0)
+    with pytest.raises(ValueError, match="active_sms"):
+        ergo_split_down.run_prefill_down(**kwargs, active_sms=-8)
+
+
+def test_megamoe_prefill_down_forwards_live_active_sms_and_compute_cap(monkeypatch):
+    """MegaMoE l1_only_sparse prefill passes live get_active_sm_count clamped by compute_sm_count."""
+    from hyperflare_recipes.components import ergo_split_down, megamoe
+
+    recorded_sms: list[int] = []
+
+    class _FakeSplitMod:
+        def run_prefill_down(self, *args):
+            recorded_sms.append(args[-1])
+
+    class _FakeLib:
+        def get_num_sms(self):
+            return 160
+
+        def set_num_sms(self, _n):
+            pass
+
+        def fp8_fp4_mega_moe_tiered(self, *_a, **_kw):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(ergo_split_down, "_require_module", lambda: _FakeSplitMod())
+
+    def _run_case(active_sms: int, compute_sm_count: int) -> int:
+        recorded_sms.clear()
+        monkeypatch.setattr(megamoe, "get_active_sm_count", lambda _dev: active_sms)
+        q = megamoe.MegaMoeQuery(
+            rows=64,
+            experts=4,
+            capacity=64,
+            top_k=2,
+            hidden=8192,
+            intermediate=4096,
+            shared_experts=0,
+            x_sf_stride=(1, 64),
+            shared_sf_stride=(0, 0),
+            shared_block_m=1,
+            clamp=0.0,
+            host_rows=0,
+            host_lane_clusters=0,
+            activation="relu2",
+            l1_only_sparse=True,
+            prefill_block_m=128,
+            compute_sm_count=compute_sm_count,
+        )
+        ws = SimpleNamespace(
+            library=_FakeLib(),
+            device_sms=160,
+            sparse_meta=torch.zeros((16, 258), dtype=torch.int32),
+            sparse_num_blocks=torch.zeros((1,), dtype=torch.int32),
+            dense_act_val=torch.zeros((16 * 128, 4096), dtype=torch.bfloat16),
+            slot_out=torch.zeros((64, 2, 8192), dtype=torch.bfloat16),
+            sum_sq_buf=torch.zeros((64, 2), dtype=torch.float32),
+            v_buf=torch.zeros((256 * 512,), dtype=torch.float32),
+            views=(None, None, torch.zeros((64, 2), dtype=torch.int64), torch.zeros((64, 2), dtype=torch.float32)),
+        )
+        state = megamoe._State.__new__(megamoe._State)
+        state.query = q
+        state.workspace = ws
+        state.mover_binding = None
+        dummy = torch.empty((1,), dtype=torch.uint8)
+        matrices = [dummy] * 10
+        state.run_encoded(matrices, torch.empty((64, 8192), dtype=torch.bfloat16), torch.empty((64,), dtype=torch.int8))
+        assert len(recorded_sms) == 1
+        return recorded_sms[0]
+
+    assert _run_case(active_sms=112, compute_sm_count=0) == 112
+    assert _run_case(active_sms=112, compute_sm_count=80) == 80
+    assert _run_case(active_sms=64, compute_sm_count=80) == 64
 
 def test_mistral5_decoder_moe_reserve_sms_uses_get_active_sm_count(monkeypatch):
     from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder

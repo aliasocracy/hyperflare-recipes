@@ -225,10 +225,14 @@ class SharedExpertScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device, *, intermediate=640, hidden_size=2560) -> SharedExpertScratch:
+    def allocate(cls, tokens: int, device, *, intermediate=640, hidden_size=2560, buffers=None) -> SharedExpertScratch:
         if tokens <= 0:
             raise ValueError("shared expert capacity must be positive")
-        return cls(*(torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
+        def zeros(width: int) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
+            return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
+        return cls(*(zeros(width)
                      for width in (2 * intermediate, intermediate, hidden_size, 1, hidden_size)))
 
     def rows(self, tokens: int) -> SharedExpertScratch:
@@ -260,15 +264,22 @@ class QwenMoeScratch:
         top_k=10,
         output=None,
         pack_router_and_gate: bool = False,
+        buffers=None,
     ) -> QwenMoeScratch:
         if tokens <= 0:
             raise ValueError("MoE capacity must be positive")
         def zeros(width):
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
             return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
         if pack_router_and_gate:
             # Share one backing buffer between router_logits [tokens, E] and
             # combined_router_logits [tokens, E + 16] (mutually exclusive per layer).
-            logits_backing = torch.zeros((tokens * (num_experts + 16),), dtype=torch.bfloat16, device=device)
+            logits_backing = (
+                buffers.zeros((tokens * (num_experts + 16),), torch.bfloat16)
+                if buffers is not None
+                else torch.zeros((tokens * (num_experts + 16),), dtype=torch.bfloat16, device=device)
+            )
             router_logits = logits_backing[:tokens * num_experts].view(tokens, num_experts)
             combined_router_logits = logits_backing.view(tokens, num_experts + 16)
         else:
@@ -276,10 +287,12 @@ class QwenMoeScratch:
             combined_router_logits = None
         return cls(
             router_logits,
-            RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
+            RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k, buffers=buffers),
             zeros(hidden_size),
             zeros(hidden_size) if output is None else output,
-            SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size),
+            SharedExpertScratch.allocate(
+                tokens, device, intermediate=intermediate, hidden_size=hidden_size, buffers=buffers
+            ),
             combined_router_logits,
         )
 
