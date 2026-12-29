@@ -371,6 +371,14 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     assert len(s_loaded.scale_scratch) == 1 and int(s_loaded.scale_scratch[0].sum()) == 16
 
     # 2. Step-5 VisionWeights QKV weight and bias use persistent_empty
+    class _VisionSources(dict):
+        def __missing__(self, key):
+            return torch.ones((4, 4) if "weight" in key else (4,), dtype=torch.bfloat16)
+
+    def _queue_vision_tensor(name, *, dtype=None, extent=None, temporary=False):
+        del dtype, extent, temporary
+        return torch.ones((4, 4) if "weight" in name else (4,), dtype=torch.bfloat16)
+
     v_loader = SimpleNamespace(
         device=torch.device("cpu"),
         shard=SimpleNamespace(partition=lambda width, alignment=1: (0, width)),
@@ -378,13 +386,14 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
             hidden=4,
             vision={"layers": 1, "width": 4, "heads": 1, "intermediate_size": 4, "output_hidden_size": 4},
         ),
-        _sources={
+        _sources=_VisionSources({
             "vision_model.transformer.resblocks.0.attn.in_proj_weight": torch.ones((12, 4), dtype=torch.bfloat16),
             "vision_model.transformer.resblocks.0.attn.in_proj_bias": torch.ones((12,), dtype=torch.bfloat16),
-        },
+        }),
         _session=SimpleNamespace(flush=lambda: None),
         _copy=lambda dst, src: dst.copy_(src),
-        load_tensor=lambda name, extent=None: torch.ones((4, 4) if "weight" in name else (4,), dtype=torch.bfloat16),
+        _queue_tensor=_queue_vision_tensor,
+        load_tensor=lambda name, extent=None: _queue_vision_tensor(name, extent=extent),
     )
     # Restore real VisionWeights.load for direct persistent_empty test
     monkeypatch.undo()

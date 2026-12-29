@@ -354,6 +354,7 @@ jobs:
             tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
+            tests/recipes/test_step5.py \
             tests/recipes/test_step5_shared_expert_schedule.py \
             tests/recipes/test_nemotron_parse.py \
             tests/recipes/test_deepseek4_replicated_markov.py \
