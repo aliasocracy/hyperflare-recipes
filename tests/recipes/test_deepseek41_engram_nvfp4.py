@@ -1857,3 +1857,134 @@ def test_engram_nvfp4_rejects_engram_presharded_in_planning_and_prepare(tmp_path
             engram_presharded=manifest_file,
             engram_quantization="nvfp4",
         )
+
+
+def test_nvfp4_quantizer_validation_and_empty_inputs():
+    empty_f32 = torch.empty((0, 256), dtype=torch.float32)
+    ew, es = quantize_fp32_engram_chunk_to_nvfp4(empty_f32)
+    assert ew.shape == (0, ENGRAM_NVFP4_WEIGHT_BYTES)
+    assert es.shape == (0, ENGRAM_NVFP4_SCALE_BYTES)
+
+    empty_w = torch.empty((0, 256), dtype=torch.uint8)
+    empty_s = torch.empty((0, 8), dtype=torch.uint8)
+    ew8, es8 = quantize_fp8_engram_chunk_to_nvfp4(empty_w, empty_s)
+    assert ew8.shape == (0, ENGRAM_NVFP4_WEIGHT_BYTES)
+    assert es8.shape == (0, ENGRAM_NVFP4_SCALE_BYTES)
+
+    for bad_scale in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="global_scale"):
+            quantize_fp32_engram_chunk_to_nvfp4(empty_f32, global_scale=bad_scale)
+        with pytest.raises(ValueError, match="global_scale"):
+            quantize_fp8_engram_chunk_to_nvfp4(empty_w, empty_s, global_scale=bad_scale)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_nvfp4_fused_triton_quantizer_cuda_parity_and_validation(tmp_path: Path):
+    device = torch.device("cuda", 0)
+
+    # Empty CUDA chunks return empty uint8 tensors on the input device.
+    ew, es = quantize_fp32_engram_chunk_to_nvfp4(torch.empty((0, 256), dtype=torch.float32, device=device))
+    assert ew.shape == (0, ENGRAM_NVFP4_WEIGHT_BYTES) and ew.device == device
+    assert es.shape == (0, ENGRAM_NVFP4_SCALE_BYTES) and es.device == device
+    ew8, es8 = quantize_fp8_engram_chunk_to_nvfp4(
+        torch.empty((0, 256), dtype=torch.uint8, device=device),
+        torch.empty((0, 8), dtype=torch.uint8, device=device),
+    )
+    assert ew8.shape == (0, ENGRAM_NVFP4_WEIGHT_BYTES) and ew8.device == device
+    assert es8.shape == (0, ENGRAM_NVFP4_SCALE_BYTES) and es8.device == device
+
+    # Non-multiple-of-8 row counts (ROWS_PER_CTA=8 tail), edge rows, and non-contiguous slices.
+    for n_rows in (1, 7, 13, 513):
+        w_u8, s_u8, ref_f32 = _make_synthetic_fp8_engram(n_rows, seed=300 + n_rows)
+        if n_rows >= 7:
+            w_u8[0].zero_()
+            s_u8[0].zero_()
+            w_u8[1].fill_(0x01)
+            s_u8[1].zero_()
+            w_u8[2].fill_(0x7E)
+            s_u8[2].fill_(135)
+            ref_f32 = dequantize_fp8_e8m0_rows(w_u8, s_u8)
+
+        ref_w, ref_s = quantize_fp8_engram_chunk_to_nvfp4(w_u8, s_u8)
+        w_gpu = w_u8.to(device)
+        s_gpu = s_u8.to(device)
+        f32_gpu = ref_f32.to(device)
+
+        tri_w8, tri_s8 = quantize_fp8_engram_chunk_to_nvfp4(w_gpu, s_gpu)
+        tri_w8_2, tri_s8_2 = quantize_fp8_engram_chunk_to_nvfp4(w_gpu, s_gpu)
+        tri_w32, tri_s32 = quantize_fp32_engram_chunk_to_nvfp4(f32_gpu)
+
+        # Deterministic and bitwise identical between FP8 and FP32 Triton paths.
+        assert torch.equal(tri_w8, tri_w8_2)
+        assert torch.equal(tri_s8, tri_s8_2)
+        assert torch.equal(tri_w8, tri_w32)
+        assert torch.equal(tri_s8, tri_s32)
+
+        # MSE matches the CPU reference to float32 tie-breaking precision.
+        recon_ref = dequantize_nvfp4_rows_cpu(ref_w, ref_s)
+        recon_gpu = dequantize_nvfp4_rows_cpu(tri_w8.cpu(), tri_s8.cpu())
+        mse_ref = float(((ref_f32 - recon_ref) ** 2).mean().item())
+        mse_gpu = float(((ref_f32 - recon_gpu) ** 2).mean().item())
+        assert abs(mse_gpu - mse_ref) <= max(1e-7, 1e-5 * mse_ref)
+
+        # Non-contiguous view matches contiguous slice.
+        if n_rows >= 13:
+            sub_w, sub_s = quantize_fp8_engram_chunk_to_nvfp4(w_gpu[::2], s_gpu[::2])
+            assert torch.equal(sub_w, tri_w8[::2])
+            assert torch.equal(sub_s, tri_s8[::2])
+
+        # Custom scale_factors falls back cleanly to exact CPU parity.
+        n_w_cpu, n_s_cpu = quantize_fp8_engram_chunk_to_nvfp4(w_u8, s_u8, scale_factors=(1.0,))
+        n_w_gpu, n_s_gpu = quantize_fp8_engram_chunk_to_nvfp4(w_gpu, s_gpu, scale_factors=(1.0,))
+        assert torch.equal(n_w_gpu.cpu(), n_w_cpu)
+        assert torch.equal(n_s_gpu.cpu(), n_s_cpu)
+
+    # Non-finite rejection on CUDA (NaN/Inf FP32, FP8 0x7F/0xFF NaN weights, exp=255 NaN scale).
+    rows_nan = torch.zeros((5, 256), dtype=torch.float32, device=device)
+    rows_nan[4, 19] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp32_engram_chunk_to_nvfp4(rows_nan)
+
+    rows_inf = torch.zeros((5, 256), dtype=torch.float32, device=device)
+    rows_inf[3, 255] = float("-inf")
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp32_engram_chunk_to_nvfp4(rows_inf)
+
+    w_bad_fp8 = torch.zeros((5, 256), dtype=torch.uint8, device=device)
+    s_ok = torch.full((5, 8), 127, dtype=torch.uint8, device=device)
+    w_bad_fp8[4, 7] = 0x7F  # FP8 E4M3FN NaN
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp8_engram_chunk_to_nvfp4(w_bad_fp8, s_ok)
+
+    w_ok = torch.zeros((5, 256), dtype=torch.uint8, device=device)
+    s_bad_exp = torch.full((5, 8), 127, dtype=torch.uint8, device=device)
+    s_bad_exp[2, 5] = 255  # E8M0 NaN exponent
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_fp8_engram_chunk_to_nvfp4(w_ok, s_bad_exp)
+
+    # Streaming span quantization on CUDA matches direct CUDA chunk quantization bitwise.
+    w_sp, s_sp, _ = _make_synthetic_fp8_engram(45, seed=99)
+    src_w = tmp_path / "src_w_cuda.bin"
+    src_s = tmp_path / "src_s_cuda.bin"
+    src_w.write_bytes(w_sp.numpy().tobytes())
+    src_s.write_bytes(s_sp.numpy().tobytes())
+    out_w = tmp_path / "out_w_cuda.bin"
+    out_s = tmp_path / "out_s_cuda.bin"
+    quantize_fp8_engram_spans_to_nvfp4(
+        FileSource(src_w, 0, w_sp.numel()),
+        FileSource(src_s, 0, s_sp.numel()),
+        spans=((3, 19), (25, 42)),
+        out_weight_path=out_w,
+        out_scale_path=out_s,
+        device=device,
+        chunk_rows=11,
+    )
+    exp_w1, exp_s1 = quantize_fp8_engram_chunk_to_nvfp4(w_sp[3:19].to(device), s_sp[3:19].to(device))
+    exp_w2, exp_s2 = quantize_fp8_engram_chunk_to_nvfp4(w_sp[25:42].to(device), s_sp[25:42].to(device))
+    got_w = torch.frombuffer(bytearray(out_w.read_bytes()), dtype=torch.uint8).reshape(33, ENGRAM_NVFP4_WEIGHT_BYTES)
+    got_s = torch.frombuffer(bytearray(out_s.read_bytes()), dtype=torch.uint8).reshape(33, ENGRAM_NVFP4_SCALE_BYTES)
+    assert torch.equal(got_w, torch.cat((exp_w1.cpu(), exp_w2.cpu()), dim=0))
+    assert torch.equal(got_s, torch.cat((exp_s1.cpu(), exp_s2.cpu()), dim=0))

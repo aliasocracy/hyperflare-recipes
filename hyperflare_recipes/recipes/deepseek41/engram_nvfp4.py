@@ -46,6 +46,234 @@ _E2M1_LEVELS = (
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
 _STREAM_CHUNK_ROWS = 32_768
+_QUANTIZE_ROWS_PER_CTA = 8
+_QUANTIZE_NUM_WARPS = 8
+
+
+@triton.jit
+def _decode_e2m1_triton(nibble):
+    """Branchless IEEE-exact FP32 decode of 4-bit E2M1 codes ``0..15``."""
+    mag = nibble & 7
+    exp = (mag >> 1) & 3
+    man = (mag & 1).to(tl.float32)
+    base = tl.where(exp == 0, 0.0, tl.where(exp == 1, 1.0, tl.where(exp == 2, 2.0, 4.0)))
+    step = tl.where(exp <= 1, 0.5, tl.where(exp == 2, 1.0, 2.0))
+    val = base + step * man
+    return tl.where((nibble & 8) != 0, -val, val)
+
+
+@triton.jit
+def _quantize_block16_7pt_in_regs(
+    x_even,
+    x_odd,
+    global_scale,
+    inv_gs,
+):
+    """Evaluate all 7 MSE scale factors in registers for ``[ROWS_PER_CTA * 16, 8]`` even/odd pairs."""
+    bmax = tl.maximum(tl.max(tl.abs(x_even), axis=1), tl.max(tl.abs(x_odd), axis=1))
+    best_err = tl.full(bmax.shape, float("inf"), tl.float32)
+    best_s_u8 = tl.zeros(bmax.shape, tl.uint8)
+    best_packed = tl.zeros(x_even.shape, tl.uint8)
+
+    for fi in tl.static_range(7):
+        factor = (
+            0.78 if fi == 0 else
+            0.84 if fi == 1 else
+            0.90 if fi == 2 else
+            0.96 if fi == 3 else
+            1.00 if fi == 4 else
+            1.06 if fi == 5 else
+            1.12
+        )
+        raw_s = tl.minimum(tl.maximum(bmax * (factor * inv_gs), 0.0), 448.0)
+        s_fp8 = raw_s.to(tl.float8e4nv)
+        s_u8 = s_fp8.to(tl.uint8, bitcast=True)
+        s_f32 = s_fp8.to(tl.float32) * global_scale
+        pos_s = s_f32 > 0.0
+        safe_s = tl.where(pos_s, s_f32, 1.0)[:, None]
+        s_f32_2d = s_f32[:, None]
+        pos_2d = pos_s[:, None]
+
+        norm_e = tl.where(pos_2d, tl.div_rn(x_even, safe_s), 0.0)
+        ae = tl.abs(norm_e)
+        mc_e = (
+            (ae >= 0.25).to(tl.int32)
+            + (ae >= 0.75).to(tl.int32)
+            + (ae >= 1.25).to(tl.int32)
+            + (ae >= 1.75).to(tl.int32)
+            + (ae >= 2.50).to(tl.int32)
+            + (ae >= 3.50).to(tl.int32)
+            + (ae >= 5.00).to(tl.int32)
+        )
+        code_e = ((norm_e < 0.0).to(tl.int32) << 3) | mc_e
+        rec_e = _decode_e2m1_triton(code_e)
+        diff_e = x_even - rec_e * s_f32_2d
+
+        norm_o = tl.where(pos_2d, tl.div_rn(x_odd, safe_s), 0.0)
+        ao = tl.abs(norm_o)
+        mc_o = (
+            (ao >= 0.25).to(tl.int32)
+            + (ao >= 0.75).to(tl.int32)
+            + (ao >= 1.25).to(tl.int32)
+            + (ao >= 1.75).to(tl.int32)
+            + (ao >= 2.50).to(tl.int32)
+            + (ao >= 3.50).to(tl.int32)
+            + (ao >= 5.00).to(tl.int32)
+        )
+        code_o = ((norm_o < 0.0).to(tl.int32) << 3) | mc_o
+        rec_o = _decode_e2m1_triton(code_o)
+        diff_o = x_odd - rec_o * s_f32_2d
+
+        err = tl.sum(diff_e * diff_e + diff_o * diff_o, axis=1)
+        better = err < best_err
+        best_err = tl.where(better, err, best_err)
+        best_s_u8 = tl.where(better, s_u8, best_s_u8)
+        packed = ((code_e & 0x0F) | ((code_o & 0x0F) << 4)).to(tl.uint8)
+        best_packed = tl.where(better[:, None], packed, best_packed)
+
+    return best_packed, best_s_u8
+
+
+@triton.jit
+def _quantize_fp32_engram_nvfp4_kernel(
+    rows_ptr,
+    out_w_ptr,
+    out_s_ptr,
+    nonfinite_ptr,
+    n_rows,
+    global_scale,
+    inv_gs,
+    ROWS_PER_CTA: tl.constexpr,
+):
+    """Single-pass fused block-16 7-point MSE quantizer for FP32 Engram chunks ``[N, 256]``."""
+    pid = tl.program_id(0).to(tl.int64)
+    blk_idx = tl.arange(0, ROWS_PER_CTA * 16).to(tl.int64)
+    r_idx = pid * ROWS_PER_CTA + (blk_idx // 16)
+    b_idx = blk_idx % 16
+    r_mask = r_idx < n_rows
+    pair_idx = tl.arange(0, 8).to(tl.int64)
+
+    base = r_idx[:, None] * 256 + b_idx[:, None] * 16 + pair_idx[None, :] * 2
+    mask2d = r_mask[:, None]
+    x_even = tl.load(rows_ptr + base, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_odd = tl.load(rows_ptr + base + 1, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    bad = ((x_even - x_even) != 0.0) | ((x_odd - x_odd) != 0.0)
+    if tl.max(bad.to(tl.int32)) != 0:
+        tl.store(nonfinite_ptr, 1)
+
+    packed, scales_u8 = _quantize_block16_7pt_in_regs(x_even, x_odd, global_scale, inv_gs)
+
+    out_w_off = r_idx[:, None] * 128 + b_idx[:, None] * 8 + pair_idx[None, :]
+    tl.store(out_w_ptr + out_w_off, packed, mask=mask2d, eviction_policy="evict_first")
+    tl.store(out_s_ptr + r_idx * 16 + b_idx, scales_u8, mask=r_mask, eviction_policy="evict_first")
+
+
+@triton.jit
+def _quantize_fp8_engram_nvfp4_kernel(
+    w_fp8_ptr,
+    s_e8m0_ptr,
+    out_w_ptr,
+    out_s_ptr,
+    nonfinite_ptr,
+    n_rows,
+    global_scale,
+    inv_gs,
+    ROWS_PER_CTA: tl.constexpr,
+):
+    """Single-pass fused FP8_E4M3_E8M0 dequant + block-16 7-point MSE NVFP4 quantizer."""
+    pid = tl.program_id(0).to(tl.int64)
+    blk_idx = tl.arange(0, ROWS_PER_CTA * 16).to(tl.int64)
+    r_idx = pid * ROWS_PER_CTA + (blk_idx // 16)
+    b_idx = blk_idx % 16
+    r_mask = r_idx < n_rows
+    pair_idx = tl.arange(0, 8).to(tl.int64)
+
+    exp = tl.load(
+        s_e8m0_ptr + r_idx * 8 + (b_idx >> 1), mask=r_mask, other=0, eviction_policy="evict_first"
+    ).to(tl.int32)
+    sc = (exp << 23).to(tl.float32, bitcast=True)
+    sc = tl.where(exp == 0, 2.0**-127, sc)
+    sc_bad = r_mask & (exp == 255)
+    sc = tl.where(exp == 255, float("nan"), sc)
+
+    base = r_idx[:, None] * 256 + b_idx[:, None] * 16 + pair_idx[None, :] * 2
+    mask2d = r_mask[:, None]
+    w_e = tl.load(w_fp8_ptr + base, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    w_o = tl.load(w_fp8_ptr + base + 1, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_even = w_e * sc[:, None]
+    x_odd = w_o * sc[:, None]
+
+    bad = ((x_even - x_even) != 0.0) | ((x_odd - x_odd) != 0.0) | sc_bad[:, None]
+    if tl.max(bad.to(tl.int32)) != 0:
+        tl.store(nonfinite_ptr, 1)
+
+    packed, scales_u8 = _quantize_block16_7pt_in_regs(x_even, x_odd, global_scale, inv_gs)
+
+    out_w_off = r_idx[:, None] * 128 + b_idx[:, None] * 8 + pair_idx[None, :]
+    tl.store(out_w_ptr + out_w_off, packed, mask=mask2d, eviction_policy="evict_first")
+    tl.store(out_s_ptr + r_idx * 16 + b_idx, scales_u8, mask=r_mask, eviction_policy="evict_first")
+
+
+def _launch_quantize_fp32_triton(
+    rows_f32: torch.Tensor,
+    global_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows_c = rows_f32.to(torch.float32).contiguous()
+    n_rows = int(rows_c.shape[0])
+    device = rows_c.device
+    inv_gs = 1.0 / (6.0 * global_scale)
+    grid = (triton.cdiv(n_rows, _QUANTIZE_ROWS_PER_CTA),)
+    with torch.cuda.device(device):
+        out_w = torch.empty((n_rows, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.uint8, device=device)
+        out_s = torch.empty((n_rows, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.uint8, device=device)
+        nonfinite = torch.zeros((1,), dtype=torch.int32, device=device)
+        _quantize_fp32_engram_nvfp4_kernel[grid](
+            rows_c,
+            out_w,
+            out_s,
+            nonfinite,
+            n_rows,
+            global_scale,
+            inv_gs,
+            ROWS_PER_CTA=_QUANTIZE_ROWS_PER_CTA,
+            num_warps=_QUANTIZE_NUM_WARPS,
+        )
+        if int(nonfinite.item()) != 0:
+            raise ValueError("Engram FP32 rows contain non-finite values")
+    return out_w, out_s
+
+
+def _launch_quantize_fp8_triton(
+    weights_u8: torch.Tensor,
+    scales_u8: torch.Tensor,
+    global_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    w_fp8 = weights_u8.contiguous().view(torch.float8_e4m3fn)
+    s_c = scales_u8.contiguous()
+    n_rows = int(w_fp8.shape[0])
+    device = w_fp8.device
+    inv_gs = 1.0 / (6.0 * global_scale)
+    grid = (triton.cdiv(n_rows, _QUANTIZE_ROWS_PER_CTA),)
+    with torch.cuda.device(device):
+        out_w = torch.empty((n_rows, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.uint8, device=device)
+        out_s = torch.empty((n_rows, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.uint8, device=device)
+        nonfinite = torch.zeros((1,), dtype=torch.int32, device=device)
+        _quantize_fp8_engram_nvfp4_kernel[grid](
+            w_fp8,
+            s_c,
+            out_w,
+            out_s,
+            nonfinite,
+            n_rows,
+            global_scale,
+            inv_gs,
+            ROWS_PER_CTA=_QUANTIZE_ROWS_PER_CTA,
+            num_warps=_QUANTIZE_NUM_WARPS,
+        )
+        if int(nonfinite.item()) != 0:
+            raise ValueError("Engram FP32 rows contain non-finite values")
+    return out_w, out_s
 
 
 def dequantize_fp8_e8m0_rows(weights_u8: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
@@ -113,7 +341,8 @@ def quantize_fp32_engram_chunk_to_nvfp4(
         raise ValueError(
             f"Engram NVFP4 quantization expects [N, {ENGRAM_NVFP4_WIDTH}] rows, got {tuple(rows_f32.shape)}"
         )
-    if not (global_scale > 0.0) or not torch.isfinite(torch.tensor(global_scale)):
+    gs = float(global_scale)
+    if not math.isfinite(gs) or not (gs > 0.0):
         raise ValueError(f"global_scale must be finite and positive, got {global_scale}")
     n_rows = int(rows_f32.shape[0])
     if n_rows == 0:
@@ -121,6 +350,8 @@ def quantize_fp32_engram_chunk_to_nvfp4(
             torch.empty((0, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.uint8, device=rows_f32.device),
             torch.empty((0, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.uint8, device=rows_f32.device),
         )
+    if rows_f32.is_cuda and tuple(float(f) for f in scale_factors) == _MSE_SCALE_FACTORS:
+        return _launch_quantize_fp32_triton(rows_f32, gs)
 
     blocks = rows_f32.to(torch.float32).reshape(n_rows, ENGRAM_NVFP4_SCALE_BYTES, ENGRAM_NVFP4_SCALE_BLOCK)
     if not torch.isfinite(blocks).all():
@@ -160,6 +391,27 @@ def quantize_fp8_engram_chunk_to_nvfp4(
     scale_factors: tuple[float, ...] = _MSE_SCALE_FACTORS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dequantize an FP8 ``FP8_E4M3_E8M0`` Engram chunk and quantize to MSE-optimal NVFP4."""
+    if (
+        weights_u8.is_cuda
+        and scales_u8.is_cuda
+        and weights_u8.device == scales_u8.device
+        and weights_u8.dtype == torch.uint8
+        and scales_u8.dtype == torch.uint8
+        and weights_u8.ndim == 2
+        and weights_u8.shape[1] == ENGRAM_NVFP4_WIDTH
+        and scales_u8.ndim == 2
+        and scales_u8.shape == (weights_u8.shape[0], 8)
+        and tuple(float(f) for f in scale_factors) == _MSE_SCALE_FACTORS
+    ):
+        gs = float(global_scale)
+        if not math.isfinite(gs) or not (gs > 0.0):
+            raise ValueError(f"global_scale must be finite and positive, got {global_scale}")
+        if int(weights_u8.shape[0]) == 0:
+            return (
+                torch.empty((0, ENGRAM_NVFP4_WEIGHT_BYTES), dtype=torch.uint8, device=weights_u8.device),
+                torch.empty((0, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.uint8, device=weights_u8.device),
+            )
+        return _launch_quantize_fp8_triton(weights_u8, scales_u8, gs)
     rows_f32 = dequantize_fp8_e8m0_rows(weights_u8, scales_u8)
     return quantize_fp32_engram_chunk_to_nvfp4(
         rows_f32, global_scale=global_scale, scale_factors=scale_factors
@@ -330,18 +582,6 @@ def quantize_fp8_engram_spans_to_nvfp4(
         FileSource(out_scale_path, 0, total_written * ENGRAM_NVFP4_SCALE_BYTES),
         tuple(packed_spans),
     )
-
-
-@triton.jit
-def _decode_e2m1_triton(nibble):
-    """Branchless IEEE-exact FP32 decode of 4-bit E2M1 codes ``0..15``."""
-    mag = nibble & 7
-    exp = (mag >> 1) & 3
-    man = (mag & 1).to(tl.float32)
-    base = tl.where(exp == 0, 0.0, tl.where(exp == 1, 1.0, tl.where(exp == 2, 2.0, 4.0)))
-    step = tl.where(exp <= 1, 0.5, tl.where(exp == 2, 1.0, 2.0))
-    val = base + step * man
-    return tl.where((nibble & 8) != 0, -val, val)
 
 
 @triton.jit(do_not_specialize=["prepared_tokens"])
@@ -613,13 +853,21 @@ def _lookup_a2a_chunk_vec4_nvfp4_kernel(
             local_h = live & (row_h >= 0) & (row_h < ROWS)
             local_s = tl.reshape(tl.broadcast_to(local_h[:, None], (LOCAL_HEADS, 16)), (LOCAL_HEADS * 16,))
             block_scale = tl.load(
-                scales + t * (LOCAL_HEADS * 16) + sidx, mask=local_s, other=0.0
+                scales + t * (LOCAL_HEADS * 16) + sidx,
+                mask=local_s,
+                other=0.0,
+                eviction_policy="evict_first",
             ).to(tl.float32)
             scale_w = tl.reshape(
                 tl.broadcast_to(block_scale[:, None], (LOCAL_HEADS * 16, 16)), (LOCAL_HEADS * 256,)
             )
             local_b = tl.reshape(tl.broadcast_to(local_h[:, None], (LOCAL_HEADS, 128)), (LOCAL_HEADS * 128,))
-            packed = tl.load(weight + t * (LOCAL_HEADS * 128) + bidx, mask=local_b, other=0).to(tl.int32)
+            packed = tl.load(
+                weight + t * (LOCAL_HEADS * 128) + bidx,
+                mask=local_b,
+                other=0,
+                eviction_policy="evict_first",
+            ).to(tl.int32)
             lo = _decode_e2m1_triton(packed & 0x0F)
             hi = _decode_e2m1_triton((packed >> 4) & 0x0F)
             val = tl.reshape(tl.join(lo, hi), (LOCAL_HEADS * 256,))
