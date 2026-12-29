@@ -336,17 +336,30 @@ def test_wide_paged_decode_default_tactics_prefer_spill_free_configs():
 
 def test_wide_paged_decode_split_default_sm120_ptx_no_spills():
     import os
+    import pathlib
     import re
     import shutil
     import subprocess
     import tempfile
+    import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
 
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
 
-    ptxas = shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
+    ptxas = shutil.which("ptxas-blackwell")
+    if ptxas is None:
+        candidate = (
+            pathlib.Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas-blackwell"
+        )
+        if candidate.is_file():
+            ptxas = str(candidate)
+    assert ptxas is not None, "ptxas-blackwell binary not found"
     base_sig = {
         "q_ptr": "*bf16",
         "k_cache_ptr": "*fp8e4nv",
@@ -406,25 +419,24 @@ def test_wide_paged_decode_split_default_sm120_ptx_no_spills():
         )
         ptx = compiled.asm["ptx"]
         assert "ld.local" not in ptx and "st.local" not in ptx
-        if os.path.isfile(ptxas):
-            with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
-                tf.write(ptx)
-                tf.flush()
-                res = subprocess.run(
-                    [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            if res.returncode == 0:
-                match = re.search(
-                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
-                    res.stderr,
-                )
-                assert match is not None, res.stderr
-                stack_bytes, spill_stores, spill_loads = (int(g) for g in match.groups())
-                if kv_ptr == "*fp8e4nv":
-                    assert (stack_bytes, spill_stores, spill_loads) == (0, 0, 0), res.stderr
-                else:
-                    # BF16 (16, 32, 4) drops stack spills ~10x vs previous (32, 32, 8) (384 B).
-                    assert stack_bytes <= 64 and spill_stores <= 64 and spill_loads <= 64, res.stderr
+        with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+            tf.write(ptx)
+            tf.flush()
+            res = subprocess.run(
+                [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, res.stderr
+        match = re.search(
+            r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+            res.stderr,
+        )
+        assert match is not None, res.stderr
+        stack_bytes, spill_stores, spill_loads = (int(g) for g in match.groups())
+        if kv_ptr == "*fp8e4nv":
+            assert (stack_bytes, spill_stores, spill_loads) == (0, 0, 0), res.stderr
+        else:
+            # BF16 (16, 32, 4) drops stack spills ~10x vs previous (32, 32, 8) (384 B).
+            assert stack_bytes <= 64 and spill_stores <= 64 and spill_loads <= 64, res.stderr
