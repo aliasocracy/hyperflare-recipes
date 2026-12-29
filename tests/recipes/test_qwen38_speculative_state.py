@@ -254,3 +254,73 @@ def test_fixed_verification_masks_context_tail_without_changing_shape():
     assert runtime.gdn.query_start_loc.tolist() == [0, 2, 6, 7, 10]
     assert runtime.qsa.slot_mapping.tolist() == [
         62, 63, 60, 61, 62, 63, 63, 61, 62, 63, -1, -1, -1, -1, -1, -1]
+
+
+@CUDA
+@torch.no_grad()
+def test_verification_metadata_bounds_guard_out_of_range_and_negative_positions_cuda():
+    from hyperflare_recipes.recipes.qwen38.speculative_state import _verification_metadata
+
+    device = torch.device("cuda", 0)
+    rows, width, tokens, pages, slots_cap = 1, 4, 4, 2, 4
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+    live = torch.tensor([1], dtype=torch.int32, device=device)
+    active = torch.tensor([1], dtype=torch.int32, device=device)
+    positions = torch.tensor([126], dtype=torch.int64, device=device)
+    pending = torch.tensor([901], dtype=torch.int64, device=device)
+    candidates = torch.arange(32, dtype=torch.int64, device=device).view(slots_cap, 8) + 901
+    prev_accepted = torch.ones((slots_cap,), dtype=torch.int32, device=device)
+    delta = torch.tensor([17, 19, 23, 29, 31], dtype=torch.int64, device=device)
+    token_ids = torch.full((tokens,), 248044, dtype=torch.int64, device=device)
+    cu = torch.zeros((rows + 1,), dtype=torch.int32, device=device)
+    conv_slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
+    fresh = torch.zeros((rows,), dtype=torch.bool, device=device)
+    state_indices = torch.zeros((rows, 8), dtype=torch.int64, device=device)
+    accepted = torch.zeros((rows,), dtype=torch.int32, device=device)
+    num_seqs = torch.zeros((1,), dtype=torch.int32, device=device)
+    num_tokens = torch.zeros((1,), dtype=torch.int32, device=device)
+    request_ids = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+    query_positions = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+    rope = torch.full((tokens, 3), -1, dtype=torch.int64, device=device)
+    seq_lens = torch.zeros((rows,), dtype=torch.int32, device=device)
+    slot_mapping = torch.full((tokens,), -999, dtype=torch.int64, device=device)
+    # Slot 1 holds sentinel pages [99, 98]; an unguarded logical//64 >= PAGES read from slot 0 leaks 99.
+    physical_pages = torch.tensor([[10, 11], [99, 98], [77, 76], [55, 54]], dtype=torch.int32, device=device)
+    packed_pages = torch.full((rows, pages), -1, dtype=torch.int32, device=device)
+    limits = torch.full((rows,), width, dtype=torch.int32, device=device)
+    state_rows = torch.zeros((slots_cap, 8), dtype=torch.int64, device=device)
+    state_rows[0, 0] = 2
+    raw_slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
+
+    def run():
+        slot_mapping.fill_(-999)
+        rope.fill_(-1)
+        _verification_metadata[(rows,)](
+            slots, live, active, positions, pending, candidates, prev_accepted, delta,
+            token_ids, cu, conv_slots, fresh, state_indices, accepted, num_seqs, num_tokens,
+            request_ids, query_positions, rope, seq_lens, slot_mapping, physical_pages,
+            packed_pages, limits, state_rows, raw_slots,
+            LIMITED=False, ROWS=rows, ROWS_P2=1, WIDTH=width, TOKENS=tokens,
+            CANDIDATE_STRIDE=8, PAGES=pages, DELTA_STRIDE=1, BLOCK=128, SLOTS=slots_cap,
+            num_warps=4,
+        )
+        torch.cuda.synchronize()
+
+    # 1) Upper page-table boundary: logical [126, 127, 128, 129] with PAGES=2 must not read slot 1's page 99.
+    run()
+    assert slot_mapping.tolist() == [11 * 64 + 62, 11 * 64 + 63, -1, -1]
+    assert rope[:, 0].tolist() == [126 + 23, 127 + 23, 128 + 23, 129 + 23]
+
+    # 2) Negative logical positions and negative model_slot sentinel (-1) must not OOB PhysicalPages or Delta.
+    positions.fill_(-2)
+    state_rows[0, 0] = -1
+    run()
+    assert slot_mapping.tolist() == [-1, -1, 10 * 64 + 0, 10 * 64 + 1]
+    assert rope[:, 0].tolist() == [-2, -1, 0, 1]
+
+    # 3) Unmapped -1 page entry inside valid range maps to exact -1 sentinel (not -64 + offset).
+    physical_pages[0, 1] = -1
+    positions.fill_(63)
+    state_rows[0, 0] = 1
+    run()
+    assert slot_mapping.tolist() == [10 * 64 + 63, -1, -1, -1]

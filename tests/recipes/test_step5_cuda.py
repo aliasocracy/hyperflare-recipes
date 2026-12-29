@@ -82,3 +82,105 @@ def test_region_compression_clamps_fp8_overflow_and_skips_negative_pages():
     torch.cuda.synchronize()
     expected_sentinel = torch.full((4, 16, 256), 1.5, dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
     assert torch.equal(sentinel.view(torch.uint8), expected_sentinel.view(torch.uint8))
+
+
+def test_region_compression_guards_oob_indices_and_compiled_cudagraph_parity():
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.step5.compression import compress
+    from ignition.preparation.compilation import compile_forward
+
+    torch.manual_seed(911)
+    tokens, rows, pages, history_rows, output_pages = 16, 4, 2, 3, 4
+    key = torch.randn((tokens, 256), dtype=torch.bfloat16, device="cuda")
+    gate = torch.randn_like(key)
+    hk = torch.randn((history_rows, 8, 1, 256), dtype=torch.bfloat16, device="cuda")
+    hz = torch.randn_like(hk)
+
+    # 2-page table (max valid position = 255). Row 1 carries page 0 so an unguarded
+    # page_idx == 2 read from row 0 would cross into row 1 and corrupt output[0, 0].
+    m = Metadata.allocate(tokens, rows, pages, "cuda")
+    m.starts.copy_(torch.tensor([0, 256, 0, 0], dtype=torch.int64, device="cuda"))
+    m.query_start_loc.copy_(torch.tensor([0, 8, 9, 10, 11], dtype=torch.int32, device="cuda"))
+    m.state_rows.copy_(torch.tensor([1, 1, -1, history_rows], dtype=torch.int64, device="cuda"))
+    m.page_table.copy_(
+        torch.tensor(
+            [
+                [1, 2],
+                [0, 0],
+                [3, 3],
+                [3, 3],
+            ],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    )
+    # Token 7: valid region for request 0 -> writes output[1, 0].
+    # Token 8: request 0 with position 263 (page_idx == 2 == pages) -> OOB page column, must skip.
+    # Token 9: request -1 with position 7 -> negative request index, must skip.
+    # Token 10: request == rows with position 7 -> upper OOB request index, must skip.
+    # Token 11: request 2 (state_rows[2] == -1) with position 7 -> negative history row, must skip.
+    # Token 12: request 3 (state_rows[3] == history_rows) with position 7 -> upper OOB history row, must skip.
+    m.positions.fill_(-1)
+    m.requests.fill_(0)
+    m.positions[:8].copy_(torch.arange(8, dtype=torch.int64, device="cuda"))
+    m.requests[:8].fill_(0)
+    m.positions[8] = pages * 128 + 7
+    m.requests[8] = 0
+    m.positions[9] = 7
+    m.requests[9] = -1
+    m.positions[10] = 7
+    m.requests[10] = rows
+    m.positions[11] = 7
+    m.requests[11] = 2
+    m.positions[12] = 7
+    m.requests[12] = 3
+
+    sentinel_val = torch.full((output_pages, 16, 256), 1.5, dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
+    output_eager = sentinel_val.clone()
+    compress(key, gate, hk, hz, m, output_eager)
+    torch.cuda.synchronize()
+
+    k0 = key[:8].float()
+    z0 = gate[:8].float()
+    prob = (z0 - z0.max()).exp()
+    expected_summary = ((k0 * prob).sum(0) / prob.sum(0)).bfloat16().to(torch.float8_e4m3fn)
+    expected_output = sentinel_val.clone()
+    expected_output[1, 0].copy_(expected_summary)
+    assert torch.equal(output_eager.view(torch.uint8), expected_output.view(torch.uint8))
+
+    # Upper OOB output page (page == output_pages) must skip without writing past output.
+    m_bad_out = Metadata.allocate(8, 1, pages, "cuda")
+    m_bad_out.positions.copy_(torch.arange(8, dtype=torch.int64, device="cuda"))
+    m_bad_out.requests.zero_()
+    m_bad_out.starts.zero_()
+    m_bad_out.query_start_loc.copy_(torch.tensor([0, 8], dtype=torch.int32, device="cuda"))
+    m_bad_out.state_rows.fill_(1)
+    m_bad_out.page_table.fill_(output_pages)
+    output_bad_page = sentinel_val.clone()
+    compress(key[:8], gate[:8], hk, hz, m_bad_out, output_bad_page)
+    torch.cuda.synchronize()
+    assert torch.equal(output_bad_page.view(torch.uint8), sentinel_val.view(torch.uint8))
+
+    # Compiled wrap_triton lowering + CUDAGraph replay parity on the mixed valid/OOB batch.
+    output_graph = sentinel_val.clone()
+
+    def step():
+        compress(key, gate, hk, hz, m, output_graph)
+        return output_graph
+
+    compiled = compile_forward(step)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        compiled()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        compiled()
+    output_graph.copy_(sentinel_val)
+    graph.replay()
+    torch.cuda.synchronize()
+    try:
+        assert torch.equal(output_graph.view(torch.uint8), expected_output.view(torch.uint8))
+    finally:
+        graph.reset()

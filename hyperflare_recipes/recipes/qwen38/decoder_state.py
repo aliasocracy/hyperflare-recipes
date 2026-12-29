@@ -149,16 +149,20 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
     tl.store(IsPrefilling + row, PREFILL & valid)
     if not PREFILL:
         tl.store(Tokens + begin, tl.load(Pending + row), valid)
-    delta = tl.load(Delta + model_slot * DELTA_STRIDE, valid, other=0)
+    delta = tl.load(Delta + model_slot * DELTA_STRIDE, valid & (model_slot >= 0), other=0)
+    slot_pages_base = slot.to(tl.int64) * PAGES
     for block in range(tl.cdiv(TOKENS, BLOCK)):
         local = block * BLOCK + tl.arange(0, BLOCK)
         index = begin + local
         mask = valid & (local < length) & (index < TOKENS)
         logical = position + local
-        page = tl.load(PhysicalPages + slot * PAGES + logical // 64, mask, other=-1)
+        page_idx = logical // 64
+        page_valid = mask & (logical >= 0) & (page_idx < PAGES)
+        page = tl.load(PhysicalPages + slot_pages_base + page_idx.to(tl.int64), page_valid, other=-1)
         tl.store(RequestIds + index, row, mask)
         tl.store(QueryPositions + index, logical, mask)
-        tl.store(SlotMapping + index, page * 64 + logical % 64, mask)
+        slot_id = tl.where(page >= 0, page.to(tl.int64) * 64 + logical % 64, -1)
+        tl.store(SlotMapping + index, slot_id, mask)
         for axis in tl.static_range(3):
             rope = (
                 tl.load(InputRope + index * 3 + axis, mask, other=0)
@@ -168,8 +172,8 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
             tl.store(Rope + index * 3 + axis, rope, mask)
     for block in range(tl.cdiv(PAGES, BLOCK)):
         page_indices = block * BLOCK + tl.arange(0, BLOCK)
-        pages = tl.load(PhysicalPages + slot * PAGES + page_indices, valid & (page_indices < PAGES), other=-1)
-        tl.store(PackedPages + row * PAGES + page_indices, pages, page_indices < PAGES)
+        pages = tl.load(PhysicalPages + slot_pages_base + page_indices, valid & (page_indices < PAGES), other=-1)
+        tl.store(PackedPages + row.to(tl.int64) * PAGES + page_indices, pages, page_indices < PAGES)
 
 
 @triton.jit

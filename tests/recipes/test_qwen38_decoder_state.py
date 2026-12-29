@@ -142,3 +142,77 @@ def test_native_metadata_exact_endpoints_and_terminal_guards(compile_forward):
         worker.close()
         for graph in graphs.values():
             graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="explicit CUDA assignment required")
+@torch.no_grad()
+def test_metadata_bounds_guard_out_of_range_and_negative_positions_cuda():
+    from hyperflare_recipes.recipes.qwen38.decoder_state import _metadata
+
+    device = torch.device("cuda", 0)
+    rows, tokens, pages, slots_cap = 1, 16, 2, 4
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+    live = torch.tensor([1], dtype=torch.int32, device=device)
+    lengths = torch.tensor([4], dtype=torch.int32, device=device)
+    pending = torch.zeros((rows,), dtype=torch.int64, device=device)
+    positions = torch.tensor([126], dtype=torch.int64, device=device)
+    active = torch.tensor([1], dtype=torch.int32, device=device)
+    delta = torch.tensor([17, 19, 23, 29, 31], dtype=torch.int64, device=device)
+    token_ids = torch.zeros((tokens,), dtype=torch.int64, device=device)
+    input_rope = torch.zeros((tokens, 3), dtype=torch.int64, device=device)
+    cu = torch.zeros((rows + 1,), dtype=torch.int32, device=device)
+    conv_slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
+    fresh = torch.zeros((rows,), dtype=torch.bool, device=device)
+    state_indices = torch.zeros((rows,), dtype=torch.int64, device=device)
+    initial = torch.zeros((rows,), dtype=torch.int64, device=device)
+    final = torch.zeros((rows,), dtype=torch.int64, device=device)
+    checkpoint = torch.zeros((rows,), dtype=torch.int64, device=device)
+    offset = torch.zeros((rows,), dtype=torch.int32, device=device)
+    num_seqs = torch.zeros((1,), dtype=torch.int32, device=device)
+    num_tokens = torch.zeros((1,), dtype=torch.int32, device=device)
+    request_ids = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+    query_positions = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+    rope = torch.full((tokens, 3), -1, dtype=torch.int64, device=device)
+    seq_lens = torch.zeros((rows,), dtype=torch.int32, device=device)
+    slot_mapping = torch.full((tokens,), -999, dtype=torch.int64, device=device)
+    # Slot 1 holds sentinel pages [99, 98]; an unguarded logical//64 >= PAGES read from slot 0 leaks 99.
+    physical_pages = torch.tensor([[10, 11], [99, 98], [77, 76], [55, 54]], dtype=torch.int32, device=device)
+    packed_pages = torch.full((rows, pages), -1, dtype=torch.int32, device=device)
+    is_prefilling = torch.zeros((rows,), dtype=torch.bool, device=device)
+    state_rows = torch.zeros((slots_cap, 8), dtype=torch.int64, device=device)
+    state_rows[0, 0] = 2
+    raw_slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
+
+    def run(*, prefill: bool = True, has_input_rope: bool = False):
+        slot_mapping.fill_(-999)
+        rope.fill_(-1)
+        _metadata[(rows,)](
+            slots, live, lengths, pending, positions, active, delta, token_ids, input_rope,
+            cu, conv_slots, fresh, state_indices, initial, final, checkpoint, offset,
+            num_seqs, num_tokens, request_ids, query_positions, rope, seq_lens,
+            slot_mapping, physical_pages, packed_pages, is_prefilling, state_rows, raw_slots,
+            ROWS=rows, TOKENS=tokens, PAGES=pages, DELTA_STRIDE=1,
+            PREFILL=prefill, BLOCK=128, SLOTS=slots_cap, HAS_INPUT_ROPE=has_input_rope,
+            num_warps=4,
+        )
+        torch.cuda.synchronize()
+
+    # 1) Upper page-table boundary: logical [126, 127, 128, 129] with PAGES=2 must not read slot 1's page 99.
+    run()
+    assert slot_mapping[:4].tolist() == [11 * 64 + 62, 11 * 64 + 63, -1, -1]
+    assert rope[:4, 0].tolist() == [126 + 23, 127 + 23, 128 + 23, 129 + 23]
+
+    # 2) Negative logical positions and negative model_slot sentinel (-1) must not OOB PhysicalPages or Delta.
+    positions.fill_(-2)
+    state_rows[0, 0] = -1
+    run()
+    assert slot_mapping[:4].tolist() == [-1, -1, 10 * 64 + 0, 10 * 64 + 1]
+    assert rope[:4, 0].tolist() == [-2, -1, 0, 1]
+
+    # 3) Unmapped -1 page entry inside valid range maps to exact -1 sentinel (not -64 + offset).
+    physical_pages[0, 1] = -1
+    positions.fill_(63)
+    lengths.fill_(2)
+    state_rows[0, 0] = 1
+    run()
+    assert slot_mapping[:2].tolist() == [10 * 64 + 63, -1]

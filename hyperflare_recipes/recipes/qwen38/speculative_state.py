@@ -100,18 +100,22 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
     token = tl.load(Candidates + row * CANDIDATE_STRIDE + offsets, in_context, other=248044)
     token = tl.where(offsets == 0, tl.load(Pending + row), token)
     tl.store(Tokens + start + offsets, token, in_context)
+    slot_pages_base = slot.to(tl.int64) * PAGES
     logical = position + offsets
-    page = tl.load(PhysicalPages + slot * PAGES + logical // 64, in_context, other=-1)
+    page_idx = logical // 64
+    page_valid = in_context & (logical >= 0) & (page_idx < PAGES)
+    page = tl.load(PhysicalPages + slot_pages_base + page_idx.to(tl.int64), page_valid, other=-1)
     tl.store(RequestIds + start + offsets, row, in_context)
     tl.store(QueryPositions + start + offsets, logical, in_context)
-    tl.store(SlotMapping + start + offsets, page * 64 + logical % 64, in_context)
-    delta = tl.load(Delta + model_slot * DELTA_STRIDE, active, other=0)
+    slot_id = tl.where(page >= 0, page.to(tl.int64) * 64 + logical % 64, -1)
+    tl.store(SlotMapping + start + offsets, slot_id, in_context)
+    delta = tl.load(Delta + model_slot * DELTA_STRIDE, active & (model_slot >= 0), other=0)
     for axis in tl.static_range(3):
         tl.store(Rope + (start + offsets) * 3 + axis, logical + delta, in_context)
     for block in range(tl.cdiv(PAGES, BLOCK)):
         page_indices = block * BLOCK + tl.arange(0, BLOCK)
-        pages = tl.load(PhysicalPages + slot * PAGES + page_indices, active & (page_indices < PAGES), other=-1)
-        tl.store(PackedPages + row * PAGES + page_indices, pages, page_indices < PAGES)
+        pages = tl.load(PhysicalPages + slot_pages_base + page_indices, active & (page_indices < PAGES), other=-1)
+        tl.store(PackedPages + row.to(tl.int64) * PAGES + page_indices, pages, page_indices < PAGES)
 
 
 @triton.jit
