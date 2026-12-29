@@ -2550,6 +2550,7 @@ def test_speculative_width1_round_skips_decode_lane_lookup_when_batch_exceeds_de
                 min_verify_tokens=1,
                 max_draft_tokens=7,
                 stream_overlap=False,
+                max_conv_batch=4,
                 mtp_local_window=None,
             )
             # Production __init__: batch=4 > max(decode_caps)=2 must succeed without calling decode_lane(4)!
