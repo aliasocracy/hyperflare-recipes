@@ -14,8 +14,9 @@ import pytest
 import torch
 from safetensors import safe_open
 
+from hyperflare_recipes.components.block_fp8 import BlockFP8Weight
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import DirectWeightLoader
+from hyperflare_recipes.components.weights import DirectWeightLoader, GroupedLinearWeights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from hyperflare_recipes.recipes.glm53 import weights as glm_weights
 from hyperflare_recipes.recipes.glm53.weights import TEXT_PREFIX, GlmWeightLoader, _expert_scales
@@ -404,14 +405,65 @@ def test_nvfp4_draft_head_bytes_match_the_declared_expansion():
 
 
 def assert_projection(manifest, packed, name, *, rows=None, columns=None, output_rows=None):
-    """Compare a loaded projection with its checkpoint slice: BF16 tensors exactly, MXFP8 values and scales."""
-    if not isinstance(packed, torch.Tensor):
+    """Compare a loaded projection with its checkpoint slice across BF16, block-FP8, MXFP8, NVFP4, and grouped weights."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+
+    if output_rows is not None:
+        start, stop = output_rows
+        if start < 0 or start >= stop:
+            raise AssertionError(f"{name}: invalid output_rows {output_rows}")
+    if isinstance(packed, GroupedLinearWeights):
+        if output_rows is None:
+            raise AssertionError(f"{name}: grouped projection requires an output_rows slice")
+        start, stop = output_rows
+        offset = 0
+        for part, width in zip(packed.parts, packed.widths, strict=True):
+            end = offset + width
+            if start >= offset and stop <= end:
+                part_rows = None if (start == offset and stop == end) else (start - offset, stop - offset)
+                return assert_projection(manifest, part, name, rows=rows, columns=columns, output_rows=part_rows)
+            offset = end
+        raise AssertionError(f"{name}: output_rows {output_rows} does not fit within grouped widths {packed.widths}")
+    if isinstance(packed, BlockFP8Weight):
+        return assert_block_fp8(manifest, packed, name, rows=rows, columns=columns, output_rows=output_rows)
+    if isinstance(packed, MXFP8LinearWeight):
         return assert_mxfp8(manifest, packed, name, rows=rows, columns=columns, output_rows=output_rows)
+    if isinstance(packed, NVFP4LinearWeight):
+        return assert_nvfp4(manifest, packed, name, rows=rows, columns=columns, output_rows=output_rows)
+    if not isinstance(packed, torch.Tensor):
+        raise AssertionError(f"{name}: unsupported projection container {type(packed).__name__}")
     expected = read(manifest, name + ".weight", (slice(None) if rows is None else slice(*rows),
                                                  slice(None) if columns is None else slice(*columns)))
     actual = packed.cpu() if output_rows is None else packed[slice(*output_rows)].cpu()
     assert actual.dtype == expected.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
+
+
+def assert_block_fp8(manifest, packed, name, *, rows=None, columns=None, output_rows=None):
+    for label, extent in (("rows", rows), ("columns", columns), ("output_rows", output_rows)):
+        if extent is not None:
+            start, stop = extent
+            assert 0 <= start < stop and start % 128 == 0 and stop % 128 == 0, (
+                f"{name}: BlockFP8Weight {label} {extent} must be positive and 128-aligned"
+            )
+    row_slice = slice(None) if rows is None else slice(*rows)
+    col_slice = slice(None) if columns is None else slice(*columns)
+    expected = read(manifest, name + ".weight", (row_slice, col_slice)).view(torch.uint8)
+    raw_scales = read(manifest, name + ".weight_scale")
+    raw_scales = raw_scales.reshape(raw_scales.shape[0], -1)
+    scale_rows = slice(None) if rows is None else slice(rows[0] // 128, rows[1] // 128)
+    scale_cols = slice(None) if columns is None else slice(columns[0] // 128, columns[1] // 128)
+    expected_scales = raw_scales[scale_rows, scale_cols]
+    actual = packed.values.cpu().view(torch.uint8)
+    scales = packed.scales.cpu()
+    if output_rows is not None:
+        start, stop = output_rows
+        actual = actual[start:stop]
+        scales = scales[start // 128:stop // 128]
+    assert packed.values.dtype == torch.float8_e4m3fn
+    assert torch.equal(actual, expected)
+    assert scales.dtype == expected_scales.dtype == torch.float32
+    assert torch.equal(scales, expected_scales)
 
 
 def assert_mxfp8(manifest, packed, name, *, rows=None, columns=None, output_rows=None):
@@ -426,6 +478,54 @@ def assert_mxfp8(manifest, packed, name, *, rows=None, columns=None, output_rows
         actual, scales = actual[slice(*output_rows)], scales[slice(*output_rows)]
     assert torch.equal(actual[:, :expected.shape[1]], expected)
     assert torch.equal(scales[:, :expected_scales.shape[1]], expected_scales)
+
+
+def assert_nvfp4(manifest, packed, name, *, rows=None, columns=None, output_rows=None):
+    from b12x.gemm.blockscaled import scale_storage
+
+    if columns is not None:
+        assert 0 <= columns[0] < columns[1] and columns[0] % 16 == 0 and columns[1] % 16 == 0, (
+            f"{name}: NVFP4 columns {columns} must be positive and 16-aligned"
+        )
+    row_slice = slice(None) if rows is None else slice(*rows)
+    col_slice = slice(None) if columns is None else slice(columns[0] // 2, columns[1] // 2)
+    expected = read(manifest, name + ".weight", (row_slice, col_slice)).view(torch.uint8)
+    actual = packed.values.view(torch.uint8).reshape(packed.out_features, -1).cpu()
+    stored_k = actual.shape[1] * 2
+    actual_slice = actual if output_rows is None else actual[slice(*output_rows)]
+    assert torch.equal(actual_slice[:, :expected.shape[1]], expected)
+
+    scale_col_slice = slice(None) if columns is None else slice(columns[0] // 16, columns[1] // 16)
+    expected_scales = read(manifest, name + ".weight_scale", (row_slice, scale_col_slice))
+    expected_scales = expected_scales[:expected.shape[0], :expected.shape[1] // 8]
+    physical = scale_storage(packed.scale_mma, packed.out_features, stored_k, 16).cpu()
+    m_tiles = (packed.out_features + 127) // 128
+    k_tiles = (stored_k // 16 + 3) // 4
+    logical_scales = (
+        physical.reshape(m_tiles, k_tiles, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(m_tiles * 128, k_tiles * 4)[:packed.out_features, :stored_k // 16]
+    )
+    if output_rows is not None:
+        logical_scales = logical_scales[slice(*output_rows)]
+    assert torch.equal(logical_scales[:, :expected_scales.shape[1]], expected_scales.view(torch.uint8))
+
+    assert torch.equal(packed.global_scale.cpu(), read(manifest, name + ".weight_scale_2"))
+    config = json.loads((manifest.snapshot / "config.json").read_text())
+    decl = config.get("quantization_config", {}).get("quantized_layers", {}).get(name)
+    quant_algo = decl.get("quant_algo") if isinstance(decl, dict) else None
+    if quant_algo == "NVFP4":
+        assert packed.activation_global_scale is not None, f"{name}: NVFP4 projection missing activation_global_scale"
+        assert torch.equal(packed.activation_global_scale.cpu(), read(manifest, name + ".input_scale").reciprocal())
+    elif quant_algo == "W4A16_NVFP4":
+        assert packed.activation_global_scale is None, (
+            f"{name}: W4A16_NVFP4 projection should not set activation_global_scale"
+        )
+    elif name + ".input_scale" in manifest.tensors:
+        assert packed.activation_global_scale is not None, (
+            f"{name}: checkpoint has input_scale but activation_global_scale is None"
+        )
+        assert torch.equal(packed.activation_global_scale.cpu(), read(manifest, name + ".input_scale").reciprocal())
 
 
 @cuda
@@ -470,12 +570,230 @@ def test_actual_dense_and_attention_shards(manifest, world, rank):
     assert_projection(manifest, mla["qkv_a_proj"], f"{prefix}.indexer.weights_proj", output_rows=(2176, 2208))
     assert_projection(manifest, mla["indexer.wq_b"], f"{prefix}.indexer.wq_b")
     prefix = f"{TEXT_PREFIX}.layers.0.mlp"
-    extent = slice(*shard.partition(12288))
-    expected = torch.cat([read(manifest, f"{prefix}.{name}.weight", extent) for name in ("gate_proj", "up_proj")])
-    assert torch.equal(dense.gate_up.cpu(), expected)
-    assert torch.equal(dense.down.cpu(), read(manifest, prefix + ".down_proj.weight", (slice(None), extent)))
+    extent = shard.partition(12288)
+    mlp_width = extent[1] - extent[0]
+    assert_projection(manifest, dense.gate_up, f"{prefix}.gate_proj", rows=extent, output_rows=(0, mlp_width))
+    assert_projection(manifest, dense.gate_up, f"{prefix}.up_proj", rows=extent, output_rows=(mlp_width, 2 * mlp_width))
+    assert_projection(manifest, dense.down, f"{prefix}.down_proj", columns=extent)
     for name, value in residual.items():
         assert torch.equal(value.cpu(), read(manifest, f"{TEXT_PREFIX}.layers.3.{name}"))
+
+
+def test_assert_projection_handles_grouped_bf16_block_fp8_mxfp8_and_nvfp4(tmp_path):
+    from b12x._lib.intrinsics.reference import as_grouped_scale_view, swizzle_block_scale
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight, scale_storage
+    from b12x.quantization import mxfp8
+    from safetensors.torch import save_file
+
+    gen = torch.Generator().manual_seed(85)
+    k_dim = 128
+
+    # Synthetic MXFP8 fused pair (q + k), BF16 (b), fused NVFP4 pair (fa + fb, with padded checkpoint scale on fa),
+    # standalone W4A16_NVFP4 (w4), and BlockFP8Weight (standalone 4D-scale qb + grouped 2D-scale qa + kva + BF16 idx).
+    q_w = torch.randint(0, 120, (32, k_dim), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    q_s = torch.randint(120, 134, (32, k_dim // 32), generator=gen, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    k_w = torch.randint(0, 120, (32, k_dim), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    k_s = torch.randint(120, 134, (32, k_dim // 32), generator=gen, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    b_w = torch.randn((16, k_dim), generator=gen, dtype=torch.bfloat16)
+
+    fa_w = torch.randint(0, 255, (128, k_dim // 2), generator=gen, dtype=torch.uint8)
+    fa_s = torch.randint(1, 100, (128, k_dim // 16), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    fa_s_padded = torch.zeros((136, 12), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    fa_s_padded[:128, : k_dim // 16] = fa_s
+    fb_w = torch.randint(0, 255, (16, k_dim // 2), generator=gen, dtype=torch.uint8)
+    fb_s = torch.randint(1, 100, (16, k_dim // 16), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    nv_s2 = torch.tensor([0.25], dtype=torch.float32)
+    nv_in = torch.tensor([0.5], dtype=torch.float32)
+
+    w4_w = torch.randint(0, 255, (16, k_dim // 2), generator=gen, dtype=torch.uint8)
+    w4_s = torch.randint(1, 100, (16, k_dim // 16), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    w4_s2 = torch.tensor([0.125], dtype=torch.float32)
+
+    qb_w = torch.randint(0, 120, (256, 256), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    qb_s_4d = torch.randn((2, 1, 2, 1), generator=gen, dtype=torch.float32)
+    qa_w = torch.randint(0, 120, (128, k_dim), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    qa_s = torch.randn((1, 1), generator=gen, dtype=torch.float32)
+    kva_w = torch.randint(0, 120, (128, k_dim), generator=gen, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    kva_s = torch.randn((1, 1), generator=gen, dtype=torch.float32)
+    idx_w = torch.randn((32, k_dim), generator=gen, dtype=torch.bfloat16)
+
+    tensors = {
+        "p.q.weight": q_w,
+        "p.q.weight_scale": q_s.view(torch.uint8),
+        "p.k.weight": k_w,
+        "p.k.weight_scale": k_s.view(torch.uint8),
+        "p.b.weight": b_w,
+        "p.fa.weight": fa_w,
+        "p.fa.weight_scale": fa_s_padded,
+        "p.fa.weight_scale_2": nv_s2,
+        "p.fa.input_scale": nv_in,
+        "p.fb.weight": fb_w,
+        "p.fb.weight_scale": fb_s,
+        "p.fb.weight_scale_2": nv_s2.clone(),
+        "p.fb.input_scale": nv_in.clone(),
+        "p.w4.weight": w4_w,
+        "p.w4.weight_scale": w4_s,
+        "p.w4.weight_scale_2": w4_s2,
+        "p.qb.weight": qb_w,
+        "p.qb.weight_scale": qb_s_4d,
+        "p.qa.weight": qa_w,
+        "p.qa.weight_scale": qa_s,
+        "p.kva.weight": kva_w,
+        "p.kva.weight_scale": kva_s,
+        "p.idx.weight": idx_w,
+    }
+    shard_name = "model.safetensors"
+    save_file(tensors, str(tmp_path / shard_name))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {name: shard_name for name in tensors}})
+    )
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next",
+        "quantization_config": {
+            "quantized_layers": {
+                "p.fa": {"quant_algo": "NVFP4", "group_size": 16},
+                "p.fb": {"quant_algo": "NVFP4", "group_size": 16},
+                "p.w4": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+            }
+        },
+    }))
+    synthetic_manifest = inspect_indexed_checkpoint(tmp_path)
+
+    cat_mxfp8_w = torch.cat((q_w, k_w), dim=0)
+    cat_mxfp8_s = torch.cat((q_s, k_s), dim=0)
+    mxfp8_mma = swizzle_block_scale(cat_mxfp8_s).reshape(1, 1, 1, 32, 4, 4).permute(3, 4, 1, 5, 2, 0)
+    mxfp8_part = MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(values=cat_mxfp8_w, scale_rows=cat_mxfp8_s, scale_mma=mxfp8_mma),
+        in_features=k_dim,
+        padded_in_features=k_dim,
+        out_features=64,
+    )
+
+    cat_nv_w = torch.cat((fa_w, fb_w), dim=0)
+    cat_nv_s = torch.cat((fa_s, fb_s), dim=0)
+    nv_phys = scale_storage(swizzle_block_scale(cat_nv_s), 144, k_dim, 16)
+    nvfp4_part = NVFP4LinearWeight(
+        values=cat_nv_w,
+        scale_mma=as_grouped_scale_view(nv_phys.view(1, -1), 144, k_dim),
+        global_scale=nv_s2.clone(),
+        global_scale_kind="multiplier",
+        in_features=k_dim,
+        out_features=144,
+        activation_global_scale=nv_in.reciprocal(),
+    )
+    assert not nvfp4_part.scale_mma.is_contiguous() and nvfp4_part.scale_mma.shape == (32, 4, 2, 4, 2, 1)
+
+    w4_phys = scale_storage(swizzle_block_scale(w4_s), 16, k_dim, 16)
+    w4_weight = NVFP4LinearWeight(
+        values=w4_w.clone(),
+        scale_mma=as_grouped_scale_view(w4_phys.view(1, -1), 16, k_dim),
+        global_scale=w4_s2.clone(),
+        global_scale_kind="multiplier",
+        in_features=k_dim,
+        out_features=16,
+        activation_global_scale=None,
+    )
+
+    grouped = GroupedLinearWeights(parts=(mxfp8_part, b_w.clone(), nvfp4_part), widths=(64, 16, 144))
+    assert_projection(synthetic_manifest, grouped, "p.q", output_rows=(0, 32))
+    assert_projection(synthetic_manifest, grouped, "p.k", output_rows=(32, 64))
+    assert_projection(synthetic_manifest, grouped, "p.b", output_rows=(64, 80))
+    assert_projection(synthetic_manifest, grouped, "p.fa", output_rows=(80, 208))
+    assert_projection(synthetic_manifest, grouped, "p.fb", output_rows=(208, 224))
+    assert_projection(synthetic_manifest, grouped, "p.q", rows=(0, 16), output_rows=(0, 16))
+    assert_projection(synthetic_manifest, w4_weight, "p.w4")
+
+    # Standalone 4D-scale BlockFP8Weight (full + row/column slices) and grouped MLA-style BlockFP8Weight + BF16.
+    qb_weight = BlockFP8Weight(qb_w.clone(), qb_s_4d.reshape(2, 2).clone())
+    assert_projection(synthetic_manifest, qb_weight, "p.qb")
+    assert_projection(synthetic_manifest, BlockFP8Weight(qb_w[128:, :].clone(), qb_s_4d[1:, 0, :, 0].clone()),
+                      "p.qb", rows=(128, 256))
+    assert_projection(synthetic_manifest, BlockFP8Weight(qb_w[:, 128:].clone(), qb_s_4d[:, 0, 1:, 0].clone()),
+                      "p.qb", columns=(128, 256))
+    mla_bfp8 = BlockFP8Weight(torch.cat((qa_w, kva_w), dim=0), torch.cat((qa_s, kva_s), dim=0))
+    mla_grouped = GroupedLinearWeights(parts=(mla_bfp8, idx_w.clone()), widths=(256, 32))
+    assert_projection(synthetic_manifest, mla_grouped, "p.qa", output_rows=(0, 128))
+    assert_projection(synthetic_manifest, mla_grouped, "p.kva", output_rows=(128, 256))
+    assert_projection(synthetic_manifest, mla_grouped, "p.idx", output_rows=(256, 288))
+
+    # Boundary, inverted/empty slice, alignment, and container validation fail closed.
+    with pytest.raises(AssertionError, match="does not fit within grouped widths"):
+        assert_projection(synthetic_manifest, grouped, "p.k", output_rows=(48, 72))
+    with pytest.raises(AssertionError, match="requires an output_rows slice"):
+        assert_projection(synthetic_manifest, grouped, "p.b")
+    for bad_slice in ((72, 48), (16, 16), (-1, 16)):
+        with pytest.raises(AssertionError, match="invalid output_rows"):
+            assert_projection(synthetic_manifest, grouped, "p.q", output_rows=bad_slice)
+    with pytest.raises(AssertionError, match="128-aligned"):
+        assert_projection(synthetic_manifest, mla_grouped, "p.qa", output_rows=(0, 64))
+    with pytest.raises(AssertionError, match="unsupported projection container"):
+        assert_projection(synthetic_manifest, SimpleNamespace(values=fa_w), "p.fa")
+
+    # Corrupted fused NVFP4 scale_mma byte in the second fused part (m_tile 1) fails closed.
+    bad_nv_s = cat_nv_s.clone()
+    bad_nv_s_u8 = bad_nv_s.view(torch.uint8)
+    bad_nv_s_u8[132, 3] ^= 1
+    bad_nv_phys = scale_storage(swizzle_block_scale(bad_nv_s), 144, k_dim, 16)
+    bad_nv_scale = NVFP4LinearWeight(
+        values=cat_nv_w.clone(),
+        scale_mma=as_grouped_scale_view(bad_nv_phys.view(1, -1), 144, k_dim),
+        global_scale=nv_s2.clone(),
+        global_scale_kind="multiplier",
+        in_features=k_dim,
+        out_features=144,
+        activation_global_scale=nv_in.reciprocal(),
+    )
+    assert_projection(synthetic_manifest, bad_nv_scale, "p.fa", output_rows=(0, 128))
+    with pytest.raises(AssertionError):
+        assert_projection(synthetic_manifest, bad_nv_scale, "p.fb", output_rows=(128, 144))
+
+    # Corrupted global_scale, missing/unexpected activation_global_scale, and corrupted BlockFP8 scale fail closed.
+    with pytest.raises(AssertionError):
+        assert_projection(
+            synthetic_manifest,
+            NVFP4LinearWeight(
+                values=cat_nv_w.clone(),
+                scale_mma=nvfp4_part.scale_mma,
+                global_scale=nv_s2 + 1.0,
+                global_scale_kind="multiplier",
+                in_features=k_dim,
+                out_features=144,
+                activation_global_scale=nv_in.reciprocal(),
+            ),
+            "p.fa",
+            output_rows=(0, 128),
+        )
+    with pytest.raises(AssertionError, match="missing activation_global_scale"):
+        assert_projection(
+            synthetic_manifest,
+            NVFP4LinearWeight(
+                values=cat_nv_w.clone(),
+                scale_mma=nvfp4_part.scale_mma,
+                global_scale=nv_s2.clone(),
+                global_scale_kind="multiplier",
+                in_features=k_dim,
+                out_features=144,
+                activation_global_scale=None,
+            ),
+            "p.fa",
+            output_rows=(0, 128),
+        )
+    with pytest.raises(AssertionError, match="should not set activation_global_scale"):
+        assert_projection(
+            synthetic_manifest,
+            NVFP4LinearWeight(
+                values=w4_w.clone(),
+                scale_mma=w4_weight.scale_mma,
+                global_scale=w4_s2.clone(),
+                global_scale_kind="multiplier",
+                in_features=k_dim,
+                out_features=16,
+                activation_global_scale=torch.tensor([1.0], dtype=torch.float32),
+            ),
+            "p.w4",
+        )
+    with pytest.raises(AssertionError):
+        assert_projection(synthetic_manifest, BlockFP8Weight(qb_w.clone(), qb_s_4d.reshape(2, 2) + 1.0), "p.qb")
 
 
 @cuda

@@ -585,10 +585,13 @@
     an identified cause restores vLLM's accuracy and run-to-run repeatability on
     these images.
 
-[ ] Repair remaining failing GLM-5.3 CUDA test cases: the two
-    test_native_mxfp8_dense_graph cases raise KernelResolutionFrozenError, and
-    six test_actual_dense_and_attention_shards cases with NVIDIA's snapshot read
-    .weight of grouped projections, which have none. Close when they pass.
+[ ] Verify the six `test_actual_dense_and_attention_shards` cases in
+    `tests/recipes/test_glm53_weights.py` against NVIDIA's full
+    `GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD` snapshot (`test_native_mxfp8_dense_graph`
+    passes on SM121 and `assert_projection` now handles `GroupedLinearWeights`,
+    `BlockFP8Weight`, and `NVFP4LinearWeight` projections; live snapshot
+    verification remains blocked on local availability of NVIDIA's safetensors
+    checkpoint). Close when all six snapshot cases pass.
 
 [ ] Run multi-rank host offload acceptance for Qwen TP2, GLM TP4, and DeepSeek
     TP4 with Engram tables in disk mode, using qualify/host_cache.py. Close
