@@ -197,9 +197,9 @@
     memory and KV capacity. See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
-[ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split
-    stores for Kimi prefill4096; use element offsets that cover the allocated
-    tensor. Validate with Compute Sanitizer and the unchanged attention reference.
+[ ] Validate FlashInfer `dense_mla` Int64 split-store addressing for Kimi
+    `prefill4096` with Compute Sanitizer against the unchanged attention
+    reference. Close when the Compute Sanitizer run passes.
 
 [ ] Resolve CUDA_ERROR_ILLEGAL_ADDRESS when serving a 6112-token prompt from
     Kimi K3.1 Pro core gb202-tp16-202611111208, exported with concurrency 2 and
@@ -342,10 +342,6 @@
 [ ] Run DeepSeek V4 packed-context native replay with its checkpoint and measure
     exported V4/V4.1 cores with packed context projections. Compare GLM's
     shared-expert launch order when the configured checkpoint shards are available.
-
-[ ] Invalidate b12x preparation discovery's cached compiler context when
-    Inductor selects a different libdevice in the same process. Repeated GPU
-    test preparation can restore program keys for the preceding library.
 
 [ ] Investigate Nemotron repeated-image prefix reuse in
     tests/server/test_nemotron.py::test_image_cache_identity (in
@@ -587,12 +583,8 @@
     an identified cause restores vLLM's accuracy and run-to-run repeatability on
     these images.
 
-[ ] Repair remaining failing GLM-5.3 CUDA test cases:
-    test_glm_mla_checkpoint_native_replay[4-decode-1-True] fails
-    runs_concurrently (the TP4 one-row decode graph shows no overlap of the query
-    chain and the indexer; cause unknown) and fails in PreparedGlmMLA.__init__
-    on the calibrated snapshot where q_b_proj is a plain tensor; the two
-    test_native_mxfp8_dense_graph cases raise KernelResolutionFrozenError; and
+[ ] Repair remaining failing GLM-5.3 CUDA test cases: the two
+    test_native_mxfp8_dense_graph cases raise KernelResolutionFrozenError, and
     six test_actual_dense_and_attention_shards cases with NVIDIA's snapshot read
     .weight of grouped projections, which have none. Close when they pass.
 
@@ -730,15 +722,13 @@
     prompts and cache budgets.
 
 [ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) serving and architecture
-    qualification once companion `local-inference-lab/flashinfer#228`
-    (`prepare_trellismx_p8_external_experts`) lands on FlashInfer `main` (or
-    via `Depends-On:` before merge): re-run `ignition export` + `flare run`
-    qualification for unified TP1/TP2/TP3 and TP4/TP6 TrellisMX cores on SM120
-    (including post-fix Cold Wave `wave_cap=64` double-buffered prefill), add a
-    dedicated `qualify/` replay driver if needed, and evaluate or explicitly
-    reject SM121 and SM103 TrellisMX offload targets. Close once exported-core
-    serving passes on each supported SM120 topology and unsupported
-    architectures remain explicitly rejected.
+    qualification: re-run `ignition export` + `flare run` qualification for
+    unified TP1/TP2/TP3 and TP4/TP6 TrellisMX cores on SM120 (including post-fix
+    Cold Wave `wave_cap=64` double-buffered prefill), add a dedicated `qualify/`
+    replay driver if needed, and evaluate or explicitly reject SM121 and SM103
+    TrellisMX offload targets. Close once exported-core serving passes on each
+    supported SM120 topology and unsupported architectures remain explicitly
+    rejected.
 
 [ ] Qualify SM120 TP2 row-sharded A4 prefill
     (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
@@ -754,14 +744,12 @@
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
 
-[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
-    once `local-inference-lab/flashinfer#324` lands on FlashInfer `main` (or
-    via `Depends-On:` before merge). Run matched TP4 SM120 ignition export
-    and native flare run parity, latency, and fixed-VRAM comparisons against
-    unfused prefill, run SM121 hardware qualification, and document the
-    qualified path in docs/models/deepseek.md. Close once
-    `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
-    TP4 SM120 export and serving runs, and SM121 qualification pass.
+[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1.
+    Run matched TP4 SM120 ignition export and native flare run parity, latency,
+    and fixed-VRAM comparisons against unfused prefill, run SM121 hardware
+    qualification, and document the qualified path in docs/models/deepseek.md.
+    Close once matched TP4 SM120 export and serving runs and SM121 qualification
+    pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example
@@ -963,9 +951,7 @@
     SM103, SM120, and multi-GPU TP2 (`test_vocabulary_topk_cuda.py` TP2 cases,
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
     and exported-core `ignition export` + `flare run` serving; full Mistral 5
-    and DeepSeek-V4.1 safetensors checkpoints were absent on the GB10 host),
-    and evaluate whether `hyperflare_recipes/components/shortlist_topk.py`
-    benefits from an analogous single-wave SM-relative stage-1 chunk schedule.
+    and DeepSeek-V4.1 safetensors checkpoints were absent on the GB10 host).
     Close once live Green Context, SM103/SM120, TP2, and exported-core checks
     pass.
 
