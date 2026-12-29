@@ -1872,10 +1872,23 @@ class PreparedSpeculativeStateCommit:
                         if functional else self.history_after
                     )
                 else:
-                    history_stage = state.generation
+                    history_stage = torch.empty((1,), dtype=torch.int64, device=inputs.device)
             else:
-                consumed_stage = state.generation
-                history_stage = state.generation
+                consumed_stage = torch.empty((1,), dtype=torch.int64, device=inputs.device)
+                history_stage = torch.empty((1,), dtype=torch.int64, device=inputs.device)
+            # Every disabled optional mutated operand gets a distinct dummy tensor so
+            # torch.library.wrap_triton never sees aliased mutated or read/write views.
+            history_arg = self.history if has_history else torch.empty((1,), dtype=torch.int64, device=inputs.device)
+            rng_gen_arg = (
+                self.rng.generation if has_rng else torch.empty((1,), dtype=torch.int64, device=inputs.device)
+            )
+            rng_off_arg = (
+                self.rng.target_offset if has_rng else torch.empty((1,), dtype=torch.int64, device=inputs.device)
+            )
+            records_arg = self.records if has_records else torch.empty((1,), dtype=torch.int64, device=inputs.device)
+            survival_arg = (
+                self.survival if has_survival else torch.empty((1,), dtype=acc_surv_c.dtype, device=inputs.device)
+            )
             elements = block_b * block_w
             if max(block_b, block_c) <= 8 and elements <= 64:
                 num_warps = 1
@@ -1889,12 +1902,12 @@ class PreparedSpeculativeStateCommit:
                 state.generation, state.status, state.error_code, state.consumed_tokens,
                 state.generated_tokens, state.pending_token, state.max_new_tokens,
                 state.eos_token_ids, state.eos_count, state.rng_counter, state.histogram,
-                self.history if has_history else state.generation,
-                self.rng.generation if has_rng else state.generation,
-                self.rng.target_offset if has_rng else state.generation,
+                history_arg,
+                rng_gen_arg,
+                rng_off_arg,
                 token_limits.contiguous() if has_limits else slots_c,
-                self.records if has_records else state.generation,
-                self.survival if has_survival else acc_surv_c,
+                records_arg,
+                survival_arg,
                 self.frame.contiguous() if (has_records or has_survival) else live_c,
                 self.sequence.contiguous() if has_records else generations_c,
                 acc_surv_c,

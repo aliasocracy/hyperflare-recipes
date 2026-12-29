@@ -1347,13 +1347,15 @@ class PreparedParallelDraftRound:
                     fused_markov_token = torch.empty((b,), dtype=torch.int64, device=device)
                     noise_tok = int(o.weights.config.draft.noise_token)
                 else:
-                    fused_draft_inputs = candidates
-                    fused_draft_lengths = limits
-                    fused_markov_token = seed
+                    # Distinct dummy tensors prevent aliased mutated outputs in wrap_triton.
+                    fused_draft_inputs = torch.empty((1,), dtype=torch.int64, device=device)
+                    fused_draft_lengths = torch.empty((1,), dtype=torch.int32, device=device)
+                    fused_markov_token = torch.empty((1,), dtype=torch.int64, device=device)
                     noise_tok = 0
+                allowed_arg = torch.empty((1,), dtype=active.dtype, device=device) if allowed is None else allowed
                 torch.library.wrap_triton(_draft_propose_prologue_kernel)[(1,)](
                     validated.lengths,
-                    active if allowed is None else allowed,
+                    allowed_arg,
                     row_slots,
                     o.requests.consumed_tokens,
                     q_lengths,
@@ -2010,9 +2012,14 @@ class PreparedParallelDraftRound:
         )
         if can_overlap_logprobs:
             precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
+            proposal_valid_arg = (
+                torch.empty((1,), dtype=acceptance.valid.dtype, device=acceptance.valid.device)
+                if proposal_valid is None
+                else proposal_valid
+            )
             torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
                 acceptance.valid,
-                acceptance.valid if proposal_valid is None else proposal_valid,
+                proposal_valid_arg,
                 o.completion.requested,
                 row_slots,
                 o.inputs.live_rows,
