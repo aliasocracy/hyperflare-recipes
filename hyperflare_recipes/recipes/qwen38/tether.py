@@ -139,6 +139,7 @@ def _tether_ple_publish_op(
         mailbox,
         sequence,
         op_name="flare::tether_ple_publish",
+        require_cuda=True,
     )
     b_sz = int(bonus_ids.shape[0])
     # Helios reads graph.packed_tokens() * heads entries, including on
@@ -190,6 +191,7 @@ def _tether_ple_publish_inactive_op(
         mailbox,
         sequence,
         op_name="flare::tether_ple_publish_inactive",
+        require_cuda=True,
     )
     clear_ints = graph_tokens * 16
     if not 0 < clear_ints < mailbox.numel():

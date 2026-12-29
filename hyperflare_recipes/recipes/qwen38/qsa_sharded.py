@@ -102,11 +102,11 @@ def _launch(kernel, grid, args, **meta):
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
     device, first_tensor = same_operand_device(*args, op_name="qsa_sharded._launch")
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        torch.library.wrap_triton(kernel)[grid](*args, **meta)
+        return
     with cuda_device_context(device, tensor=first_tensor):
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            torch.library.wrap_triton(kernel)[grid](*args, **meta)
-        else:
-            kernel[grid](*args, **meta)
+        kernel[grid](*args, **meta)
 
 
 @triton.jit
@@ -788,6 +788,7 @@ class PreparedShardedQSA:
             sequence_lengths=sequence_lengths,
         )
         if self.mode == "row":
+            same_operand_device(selection.group_ids, send, op_name="PreparedShardedQSA.run_select")
             send.view(torch.int32).copy_(selection.group_ids)
         else:
             device, first_tensor = same_operand_device(

@@ -131,6 +131,7 @@ class ComposedMHC:
             weights.scale,
             weights.base,
             op_name="ComposedMHC.__init__",
+            require_cuda=True,
         )
         assert device is not None
         self.fn = _split_weights(weights.fn)
@@ -194,6 +195,7 @@ class ComposedMHC:
             w.base,
             w.norm,
             op_name="ComposedMHC.run",
+            require_cuda=True,
         )
         with cuda_device_context(device, tensor=first_tensor):
             if self.operation == "post_pre":

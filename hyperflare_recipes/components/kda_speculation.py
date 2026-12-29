@@ -123,6 +123,7 @@ def _pack_kda_addresses(backing: torch.Tensor, corrections: torch.Tensor, keys_g
         keys_gates,
         *tables,
         op_name="flare::kda_commit_addresses",
+        require_cuda=True,
     )
     with cuda_device_context(device, tensor=first_tensor):
         _address_tables[(1,)](backing, corrections, keys_gates, *tables, tuple(offsets), tuple(state_strides),
