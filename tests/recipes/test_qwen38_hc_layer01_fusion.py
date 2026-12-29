@@ -518,14 +518,13 @@ def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
     import hyperflare_recipes.components.hyperconnection_combine as combine_mod
 
     # R=320 selects BM=16 so num_stages=3 fits inside 99 KiB (SM120/SM121) without register spills;
-    # explicit BM=32 still skips num_stages=3 below 128 KiB opt-in SMEM.
+    # both R=256 and R=320 try (3, 2) with automatic shared-memory fallback.
     assert combine_mod._ple_combine_down_block_m(320) == 16
     assert combine_mod._ple_combine_down_block_m(256) == 32
     assert combine_mod._ple_combine_down_stage_candidates(320, 101376) == (3, 2)
-    assert combine_mod._ple_combine_down_stage_candidates(320, 101376, block_m=32) == (2,)
     assert combine_mod._ple_combine_down_stage_candidates(256, 101376) == (3, 2)
     # 228 KiB (SM103): both R=256 and R=320 keep num_stages=3 first.
-    assert combine_mod._ple_combine_down_stage_candidates(320, 232448, block_m=32) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(320, 232448) == (3, 2)
     assert combine_mod._ple_combine_down_stage_candidates(256, None) == (3, 2)
 
     tokens, hidden = 64, 2560
@@ -588,8 +587,8 @@ def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
     assert attempts == [3, 2]
     assert spec[5] == 2
 
-    # Case 5: SM103 (232,448 B) + R=320 keeps num_stages=3 (111,104 B <= 232,448 B).
-    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=232448, shared_by_stage={3: 111104, 2: 57600})
+    # Case 5: SM103 (232,448 B) + R=320 (BM=16) keeps num_stages=3 (96,768 B <= 232,448 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=232448, shared_by_stage={3: 96768, 2: 49408})
     assert attempts == [3]
     assert spec[5] == 3
 
@@ -630,10 +629,16 @@ def test_ple_combine_down_launcher_dispatches_stage_wrapper_and_validates_spec(m
     launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 3))
     assert dispatched[0] is combine_mod._ple_combine_down_factored_split4
 
-    # Legacy 5-tuple with R=320 defaults safely to stages=2 wrapper
+    # Legacy 5-tuple with R=320, BM=32 defaults safely to stages=2 wrapper
     dispatched.clear()
     launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens))
     assert dispatched[0] is combine_mod._ple_combine_down_factored_split4_s2
+
+    # Legacy 5-tuple with R=320, BM=16 defaults to stages=3 wrapper
+    cn_opts_bm16 = {**cn_opts, "BM": 16}
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts_bm16, (2, 1, 1), red_opts, tokens))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4
 
     # Invalid stages or spec length fail closed
     with pytest.raises(ValueError, match="num_stages"):
@@ -644,10 +649,12 @@ def test_ple_combine_down_launcher_dispatches_stage_wrapper_and_validates_spec(m
 
 def test_ple_combine_down_r320_bm16_sm120_ptx_zero_spills():
     import os
+    import pathlib
     import re
     import shutil
     import subprocess
     import tempfile
+    import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
     import hyperflare_recipes.components.hyperconnection_combine as combine_mod
@@ -657,7 +664,18 @@ def test_ple_combine_down_r320_bm16_sm120_ptx_zero_spills():
 
     bm = combine_mod._ple_combine_down_block_m(320)
     assert bm == 16
-    ptxas = shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
+    ptxas = shutil.which("ptxas-blackwell")
+    if ptxas is None:
+        candidate = (
+            pathlib.Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas-blackwell"
+        )
+        if candidate.is_file():
+            ptxas = str(candidate)
+    assert ptxas is not None, "ptxas-blackwell binary not found"
     sig = {
         "RESIDUAL": "*bf16",
         "CONVOLVED": "*bf16",
@@ -695,20 +713,19 @@ def test_ple_combine_down_r320_bm16_sm120_ptx_zero_spills():
         assert int(compiled.metadata.shared) <= 101376, compiled.metadata.shared
         ptx = compiled.asm["ptx"]
         assert "ld.local" not in ptx and "st.local" not in ptx
-        if os.path.isfile(ptxas):
-            with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
-                tf.write(ptx)
-                tf.flush()
-                res = subprocess.run(
-                    [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            if res.returncode == 0:
-                match = re.search(
-                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
-                    res.stderr,
-                )
-                assert match is not None, res.stderr
-                assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr
+        with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+            tf.write(ptx)
+            tf.flush()
+            res = subprocess.run(
+                [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, res.stderr
+        match = re.search(
+            r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+            res.stderr,
+        )
+        assert match is not None, res.stderr
+        assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr

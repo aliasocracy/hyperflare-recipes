@@ -575,6 +575,7 @@ def test_layer1_ple_combine_down_no_norm_r320_sass_zero_spills():
     down_weight = torch.zeros((down_rows, streams * hidden), dtype=torch.bfloat16, device=device)
     spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
     assert spec[1]["BM"] == 16
+    assert spec[5] == 3
     ple_kernel, ple_cfg = combine_mod._PLE_COMBINE_DOWN_KERNELS[spec[5]]
     compiled = warmup_triton(
         ple_kernel.fn,
@@ -613,5 +614,6 @@ def test_layer1_ple_combine_down_no_norm_r320_sass_zero_spills():
     m_stk = re.search(r"STACK:(\d+)", ru)
     assert m_stk is not None and int(m_stk.group(1)) == 0, ru
     ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+    assert len(ops) > 0, sass
     assert sum(1 for o in ops if o.startswith("LDL")) == 0
     assert sum(1 for o in ops if o.startswith("STL")) == 0
