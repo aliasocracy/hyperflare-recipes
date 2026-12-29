@@ -425,8 +425,16 @@ def _gkv_fp8_splitk_attn_kernel(
         tl.store(partial_m_ptr + out_ml_base + h, neg_inf)
         tl.store(partial_l_ptr + out_ml_base + h, zeros_16)
         zeros_o = tl.zeros((16, 128), dtype=tl.float32)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :], zeros_o)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]), zeros_o)
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :],
+            zeros_o,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]),
+            zeros_o,
+            eviction_policy="evict_first",
+        )
         return
 
     split_end = tl.minimum(split_start + CHUNK_K, k_limit)
@@ -537,7 +545,12 @@ def _gkv_sink_reduce_kernel(
     inv_l = tl.where(l_total > 0.0, 1.0 / l_total, 0.0)
 
     o_base = (b * SPLITS + s_idx[:, None]) * (16 * HEAD_DIM) + h * HEAD_DIM + d[None, :]
-    o_partials = tl.load(partial_o_ptr + o_base, mask=valid_s[:, None], other=0.0)
+    o_partials = tl.load(
+        partial_o_ptr + o_base,
+        mask=valid_s[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
     o_sum = tl.sum(o_partials * ws[:, None], axis=0)
     tl.store(out_ptr + (b * 16 + h) * HEAD_DIM + d, (o_sum * inv_l).to(tl.bfloat16))
 
@@ -654,7 +667,11 @@ def _pack_absorb_local_batch_kernel(
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
-@triton.jit(do_not_specialize=["lk_row_stride", "lk_slot_stride"])
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` plus 16-byte-aligned K/V base pointers, allowing Triton
+# divisibility specialization to emit zero-SMEM coalesced vector stores instead
+# of scalar ``st.global.b16`` through a 512 B SMEM bounce buffer.
+@triton.jit
 def _write_local_ring_kv_kernel(
     qkv_ptr,
     state_rows_ptr,
@@ -679,8 +696,8 @@ def _write_local_ring_kv_kernel(
     d = tl.arange(0, BLOCK_D)
     mask = d < HEAD_DIM
     dst_off = state_row * lk_row_stride + slot * lk_slot_stride + d
-    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0)
-    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0)
+    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0, eviction_policy="evict_first")
+    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0, eviction_policy="evict_first")
     tl.store(local_k_ptr + dst_off, k, mask=mask)
     tl.store(local_v_ptr + dst_off, v, mask=mask)
 

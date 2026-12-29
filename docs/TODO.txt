@@ -1278,6 +1278,18 @@
     SM121, and SM103 hardware. Close once exported-core speculative serving
     parity, throughput, and target-SKU CUDA runs pass.
 
+[ ] Qualify `hyperflare_recipes/recipes/mistral5/localspark.py` streaming
+    GlobalKVTap split-K reduction (`_gkv_sink_reduce_kernel` `evict_first`
+    dead FP32 `partial_o_ptr` loads, `_gkv_fp8_splitk_attn_kernel`
+    `evict_first` dead-split zeroing `partial_o_ptr` stores) and specialized
+    `_write_local_ring_kv_kernel` (zero-SMEM coalesced stores + `evict_first`
+    `qkv_ptr` loads) through Layer-2 `qualify/gpu_replay.py` and Layer-3
+    `ignition export` + live `flare run CORE` on a Mistral-5 LocalSpark
+    checkpoint, plus `tests/mistral5/test_localspark_local_window_vectorization.py`
+    and interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103
+    hardware. Close once exported-core serving and cross-architecture CUDA
+    runs pass without regression.
+
 [ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
     (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
     `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
