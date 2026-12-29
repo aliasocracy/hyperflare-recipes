@@ -789,6 +789,203 @@ def test_sm103_kernel_loaders_scope_capability_capture_and_prepare_to_target_ord
     assert seen_swizzle_devices == [target_dev]
 
 
+def test_sm103_router_workspace_rejects_non_cuda_device(monkeypatch):
+    from hyperflare_recipes.components import sm103_router
+
+    def _boom(_dev):
+        raise AssertionError("torch.cuda.device must not be entered for non-CUDA devices")
+
+    monkeypatch.setattr(torch.cuda, "device", _boom)
+    with pytest.raises(ValueError, match="CUDA device"):
+        sm103_router.SM103RouterWorkspace(device="cpu")
+
+
+def test_sm103_router_run_cuda_guard_and_device_parity_host_harness(tmp_path):
+    """Compile sm103_router_run host dispatch verbatim and verify CUDAGuard and symmetric operand parity."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("C++ compiler unavailable for sm103_router host harness")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cu_path = repo_root / "hyperflare_recipes/components/sm103_router_kernel/csrc/sm103_router.cu"
+    src = cu_path.read_text(encoding="utf-8")
+    start = src.index("void sm103_router_run(")
+    end = src.index("}  // namespace", start)
+    snippet = src[start:end]
+
+    harness = f"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+struct __nv_bfloat16 {{ uint16_t raw; }};
+using cudaStream_t = void*;
+
+static int g_active_dev = 0;
+static std::vector<std::tuple<int, uintptr_t>> g_launches;
+
+namespace c10 {{
+template <typename T>
+using optional = std::optional<T>;
+inline constexpr std::nullopt_t nullopt = std::nullopt;
+struct Device {{
+    bool cuda;
+    int idx;
+    bool operator==(const Device& o) const {{ return cuda == o.cuda && idx == o.idx; }}
+    int index() const {{ return idx; }}
+}};
+static std::ostream& operator<<(std::ostream& os, const Device& d) {{
+    return os << (d.cuda ? "cuda:" : "cpu:") << d.idx;
+}}
+namespace cuda {{
+struct CUDAGuard {{
+    int prev;
+    explicit CUDAGuard(Device d) : prev(g_active_dev) {{
+        if (!d.cuda) throw std::logic_error("CUDAGuard requires CUDA device");
+        g_active_dev = d.idx;
+    }}
+    ~CUDAGuard() {{ g_active_dev = prev; }}
+}};
+struct CUDAStream {{
+    int dev;
+    cudaStream_t stream() const {{ return reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(0x2000 + dev * 0x100)); }}
+}};
+static CUDAStream getCurrentCUDAStream(int dev = -1) {{
+    return CUDAStream{{dev >= 0 ? dev : g_active_dev}};
+}}
+}}  // namespace cuda
+}}  // namespace c10
+
+namespace torch {{
+enum ScalarType {{ kBFloat16 = 1, kFloat32 = 2, kBool = 3, kInt32 = 4, kInt64 = 5 }};
+struct Tensor {{
+    c10::Device dev;
+    ScalarType st;
+    int64_t s0;
+    int64_t s1;
+    int64_t n;
+    bool is_cuda() const {{ return dev.cuda; }}
+    c10::Device device() const {{ return dev; }}
+    ScalarType scalar_type() const {{ return st; }}
+    bool is_contiguous() const {{ return true; }}
+    int64_t size(int d) const {{ return d == 0 ? s0 : s1; }}
+    int64_t numel() const {{ return n; }}
+    void* data_ptr() const {{ return reinterpret_cast<void*>(0x8000); }}
+    template <typename T>
+    T* data_ptr() const {{ return reinterpret_cast<T*>(0x8000); }}
+}};
+}}  // namespace torch
+
+template <typename... Args>
+static std::string _fmt_msg(Args&&... args) {{
+    std::ostringstream oss;
+    if constexpr (sizeof...(Args) > 0) {{
+        (oss << ... << args);
+    }}
+    return oss.str();
+}}
+#define TORCH_CHECK(cond, ...) do {{ if (!(cond)) throw std::runtime_error(_fmt_msg(__VA_ARGS__)); }} while (0)
+
+template <int E, int K, int TOPK, int N_TILE, int K_SPLIT, bool USE_SIGMOID>
+static void dispatch_router_m(
+    const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+    const float*, const bool*, const bool*, const int32_t*,
+    float*, int64_t*, float*, int64_t*,
+    int, float, uint32_t*, uint32_t*, bool, bool, cudaStream_t stream
+) {{
+    g_launches.push_back({{g_active_dev, reinterpret_cast<uintptr_t>(stream)}});
+}}
+
+{snippet}
+
+template <typename F>
+static void expect_throws(F&& f) {{
+    bool threw = false;
+    try {{
+        f();
+    }} catch (const std::runtime_error&) {{
+        threw = true;
+    }}
+    assert(threw);
+}}
+
+int main() {{
+    auto mk = [](bool cuda, int dev, torch::ScalarType st, int64_t s0, int64_t s1, int64_t n) {{
+        return torch::Tensor{{c10::Device{{cuda, dev}}, st, s0, s1, n}};
+    }};
+    auto call = [&](
+        c10::Device dx, c10::Device dw, c10::Device db,
+        c10::Device dv, c10::Device dp, c10::Device dpb,
+        c10::Device dids, c10::Device dpr,
+        c10::optional<c10::Device> dib = std::nullopt,
+        c10::optional<c10::Device> dim = std::nullopt,
+        c10::optional<c10::Device> drt = std::nullopt,
+        c10::optional<c10::Device> ddc = std::nullopt
+    ) {{
+        auto x = mk(dx.cuda, dx.idx, torch::kBFloat16, 4, 5120, 4 * 5120);
+        auto w = mk(dw.cuda, dw.idx, torch::kBFloat16, 384, 5120, 384 * 5120);
+        auto b = mk(db.cuda, db.idx, torch::kFloat32, 384, 1, 384);
+        auto v = mk(dv.cuda, dv.idx, torch::kBool, 4, 1, 4);
+        auto p = mk(dp.cuda, dp.idx, torch::kInt32, 384, 1, 384);
+        auto pb = mk(dpb.cuda, dpb.idx, torch::kFloat32, 10, 4 * 384, 10 * 4 * 384);
+        auto ids = mk(dids.cuda, dids.idx, torch::kInt64, 4, 6, 24);
+        auto pr = mk(dpr.cuda, dpr.idx, torch::kFloat32, 4, 6, 24);
+        c10::optional<torch::Tensor> ib = dib ? c10::optional<torch::Tensor>(mk(dib->cuda, dib->idx, torch::kFloat32, 384, 1, 384)) : std::nullopt;
+        c10::optional<torch::Tensor> im = dim ? c10::optional<torch::Tensor>(mk(dim->cuda, dim->idx, torch::kBool, 4, 1, 4)) : std::nullopt;
+        c10::optional<torch::Tensor> rt = drt ? c10::optional<torch::Tensor>(mk(drt->cuda, drt->idx, torch::kInt64, 4, 6, 24)) : std::nullopt;
+        c10::optional<torch::Tensor> dc = ddc ? c10::optional<torch::Tensor>(mk(ddc->cuda, ddc->idx, torch::kInt32, 1, 1, 1)) : std::nullopt;
+        sm103_router_run(x, w, b, ib, im, v, p, pb, ids, pr, rt, 1.0, 0, dc);
+    }};
+
+    const c10::Device d0{{true, 0}};
+    const c10::Device d1{{true, 1}};
+    const c10::Device cpu{{false, 0}};
+
+    // 1. Ambient cuda:0 launching cuda:1 operands must switch CUDAGuard to cuda:1, use cuda:1 stream, and restore cuda:0.
+    g_active_dev = 0;
+    call(d1, d1, d1, d1, d1, d1, d1, d1, d1, d1, d1, d1);
+    assert(g_active_dev == 0);
+    assert(g_launches.size() == 1);
+    assert(std::get<0>(g_launches[0]) == 1 && std::get<1>(g_launches[0]) == 0x2100);
+
+    // 2. Reject CPU or mismatched-ordinal operands across every required and optional argument.
+    expect_throws([&]() {{ call(cpu, d1, d1, d1, d1, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, cpu, d1, d1, d1, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d0, d1, d1, d1, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d0, d1, d1, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d0, d1, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d0, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d0, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d0, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d1, d0); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d1, d1, d0, d1, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d1, d1, d1, cpu, d1, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d1, d1, d1, d1, d0, d1); }});
+    expect_throws([&]() {{ call(d1, d1, d1, d1, d1, d1, d1, d1, d1, d1, d1, cpu); }});
+    assert(g_launches.size() == 1);
+    assert(g_active_dev == 0);
+    return 0;
+}}
+"""
+    cpp_path = tmp_path / "sm103_router_host_harness.cpp"
+    bin_path = tmp_path / "sm103_router_host_harness"
+    cpp_path.write_text(harness, encoding="utf-8")
+    subprocess.run(
+        [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)],
+        check=True,
+    )
+    subprocess.run([str(bin_path)], check=True)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
     or not torch.cuda.is_available()

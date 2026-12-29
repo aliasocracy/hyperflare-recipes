@@ -44,6 +44,8 @@ class SM103RouterWorkspace:
         if type(max_experts) is not int or max_experts <= 0 or type(splits) is not int or splits <= 0:
             raise ValueError("SM103 router workspace requires positive expert and split counts")
         device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError("SM103 router workspace requires a CUDA device")
         with torch.cuda.device(device):
             if torch.cuda.get_device_capability() != (10, 3):
                 raise ValueError("SM103 router workspace requires an SM103 device")
