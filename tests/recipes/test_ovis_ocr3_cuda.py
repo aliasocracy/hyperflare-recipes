@@ -726,9 +726,9 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     with pytest.raises(ValueError, match="contiguous float32 sin"):
         ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
 
-    if torch.cuda.get_device_capability(device) != (12, 0):
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         out.fill_(float("nan"))
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
         assert torch.isnan(out).all()
         return
@@ -1051,8 +1051,8 @@ def test_ovis_ocr3_attn_output_gate_and_mxfp8():
 def test_ovis_ocr3_prepared_vision_module_end_to_end(mxfp8_vit: bool, use_fp8_attn: bool):
     """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger."""
     device = torch.device("cuda", 0)
-    if use_fp8_attn and torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("FP8 vision attention requires SM120")
+    if use_fp8_attn and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("FP8 vision attention requires SM120 or SM121")
 
     gen = torch.Generator(device=device).manual_seed(4010 + int(mxfp8_vit))
     cap = 512
