@@ -1148,7 +1148,7 @@ class PreparedPLE:
             or not isinstance(layer1_hc.gate, PreparedHyperconnectionGate)
             or not layer1_hc.gate.outputs_mxfp8
             or layer1_hc.down.weight.ndim != 2
-            or layer1_hc.down.weight.shape[0] < 260
+            or layer1_hc.down.weight.shape[0] < layer1_hc.lowrank + 4
             or layer1_hc.down.weight.shape[1] != 4 * self.hidden_size
             or layer1_hc.down.weight.dtype != torch.bfloat16
             or not layer1_hc.down.weight.is_contiguous()
@@ -1162,6 +1162,7 @@ class PreparedPLE:
             layer1_hc.down.weight,
             eps=layer1_hc.eps,
             device=self.device,
+            lowrank=layer1_hc.lowrank,
         )
         return True
 
