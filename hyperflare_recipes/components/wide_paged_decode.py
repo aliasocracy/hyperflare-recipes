@@ -308,7 +308,8 @@ def _wide_paged_decode_merge_kernel(
         if lse_s > -float("inf"):
             w_s = tl.math.exp2(lse_s - m_max)
             val = tl.load(
-                partial_out_ptr + po_base + tl.cast(s, tl.int64) * stride_po_s + offs_d
+                partial_out_ptr + po_base + tl.cast(s, tl.int64) * stride_po_s + offs_d,
+                eviction_policy="evict_first",
             )
             acc += w_s * val
             w_sum += w_s
@@ -406,7 +407,7 @@ CONTRACT = native_contract(
     component_id="flare.wide_paged_decode",
     query_type=Query,
     tactics=_tactics,
-    semantic_version=3,
+    semantic_version=4,
 )
 
 

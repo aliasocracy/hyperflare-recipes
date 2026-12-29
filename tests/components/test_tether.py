@@ -372,3 +372,49 @@ def test_prepared_tether_cross_attention_wires_contract_rebinds_and_validates(mo
         kwargs.update(bad_kwargs)
         with pytest.raises(ValueError, match="metadata differs"):
             op(normed, **kwargs)
+
+
+def test_tether_paged_kv_merge_evict_first_sm120_ptx():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import tether as tether_mod
+
+    assert tether_mod.TETHER_CROSS_ATTN_CONTRACT.semantic_version >= 2
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    compiled = triton_compile(
+        ASTSource(
+            fn=tether_mod._tether_paged_kv_merge_kernel,
+            signature={
+                "partial_out_ptr": "*fp32",
+                "partial_lse_ptr": "*fp32",
+                "active_ptr": "*i1",
+                "merged_out_ptr": "*bf16",
+            },
+            constexprs={
+                "K_BLK": 16,
+                "Q_HEADS": 16,
+                "HKV": 2,
+                "M_Q": 128,
+                "D_FULL": 256,
+                "SPLITS": 8,
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    ld_evict = [
+        line
+        for line in ptx.splitlines()
+        if "ld.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    st_evict = [
+        line
+        for line in ptx.splitlines()
+        if "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    assert len(ld_evict) > 0, "expected streaming evict_first PTX loads for partial_out"
+    assert len(st_evict) == 0, f"live merged_out stores must remain write-back: {st_evict[:4]}"

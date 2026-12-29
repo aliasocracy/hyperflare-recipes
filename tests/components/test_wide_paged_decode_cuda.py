@@ -652,3 +652,62 @@ def test_wide_paged_decode_evict_first_ptx_and_register_contract():
         else:
             assert sc["Q_TILES"] > 1
             assert len(evict_lines) == 0, f"unexpected evict_first PTX loads for Q_TILES > 1: {evict_lines[:4]}"
+
+
+def test_wide_paged_decode_merge_evict_first_ptx_and_parity():
+    from hyperflare_recipes.components import wide_paged_decode as wpd
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(26021)
+    batch, width, heads, splits, dim = 4, 2, 16, 8, 512
+    tokens = batch * width
+    partial_out = torch.randn((tokens, splits, heads, dim), dtype=torch.float32, device=device) * 0.5
+    partial_lse = torch.randn((tokens, splits, heads), dtype=torch.float32, device=device) * 2.0
+    partial_lse[0, :, 0] = -float("inf")
+    cu_seqlens_q = torch.arange(0, (batch + 1) * width, width, dtype=torch.int32, device=device)
+    v_descale = torch.tensor([1.25], dtype=torch.float32, device=device)
+    out = torch.full((tokens, heads, dim), float("nan"), dtype=torch.bfloat16, device=device)
+
+    compiled = wpd._wide_paged_decode_merge_kernel[(tokens, heads, 2)](
+        partial_out,
+        partial_lse,
+        cu_seqlens_q,
+        v_descale,
+        out,
+        partial_out.stride(0),
+        partial_out.stride(1),
+        partial_out.stride(2),
+        partial_lse.stride(0),
+        partial_lse.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BATCH=batch,
+        BATCH_PAD=batch,
+        WIDTH=width,
+        NUM_SPLITS=splits,
+        SPLIT_PAD=splits,
+        HALF_DIM=dim // 2,
+        num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "ld.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        for line in ptx.splitlines()
+    )
+    assert not any(
+        "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        for line in ptx.splitlines()
+    )
+
+    m_max = partial_lse.max(dim=1, keepdim=True).values
+    finite = torch.isfinite(m_max)
+    w = torch.where(finite, torch.exp2(partial_lse - torch.where(finite, m_max, torch.zeros_like(m_max))), 0.0)
+    w_sum = w.sum(dim=1, keepdim=True)
+    ref = torch.where(
+        w_sum.transpose(1, 2) > 0.0,
+        (partial_out * w.unsqueeze(-1)).sum(dim=1) * (v_descale.item() / w_sum.transpose(1, 2).clamp(min=1e-30)),
+        0.0,
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=1e-2, atol=1e-2)
+    assert torch.count_nonzero(out[0, 0]) == 0

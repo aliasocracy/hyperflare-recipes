@@ -236,4 +236,56 @@ def test_wide_paged_decode_evict_first_contract():
     assert set(kv_loads) == {"k_lo", "k_hi", "v_lo", "v_hi"}
     for name, expr in kv_loads.items():
         assert "evict_first" in expr and "Q_TILES == 1" in expr, (name, expr)
-    assert module.CONTRACT.semantic_version >= 3
+    assert module.CONTRACT.semantic_version >= 4
+
+
+def test_wide_paged_decode_merge_evict_first_sm120_ptx():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    compiled = triton_compile(
+        ASTSource(
+            fn=module._wide_paged_decode_merge_kernel,
+            signature={
+                "partial_out_ptr": "*fp32",
+                "partial_lse_ptr": "*fp32",
+                "cu_seqlens_q_ptr": "*i32",
+                "v_descale_ptr": "*fp32",
+                "output_ptr": "*bf16",
+                "stride_po_t": "i32",
+                "stride_po_s": "i32",
+                "stride_po_h": "i32",
+                "stride_lse_t": "i32",
+                "stride_lse_s": "i32",
+                "stride_o_t": "i32",
+                "stride_o_h": "i32",
+            },
+            constexprs={
+                "BATCH": 8,
+                "BATCH_PAD": 8,
+                "WIDTH": 8,
+                "NUM_SPLITS": 8,
+                "SPLIT_PAD": 8,
+                "HALF_DIM": 256,
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    ld_evict = [
+        line
+        for line in ptx.splitlines()
+        if "ld.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    st_evict = [
+        line
+        for line in ptx.splitlines()
+        if "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    assert len(ld_evict) > 0, "expected streaming evict_first PTX loads for partial_out"
+    assert len(st_evict) == 0, f"live output stores must remain write-back: {st_evict[:4]}"

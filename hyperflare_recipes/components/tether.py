@@ -460,7 +460,9 @@ def _tether_paged_kv_merge_kernel(
     for sp in tl.static_range(SPLITS):
         lse_s = tl.load(l_base + sp * M_Q).to(tl.float32)
         w = tl.where(m_max > float("-inf"), tl.exp(lse_s - m_max), 0.0)
-        val = tl.load(p_base + sp * (M_Q * D_FULL) + d_offs).to(tl.float32)
+        val = tl.load(
+            p_base + sp * (M_Q * D_FULL) + d_offs, eviction_policy="evict_first"
+        ).to(tl.float32)
         acc += w * val
         denom += w
 
@@ -904,7 +906,7 @@ TETHER_CROSS_ATTN_CONTRACT = TuningContract(
     default_config=lambda query, device: NativeConfig(_tether_default_kv_splits(query, device)),
     knobs=(Knob(name="tactic", values=None),),
     parameters=lambda query, device: {"tactic": _tether_cross_attn_tactics(query, device)},
-    semantic_version=1,
+    semantic_version=2,
 )
 
 
