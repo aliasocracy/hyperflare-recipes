@@ -79,7 +79,8 @@ def test_kimi3_residual_mix_wrap_triton_has_no_aliased_mutated_operands(monkeypa
     assert kernel is kimi_res._mix
     # Prefix, Blocks, Output, Mixture all contain tl.store in _mix.
     _assert_mutated_args_disjoint(kernel, args, frozenset({"Prefix", "Blocks", "Output", "Mixture"}))
-    # delta_stride and mixture_stride are 0 for dummy placeholders.
+    # delta_stride and mixture_stride are 0 for dummy placeholders, and all kernel args (incl. DELTA_CG) are bound.
+    assert len(args) == len(kimi_res._mix.arg_names)
     assert args[8] == 0
     assert args[12] == 0
 

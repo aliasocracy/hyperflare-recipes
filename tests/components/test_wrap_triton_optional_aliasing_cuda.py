@@ -174,14 +174,37 @@ def test_hyperconnection_tiled_combine_down_none_next_inj_compiled_and_cudagraph
     gain = torch.randn((4 * hidden,), dtype=torch.float32, device=device)
     down_w = torch.randn((lowrank, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.02
 
+    combined = torch.empty_like(state)
+    normalized = torch.empty_like(state)
+    bottleneck = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device)
+
     if with_norm:
         spec = hc_comb.warmup_tiled_combine_down(
-            state, block_out, inj, gain, down_w, eps=1e-6, lowrank=lowrank, fuse_mlp=False
+            state,
+            block_out,
+            inj,
+            gain,
+            down_w,
+            combined,
+            normalized,
+            bottleneck,
+            eps=1e-6,
+            has_next_injection=False,
+            fuse_mlp=False,
         )
         launcher = hc_comb.launch_tiled_combine_down
     else:
         spec = hc_comb.warmup_tiled_combine_down_no_norm(
-            state, block_out, inj, gain, down_w, eps=1e-6, lowrank=lowrank, fuse_mlp=False
+            state,
+            block_out,
+            inj,
+            gain,
+            down_w,
+            combined,
+            bottleneck,
+            eps=1e-6,
+            has_next_injection=False,
+            fuse_mlp=False,
         )
         launcher = hc_comb.launch_tiled_combine_down_no_norm
 

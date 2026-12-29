@@ -138,5 +138,5 @@ class ResidualStream:
             self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
             output.stride(0), mixture_stride, float(eps),
             float(output_eps), hidden, sources, write, mode, mixture is not None, triton.next_power_of_2(hidden),
-            tile, num_warps=warps)
+            tile, False, num_warps=warps)
         return output
