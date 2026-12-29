@@ -7,7 +7,6 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from ignition.preparation.triton import launch_triton, warmup_triton
 from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
@@ -112,7 +111,7 @@ def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, V
         tl.store(Output + offset, value, mask=mask)
     x = tl.reshape(value.to(tl.float32), (local_groups, 32))
     amax = tl.max(tl.abs(x), 1)
-    scaled_max = libdevice.div_rn(amax, 448.0)
+    scaled_max = tl.div_rn(amax, 448.0)
     bits = scaled_max.to(tl.int32, bitcast=True)
     exponent = (bits >> 23) & 0xFF
     mantissa = bits & 0x7FFFFF

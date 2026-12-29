@@ -962,6 +962,7 @@ QWEN35_9B_RECIPE = Recipe(
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("mxfp8", "nvfp4"),
         ),
+        kv_cache_dtype=None,
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),

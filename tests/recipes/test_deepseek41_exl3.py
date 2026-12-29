@@ -2263,8 +2263,8 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         out_cols = sum(c1 - c0 for c0, c1 in column_ranges)
         return _meta_linear_weight(out_rows, out_cols)
 
-    def _fake_load_attention_output(self, prefix, groups, *, pad=False):
-        del prefix, pad
+    def _fake_load_attention_output(self, prefix, groups, *, pad=False, retain_scale_rows=False):
+        del prefix, pad, retain_scale_rows
         local_groups = (groups[1] - groups[0]) // o_rank
         return SimpleNamespace(
             wo_a=_meta_mxfp8_rows(o_rank, group_width, num_groups=local_groups),

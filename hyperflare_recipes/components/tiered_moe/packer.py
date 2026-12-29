@@ -1292,8 +1292,7 @@ def persist_p8_runtime_fields(
     """
     import dataclasses
 
-    from ignition.preparation.persistent import active_core_storage, persistent_copy as _persistent_copy
-    from ignition.preparation.tensor_metadata import record_numeric_tensor as _record_numeric_tensor
+    from ignition.preparation.persistent import active_core_storage
 
     rt_device = getattr(p8_rt, "device", None)
     device_type = None if rt_device is None else torch.device(rt_device).type
@@ -1314,7 +1313,7 @@ def persist_p8_runtime_fields(
             if base is not None:
                 copied = _view_persisted_storage(base, tensor)
             if copied is None:
-                copied = _persistent_copy(tensor)
+                copied = persistent_copy(tensor)
                 if (
                     tensor.storage_offset() == 0
                     and tensor.is_contiguous()
@@ -1333,7 +1332,7 @@ def persist_p8_runtime_fields(
                 if moved_tensor is not tensor:
                     setattr(p8_rt, attr, moved_tensor)
                     streams_moved = True
-                _record_numeric_tensor(moved_tensor)
+                record_numeric_tensor(moved_tensor)
                 del tensor
 
         for dummy_attr, stream_attr, dim1 in (
@@ -1349,7 +1348,7 @@ def persist_p8_runtime_fields(
                 if not isinstance(stream, torch.Tensor) or (
                     moved_dummy.untyped_storage().data_ptr() != stream.untyped_storage().data_ptr()
                 ):
-                    _record_numeric_tensor(moved_dummy)
+                    record_numeric_tensor(moved_dummy)
                 del dummy
             elif (
                 streams_moved
@@ -1392,7 +1391,7 @@ def persist_p8_runtime_fields(
                 del payload
                 sfb = getattr(p8_rt, sfb_attr, None)
                 if isinstance(sfb, torch.Tensor):
-                    _record_numeric_tensor(sfb)
+                    record_numeric_tensor(sfb)
         if include_streams and persist and csf_moved and device_type != "cpu" and torch.cuda.is_available():
             torch.cuda.empty_cache()
     else:
@@ -1403,7 +1402,7 @@ def persist_p8_runtime_fields(
                 moved_sfb = _move(sfb)
                 if moved_sfb is not sfb:
                     setattr(p8_rt, sfb_attr, moved_sfb)
-                _record_numeric_tensor(moved_sfb)
+                record_numeric_tensor(moved_sfb)
             scale_mx = getattr(p8_rt, scale_attr, None)
             if isinstance(scale_mx, torch.Tensor):
                 moved_scale = _move(scale_mx)
@@ -1412,7 +1411,7 @@ def persist_p8_runtime_fields(
                 if moved_sfb is None or (
                     moved_scale.untyped_storage().data_ptr() != moved_sfb.untyped_storage().data_ptr()
                 ):
-                    _record_numeric_tensor(moved_scale)
+                    record_numeric_tensor(moved_scale)
 
     for attr in _P8_RUNTIME_PERSISTENT_ATTRS:
         tensor = getattr(p8_rt, attr, None)
@@ -1420,7 +1419,7 @@ def persist_p8_runtime_fields(
             moved_tensor = _move(tensor)
             if moved_tensor is not tensor:
                 setattr(p8_rt, attr, moved_tensor)
-            _record_numeric_tensor(moved_tensor)
+            record_numeric_tensor(moved_tensor)
 
     return storage_map if return_storage_map else None
 

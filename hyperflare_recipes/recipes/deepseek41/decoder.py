@@ -13456,7 +13456,8 @@ class PreparedDecoder:
             carry = defer and getattr(prepared_layer, "persistent_decode", None) is None
             prev_defer_mlp_b = defer_mlp_b
         self._has_shard_steering = any(
-            layer.steering is not None and (layer.row_shard_dma or layer.row_shard_roce)
+            getattr(layer, "steering", None) is not None
+            and (getattr(layer, "row_shard_dma", False) or getattr(layer, "row_shard_roce", False))
             for layer in self.layers
         )
         recon_max_latent_pages = max(

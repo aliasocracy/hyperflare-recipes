@@ -215,7 +215,34 @@ def test_selected_blocks_reject_tree_mask_before_planning(dtype, monkeypatch):
             mode="verify", width=4, session=None, workspace=None, name="target", **scales)
 
 
-def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
+def _patch_cpu_paged_nvfp4_plan(monkeypatch):
+    from b12x.preparation import device as b12x_device
+
+    orig_plan = paged_nvfp4.plan
+
+    def _plan_with_cuda_target(caps, *args, **kwargs):
+        if getattr(caps.device, "type", None) != "cuda":
+            caps = replace(caps, device=torch.device("cuda", 0))
+        return orig_plan(caps, *args, **kwargs)
+
+    monkeypatch.setattr(paged_nvfp4, "plan", _plan_with_cuda_target)
+    monkeypatch.setattr(
+        b12x_device,
+        "detect_device",
+        lambda device=None: b12x_device.DetectedDevice(
+            ordinal=0,
+            identity=b12x_device.DeviceIdentity(
+                vendor="nvidia",
+                compute_capability=(12, 0),
+                sm_count=188,
+                product_name="SM120",
+            ),
+        ),
+    )
+
+
+def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks(monkeypatch):
+    _patch_cpu_paged_nvfp4_plan(monkeypatch)
     model = ModelConfig.from_dict(configuration())
     pool = ContinuationPool.for_model(model, SHARD, 3, 4, "cpu", kv_cache_dtype="nvfp4")
     key, ks, value, vs = pool.nvfp4_kv_views("layer0", page_tokens=128, kv_heads=1, head_dim=128)
@@ -232,6 +259,7 @@ def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
         mode="prefill", session=_recording_session(arena), workspace=arena, name="target")
     state = PreparedPagedNVFP4(reader.plan.query, paged_nvfp4.PagedNVFP4Config(), key.device, {},
                               torch.zeros(16), torch.zeros((1, 16), dtype=torch.bfloat16))
+    object.__setattr__(reader.plan, "_prepared", SimpleNamespace(state=state, closed=False))
     workspace = [torch.empty(spec.shape, dtype=spec.dtype) for spec in state.scratch_specs()]
     bound = state.bind(plan=reader.plan, scratch=workspace, **reader.arguments)
     assert bound.msa_union_counts.shape[:1] == (1,)
@@ -242,7 +270,8 @@ def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
 
 
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
-def test_functional_nvfp4_requires_matching_selection(sparse):
+def test_functional_nvfp4_requires_matching_selection(sparse, monkeypatch):
+    _patch_cpu_paged_nvfp4_plan(monkeypatch)
     arena = ScratchArena("meta")
     session = _recording_session(arena)
     with torch.device("meta"):

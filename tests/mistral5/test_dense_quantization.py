@@ -77,7 +77,7 @@ def _tiny_mistral5_config(*, with_quantization: bool) -> Mistral5Config:
     raw.pop("vision_encoder", None)
     if with_quantization:
         raw["quantization"] = {
-            "qscheme_act": "TENSOR",
+            "qscheme_act": "BLOCK",
             "qformat_act": "fp8_e4m3",
             "qdynamic_act": True,
             "qscheme_weight": "BLOCK",

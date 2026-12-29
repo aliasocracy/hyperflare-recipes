@@ -250,10 +250,10 @@ def test_sm120_prefill_query_dtype_stays_bfloat16_for_nvfp4(monkeypatch):
         ("qwen3.5-0.8b", 786_432),
         ("qwen3.5-2b", 786_432),
         ("qwen3.5-4b", 2_097_152),
-        ("qwen3.5-9b", 2_097_152),
+        ("qwen3.5-9b", 3_407_872),
     ],
 )
-def test_qwen35_dense_recipes_do_not_expose_nvfp4_kv_cache_dtype(alias, expected_page_bytes):
+def test_qwen35_dense_recipes_do_not_expose_nvfp4_kv_cache_dtype(alias, expected_page_bytes, tmp_path):
     resolved = resolve(alias)
     assert resolved.recipe.parameters.kv_cache_dtype is None
     with pytest.raises(UsageError, match=f"--kv-cache-dtype is not supported by {alias}"):
@@ -263,7 +263,8 @@ def test_qwen35_dense_recipes_do_not_expose_nvfp4_kv_cache_dtype(alias, expected
     gpu = planning.Gpu(0, "GPU", "GPU-0", 96 << 30, 95 << 30, (12, 0))
     planned = planning.plan(resolved.recipe, resolved.checkpoint, (gpu,), selected=(0,), parameters=parameters)
     assert planned.costs.page_bytes == expected_page_bytes
-    assert bootstrap.PreparationConfig(parameters=parameters).kv_cache_dtype == "fp8"
+    draft_snapshot = tmp_path if parameters.speculation is not None else None
+    assert bootstrap.PreparationConfig(parameters=parameters, draft_snapshot=draft_snapshot).kv_cache_dtype == "fp8"
     forced_nvfp4 = replace(
         parameters,
         kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="nvfp4"),

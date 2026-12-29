@@ -6515,7 +6515,7 @@ class _RowShardMonolithicEncoderBoundaryStage:
         token_scale = getattr(source_metadata, "steering_scale", None)
         if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
-        steer_views = decoder._steering_scale_views(token_scale)
+        steer_views = decoder._steering_scale_views(token_scale) if token_scale is not None else None
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
         raw_history = (
             decoder.table_requests.publish_first_layer(source_metadata)

@@ -848,18 +848,11 @@ class PreparedGlmLayer:
                 "serial decode layer omitted mlp_reduce declaration without active deferral; "
                 "call link_fused_nonlagged_mhc_layers before execution"
             )
-        if isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce, "fused_addend", False):
-            routed, shared = self.mlp(
-                mlp_input,
-                num_valid_tokens=num_valid_tokens,
-                combine_output=False,
-            )
         is_moe = isinstance(self.mlp, PreparedGlmMoe)
-        valid_tokens = num_valid_tokens if self.mlp_gather is None else None
         fuse_moe_addend = is_moe and getattr(self.mlp_reduce, "fused_addend", False)
         if is_moe and (defer_reduce or fuse_moe_addend):
             routed, shared = self.mlp(
-                mlp_input, num_valid_tokens=valid_tokens, combine_output=False
+                mlp_input, num_valid_tokens=num_valid_tokens, combine_output=False
             )
             mlp = (
                 (routed, shared)
