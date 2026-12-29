@@ -61,13 +61,26 @@ def _qsa_gate_mask_bf16_kernel(
     tl.store(out_ptrs, gated)
 
 
+def _is_fake_or_tracing(*tensors: torch.Tensor) -> bool:
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import FakeTensor
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    return (
+        torch.compiler.is_compiling()
+        or get_proxy_mode() is not None
+        or detect_fake_mode() is not None
+        or any(isinstance(t, FakeTensor) or getattr(t, "is_meta", False) for t in tensors)
+    )
+
+
 def _validate_inputs(
     attended: torch.Tensor,
     projected_qkv: torch.Tensor,
     request_ids: torch.Tensor,
     q_heads: int,
     head_dim: int,
-) -> tuple[int, int]:
+) -> tuple[int | torch.SymInt, int]:
     if type(q_heads) is not int or q_heads <= 0:
         raise ValueError(f"q_heads must be a positive int, got {q_heads!r}")
     if type(head_dim) is not int or head_dim <= 0:
@@ -76,7 +89,7 @@ def _validate_inputs(
         raise ValueError(
             f"attended must have shape [tokens, {q_heads}, {head_dim}], got {tuple(attended.shape)}"
         )
-    tokens = int(attended.shape[0])
+    tokens = attended.shape[0]
     q_width = q_heads * 2 * head_dim
     if projected_qkv.ndim != 2 or projected_qkv.shape[0] != tokens or projected_qkv.shape[1] < q_width:
         raise ValueError(
@@ -129,8 +142,10 @@ def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
     )
 
 
-def _launch_device_context(device: torch.device):
-    return torch.cuda.device(device) if torch.cuda.is_available() else contextlib.nullcontext()
+def _launch_device_context(device: torch.device, *tensors: torch.Tensor):
+    if device.type != "cuda" or _is_fake_or_tracing(*tensors) or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
 
 
 def qsa_gate_mask(
@@ -142,15 +157,18 @@ def qsa_gate_mask(
     head_dim: int = _HEAD_DIM_SUPPORTED,
 ) -> torch.Tensor:
     """Compute ``attended * sigmoid(gate)`` with inactive rows zeroed in one kernel."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     tokens, k = _validate_inputs(attended, projected_qkv, request_ids, q_heads, head_dim)
     if not _can_use_triton(attended, head_dim):
         return qsa_gate_mask_reference(
             attended, projected_qkv, request_ids, q_heads=q_heads, head_dim=head_dim
         )
     out = torch.empty((tokens, k), dtype=attended.dtype, device=attended.device)
-    if tokens == 0:
+    if statically_known_true(tokens == 0):
         return out
-    with _launch_device_context(attended.device):
+    num_warps = 2 if statically_known_true(tokens >= 512) else 4
+    with _launch_device_context(attended.device, attended, projected_qkv, request_ids):
         torch.library.wrap_triton(_qsa_gate_mask_bf16_kernel)[(tokens * q_heads,)](
             attended,
             projected_qkv,
@@ -162,6 +180,6 @@ def qsa_gate_mask(
             out.stride(0),
             Q_HEADS=q_heads,
             HEAD_DIM=head_dim,
-            num_warps=2 if tokens >= 512 else 4,
+            num_warps=num_warps,
         )
     return out
