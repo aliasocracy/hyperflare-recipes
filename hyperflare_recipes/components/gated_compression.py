@@ -33,15 +33,25 @@ def _pool(
     RATIO: tl.constexpr,
     OVERLAP: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_REQUESTS: tl.constexpr,
+    NUM_TOKENS: tl.constexpr,
+    NUM_STATE_ROWS: tl.constexpr,
 ):
     token = tl.program_id(0)
     dim = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     request = tl.load(Requests + token)
     position = tl.load(Positions + token)
-    start = tl.load(Starts + request)
-    begin = tl.load(Begins + request)
-    state = tl.load(StateRows + request)
-    emitted = (position >= 0) & ((position + 1) % RATIO == 0) & (state > 0)
+    request_valid = (request >= 0) & (request < NUM_REQUESTS)
+    start = tl.load(Starts + request, request_valid, other=0)
+    begin = tl.load(Begins + request, request_valid, other=0)
+    state = tl.load(StateRows + request, request_valid, other=0)
+    emitted = (
+        request_valid
+        & (position >= 0)
+        & ((position + 1) % RATIO == 0)
+        & (state > 0)
+        & (state < NUM_STATE_ROWS)
+    )
     if emitted:
         extent: tl.constexpr = RATIO * (2 if OVERLAP else 1)
         width: tl.constexpr = HEAD * (2 if OVERLAP else 1)
@@ -50,20 +60,22 @@ def _pool(
         channel = dim[None, :] + (tl.where(offsets[:, None] < RATIO, 0, HEAD) if OVERLAP else 0)
         valid = (absolute[:, None] >= 0) & (dim[None, :] < HEAD)
         local = absolute[:, None] >= start
-        source = (begin + absolute[:, None] - start) * TS + channel
-        history = state * SS + (absolute[:, None] % extent) * width + channel
-        values = tl.load(Values + source, valid & local, other=0)
+        source_row = begin + absolute[:, None] - start
+        valid_local = valid & local & (source_row >= 0) & (source_row < NUM_TOKENS)
+        source = source_row.to(tl.int64) * TS + channel
+        history = state.to(tl.int64) * SS + (absolute[:, None] % extent) * width + channel
+        values = tl.load(Values + source, valid_local, other=0)
         values += tl.load(StateValues + history, valid & ~local, other=0)
-        scores = tl.load(Scores + source, valid & local, other=0)
+        scores = tl.load(Scores + source, valid_local, other=0)
         scores += tl.load(StateScores + history, valid & ~local, other=0)
         scores += tl.load(Ape + (absolute[:, None] % RATIO) * width + channel, valid, other=0)
         scores = tl.where(valid, scores, -float("inf"))
         maximum = tl.max(scores, 0)
         probabilities = tl.exp(scores - maximum[None, :])
         pooled = tl.sum(values * probabilities, 0) / tl.sum(probabilities, 0)
-        tl.store(Output + token * HEAD + dim, pooled, dim < HEAD)
+        tl.store(Output + token.to(tl.int64) * HEAD + dim, pooled, dim < HEAD)
     else:
-        tl.store(Output + token * HEAD + dim, 0, dim < HEAD)
+        tl.store(Output + token.to(tl.int64) * HEAD + dim, 0, dim < HEAD)
 
 
 @triton.jit
@@ -81,6 +93,8 @@ def _commit(
     WIDTH: tl.constexpr,
     EXTENT: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_TOKENS: tl.constexpr = 0,
+    NUM_STATE_ROWS: tl.constexpr = 0,
 ):
     request, distance = tl.program_id(0), tl.program_id(1)
     dim = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
@@ -88,20 +102,41 @@ def _commit(
     begin, state = tl.load(Begins + request), tl.load(StateRows + request)
     end = start + count
     absolute = end - 1 - distance
+    source_row = begin + absolute - start
     ring_row = absolute % EXTENT
-    valid = (state > 0) & (count > 0) & (absolute >= start) & (dim < WIDTH)
-    source = (begin + absolute - start) * TS + dim
-    destination = state * SS + ring_row * WIDTH + dim
-    values = tl.load(Values + source, valid, other=0., eviction_policy="evict_first")
-    scores = tl.load(Scores + source, valid, other=0., eviction_policy="evict_first")
+    valid = (state > 0) & (count > 0) & (absolute >= 0) & (absolute >= start) & (dim < WIDTH)
+    if NUM_TOKENS > 0:
+        valid &= (source_row >= 0) & (source_row < NUM_TOKENS)
+    if NUM_STATE_ROWS > 0:
+        valid &= state < NUM_STATE_ROWS
+    source = source_row.to(tl.int64) * TS + dim
+    destination = state.to(tl.int64) * SS + ring_row.to(tl.int64) * WIDTH + dim
+    values = tl.load(Values + source, valid, other=0.0, eviction_policy="evict_first")
+    scores = tl.load(Scores + source, valid, other=0.0, eviction_policy="evict_first")
     tl.store(StateValues + destination, values, valid, eviction_policy="evict_first")
     tl.store(StateScores + destination, scores, valid, eviction_policy="evict_first")
 
 
 def pool_gated(values, scores, ape, state_values, state_scores, metadata, output, *, ratio):
     """Emit each complete group without changing committed compressor history."""
+    if values.shape != scores.shape or values.stride(0) != scores.stride(0):
+        raise ValueError("gated compression pooling requires matching values and scores shapes and row strides")
+    if state_values.shape != state_scores.shape or state_values.stride(0) != state_scores.stride(0):
+        raise ValueError("gated compression pooling requires matching state_values and state_scores shapes and row strides")
+    num_tokens = values.shape[0]
+    if output.shape[0] != num_tokens:
+        raise ValueError("gated compression pooling output must match token count")
+    if metadata.requests.shape[0] < num_tokens or metadata.positions.shape[0] < num_tokens:
+        raise ValueError("gated compression pooling metadata requests and positions must cover every token")
+    if num_tokens <= 0:
+        return
+    num_requests = min(
+        metadata.starts.shape[0],
+        metadata.query_start_loc.shape[0],
+        metadata.state_rows.shape[0],
+    )
     head = output.shape[1]
-    torch.library.wrap_triton(_pool)[(values.shape[0], triton.cdiv(head, 32))](
+    torch.library.wrap_triton(_pool)[(num_tokens, triton.cdiv(head, 32))](
         values,
         scores,
         ape,
@@ -119,14 +154,30 @@ def pool_gated(values, scores, ape, state_values, state_scores, metadata, output
         ratio,
         ratio == 4,
         32,
+        num_requests,
+        num_tokens,
+        state_values.shape[0],
         enable_fp_fusion=False,
     )
 
 
 def commit_gated(values, scores, state_values, state_scores, metadata, counts):
     """Update ring slots touched by the accepted prefix, preserving inactive rows."""
+    if values.shape != scores.shape or values.stride(0) != scores.stride(0):
+        raise ValueError("gated compression commit requires matching values and scores shapes and row strides")
+    if state_values.shape != state_scores.shape or state_values.stride(0) != state_scores.stride(0):
+        raise ValueError("gated compression commit requires matching state_values and state_scores shapes and row strides")
+    rows = counts.numel()
+    if (
+        metadata.starts.shape[0] < rows
+        or metadata.query_start_loc.shape[0] < rows
+        or metadata.state_rows.shape[0] < rows
+    ):
+        raise ValueError("gated compression commit metadata must cover every counted request")
+    if rows <= 0 or values.shape[0] <= 0 or state_values.shape[1] <= 0:
+        return
     torch.library.wrap_triton(_commit)[
-        (counts.numel(), min(state_values.shape[1], values.shape[0]), triton.cdiv(values.shape[1], 256))
+        (rows, min(state_values.shape[1], values.shape[0]), triton.cdiv(values.shape[1], 256))
     ](
         values,
         scores,
@@ -141,6 +192,8 @@ def commit_gated(values, scores, state_values, state_scores, metadata, counts):
         values.shape[1],
         state_values.shape[1],
         256,
+        values.shape[0],
+        state_values.shape[0],
     )
 
 
