@@ -50,9 +50,19 @@ def _ergo_residual_norm_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden_size
 
-    branch = tl.load(branch_ptr + row * branch_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(
+        branch_ptr + row * branch_stride + cols,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
     if HAS_SHARED:
-        shared = tl.load(shared_ptr + row * shared_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        shared = tl.load(
+            shared_ptr + row * shared_stride + cols,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
         shared_rstd = tl.rsqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
         shared_normed = (shared * shared_rstd * shared_scale).to(tl.bfloat16).to(tl.float32)
