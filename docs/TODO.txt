@@ -1316,6 +1316,16 @@
     on SM120/SM103. Close once multi-rank exported-core serving and
     cross-architecture CUDA runs pass without regression.
 
+[ ] Qualify `eviction_policy="evict_first"` streaming hints in
+    `hyperflare_recipes/recipes/qwen38/vision_state.py` (`_vision_sanitize`,
+    `_feature_copy`, and `_inject` with production `BLOCK=512`) through
+    Layer-3 `ignition export` and live `flare run CORE` multimodal serving on
+    a Qwen3.8 checkpoint, plus `tests/recipes/test_qwen38_vision_state.py`
+    (with `qualification`-feature worker tests enabled) and clean-flush
+    cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
+    multimodal exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
 [ ] Qualify `eviction_policy="evict_first"` streaming transfers in
     `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
     `_commit_swa_ring_kernel`, and `_commit_spec_swa_ring_kernel`) through
