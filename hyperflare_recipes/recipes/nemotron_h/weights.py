@@ -563,7 +563,6 @@ class NemotronWeightLoader(DirectWeightLoader):
         c, shard = self.config.text, self.shard
         prefix = f"{PREFIX}.layers.{index}"
         mixer = prefix + ".mixer"
-        result = dict(norm=self.load_tensor(prefix + ".norm.weight"))
         kind = self.config.layers[index]
         if kind == "mamba":
             heads, channels = c["mamba_num_heads"], self.config.convolution_width
@@ -578,13 +577,6 @@ class NemotronWeightLoader(DirectWeightLoader):
                     or self._sources[mixer + ".conv1d.bias"].shape != (channels,)
                     or self._sources[mixer + ".norm.weight"].shape != (width,)):
                 raise ValueError(f"{mixer}: Mamba parameter geometry differs from configuration")
-            head_slice = slice(*head_range)
-            width_slice = slice(*width_range)
-            a = self.load_tensor(mixer + ".A_log", dtype=torch.float32, extent=head_slice, temporary=True)
-            d, bias, norm = self.load_tensors(
-                (mixer + ".D", mixer + ".dt_bias", mixer + ".norm.weight"),
-                extents=(head_slice, head_slice, width_slice),
-            )
             split_in_proj = (mixer + ".in_proj.weight") not in self._sources
             if split_in_proj:
                 xbc_dt_prefixes = tuple(f"{mixer}.{name}" for name in ("x_proj", "B_proj", "C_proj", "dt_proj"))
@@ -592,9 +584,37 @@ class NemotronWeightLoader(DirectWeightLoader):
                     f"{p}.weight" not in self._sources for p in xbc_dt_prefixes
                 ):
                     raise ValueError(f"{mixer}: split Mamba input requires z_proj, x_proj, B_proj, C_proj, and dt_proj")
+            head_slice = slice(*head_range)
+            width_slice = slice(*width_range)
+            self._require_open()
+            a = self._queue_tensor(mixer + ".A_log", dtype=torch.float32, extent=head_slice, temporary=True)
+            layer_norm = self._queue_tensor(prefix + ".norm.weight")
+            d = self._queue_tensor(mixer + ".D", extent=head_slice)
+            bias = self._queue_tensor(mixer + ".dt_bias", extent=head_slice)
+            norm = self._queue_tensor(mixer + ".norm.weight", extent=width_slice)
             if shard.world_size == 1:
-                convolution, conv_bias = self.load_tensors((mixer + ".conv1d.weight", mixer + ".conv1d.bias"))
-                convolution = convolution.squeeze(1)
+                conv_weight = self._queue_tensor(mixer + ".conv1d.weight")
+                conv_bias = self._queue_tensor(mixer + ".conv1d.bias")
+                self._session.flush()
+                convolution = conv_weight.squeeze(1)
+            else:
+                conv_ranges = shard.fused_partitions((width, group_width, group_width))
+                conv_slices = tuple(slice(*part) for part in conv_ranges)
+                conv_parts = tuple(
+                    self._queue_tensor(mixer + ".conv1d.weight", extent=part, temporary=True)
+                    for part in conv_slices
+                )
+                bias_parts = tuple(
+                    self._queue_tensor(mixer + ".conv1d.bias", extent=part, temporary=True)
+                    for part in conv_slices
+                )
+                self._session.flush()
+                convolution = persistent_cat(conv_parts, dim=0).squeeze(1)
+                conv_bias = persistent_cat(bias_parts, dim=0)
+                del conv_parts, bias_parts
+            a_exp = persistent_copy(-a.exp())
+            del a
+            if shard.world_size == 1:
                 if split_in_proj:
                     inp = dict(
                         gate=self.load_linear(mixer + ".z_proj"),
@@ -603,12 +623,6 @@ class NemotronWeightLoader(DirectWeightLoader):
                 else:
                     inp = self.load_linear(mixer + ".in_proj")
             else:
-                conv_ranges = shard.fused_partitions((width, group_width, group_width))
-                conv_slices = tuple(slice(*part) for part in conv_ranges)
-                conv_parts = self.load_tensors((mixer + ".conv1d.weight",) * 3, extents=conv_slices, temporary=True)
-                bias_parts = self.load_tensors((mixer + ".conv1d.bias",) * 3, extents=conv_slices, temporary=True)
-                convolution = persistent_cat(conv_parts, dim=0).squeeze(1)
-                conv_bias = persistent_cat(bias_parts, dim=0)
                 if split_in_proj:
                     group_range = shard.partition(group_width)
                     inp = dict(
@@ -621,10 +635,13 @@ class NemotronWeightLoader(DirectWeightLoader):
                 else:
                     in_ranges = shard.fused_partitions((width, width, group_width, group_width, heads))
                     inp = self.load_linear_group((mixer + ".in_proj",) * 5, row_ranges=in_ranges)
-            result.update(input=inp, output=self.load_linear(mixer + ".out_proj", columns=width_range),
-                A=persistent_copy(-a.exp()), D=d, dt_bias=bias,
-                convolution=convolution, convolution_bias=conv_bias, output_norm=norm)
-        elif kind == "attention":
+            return dict(
+                norm=layer_norm, input=inp, output=self.load_linear(mixer + ".out_proj", columns=width_range),
+                A=a_exp, D=d, dt_bias=bias,
+                convolution=convolution, convolution_bias=conv_bias, output_norm=norm,
+            )
+        if kind == "attention":
+            result = dict(norm=self.load_tensor(prefix + ".norm.weight"))
             dim = c["head_dim"]
             q_range = shard.partition(c["num_attention_heads"] * dim, alignment=dim)
             kv_heads = shard.replicated_partition(c["num_key_value_heads"])
@@ -636,14 +653,21 @@ class NemotronWeightLoader(DirectWeightLoader):
                 ),
                 output=self.load_linear(mixer + ".o_proj", columns=q_range),
             )
+            return result
         else:
             block = self.config.block_config(index)
-            router, correction = self.load_tensors((mixer + ".gate.weight", mixer + ".gate.e_score_correction_bias"))
             count = block["n_routed_experts"]
             inter = block["moe_intermediate_size"]
             latent = c["moe_latent_size"]
-            if router.shape != (count, self.config.hidden) or correction.shape != (count,):
+            if (self._sources[mixer + ".gate.weight"].shape != (count, self.config.hidden)
+                    or self._sources[mixer + ".gate.e_score_correction_bias"].shape != (count,)):
                 raise ValueError(f"{mixer}: router geometry differs from block configuration")
+            layer_norm, router, correction = self.load_tensors((
+                prefix + ".norm.weight",
+                mixer + ".gate.weight",
+                mixer + ".gate.e_score_correction_bias",
+            ))
+            result = dict(norm=layer_norm)
             shared_range = shard.partition(c["moe_shared_expert_intermediate_size"], alignment=16)
             prefixes = tuple(f"{mixer}.experts.{i}" for i in range(count))
             shared_up_scale = shared_down_scale = None
