@@ -1135,17 +1135,17 @@
     multi-rank IPC visibility, exported-core serving, and SM120/SM103 CUDA runs
     pass.
 
-[ ] Harden and qualify the paired Kimi K3.1 component
-    `hyperflare_recipes/components/planar_index_history.py` (tracked in
-    follow-up PR #728 for matching raw-buffer in-place Triton launches and
-    host/functional storage contracts, plus `eviction_policy="evict_first"`
-    streaming reads of single-reader staging/peer buffers in `_unpack`,
-    `_unpack_direct_or_mrd`, `_twohop_hop2_or_unpack`, and
-    `_twohop_unpack_tail`) through Layer-3 `ignition export` and live
-    multi-rank `flare run CORE` serving, and verify
-    `tests/components/test_planar_index_history_cuda.py` plus interleaved
-    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
-    PR #728 lands and exported-core serving and SM120/SM103 CUDA runs pass.
+[ ] Qualify the Kimi K3.1 component
+    `hyperflare_recipes/components/planar_index_history.py` (raw-buffer
+    in-place Triton launches, host/functional storage contracts, and
+    `eviction_policy="evict_first"` streaming reads of single-reader
+    staging/peer buffers in `_unpack`, `_unpack_direct_or_mrd`,
+    `_twohop_hop2_or_unpack`, and `_twohop_unpack_tail`;
+    `tests/components/test_planar_index_history_cuda.py` passes 7/7 on SM121)
+    through Layer-3 `ignition export` and live multi-rank `flare run CORE`
+    serving, and verify `tests/components/test_planar_index_history_cuda.py`
+    plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware. Close once exported-core serving and SM120/SM103 CUDA runs pass.
 
 [ ] Qualify `eviction_policy="evict_first"` streaming reads of dead-after-read
     QKV/KV input projections across `hyperflare_recipes/components/head_norm_rope.py`
@@ -1332,12 +1332,16 @@ PreparedIsoCastAttention component (`hyperflare_recipes/components/isocast_atten
 
 [ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
     (1) `tests/components/test_ring_commit_cuda.py` with qualification-enabled
-    Heliopause on discrete SM103 and SM121 hardware, (2) a Layer-3 TP=4
-    `DeepSeek-V4.1-Flash-1214` `ignition export` and live `flare run CORE`
-    serving check exercising the ring-commit path, and (3) standalone multi-GPU
-    dispatch on a non-zero CUDA device (`cuda:1`). Close once byte parity,
-    staging reuse after commit, stable replay allocations, non-zero device
-    dispatch, and live serving verification pass across all targets.
+    Heliopause on discrete SM103 and SM121 hardware (on SM121 without the
+    `qualification` Heliopause feature, the 8 non-qualification Inductor/CUDA
+    cases pass while the 5 raw-replay cases raise
+    `raw replay requires the native qualification Cargo feature`), (2) a
+    Layer-3 TP=4 `DeepSeek-V4.1-Flash-1214` `ignition export` and live
+    `flare run CORE` serving check exercising the ring-commit path, and (3)
+    standalone multi-GPU dispatch on a non-zero CUDA device (`cuda:1`). Close
+    once byte parity, staging reuse after commit, stable replay allocations,
+    non-zero device dispatch, and live serving verification pass across all
+    targets.
 
 [ ] Qualify Mistral 5 bound-graph Blackwell PDL, single-pass `PreparedRMSNorm`
     routed normalization, dead `scale_rows` store elimination
