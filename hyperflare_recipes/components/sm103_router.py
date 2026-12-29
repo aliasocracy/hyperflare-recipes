@@ -79,11 +79,11 @@ CONTRACT = native_contract(
 
 
 class _PreparedSM103Router:
-    def __init__(self, query: SM103RouterQuery, kernel_cache: Path):
+    def __init__(self, query: SM103RouterQuery, kernel_cache: Path, device=None):
         from .sm103_router_kernel import prepare
 
         self.query = query
-        self.library = prepare(kernel_cache)
+        self.library = prepare(kernel_cache, device=device)
         self.use_sigmoid = query.scoring == "sigmoid"
 
     def run(self, x, weight, bias, image_bias, image_mask, valid, placement,
@@ -164,7 +164,7 @@ def declare_sm103_router_plans(rows_list, *, experts: int, hidden: int, top_k: i
             query=query,
             device=resolved,
             scratch_bytes=lambda tactic: 0,
-            materialize=lambda tactic, q=query: _PreparedSM103Router(q, cache_path),
+            materialize=lambda tactic, q=query: _PreparedSM103Router(q, cache_path, device=resolved),
         )
         plans.append(plan)
         handles[rows] = plan.handle

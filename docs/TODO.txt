@@ -123,6 +123,20 @@
     PackedProjectionQuery.mode chooses quantized activations from output width.
     Trace affected recipes and validate on SM103 before changing the shared path.
 
+[ ] Complete remaining multi-ordinal CUDA device scoping across SM103 callers,
+    sibling extension loaders, and C++ launches: forward target devices from
+    `components/megamoe.py`, `components/sm103_expert_mover.py`,
+    `components/sm103_nvfp4_csf_moe.py`, `components/sm103_mhc_overlap.py`,
+    `components/sm103_projection.py`, and
+    `recipes/inkling2_parallax/bootstrap.py`; scope sibling loaders in
+    `components/tiered_moe_kernel/__init__.py` and
+    `components/ergo_split_down.py`; add a CUDA device guard to
+    `sm103_router_run` in `components/sm103_router_kernel/csrc/sm103_router.cu`
+    and key the `attrs_initialized` `cudaFuncSetAttribute` latch in
+    `components/sm103_swizzle_kernel/csrc/sm103_batched_wv_kernel.cu` per
+    device. Close once those paths are scoped and verified on multi-GPU SM103
+    hardware.
+
 [ ] Resolve CUBLAS_STATUS_ALLOC_FAILED during Kimi K3.1 Pro TP16 DFlash2
     prefill4096 warmup after forward compilation, with concurrency 8,
     speculative token capacity 64, DCP8, CSF scales, and KDA-input MXFP8.

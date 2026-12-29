@@ -595,6 +595,200 @@ def test_capture_guards_scope_device_in_side_streams_row_ownership_dcp_and_sm103
     assert env.capture_queries == [0]
 
 
+def test_sm103_kernel_loaders_scope_capability_capture_and_prepare_to_target_ordinal(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from hyperflare_recipes.components import (
+        mega_attention,
+        mega_attention_kernel,
+        sm103_mover_kernel,
+        sm103_nvfp4_csf_kernel,
+        sm103_router,
+        sm103_router_kernel,
+        sm103_swizzle_kernel,
+    )
+    from hyperflare_recipes.recipes.inkling2_parallax import sm103_dspark_kernel
+
+    target_dev = torch.device("cuda:1")
+    # Heterogeneous capabilities (cuda:0 is SM120, cuda:1 is SM103) ensure bare
+    # get_device_capability() on ambient cuda:0 fails immediately.
+    env = _MultiOrdinalCudaEnv(
+        monkeypatch,
+        capabilities={0: (12, 0), 1: (10, 3)},
+        capturing={0: False, 1: True},
+    )
+
+    # 1. mega_attention_kernel + mega_attention._State
+    with pytest.raises(ValueError, match="SM103 device"):
+        mega_attention_kernel.initialize(tmp_path, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="SM103 device"):
+        mega_attention_kernel.initialize(tmp_path, device=torch.device("cuda", 0))
+    with pytest.raises(KeyError):
+        mega_attention_kernel.initialize(tmp_path, device=torch.device("cuda", 99))
+    with pytest.raises(RuntimeError, match="prepared before CUDA graph capture"):
+        mega_attention_kernel.initialize(tmp_path, device=target_dev)
+    assert env.capture_queries[-1] == 1 and env.active == 0
+
+    env.capturing = {0: True, 1: False}
+    attn_ops: list[tuple[str, int]] = []
+    decode_max_ctas: list[int] = []
+
+    class _FakeAttnMod:
+        def set_num_sms(self, n: int) -> None:
+            attn_ops.append((f"set_num_sms:{n}", env.active))
+
+        def w1_attn_prepare(self) -> None:
+            attn_ops.append(("w1_attn_prepare", env.active))
+
+        def get_num_sms(self) -> int:
+            attn_ops.append(("get_num_sms", env.active))
+            return 160 if env.active == 0 else 48
+
+        def w1_attn_decode(self, *args) -> None:
+            decode_max_ctas.append(args[21])
+
+    fake_attn_mod = _FakeAttnMod()
+    monkeypatch.setattr(mega_attention_kernel, "_build", lambda _p: fake_attn_mod)
+    assert mega_attention_kernel.prepare(tmp_path, num_sms=64, device=target_dev) is fake_attn_mod
+    assert env.capture_queries[-1] == 1
+    assert attn_ops == [("set_num_sms:64", 1), ("w1_attn_prepare", 1)]
+    assert env.active == 0
+
+    # _State forwards device=device directly to prepare() so non-CUDA / non-SM103 / out-of-range fail closed.
+    q_attn = mega_attention.MegaAttentionQuery(rows=8, mode=-1, nsub=0, scale_log2=0.125, max_ctas=120)
+    with pytest.raises(ValueError, match="SM103 device"):
+        mega_attention._State(q_attn, tmp_path, prepare_num_sms=48, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="SM103 device"):
+        mega_attention._State(q_attn, tmp_path, prepare_num_sms=48, device=torch.device("cuda", 0))
+    with pytest.raises(KeyError):
+        mega_attention._State(q_attn, tmp_path, prepare_num_sms=48, device=torch.device("cuda", 99))
+
+    attn_ops.clear()
+    state = mega_attention._State(q_attn, tmp_path, prepare_num_sms=48, device=target_dev)
+    assert state.library is fake_attn_mod
+    assert attn_ops == [("set_num_sms:48", 1), ("w1_attn_prepare", 1)]
+    assert env.active == 0
+
+    # _State.run scopes get_num_sms() to query.device (cuda:1 -> 48, not ambient cuda:0 -> 160).
+    attn_ops.clear()
+    q_tok = _FakeCudaTensor((8, 64, 512), torch.bfloat16, device=target_dev)
+    state.run((q_tok, None, None, None, None, None, None, None, None, None), None, None, (None, None, None, None))
+    assert attn_ops == [("get_num_sms", 1)]
+    assert decode_max_ctas == [48]
+    assert env.active == 0
+
+    # 2. sm103_router_kernel + sm103_router._PreparedSM103Router
+    env.capturing = {0: False, 1: True}
+    with pytest.raises(ValueError, match="SM103 device"):
+        sm103_router_kernel.initialize(tmp_path, device=torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="prepared before CUDA graph capture"):
+        sm103_router_kernel.initialize(tmp_path, device=target_dev)
+    assert env.capture_queries[-1] == 1 and env.active == 0
+
+    env.capturing = {0: True, 1: False}
+    router_ops: list[tuple[str, int]] = []
+
+    class _FakeRouterMod:
+        def sm103_router_prepare(self) -> None:
+            router_ops.append(("sm103_router_prepare", env.active))
+
+    fake_router_mod = _FakeRouterMod()
+    monkeypatch.setattr(sm103_router_kernel, "_build", lambda _p: fake_router_mod)
+    q_router = sm103_router.SM103RouterQuery(rows=8, experts=384, hidden=5120, top_k=6)
+    prepared_router = sm103_router._PreparedSM103Router(q_router, tmp_path, device=target_dev)
+    assert prepared_router.library is fake_router_mod
+    assert env.capture_queries[-1] == 1
+    assert router_ops == [("sm103_router_prepare", 1)]
+    assert env.active == 0
+
+    # 3. sm103_swizzle_kernel
+    monkeypatch.setattr(sm103_swizzle_kernel, "_LOADED_MODULE", None)
+    env.capturing = {0: False, 1: True}
+    with pytest.raises(ValueError, match="SM103 device"):
+        sm103_swizzle_kernel.initialize(tmp_path, device=torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="prepared before CUDA graph capture"):
+        sm103_swizzle_kernel.prepare(tmp_path, device=target_dev)
+    assert env.capture_queries[-1] == 1 and env.active == 0
+
+    env.capturing = {0: True, 1: False}
+    fake_swizzle_mod = object()
+    monkeypatch.setattr(sm103_swizzle_kernel, "_build", lambda _p: fake_swizzle_mod)
+    assert sm103_swizzle_kernel.prepare(tmp_path, device=target_dev) is fake_swizzle_mod
+    assert env.capture_queries[-1] == 1 and env.active == 0
+
+    # 4. Cached extension loaders: sm103_mover_kernel, sm103_nvfp4_csf_kernel, sm103_dspark_kernel
+    for mod in (sm103_mover_kernel, sm103_nvfp4_csf_kernel, sm103_dspark_kernel):
+        monkeypatch.setattr(mod, "_LOADED_MODULES", {})
+        builds: list[Path] = []
+        sentinel_mod = object()
+
+        def _fake_build(p: Path, _builds=builds, _mod=sentinel_mod):
+            _builds.append(p)
+            return _mod
+
+        monkeypatch.setattr(mod, "_build", _fake_build)
+
+        # Reject non-CUDA, non-SM103 (cuda:0 is SM120), and out-of-range ordinals on cold load.
+        with pytest.raises(ValueError, match="SM103 device"):
+            mod.prepare(tmp_path, device=torch.device("cpu"))
+        with pytest.raises(ValueError, match="SM103 device"):
+            mod.prepare(tmp_path, device=torch.device("cuda", 0))
+        with pytest.raises(KeyError):
+            mod.prepare(tmp_path, device=torch.device("cuda", 99))
+        assert builds == []
+
+        # Target cuda:1 capturing while ambient cuda:0 idle -> fails closed on cold build.
+        env.capturing = {0: False, 1: True}
+        with pytest.raises(RuntimeError, match="compiled before capture"):
+            mod.prepare(tmp_path, device=target_dev)
+        assert env.capture_queries[-1] == 1 and env.active == 0
+        assert builds == []
+
+        # Ambient cuda:0 capturing while target cuda:1 idle -> builds & caches cleanly.
+        env.capturing = {0: True, 1: False}
+        assert mod.prepare(tmp_path, device=target_dev) is sentinel_mod
+        assert env.capture_queries[-1] == 1 and env.active == 0
+        assert len(builds) == 1
+
+        # Warm cache hit during cuda:1 capture returns cached extension without re-building or raising.
+        env.capturing = {0: False, 1: True}
+        assert mod.prepare(tmp_path, device=target_dev) is sentinel_mod
+        assert len(builds) == 1
+
+    # 5. Caller forwarding: megamoe_staging._start_worker and reference_engram._publish_engram_split4
+    # forward the CUDA operand's device to sm103_mover_kernel / sm103_swizzle_kernel.
+    from hyperflare_recipes.components import megamoe_staging
+    from hyperflare_recipes.recipes.deepseek41 import reference_engram
+
+    seen_mover_devices: list[object] = []
+    seen_swizzle_devices: list[object] = []
+    monkeypatch.setattr(
+        sm103_mover_kernel,
+        "prepare",
+        lambda _cache, device=None: (
+            seen_mover_devices.append(device),
+            SimpleNamespace(launch_stage_request=lambda *_a: None),
+        )[1],
+    )
+    monkeypatch.setattr(
+        sm103_swizzle_kernel,
+        "prepare",
+        lambda _cache=None, device=None: (
+            seen_swizzle_devices.append(device),
+            SimpleNamespace(launch_publish_engram_split4=lambda *_a: None),
+        )[1],
+    )
+    fake_t = _FakeCudaTensor((4,), torch.int32, device=target_dev)
+    megamoe_staging._start_worker._init_fn(
+        fake_t, [fake_t, fake_t, fake_t, fake_t], fake_t, fake_t, fake_t, 0, 4, 1, str(tmp_path), 0
+    )
+    reference_engram._publish_engram_split4._init_fn(
+        fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, fake_t, 0, 0
+    )
+    assert seen_mover_devices == [target_dev]
+    assert seen_swizzle_devices == [target_dev]
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
     or not torch.cuda.is_available()

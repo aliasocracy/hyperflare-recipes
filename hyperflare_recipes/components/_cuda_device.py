@@ -56,3 +56,26 @@ def resolve_cuda_target(
             if op_ord != ordinal:
                 raise ValueError(f"{op_name} requires all operands on {target}, got cuda:{op_ord}")
     return ordinal, target
+
+
+def guard_sm103_extension_load(
+    device,
+    *,
+    capability_error: str,
+    capture_error: str,
+) -> torch.device | None:
+    """Validate SM103 CUDA capability on ``device`` and reject cold loads during capture."""
+    target = None if device is None else torch.device(device)
+    if target is not None and target.type != "cuda":
+        raise ValueError(capability_error)
+    with cuda_device_context(target):
+        cap = (
+            torch.cuda.get_device_capability()
+            if target is None
+            else torch.cuda.get_device_capability(target)
+        )
+        if cap != (10, 3):
+            raise ValueError(capability_error)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(capture_error)
+    return target
