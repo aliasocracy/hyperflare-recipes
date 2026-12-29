@@ -304,6 +304,8 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
     gate_weight = torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device) * 0.05
 
     spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert len(spec) == 6
+    assert spec[5] == (2 if rank > 256 else 3)
 
     src_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
     comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
@@ -359,6 +361,106 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
     torch.testing.assert_close(mixed_got, mixed_ref, atol=3e-2, rtol=3e-2)
     deq_got = _dequant_from_raw(q_got, sr_got)
     torch.testing.assert_close(deq_got, mixed_ref.float(), atol=8e-2, rtol=8e-2)
+
+
+def test_layer1_ple_combine_down_no_norm_r320_smem_and_cudagraph():
+    """R=320 H=2560 M=4096 stays within SM121's 99 KiB SMEM limit and matches reference under CUDAGraph replay."""
+    from hyperflare_recipes.components import hyperconnection_combine as combine_mod
+
+    device = torch.device("cuda")
+    torch.manual_seed(555)
+    rows, hidden, rank, down_rows, streams, eps = 4096, 2560, 320, 336, 4, 1e-6
+    active_rows = rank + 4
+
+    hw_smem = combine_mod._device_max_shared_memory_optin(device)
+    assert hw_smem is not None and hw_smem > 0
+
+    residual = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.4
+    convolved = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.2
+    value = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.3
+    sig_gate = torch.sigmoid(torch.randn((rows, streams), dtype=torch.float32, device=device)).to(torch.bfloat16)
+    sig_gate[-32:, :] = -1.0
+    gain = (1.0 + 0.1 * torch.randn((streams * hidden,), dtype=torch.float32, device=device)).contiguous()
+    down_weight = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.02
+
+    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert spec[5] == 2
+    from ignition.preparation.triton import warmup_triton
+
+    compiled = warmup_triton(
+        combine_mod._ple_combine_down_factored_split4_s2.fn,
+        (
+            residual,
+            convolved,
+            value,
+            sig_gate,
+            gain,
+            down_weight,
+            torch.empty_like(residual),
+            torch.empty((rows, streams), dtype=torch.float32, device=device),
+            torch.empty((rows, streams, active_rows), dtype=torch.float32, device=device),
+            rows,
+        ),
+        spec[0],
+        num_warps=combine_mod._PLE_COMBINE_DOWN_STAGES2_CONFIG.num_warps,
+        num_stages=combine_mod._PLE_COMBINE_DOWN_STAGES2_CONFIG.num_stages,
+        **spec[1],
+    )
+    assert int(compiled.metadata.shared) <= hw_smem
+
+    @torch.compile(fullgraph=True)
+    def run_ple_down(res, cnv, val, sg, gn, dw):
+        return launch_ple_combine_down_no_norm(res, cnv, val, sg, gn, dw, spec=spec)
+
+    out_buf = torch.empty_like(residual)
+    ir_buf = torch.empty((rows, streams), dtype=torch.float32, device=device)
+    bn_buf = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    inj_buf = torch.empty((rows, streams), dtype=torch.bfloat16, device=device)
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    def step():
+        o, ir, bn, inj = run_ple_down(residual, convolved, value, sig_gate, gain, down_weight)
+        out_buf.copy_(o)
+        ir_buf.copy_(ir)
+        bn_buf.copy_(bn)
+        inj_buf.copy_(inj)
+
+    with torch.cuda.stream(stream):
+        step()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        step()
+    stream.synchronize()
+
+    out_buf.fill_(float("nan"))
+    ir_buf.fill_(float("nan"))
+    bn_buf.fill_(float("nan"))
+    inj_buf.fill_(float("nan"))
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+
+    live = (sig_gate.float() != -1.0).unsqueeze(-1)
+    gv = torch.where(
+        live,
+        (sig_gate.float().unsqueeze(-1) * value.float().unsqueeze(1)).to(torch.bfloat16).float(),
+        torch.zeros(1, device=device),
+    )
+    pv = (gv + convolved.view(rows, streams, hidden).float()).to(torch.bfloat16).float()
+    out_ref = (residual.view(rows, streams, hidden).float() + pv).to(torch.bfloat16).view(rows, streams * hidden)
+    norm_ref, ir_ref = _reference_grouped_rmsnorm(out_ref, gain, eps)
+    proj_ref = (norm_ref.float() @ down_weight[:active_rows].float().t()).to(torch.bfloat16)
+    s0 = (proj_ref[:, :rank].float() * 0.25).to(torch.bfloat16).float()
+    bn_ref = (s0 * torch.sigmoid(s0)).to(torch.bfloat16)
+    inj_ref = proj_ref[:, rank:active_rows]
+
+    assert torch.equal(out_buf, out_ref)
+    torch.testing.assert_close(ir_buf, ir_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(bn_buf, bn_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(inj_buf, inj_ref, atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])

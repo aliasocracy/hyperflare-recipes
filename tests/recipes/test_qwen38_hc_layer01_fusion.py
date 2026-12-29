@@ -512,3 +512,120 @@ def test_prepared_decoder_layer01_wiring_with_real_ple_metadata_and_fail_closed(
     flags["ple_down_ok"] = False
     with pytest.raises(RuntimeError, match="layer1: gate.outputs_mxfp8 requires ple.prepare_residual_down_mix"):
         _build()
+
+
+def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    # 99 KiB (SM120/SM121): R=320 selects num_stages=2 directly; R=256 keeps num_stages=3 with fallback to 2.
+    assert combine_mod._ple_combine_down_stage_candidates(320, 101376) == (2,)
+    assert combine_mod._ple_combine_down_stage_candidates(256, 101376) == (3, 2)
+    # 228 KiB (SM103): both R=256 and R=320 keep num_stages=3 first.
+    assert combine_mod._ple_combine_down_stage_candidates(320, 232448) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(256, None) == (3, 2)
+
+    tokens, hidden = 64, 2560
+    gain = torch.ones((4 * hidden,), dtype=torch.float32)
+    dw_320 = torch.zeros((336, 4 * hidden), dtype=torch.bfloat16)
+    dw_256 = torch.zeros((272, 4 * hidden), dtype=torch.bfloat16)
+    dev = torch.device("cpu")
+
+    def _run_warmup(*, lowrank: int, dw: torch.Tensor, hw_smem: int, shared_by_stage: dict[int, int], init_fail_stages=()):
+        attempts: list[int] = []
+
+        def fake_warmup(kernel_fn, _args, _grid, *, num_warps, num_stages, **opts):
+            if kernel_fn is combine_mod._ple_combine_down_factored_split4_kernel:
+                attempts.append(int(num_stages))
+                shared = shared_by_stage[int(num_stages)]
+
+                def _init_handles():
+                    if int(num_stages) in init_fail_stages:
+                        raise combine_mod._TritonOutOfResources(shared, hw_smem, "shared memory")
+
+                return SimpleNamespace(
+                    metadata=SimpleNamespace(shared=shared, num_warps=num_warps, num_stages=num_stages),
+                    _init_handles=_init_handles,
+                )
+            return SimpleNamespace(metadata=SimpleNamespace(shared=0))
+
+        monkeypatch.setattr(combine_mod, "_device_max_shared_memory_optin", lambda _d: hw_smem)
+        monkeypatch.setattr(combine_mod, "warmup_triton", fake_warmup)
+        spec = combine_mod.warmup_ple_combine_down_no_norm(
+            tokens, hidden, gain, dw, eps=1e-6, device=dev, lowrank=lowrank
+        )
+        return spec, attempts
+
+    # Case 1: SM120/SM121 (101,376 B) + R=320 directly compiles only num_stages=2 (57,600 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 111104, 2: 57600})
+    assert attempts == [2]
+    assert spec[5] == 2
+
+    # Case 2: SM120/SM121 (101,376 B) + R=256 keeps num_stages=3 when it fits (90,624 B).
+    spec, attempts = _run_warmup(lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 90624, 2: 45312})
+    assert attempts == [3]
+    assert spec[5] == 3
+
+    # Case 3: SM120/SM121 + R=256 falls back 3 -> 2 when metadata.shared exceeds hw_smem.
+    spec, attempts = _run_warmup(lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 111104, 2: 45312})
+    assert attempts == [3, 2]
+    assert spec[5] == 2
+
+    # Case 4: Fallback 3 -> 2 when _init_handles() raises OutOfResources.
+    spec, attempts = _run_warmup(
+        lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 90624, 2: 45312}, init_fail_stages=(3,)
+    )
+    assert attempts == [3, 2]
+    assert spec[5] == 2
+
+    # Case 5: SM103 (232,448 B) + R=320 keeps num_stages=3 (111,104 B <= 232,448 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=232448, shared_by_stage={3: 111104, 2: 57600})
+    assert attempts == [3]
+    assert spec[5] == 3
+
+    # Case 6: Fail closed with OutOfResources if every candidate stage exceeds hw_smem.
+    with pytest.raises(combine_mod._TritonOutOfResources):
+        _run_warmup(lowrank=320, dw=dw_320, hw_smem=49152, shared_by_stage={3: 111104, 2: 57600})
+
+
+def test_ple_combine_down_launcher_dispatches_stage_wrapper_and_validates_spec(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    hidden, tokens = 2560, 64
+    res = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16)
+    cnv = torch.zeros_like(res)
+    val = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    sg = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+    gain = torch.ones((4 * hidden,), dtype=torch.float32)
+    dw = torch.zeros((336, 4 * hidden), dtype=torch.bfloat16)
+
+    dispatched: list[object] = []
+
+    def fake_wrap(kernel):
+        dispatched.append(kernel)
+        return { (8, 1, 1): lambda *_a, **_kw: None, (2, 1, 1): lambda *_a, **_kw: None }
+
+    monkeypatch.setattr(torch.library, "wrap_triton", fake_wrap)
+
+    cn_opts = {"EPS": 1e-6, "H": hidden, "S": 4, "DOWN_ROWS": 336, "OUT_ROWS": 324, "R": 320, "BM": 32, "BK": 64, "CHECK_M": False}
+    red_opts = {"OUT_ROWS": 324, "R": 320, "S": 4, "HAS_NEXT_INJ": True, "BM": 32}
+
+    # 6-tuple with stages=2 dispatches _ple_combine_down_factored_split4_s2
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 2))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4_s2
+
+    # 6-tuple with stages=3 dispatches _ple_combine_down_factored_split4
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 3))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4
+
+    # Legacy 5-tuple with R=320 defaults safely to stages=2 wrapper
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4_s2
+
+    # Invalid stages or spec length fail closed
+    with pytest.raises(ValueError, match="num_stages"):
+        launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 4))
+    with pytest.raises(ValueError, match="5- or 6-element spec"):
+        launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts))  # type: ignore[arg-type]
