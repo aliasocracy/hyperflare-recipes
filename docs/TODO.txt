@@ -1215,6 +1215,18 @@
     Close once exported-core serving and cross-architecture CUDA runs pass
     without regression.
 
+[ ] Qualify `hyperflare_recipes/recipes/kimi3/dspark.py`
+    `_draft_stage_kv_windows` (`eviction_policy="evict_first"` on read-once
+    `KeyHist`/`ValHist`/`CurKey`/`QKV` loads and dead `!valid` zero-pad tail
+    stores, keeping per-request metadata loads, `LengthsOut`, and live
+    `StagedK`/`StagedV` stores normal-cached) through Layer-2
+    `qualify/gpu_replay.py` and Layer-3 `ignition export` + live
+    `flare run CORE` on a Kimi-K3 + DSpark checkpoint, and run
+    `tests/recipes/test_kimi3_dspark_stage_cuda.py` plus interleaved cold-L2
+    consumer-paired A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
 [ ] Qualify `hyperflare_recipes/components/head_exchange.py` `_pack` and
     `_merge` (`eviction_policy="evict_first"` streaming loads, 64-bit
     non-power-of-two column indexing, and ordered

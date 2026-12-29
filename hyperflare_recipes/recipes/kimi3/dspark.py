@@ -258,19 +258,34 @@ def _draft_stage_kv_windows(
                 dst_base = (r * CAPACITY + off) * (KV_HEADS * PADDED_HEAD_DIM) + kh * PADDED_HEAD_DIM
                 if valid:
                     if from_hist:
-                        k_val = tl.load(KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride + kh * kh_head_stride + d)
-                        v_val = tl.load(ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride + kh * vh_head_stride + d)
+                        k_val = tl.load(
+                            KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride + kh * kh_head_stride + d,
+                            eviction_policy="evict_first",
+                        )
+                        v_val = tl.load(
+                            ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride + kh * vh_head_stride + d,
+                            eviction_policy="evict_first",
+                        )
                     else:
-                        k_val = tl.load(CurKey + cur_idx * cur_k_stride + kh * HEAD_DIM + d)
-                        v_val = tl.load(QKV + cur_idx * qkv_stride + qkv_v_offset + kh * HEAD_DIM + d)
+                        k_val = tl.load(
+                            CurKey + cur_idx * cur_k_stride + kh * HEAD_DIM + d,
+                            eviction_policy="evict_first",
+                        )
+                        v_val = tl.load(
+                            QKV + cur_idx * qkv_stride + qkv_v_offset + kh * HEAD_DIM + d,
+                            eviction_policy="evict_first",
+                        )
                     tl.store(StagedK + dst_base + d, k_val)
                     tl.store(StagedV + dst_base + d, v_val)
+                    if PADDED_HEAD_DIM > HEAD_DIM:
+                        tl.store(StagedK + dst_base + HEAD_DIM + d, zero)
+                        tl.store(StagedV + dst_base + HEAD_DIM + d, zero)
                 else:
-                    tl.store(StagedK + dst_base + d, zero)
-                    tl.store(StagedV + dst_base + d, zero)
-                if PADDED_HEAD_DIM > HEAD_DIM:
-                    tl.store(StagedK + dst_base + HEAD_DIM + d, zero)
-                    tl.store(StagedV + dst_base + HEAD_DIM + d, zero)
+                    tl.store(StagedK + dst_base + d, zero, eviction_policy="evict_first")
+                    tl.store(StagedV + dst_base + d, zero, eviction_policy="evict_first")
+                    if PADDED_HEAD_DIM > HEAD_DIM:
+                        tl.store(StagedK + dst_base + HEAD_DIM + d, zero, eviction_policy="evict_first")
+                        tl.store(StagedV + dst_base + HEAD_DIM + d, zero, eviction_policy="evict_first")
 
 
 @triton.jit
