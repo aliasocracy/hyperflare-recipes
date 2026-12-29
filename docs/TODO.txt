@@ -408,24 +408,38 @@
 
 [ ] Run the shared differential-sentinel export-disposable replay check
     (`qualify/disposable_replay.py`) across the remaining recipes' graph
-    catalogs, compiled/speculative variants, and multi-GPU (`world_size > 1`)
-    deployments. The check is implemented and verified on SM121 GB10
-    (`--no-compile --no-mtp --max-concurrency 2`, sentinels `0xa5` / `0x5a`,
-    active staged workloads with zero completion errors and `vision_state.arena[0]`
-    verification) on `qwen4_35b` (`Qwen3.8-Flash-Next-FP4-Local`, 25/25 graphs
-    across 952 ranges / 5,351.00 MiB; 12 vision/maintenance graphs bitwise exact
-    and 13 MoE prefill/decode graphs within `10x` same-sentinel repeatability
-    and finite under `0xff` NaN poisoning, with zero buffer-name exemptions) and
-    `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, 24/24 graphs across
-    2,161 ranges / 3,924.63 MiB; 23 bitwise exact and `prefill2048` verified via
-    multi-trial bitwise digest overlap), and compiled + DFlash2 `muse_glimmer`
-    (`Muse-Glimmer-1.5-30B-NVFP4`, `--max-concurrency 2 --prefill-chunk-size 512
-    --autotune-effort off`, 31/31 active graphs across 10,249 ranges / 10,205
-    filled / 2,089.90 MiB per pass, all 31/31 bitwise exact with 0
-    nondeterministic buffers and 0 errors). Harness fixes for `qwen38_dense`
-    `Path` snapshots and multi-hop discrete-buffer disambiguation landed in
-    #877; live GPU re-runs of `qwen3.5-0.8b` and `Qwen4-35B-A3B-NVFP4-Hybrid` +
-    DFlash2 remain open alongside remaining recipes and `world_size > 1`. See
+    catalogs, compiled/speculative variants, multi-GPU (`world_size > 1`)
+    deployments, SM120, and SM103. The check is implemented and verified on
+    single-GPU SM121 GB10 (sentinels `0xa5` / `0x5a`, active staged workloads
+    with zero completion errors) across:
+    - `qwen4_35b` (`Qwen3.8-Flash-Next-FP4-Local`, `--no-compile --no-mtp
+      --max-concurrency 2`, with `vision_state.arena[0]` verification): 25/25
+      graphs across 952 ranges / 5,351.00 MiB (12 vision/maintenance graphs
+      bitwise exact; 13 MoE prefill/decode graphs within `10x` same-sentinel
+      repeatability and finite under `0xff` NaN poisoning, with zero
+      buffer-name exemptions).
+    - `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, `--no-compile
+      --no-mtp --max-concurrency 2`): 24/24 graphs across 2,161 ranges /
+      3,924.63 MiB (23 bitwise exact; `prefill2048` verified via multi-trial
+      bitwise digest overlap).
+    - `muse_glimmer` (`Muse-Glimmer-1.5-30B-NVFP4`, compiled + DFlash2,
+      `--max-concurrency 2 --prefill-chunk-size 512 --autotune-effort off`):
+      31/31 active graphs across 10,249 ranges / 10,205 filled / 2,089.90 MiB
+      per pass (all 31/31 bitwise exact, 0 nondeterministic buffers, 0 errors).
+    - `qwen35_08b` (`Qwen/Qwen3.5-0.8B` snapshot `2fc06364715b`, compiled,
+      `--gpus 0 --max-concurrency 4 --prefill-chunk-size 512
+      --language-model-only --autotune-effort off`, no MTP head): 18/18 active
+      graphs across 167 ranges / 147 filled / 131.05 MiB per pass (all 18/18
+      bitwise exact, 0 errors; verified post-#877 at `2a141064d9cd`).
+    - `qwen4_35b` (`JMNI-Labs/Qwen4-35B-A3B-NVFP4-Hybrid` snapshot
+      `423a7ab1f0da`, compiled + DFlash2, `--gpus 0 --max-concurrency 4
+      --prefill-chunk-size 512 --language-model-only --speculative-method
+      dflash2 --autotune-effort off`): 51/51 active graphs across 1,505 ranges
+      / 1,439 filled / 479.12 MiB per pass (12/51 bitwise exact on
+      `resume`/`init`/`restore`/`snapshot`; 39/51 repeatability-verified
+      `nondet` across `prefill`/`terminal_prefill`/`speculative*`, 0 sentinel
+      leaks, 0 errors; verified post-#877 at `2a141064d9cd`).
+    Remaining recipes, `world_size > 1`, SM120, and SM103 remain unrun. See
     NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
