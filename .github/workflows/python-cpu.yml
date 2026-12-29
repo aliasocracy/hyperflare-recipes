@@ -401,6 +401,7 @@ jobs:
             tests/recipes/nemotron_h/test_litetree_contracts.py \
             tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/nemotron_h/test_weights_batch.py \
+            tests/recipes/nemotron_h/test_vision_weights_batch.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_kimi3_vision_and_mini_experts_batch.py \
             tests/recipes/test_qwen38_dense_nvfp4.py \
