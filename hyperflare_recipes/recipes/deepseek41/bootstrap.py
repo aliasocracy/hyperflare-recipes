@@ -4775,7 +4775,7 @@ def _prepare_rank_impl(
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=_dedupe_close_resources((
             scoring, sampling_collective, logprob_collective, result_collective, prefill_collective,
-            kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+            kv_collective, weight_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
             *(dcp_context.close_resources() if dcp_context is not None else ()),
             small_peer_slab, dcp_subgroup_closer,
             tables, getattr(weights, "embedding_host_region", None),

@@ -730,6 +730,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --engram-presharded")
             if _is_exl3_checkpoint(context.checkpoint):
                 raise UsageError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
+            if self.engram_quantization == "nvfp4":
+                raise UsageError(
+                    "cannot combine --engram-presharded with --engram-quantization nvfp4; "
+                    "pre-sharded Engram manifests store FP8 spans"
+                )
         if self.zero_rep_attention and (
             not self.row_shard_attention
             or self.multi_host

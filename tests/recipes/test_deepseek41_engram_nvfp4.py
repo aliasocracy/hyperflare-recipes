@@ -1814,3 +1814,45 @@ def test_nvfp4_mixed_sm103_host_non_exl3_filters_viable_world_sizes_and_row_shar
     plan_rs = planning.plan(recipe.RECIPE, stock_ckpt, mixed_sm120, parameters=params_rs, reserve_bytes=0)
     assert len(plan_rs.gpus) == 4
     assert all(gpu.capability == (12, 0) for gpu in plan_rs.gpus)
+
+
+def test_engram_nvfp4_rejects_engram_presharded_in_planning_and_prepare(tmp_path):
+    """Combining --engram-presharded (FP8 blobs) with --engram-quantization nvfp4 must fail closed."""
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.deepseek41 import engram as engram_mod
+    from hyperflare_recipes.recipes.deepseek41 import recipe
+    from ignition import planning
+
+    manifest_file = tmp_path / "engram_presharded.json"
+    manifest_file.write_text("{}\n")
+
+    stock_ckpt = recipe.RECIPE.checkpoints[0]
+    sm120_gpus = tuple(
+        planning.Gpu(i, "RTX PRO 6000", f"GPU-{i}", 96 << 30, 85 << 30, (12, 0))
+        for i in range(4)
+    )
+    params = replace(
+        recipe.RECIPE.parameters,
+        engram_presharded=str(manifest_file),
+        engram_quantization="nvfp4",
+    )
+    with pytest.raises(recipe.UsageError, match="cannot combine --engram-presharded with --engram-quantization nvfp4"):
+        planning.plan(recipe.RECIPE, stock_ckpt, sm120_gpus, parameters=params, reserve_bytes=0)
+
+    manifest, cfg, _geometry, _tmap, _tensors = _write_synthetic_engram_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="cannot combine --engram-presharded with --engram-quantization nvfp4"):
+        engram_mod.Tables.prepare(
+            manifest,
+            cfg,
+            tokens=4,
+            device=torch.device("cpu"),
+            sequence=torch.zeros(1, dtype=torch.int64),
+            frame=torch.zeros(1, dtype=torch.int32),
+            host_allocator=lambda _n, shape, dtype: SimpleNamespace(
+                host_view=torch.zeros(shape, dtype=dtype),
+                device_view=torch.zeros(shape, dtype=dtype),
+            ),
+            engram_presharded=manifest_file,
+            engram_quantization="nvfp4",
+        )
