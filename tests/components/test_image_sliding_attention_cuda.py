@@ -818,6 +818,7 @@ def test_prefill_decoder_vision_inject_and_staged_sliding_parity(kv_dtype):
     attn.reduce = lambda src: src
     attn.history_key, attn.history_value = hk, hv
     attn.staged_pages = staged_pages
+    attn.short_pages = None
 
     ws = ScratchArena(device)
     with PreparationSession(device=device, autotune=False, compile_workers=1) as session:
