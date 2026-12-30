@@ -9,10 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import is_concrete_tensor
 
 from b12x.preparation import (
     get_active_sm_count,
@@ -1343,9 +1343,7 @@ def warmup_tiled_combine_down_no_norm(
 
 def _check_shared_projected_alignment(shared_projected: torch.Tensor) -> None:
     if (
-        not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and not isinstance(shared_projected, FakeTensor)
+        is_concrete_tensor(shared_projected)
         and shared_projected.numel() > 0
         and shared_projected.data_ptr() % 16 != 0
     ):

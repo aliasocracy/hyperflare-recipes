@@ -9,10 +9,11 @@ import weakref
 
 import torch
 import torch.distributed as dist
-from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyperflare_recipes.components._cuda_device import cuda_device_context
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    is_concrete_tensor as _is_concrete_tensor,
+)
 import triton
 import triton.language as tl
 from b12x.comm import pcie
@@ -67,16 +68,6 @@ _OWNED_ROW_ALLGATHER_CONTRACT = make_fixed_contract(
     query_type=_OwnedRowAllGatherQuery,
     backend="sm_p2p",
 )
-
-
-def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
-    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
-    return (
-        not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and not isinstance(tensor, FakeTensor)
-        and not getattr(tensor, "is_meta", False)
-    )
 
 
 def _sm_p2p_allgather_cls():

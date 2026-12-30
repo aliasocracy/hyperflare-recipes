@@ -204,6 +204,7 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_column_pair_gather.py \
             tests/components/test_side_streams.py \
+            tests/components/test_functional_tensor_unwrap.py \
             tests/components/test_window_attention_ptx.py \
             tests/components/test_window_staging.py \
             tests/components/test_ring_commit.py \

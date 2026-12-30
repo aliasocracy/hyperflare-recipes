@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import is_fake_or_meta_tensor
 
 from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
 from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK, _ordered_key
@@ -656,7 +657,7 @@ def owner_topk_fused(
                 CUTOFF_LAST=bool(cutoff_last),
                 num_warps=num_warps,
             )
-    elif isinstance(indices, FakeTensor) or getattr(indices, "is_meta", False):
+    elif is_fake_or_meta_tensor(indices):
         return
     else:
         _owner_topk_fused_cpu(

@@ -34,10 +34,11 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from hyperflare_recipes.components._cuda_device import cuda_device_context
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    is_concrete_tensor as _is_concrete_tensor,
+)
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -2709,16 +2710,6 @@ def warmup_decode_combine_mix_pdl(
         steer_oblique=spec.steer_oblique,
     )
     return spec
-
-
-def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
-    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
-    return (
-        not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and not isinstance(tensor, FakeTensor)
-        and not getattr(tensor, "is_meta", False)
-    )
 
 
 def _check_cuda_operands_aligned(tensors: tuple[torch.Tensor, ...]) -> None:

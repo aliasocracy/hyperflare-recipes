@@ -21,7 +21,8 @@ def _has_cuda_device(device_index: int | None) -> bool:
     return 0 <= device_index < count
 
 
-def _unwrap_tensor(value: object) -> object:
+def unwrap_functional_tensor(value: object) -> object:
+    """Unwrap nested ``FunctionalTensor`` wrappers to their underlying tensor."""
     from torch._subclasses.functional_tensor import FunctionalTensor
 
     inner = value
@@ -33,6 +34,29 @@ def _unwrap_tensor(value: object) -> object:
         else:
             inner = torch._from_functional_tensor(inner)
     return inner
+
+
+_unwrap_tensor = unwrap_functional_tensor
+
+
+def is_fake_or_meta_tensor(tensor: object) -> bool:
+    """Return True when ``tensor`` (unwrapping ``FunctionalTensor``) is fake or meta."""
+    from torch._subclasses.fake_tensor import is_fake
+
+    inner = unwrap_functional_tensor(tensor)
+    return isinstance(inner, FakeTensor) or is_fake(inner) or getattr(inner, "is_meta", False)
+
+
+def is_concrete_tensor(tensor: object) -> bool:
+    """Return True when ``tensor`` is concrete (not compiling, proxied, functional, fake, or meta)."""
+    from torch._subclasses.functional_tensor import FunctionalTensor
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return False
+    if isinstance(tensor, FunctionalTensor):
+        return False
+    return not is_fake_or_meta_tensor(tensor)
 
 
 def _normalize_device(device) -> torch.device:
@@ -51,17 +75,14 @@ def cuda_device_context(device, *, tensor: object | None = None):
     ``[0, torch.cuda.device_count())``.
     """
     from torch._guards import detect_fake_mode
-    from torch._subclasses.fake_tensor import is_fake
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
     if device is None or isinstance(device, bool):
         return nullcontext()
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         return nullcontext()
-    inner = _unwrap_tensor(tensor) if tensor is not None else None
-    if inner is not None and (
-        isinstance(inner, FakeTensor) or is_fake(inner) or getattr(inner, "is_meta", False)
-    ):
+    inner = unwrap_functional_tensor(tensor) if tensor is not None else None
+    if inner is not None and is_fake_or_meta_tensor(inner):
         return nullcontext()
     if detect_fake_mode((inner,) if isinstance(inner, torch.Tensor) else ()) is not None:
         return nullcontext()
