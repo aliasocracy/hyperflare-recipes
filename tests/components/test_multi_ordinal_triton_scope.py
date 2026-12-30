@@ -333,6 +333,136 @@ def test_gdn_recovery_rejects_mismatched_operand_devices(monkeypatch):
             value_heads=1,
         )
 
+    # Partial convolution dict with width == 1 must still raise the precomputed ValueError (not KeyError).
+    with pytest.raises(ValueError, match="multi-token verification records"):
+        gdn_recovery.PreparedRecoveredRecurrence(
+            mixed_qkv=_FakeCudaTensor((2, 384), torch.bfloat16, device="cuda:1"),
+            a=_FakeCudaTensor((2, 1), torch.bfloat16, device="cuda:1"),
+            b=_FakeCudaTensor((2, 1), torch.bfloat16, device="cuda:1"),
+            A_log=_FakeCudaTensor((1,), torch.float32, device="cuda:1"),
+            dt_bias=_FakeCudaTensor((1,), torch.float32, device="cuda:1"),
+            state=_FakeCudaTensor((2, 1, 128, 128), torch.float32, device="cuda:1"),
+            metadata=metadata,
+            output=_FakeCudaTensor((2, 128), torch.bfloat16, device="cuda:1"),
+            records=None,
+            key_heads=1,
+            value_heads=1,
+            convolution={},
+        )
+
+
+@pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
+def test_gdn_recovery_functional_fused_convolution_scopes_and_validates_projected(monkeypatch, ambient, target):
+    env = _MultiOrdinalCudaEnv(monkeypatch, initial_device=ambient)
+    dev = f"cuda:{target}"
+    other = f"cuda:{ambient}"
+    warmup_devices: list[int] = []
+    launch_devices: list[int] = []
+
+    monkeypatch.setattr(
+        gdn_recovery,
+        "warmup_triton",
+        lambda *_a, **_kw: (warmup_devices.append(env.active), object())[1],
+    )
+    monkeypatch.setattr(
+        gdn_recovery,
+        "launch_triton",
+        lambda *_a, **_kw: launch_devices.append(env.active),
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, *, dtype, device: _FakeCudaTensor(shape, dtype, device=device),
+    )
+    monkeypatch.setattr(
+        "ignition.preparation.scratch.bind_scratch",
+        lambda specs, *, device, workspace=None: {
+            name: _FakeCudaTensor(shape, dtype, device=device) for name, (shape, dtype) in specs.items()
+        },
+    )
+
+    mixed_qkv = _FakeCudaTensor((4, 384), torch.bfloat16, device=dev)
+    projected = _FakeCudaTensor((4, 384), torch.bfloat16, device=dev)
+    a = _FakeCudaTensor((4, 1), torch.bfloat16, device=dev)
+    b = _FakeCudaTensor((4, 1), torch.bfloat16, device=dev)
+    A_log = _FakeCudaTensor((1,), torch.float32, device=dev)
+    dt_bias = _FakeCudaTensor((1,), torch.float32, device=dev)
+    state = _FakeCudaTensor((2, 1, 128, 128), torch.float32, device=dev)
+    output = _FakeCudaTensor((4, 128), torch.bfloat16, device=dev)
+    metadata = SimpleNamespace(
+        query_start_loc=_FakeCudaTensor((3,), torch.int32, device=dev),
+        state_indices=_FakeCudaTensor((2, 2), torch.int32, device=dev),
+        num_seqs=_FakeCudaTensor((1,), torch.int32, device=dev),
+    )
+    records = gdn_recovery.GDNRecords(
+        delta=_FakeCudaTensor((2, 1, 2, 128), torch.float32, device=dev),
+        keys=_FakeCudaTensor((2, 1, 2, 128), torch.float32, device=dev),
+        decay=_FakeCudaTensor((2, 1, 2), torch.float32, device=dev),
+    )
+    convolution = {
+        "x": projected,
+        "out": mixed_qkv,
+        "conv_weight": _FakeCudaTensor((384, 4), torch.bfloat16, device=dev),
+        "conv_state": _FakeCudaTensor((4, 384, 4), torch.bfloat16, device=dev),
+        "query_start_loc": metadata.query_start_loc,
+        "num_seqs": metadata.num_seqs,
+        "state_slot_ids": _FakeCudaTensor((2,), torch.int32, device=dev),
+        "state_is_fresh": _FakeCudaTensor((2,), torch.int32, device=dev),
+        "num_accepted_tokens": _FakeCudaTensor((2,), torch.int32, device=dev),
+        "num_tokens": _FakeCudaTensor((2,), torch.int32, device=dev),
+    }
+
+    rec = gdn_recovery.PreparedRecoveredRecurrence(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state=state,
+        metadata=metadata,
+        output=output,
+        records=records,
+        key_heads=1,
+        value_heads=1,
+        convolution=convolution,
+    ).functional(dynamic_metadata=True)
+    assert warmup_devices == [target, target]
+    assert env.active == ambient
+
+    dyn_meta = SimpleNamespace(
+        query_start_loc=metadata.query_start_loc,
+        state_indices=metadata.state_indices,
+        num_seqs=metadata.num_seqs,
+        convolution_slots=_FakeCudaTensor((2,), torch.int32, device=dev),
+        fresh=_FakeCudaTensor((2,), torch.int32, device=dev),
+        accepted_tokens=_FakeCudaTensor((2,), torch.int32, device=dev),
+        num_tokens=_FakeCudaTensor((2,), torch.int32, device=dev),
+    )
+    rec(mixed_qkv, a, b, projected=projected, records=records, metadata=dyn_meta)
+    assert launch_devices == [target, target]
+    assert env.active == ambient
+
+    # Mismatched projected device on the functional fused-convolution path must fail closed before launch.
+    launch_devices.clear()
+    bad_projected = _FakeCudaTensor((4, 384), torch.bfloat16, device=other)
+    with pytest.raises(ValueError, match="requires all operands on"):
+        rec(mixed_qkv, a, b, projected=bad_projected, records=records, metadata=dyn_meta)
+    assert launch_devices == []
+
+    # Mismatched dynamic convolution metadata tensor must also fail closed before launch.
+    bad_meta = SimpleNamespace(
+        query_start_loc=metadata.query_start_loc,
+        state_indices=metadata.state_indices,
+        num_seqs=metadata.num_seqs,
+        convolution_slots=_FakeCudaTensor((2,), torch.int32, device=other),
+        fresh=dyn_meta.fresh,
+        accepted_tokens=dyn_meta.accepted_tokens,
+        num_tokens=dyn_meta.num_tokens,
+    )
+    with pytest.raises(ValueError, match="requires all operands on"):
+        rec(mixed_qkv, a, b, projected=projected, records=records, metadata=bad_meta)
+    assert launch_devices == []
+
 
 @pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
 def test_bpe_shadow_guard_scopes_slots_and_verify_launches(monkeypatch, ambient, target):
@@ -456,7 +586,7 @@ def test_ergo_qk_norm_rope_and_dspark_kernels_scope_launches(monkeypatch, ambien
     dev = f"cuda:{target}"
     other = f"cuda:{ambient}"
 
-    # 1. ergo_qk_norm_rope (non-scatter)
+    # 1. ergo_qk_norm_rope (non-scatter, scatter, and scatter+out)
     qkv = _FakeCudaTensor((2, 4 * 64), torch.bfloat16, device=dev)
     qw = _FakeCudaTensor((64,), torch.float32, device=dev)
     kw = _FakeCudaTensor((64,), torch.float32, device=dev)
@@ -465,6 +595,39 @@ def test_ergo_qk_norm_rope_and_dspark_kernels_scope_launches(monkeypatch, ambien
     v_out = _FakeCudaTensor((2, 1, 64), torch.bfloat16, device=dev)
     ergo_qk_norm_rope.ergo_qk_norm_rope(
         qkv, q_weight=qw, k_weight=kw, num_q_heads=2, num_kv_heads=1, q_out=q_out, k_out=k_out, v_out=v_out
+    )
+    assert env.launch_devices == [target]
+
+    k_cache = _FakeCudaTensor((4, 8, 1, 64), torch.bfloat16, device=dev)
+    v_cache = _FakeCudaTensor((4, 8, 1, 64), torch.bfloat16, device=dev)
+    cache_slots = _FakeCudaTensor((2,), torch.int64, device=dev)
+    env.launch_devices.clear()
+    ergo_qk_norm_rope.ergo_qk_norm_rope(
+        qkv,
+        q_weight=qw,
+        k_weight=kw,
+        num_q_heads=2,
+        num_kv_heads=1,
+        q_out=q_out,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cache_slots=cache_slots,
+    )
+    assert env.launch_devices == [target]
+
+    env.launch_devices.clear()
+    ergo_qk_norm_rope.ergo_qk_norm_rope(
+        qkv,
+        q_weight=qw,
+        k_weight=kw,
+        num_q_heads=2,
+        num_kv_heads=1,
+        q_out=q_out,
+        k_out=k_out,
+        v_out=v_out,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cache_slots=cache_slots,
     )
     assert env.launch_devices == [target]
 
@@ -509,11 +672,23 @@ def test_ergo_qk_norm_rope_and_dspark_kernels_scope_launches(monkeypatch, ambien
     assert env.launch_devices == [target]
     assert env.active == ambient
 
-    # Symmetric mismatch rejection on all 4 entry points
+    # Symmetric mismatch rejection on all 4 entry points (including scatter cache operands)
     bad_w = _FakeCudaTensor((64,), torch.float32, device=other)
     with pytest.raises(ValueError, match="requires all operands on"):
         ergo_qk_norm_rope.ergo_qk_norm_rope(
             qkv, q_weight=bad_w, k_weight=kw, num_q_heads=2, num_kv_heads=1, q_out=q_out, k_out=k_out, v_out=v_out
+        )
+    with pytest.raises(ValueError, match="requires all operands on"):
+        ergo_qk_norm_rope.ergo_qk_norm_rope(
+            qkv,
+            q_weight=qw,
+            k_weight=kw,
+            num_q_heads=2,
+            num_kv_heads=1,
+            q_out=q_out,
+            k_cache=_FakeCudaTensor((4, 8, 1, 64), torch.bfloat16, device=other),
+            v_cache=v_cache,
+            cache_slots=cache_slots,
         )
     with pytest.raises(ValueError, match="requires all operands on"):
         ergo_qk_norm_rope.dspark_rms_norm(x, bad_w, 1e-6)
@@ -539,14 +714,49 @@ def test_ergo_qk_norm_rope_and_dspark_kernels_scope_launches(monkeypatch, ambien
 def test_traced_and_functional_fake_paths_skip_cuda_device_switch(monkeypatch):
     env = _MultiOrdinalCudaEnv(monkeypatch, initial_device=0)
     monkeypatch.setattr(torch.library, "wrap_triton", env.wrap_triton_stub())
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", lambda *_a, **_kw: object())
+    monkeypatch.setattr(gdn_recovery, "launch_triton", lambda *_a, **_kw: None)
 
-    # 1. FunctionalTensor(FakeTensor) must not enter torch.cuda.device(...)
+    # 1. FunctionalTensor(FakeTensor) must not enter torch.cuda.device(...) across all 4 components
     with FakeTensorMode():
         branch = torch.empty((2, 128), dtype=torch.bfloat16, device="cuda:1")
         residual = torch.empty((2, 128), dtype=torch.float32, device="cuda:1")
         w = torch.empty((128,), dtype=torch.float32, device="cuda:1")
         res_out = torch.empty((2, 128), dtype=torch.float32, device="cuda:1")
         next_in = torch.empty((2, 128), dtype=torch.bfloat16, device="cuda:1")
+        qkv = torch.empty((2, 4 * 64), dtype=torch.bfloat16, device="cuda:1")
+        qw = torch.empty((64,), dtype=torch.float32, device="cuda:1")
+        q_out = torch.empty((2, 2, 64), dtype=torch.bfloat16, device="cuda:1")
+        k_out = torch.empty((2, 1, 64), dtype=torch.bfloat16, device="cuda:1")
+        v_out = torch.empty((2, 1, 64), dtype=torch.bfloat16, device="cuda:1")
+        logits = torch.empty((2, 16), dtype=torch.float32, device="cuda:1")
+        m_tids = torch.empty((8,), dtype=torch.int32, device="cuda:1")
+        p_tids = torch.empty((8,), dtype=torch.int32, device="cuda:1")
+        req_i32 = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+        req_f32 = torch.empty((4, 8), dtype=torch.float32, device="cuda:1")
+        row_i32 = torch.empty((2,), dtype=torch.int32, device="cuda:1")
+        live_rows = torch.empty((1,), dtype=torch.int32, device="cuda:1")
+        row_f32 = torch.empty((2,), dtype=torch.float32, device="cuda:1")
+        part_i32 = torch.empty((2, 32), dtype=torch.int32, device="cuda:1")
+        part_f32 = torch.empty((2, 32), dtype=torch.float32, device="cuda:1")
+        gdn_qkv = torch.empty((2, 384), dtype=torch.bfloat16, device="cuda:1")
+        gdn_gate = torch.empty((2, 1), dtype=torch.bfloat16, device="cuda:1")
+        gdn_param = torch.empty((1,), dtype=torch.float32, device="cuda:1")
+        gdn_state = torch.empty((2, 1, 128, 128), dtype=torch.float32, device="cuda:1")
+        gdn_qsl = torch.empty((3,), dtype=torch.int32, device="cuda:1")
+        gdn_slots = torch.empty((2,), dtype=torch.int32, device="cuda:1")
+        gdn_rec = object.__new__(gdn_recovery.PreparedRecoveredRecurrence)
+        gdn_rec.args = None
+        gdn_rec.prepare_args = None
+        gdn_rec.persistent = (gdn_param, gdn_param, gdn_state, gdn_qsl, gdn_slots, live_rows)
+        gdn_rec.record_layout = None
+        gdn_rec.output_shape = (2, 128)
+        gdn_rec.recovery_shapes = None
+        gdn_rec.state_strides = (128 * 128, 1)
+        gdn_rec.fused_convolution = False
+        gdn_rec.compiled = object()
+        gdn_rec.grid = (1, 2, 1)
+        gdn_rec.options = {}
         with FunctionalTensorMode():
             ergo_residual_norm.ergo_residual_norm(
                 FunctionalTensor.to_functional(branch),
@@ -558,17 +768,80 @@ def test_traced_and_functional_fake_paths_skip_cuda_device_switch(monkeypatch):
                 residual_out=FunctionalTensor.to_functional(res_out),
                 next_input=FunctionalTensor.to_functional(next_in),
             )
+            ergo_qk_norm_rope.ergo_qk_norm_rope(
+                FunctionalTensor.to_functional(qkv),
+                q_weight=FunctionalTensor.to_functional(qw),
+                k_weight=FunctionalTensor.to_functional(qw),
+                num_q_heads=2,
+                num_kv_heads=1,
+                q_out=FunctionalTensor.to_functional(q_out),
+                k_out=FunctionalTensor.to_functional(k_out),
+                v_out=FunctionalTensor.to_functional(v_out),
+            )
+            guard = SimpleNamespace(
+                enabled=True,
+                vocab_size=16,
+                pad_size=8,
+                penalty=-1.0,
+                gap_min=0.05,
+                max_tail_r=0.5,
+                m_tids=FunctionalTensor.to_functional(m_tids),
+                p_tids=FunctionalTensor.to_functional(p_tids),
+            )
+            requests = SimpleNamespace(
+                capacity=4,
+                generation=FunctionalTensor.to_functional(req_i32),
+                status=FunctionalTensor.to_functional(req_i32),
+                generated_tokens=FunctionalTensor.to_functional(req_i32),
+                max_new_tokens=FunctionalTensor.to_functional(req_i32),
+                parameters=FunctionalTensor.to_functional(req_f32),
+                top_k=FunctionalTensor.to_functional(req_i32),
+                grammar_enabled=FunctionalTensor.to_functional(req_i32),
+            )
+            scratch = SimpleNamespace(
+                rows=2,
+                m_tid=FunctionalTensor.to_functional(row_i32),
+                p_tid=FunctionalTensor.to_functional(row_i32),
+                m_val=FunctionalTensor.to_functional(row_f32),
+                lp=FunctionalTensor.to_functional(row_f32),
+                lp_post=FunctionalTensor.to_functional(row_f32),
+                top_p=FunctionalTensor.to_functional(row_f32),
+                invalid=FunctionalTensor.to_functional(part_i32),
+                part_r=FunctionalTensor.to_functional(part_f32),
+                part_h_lo=FunctionalTensor.to_functional(part_f32),
+                part_hp_lo=FunctionalTensor.to_functional(part_f32),
+            )
+            bpe_shadow_guard.apply_bpe_shadow_guard_slots(
+                FunctionalTensor.to_functional(logits),
+                guard,
+                requests,
+                FunctionalTensor.to_functional(row_i32),
+                FunctionalTensor.to_functional(row_i32),
+                FunctionalTensor.to_functional(live_rows),
+                scratch=scratch,
+            )
+            gdn_rec(
+                FunctionalTensor.to_functional(gdn_qkv),
+                FunctionalTensor.to_functional(gdn_gate),
+                FunctionalTensor.to_functional(gdn_gate),
+            )
     assert env.events == []
 
     # 2. make_fx fake tracing must not enter torch.cuda.device(...)
-    def _traced(b, r, pw, bc, rc, nw):
-        return ergo_residual_norm.ergo_residual_norm(
+    def _traced(b, r, pw, bc, rc, nw, qkv_in, qw_in):
+        res = ergo_residual_norm.ergo_residual_norm(
             b, r, post_weight=pw, branch_coef=bc, residual_coef=rc, next_weight=nw
         )
+        qk = ergo_qk_norm_rope.ergo_qk_norm_rope(
+            qkv_in, q_weight=qw_in, k_weight=qw_in, num_q_heads=2, num_kv_heads=1
+        )
+        return res[0], qk[0]
 
     with FakeTensorMode():
         b_f = torch.empty((2, 128), dtype=torch.bfloat16, device="cuda:1")
         r_f = torch.empty((2, 128), dtype=torch.float32, device="cuda:1")
         w_f = torch.empty((128,), dtype=torch.float32, device="cuda:1")
-        make_fx(_traced, tracing_mode="fake")(b_f, r_f, w_f, w_f, w_f, w_f)
+        qkv_f = torch.empty((2, 4 * 64), dtype=torch.bfloat16, device="cuda:1")
+        qw_f = torch.empty((64,), dtype=torch.float32, device="cuda:1")
+        make_fx(_traced, tracing_mode="fake")(b_f, r_f, w_f, w_f, w_f, w_f, qkv_f, qw_f)
     assert env.events == []

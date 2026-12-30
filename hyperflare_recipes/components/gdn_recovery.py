@@ -375,6 +375,9 @@ torch.utils._pytree.register_pytree_node(GDNLayerRecords,
         for name, tensor in (("delta", records.delta), ("keys", records.keys), ("decay", records.decay))], records.layers))
 
 
+_PREPARE_BASE_ARITY = 16
+
+
 class PreparedRecoveredRecurrence:
     """One layer's verification over packed requests, recording instead of checkpointing.
 
@@ -405,6 +408,9 @@ class PreparedRecoveredRecurrence:
         slots = metadata.state_indices[:, 0]
         # In place, the record operands are never stored through; the state stands in for them.
         delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
+        precomputed = records is not None and width > 1
+        if convolution is not None and not precomputed:
+            raise ValueError("fused GDN convolution requires multi-token verification records")
         conv_tensors = (
             tuple(
                 convolution[name]
@@ -438,9 +444,6 @@ class PreparedRecoveredRecurrence:
             *conv_tensors,
             op_name="PreparedRecoveredRecurrence",
         )
-        precomputed = records is not None and width > 1
-        if convolution is not None and not precomputed:
-            raise ValueError("fused GDN convolution requires multi-token verification records")
         from ignition.preparation.scratch import bind_scratch
 
         prepared = bind_scratch(dict(queries=((sequences, key_heads, width, 128), torch.float32),
@@ -528,7 +531,9 @@ class PreparedRecoveredRecurrence:
         self.output_shape = tuple(output.shape)
         self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape)) if self.prepare_args is not None else None
         self.state_strides = (state_stride, slot_stride)
-        self.convolution_operands = self.prepare_args[17:] if self.fused_convolution else None
+        self.convolution_operands = (
+            self.prepare_args[_PREPARE_BASE_ARITY + 1:] if self.fused_convolution else None
+        )
         if dynamic_metadata and self.convolution_operands is not None:
             self.convolution_operands = (*self.convolution_operands[:2], None, None, None, None)
         self.args = None
@@ -581,7 +586,7 @@ class PreparedRecoveredRecurrence:
             raise ValueError("runtime GDN correction records require functional recovery")
         target_device, first_tensor = same_operand_device(
             *args[:15],
-            *(prepare_args[:13] + prepare_args[17:] if prepare_args is not None else ()),
+            *(prepare_args[_PREPARE_BASE_ARITY:] if prepare_args is not None else ()),
             op_name="PreparedRecoveredRecurrence",
         )
         with cuda_device_context(target_device, tensor=first_tensor):

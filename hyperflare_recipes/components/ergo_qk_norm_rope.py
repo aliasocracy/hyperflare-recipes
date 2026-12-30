@@ -448,8 +448,6 @@ def ergo_qk_norm_rope(
             raise ValueError("k_cache and v_cache must share dtype float8_e4m3fn or bfloat16")
         if cache_slots.ndim != 1 or cache_slots.shape[0] < qkv.shape[0] or cache_slots.dtype not in (torch.int64, torch.int32):
             raise ValueError("cache_slots must be 1D int64/int32 with length >= num_tokens")
-        if k_cache.device != qkv.device or v_cache.device != qkv.device or cache_slots.device != qkv.device:
-            raise ValueError("k_cache, v_cache, and cache_slots must be on the same device as qkv")
 
     target_device, first_tensor = same_operand_device(
         qkv,
