@@ -3760,7 +3760,7 @@ def _prepare_rank_impl(
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // page_tokens
-        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        execution_rows = slots
         state_rows = snapshots + execution_rows
         pages = (config.prefill_chunk_size + page_tokens - 1) // page_tokens + 2 * slots
         if config.kv_pages is not None:

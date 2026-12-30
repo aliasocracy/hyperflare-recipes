@@ -1467,6 +1467,7 @@ RECIPE = Recipe(
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
+    verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
     ranks=_rank_costs_table(3_043_840),
