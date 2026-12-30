@@ -40,9 +40,13 @@ def test_shared_unwrap_and_concreteness_helpers():
     assert _cuda_device.is_fake_or_meta_tensor(wrapped_meta) is True
 
     assert _cuda_device.is_concrete_tensor(real) is True
-    assert _cuda_device.is_concrete_tensor(wrapped_real) is False
+    assert _cuda_device.is_concrete_tensor(wrapped_real) is True
+    assert _cuda_device.concrete_data_ptr(real) == real.data_ptr()
+    assert _cuda_device.concrete_data_ptr(wrapped_real) == real.data_ptr()
     assert _cuda_device.is_concrete_tensor(meta) is False
     assert _cuda_device.is_concrete_tensor(wrapped_meta) is False
+    assert _cuda_device.concrete_data_ptr(meta) is None
+    assert _cuda_device.concrete_data_ptr(wrapped_meta) is None
 
     with FakeTensorMode():
         fake = torch.empty((4, 8), dtype=torch.bfloat16)
@@ -52,6 +56,8 @@ def test_shared_unwrap_and_concreteness_helpers():
         assert _cuda_device.is_fake_or_meta_tensor(wrapped_fake) is True
         assert _cuda_device.is_concrete_tensor(fake) is False
         assert _cuda_device.is_concrete_tensor(wrapped_fake) is False
+        assert _cuda_device.concrete_data_ptr(fake) is None
+        assert _cuda_device.concrete_data_ptr(wrapped_fake) is None
 
 
 def test_side_streams_tensor_byte_span_handles_functional_fake_and_real_aliases():
@@ -137,12 +143,26 @@ def test_owner_topk_fused_skips_cpu_execution_on_functional_fake_tensors():
 
 
 def test_row_ownership_and_hyperconnection_guards_handle_functional_fake_tensors():
+    # FunctionalTensor wrapping a misaligned real tensor must still fail alignment guards
+    buf = torch.zeros((32,), dtype=torch.bfloat16)
+    misaligned = buf[1:17].view(2, 8)
+    assert misaligned.data_ptr() % 16 != 0
+    w_misaligned = _wrap_functional(misaligned)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        hyperconnection_combine._check_shared_projected_alignment(w_misaligned)
+
+    # FunctionalTensor wrapping a real aligned tensor passes alignment guards
+    aligned = buf[:16].view(2, 8)
+    assert aligned.data_ptr() % 16 == 0
+    hyperconnection_combine._check_shared_projected_alignment(_wrap_functional(aligned))
+
     with FakeTensorMode():
         ft = torch.empty((4, 16), dtype=torch.bfloat16)
         w_ft = _wrap_functional(ft)
+        ft_cuda = torch.empty((4, 16), dtype=torch.bfloat16, device="cuda:0")
+        w_ft_cuda = _wrap_functional(ft_cuda)
 
         assert row_ownership._is_concrete_tensor(w_ft) is False
-        assert hyperconnection_decode_pdl._is_concrete_tensor(w_ft) is False
-        # Must return cleanly without attempting data_ptr() on FunctionalTensor(FakeTensor)
+        # Must return cleanly without attempting data_ptr() on FunctionalTensor(FakeTensor) (CPU or CUDA)
         hyperconnection_combine._check_shared_projected_alignment(w_ft)
-        hyperconnection_decode_pdl._check_cuda_operands_aligned((w_ft,))
+        hyperconnection_decode_pdl._check_cuda_operands_aligned((w_ft, w_ft_cuda))

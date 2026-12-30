@@ -35,8 +35,8 @@ import cutlass
 import cutlass.cute as cute
 
 from hyperflare_recipes.components._cuda_device import (
+    concrete_data_ptr,
     cuda_device_context,
-    is_concrete_tensor as _is_concrete_tensor,
 )
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
@@ -2714,8 +2714,10 @@ def warmup_decode_combine_mix_pdl(
 
 def _check_cuda_operands_aligned(tensors: tuple[torch.Tensor, ...]) -> None:
     for tensor in tensors:
-        if _is_concrete_tensor(tensor) and tensor.device.type == "cuda" and (tensor.data_ptr() % 16) != 0:
-            raise ValueError("decode PDL combine_mix requires 16-byte aligned CUDA operands")
+        if tensor.device.type == "cuda":
+            ptr = concrete_data_ptr(tensor)
+            if ptr is not None and (ptr % 16) != 0:
+                raise ValueError("decode PDL combine_mix requires 16-byte aligned CUDA operands")
 
 
 def _validate_launch_tensors(

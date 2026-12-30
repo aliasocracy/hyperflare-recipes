@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from hyperflare_recipes.components._cuda_device import is_concrete_tensor
+from hyperflare_recipes.components._cuda_device import concrete_data_ptr
 
 from b12x.preparation import (
     get_active_sm_count,
@@ -1342,11 +1342,8 @@ def warmup_tiled_combine_down_no_norm(
 
 
 def _check_shared_projected_alignment(shared_projected: torch.Tensor) -> None:
-    if (
-        is_concrete_tensor(shared_projected)
-        and shared_projected.numel() > 0
-        and shared_projected.data_ptr() % 16 != 0
-    ):
+    ptr = concrete_data_ptr(shared_projected) if shared_projected.numel() > 0 else None
+    if ptr is not None and (ptr % 16) != 0:
         raise ValueError("fused MLP tiled combine_down requires 16-byte aligned shared_projected")
 
 

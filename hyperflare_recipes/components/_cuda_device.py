@@ -48,15 +48,22 @@ def is_fake_or_meta_tensor(tensor: object) -> bool:
 
 
 def is_concrete_tensor(tensor: object) -> bool:
-    """Return True when ``tensor`` is concrete (not compiling, proxied, functional, fake, or meta)."""
-    from torch._subclasses.functional_tensor import FunctionalTensor
+    """Return True when ``tensor`` (unwrapping ``FunctionalTensor``) is concrete (not compiling, proxied, fake, or meta)."""
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        return False
-    if isinstance(tensor, FunctionalTensor):
-        return False
-    return not is_fake_or_meta_tensor(tensor)
+    return (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not is_fake_or_meta_tensor(tensor)
+    )
+
+
+def concrete_data_ptr(tensor: object) -> int | None:
+    """Return the byte address of ``tensor`` (unwrapping ``FunctionalTensor``), or ``None`` when non-concrete."""
+    if not is_concrete_tensor(tensor):
+        return None
+    inner = unwrap_functional_tensor(tensor)
+    return int(inner.data_ptr())
 
 
 def _normalize_device(device) -> torch.device:
