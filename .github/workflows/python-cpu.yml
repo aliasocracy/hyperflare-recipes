@@ -212,6 +212,7 @@ jobs:
             tests/components/test_swa_and_gated_compression_host_contracts.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_compile_job_device_ordinal.py \
             tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
