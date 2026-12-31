@@ -5,6 +5,18 @@
     2-GPU SM120 `flare run` qualification pass against
     `local-inference-lab/flashinfer#1006`).
 
+[ ] Qualify fused `stage_latent_window` in `hyperflare_recipes/recipes/kimi31/dflash.py`
+    (`_stage_latent_window_kernel`) on discrete SM120 and SM103 GPUs and
+    through Layer-3 Kimi K3.1 + DFlash-2 exported-core `ignition export` and
+    `flare run` serving. Single-GPU GB10 (SM121) CUDA bit-exact parity,
+    `torch.compile(fullgraph=True)` + `CUDAGraph` replay, and cold-L2 ABBA
+    microbenchmarks (`B=1, 4, 16`: `11.2x`, `20.3x`, `27.5x` speedup over
+    eager PyTorch staging) are verified; Layer-3 checkpoint-backed export and
+    serving and SM120/SM103 hardware runs were not executed due to absence of
+    local Kimi K3.1 + DFlash-2 checkpoints and SM120/SM103 hardware. Close once
+    SM120/SM103 parity and Layer-3 Kimi K3.1 DFlash-2 exported-core serving
+    pass.
+
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
     `--native-dense-activations` exported-core serving, and SM121/SM103 GPUs

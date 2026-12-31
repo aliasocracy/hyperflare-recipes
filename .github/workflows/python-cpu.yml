@@ -409,6 +409,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_kimi31_draft_kv_dtype.py \
+            tests/recipes/test_kimi31_dflash_stage_window.py \
             tests/recipes/test_kimi31_dspark_dcp.py \
             tests/recipes/test_draft_and_mimo_weights_batch.py \
             tests/recipes/test_kimi_dspark_weights_batch.py
