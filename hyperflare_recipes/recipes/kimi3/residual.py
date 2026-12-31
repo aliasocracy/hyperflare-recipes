@@ -112,6 +112,17 @@ class ResidualStream:
         output = self.output if output is None else output
         if output.shape != self.prefix.shape or output.stride(-1) != 1 or output.dtype != torch.bfloat16:
             raise ValueError("residual output must be BF16 rows matching the running sum")
+        target_device, first_tensor = same_operand_device(
+            self.prefix,
+            delta,
+            addend,
+            self.blocks,
+            score,
+            norm,
+            output,
+            mixture,
+            op_name="ResidualStream.mix",
+        )
         raw_mixed = mixture
         steer_sum = steering is not None and read_site == "post_mlp_residual"
         if steering is not None:
@@ -156,16 +167,6 @@ class ResidualStream:
                 self.prefix.copy_(steered)
                 mode = KEEP
                 delta = None
-            target_device, first_tensor = same_operand_device(
-                self.prefix,
-                delta,
-                self.blocks,
-                score,
-                norm,
-                output,
-                raw_mixed,
-                op_name="ResidualStream.mix",
-            )
             rows, hidden = self.prefix.shape
             delta_arg = (
                 torch.empty((1,), dtype=self.prefix.dtype, device=self.prefix.device)

@@ -116,6 +116,7 @@ def selection_slots(selected, positions, tables, owners, slots, counts, shards, 
     """
     if local and shards.index is None:
         raise ValueError("local selection_slots requires shards.index")
+    # _selection_slots only dereferences Rank when LOCAL=True; pass positions as a safe non-null placeholder otherwise.
     rank_arg = positions if shards.index is None else shards.index
     target_device, first_tensor = same_operand_device(
         selected,
