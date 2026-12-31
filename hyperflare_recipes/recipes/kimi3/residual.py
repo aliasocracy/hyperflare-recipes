@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 KEEP, ADD, REPLACE = 0, 1, 2
 # Source tile and warps by committed block count, measured for decode and prefill.
 TILES = ((2, 4), (2, 4), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8))
@@ -154,6 +156,16 @@ class ResidualStream:
                 self.prefix.copy_(steered)
                 mode = KEEP
                 delta = None
+            target_device, first_tensor = same_operand_device(
+                self.prefix,
+                delta,
+                self.blocks,
+                score,
+                norm,
+                output,
+                raw_mixed,
+                op_name="ResidualStream.mix",
+            )
             rows, hidden = self.prefix.shape
             delta_arg = (
                 torch.empty((1,), dtype=self.prefix.dtype, device=self.prefix.device)
@@ -168,12 +180,13 @@ class ResidualStream:
             )
             mixture_stride = 0 if raw_mixed is None else raw_mixed.stride(0)
             tile, warps = TILES[min(sources, len(TILES) - 1)]
-            torch.library.wrap_triton(_mix)[(rows,)](
-                self.prefix, delta_arg, self.blocks, score, norm, output, mixture_arg,
-                self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
-                output.stride(0), mixture_stride, float(eps),
-                float(output_eps), hidden, sources, write, mode, raw_mixed is not None, triton.next_power_of_2(hidden),
-                tile, False, num_warps=warps)
+            with cuda_device_context(target_device, tensor=first_tensor):
+                torch.library.wrap_triton(_mix)[(rows,)](
+                    self.prefix, delta_arg, self.blocks, score, norm, output, mixture_arg,
+                    self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
+                    output.stride(0), mixture_stride, float(eps),
+                    float(output_eps), hidden, sources, write, mode, raw_mixed is not None, triton.next_power_of_2(hidden),
+                    tile, False, num_warps=warps)
 
         if steering is not None and not steer_sum:
             _, final_mixed, gate_state = steer_attnres_mixture(
