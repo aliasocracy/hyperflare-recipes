@@ -353,6 +353,60 @@ def test_kimi3_residual_mix_steered_post_mlp_rejects_mismatch_before_mutating_pr
     assert env.launch_devices == []
 
 
+@pytest.mark.parametrize("mismatch", ["token_scale", "gate_state", "basis", "strength", "read_basis", "gate_probe"])
+def test_kimi3_residual_mix_steered_post_attn_res_rejects_steering_mismatch_before_mutating(
+    monkeypatch, mismatch
+):
+    """Default post_attn_res_mix path must reject cross-device steering operands before _mix mutates prefix/blocks/output."""
+    env = _MultiOrdinalCudaEnv(monkeypatch, initial_device=0)
+    _patch_fake_allocators(monkeypatch)
+    monkeypatch.setattr(torch.library, "wrap_triton", env.wrap_triton_stub())
+    steer_calls: list[object] = []
+
+    def _forbid_steer(*args, **kwargs):
+        steer_calls.append((args, kwargs))
+        return args[0], None
+
+    monkeypatch.setattr(kimi31_steering, "steer_attnres_mixture", _forbid_steer)
+
+    def _dev(name: str) -> str:
+        return "cuda:0" if mismatch == name else "cuda:1"
+
+    prefix = _FakeCudaTensor((4, 128), torch.bfloat16, device="cuda:1")
+    blocks = _FakeCudaTensor((4, 2, 128), torch.bfloat16, device="cuda:1")
+    output = _FakeCudaTensor((4, 128), torch.bfloat16, device="cuda:1")
+    delta = _FakeCudaTensor((4, 128), torch.bfloat16, device="cuda:1")
+    score = _FakeCudaTensor((128,), torch.float32, device="cuda:1")
+    norm = _FakeCudaTensor((128,), torch.bfloat16, device="cuda:1")
+    token_scale = _FakeCudaTensor((4, 1), torch.float32, device=_dev("token_scale"))
+    gate_state = _FakeCudaTensor((4, 1), torch.float32, device=_dev("gate_state"))
+    steering = SimpleNamespace(
+        basis=_FakeCudaTensor((128, 4), torch.bfloat16, device=_dev("basis")),
+        strength=_FakeCudaTensor((1,), torch.float32, device=_dev("strength")),
+        read_basis=_FakeCudaTensor((128, 4), torch.bfloat16, device=_dev("read_basis")),
+        gate_probe=_FakeCudaTensor((128,), torch.bfloat16, device=_dev("gate_probe")),
+    )
+    stream = kimi3_residual.ResidualStream(prefix, blocks, output)
+
+    with pytest.raises(ValueError, match="requires all operands on"):
+        stream.mix(
+            delta,
+            kimi3_residual.REPLACE,
+            sources=1,
+            write=1,
+            score=score,
+            norm=norm,
+            eps=1e-6,
+            output_eps=1e-6,
+            steering=steering,
+            token_scale=token_scale,
+            gate_state=gate_state,
+            read_site="post_attn_res_mix",
+        )
+    assert steer_calls == []
+    assert env.launch_devices == []
+
+
 @pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
 def test_kimi3_dspark_scopes_context_and_attention_launches(monkeypatch, ambient, target):
     env = _MultiOrdinalCudaEnv(monkeypatch, initial_device=ambient)

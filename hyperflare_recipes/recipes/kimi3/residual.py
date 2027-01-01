@@ -112,6 +112,17 @@ class ResidualStream:
         output = self.output if output is None else output
         if output.shape != self.prefix.shape or output.stride(-1) != 1 or output.dtype != torch.bfloat16:
             raise ValueError("residual output must be BF16 rows matching the running sum")
+        steering_operands = ()
+        if steering is not None:
+            strength = getattr(steering, "strength", None)
+            steering_operands = (
+                token_scale,
+                gate_state,
+                getattr(steering, "basis", None),
+                strength if hasattr(strength, "device") else None,
+                getattr(steering, "read_basis", None),
+                getattr(steering, "gate_probe", None),
+            )
         target_device, first_tensor = same_operand_device(
             self.prefix,
             delta,
@@ -121,6 +132,7 @@ class ResidualStream:
             norm,
             output,
             mixture,
+            *steering_operands,
             op_name="ResidualStream.mix",
         )
         raw_mixed = mixture
