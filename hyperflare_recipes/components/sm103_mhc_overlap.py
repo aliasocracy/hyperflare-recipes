@@ -35,6 +35,7 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.tuning import declare
 
+from ._cuda_device import cuda_device_context, is_concrete_tensor
 from .native_operator import native_contract, native_plan
 from .sm103 import is_sm103
 
@@ -48,21 +49,42 @@ MHC_AUX_MAX_ROWS = 64
 _AUX_SCRATCH_BY_STREAM: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-def _get_mhc_aux_scratch(device: torch.device, aux_stream: int) -> tuple[torch.Tensor, torch.Tensor]:
-    resolved = torch.device(device)
-    idx = resolved.index if resolved.index is not None else torch.cuda.current_device()
-    key = (idx, int(aux_stream))
-    pair = _AUX_SCRATCH_BY_STREAM.get(key)
-    if pair is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("mhc_aux scratch buffers must be pre-allocated before CUDA graph capture")
-        from ignition.preparation.persistent import persistent_empty, persistent_zeros
+def _get_mhc_aux_scratch(
+    device: torch.device,
+    aux_stream: int,
+    *,
+    tensor: object | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from torch._guards import detect_fake_mode
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-        with torch.cuda.device(resolved):
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        raise ValueError(f"mhc_aux scratch buffers require a CUDA device, got {resolved}")
+    idx = resolved.index if resolved.index is not None else torch.cuda.current_device()
+    resolved = torch.device("cuda", int(idx))
+    key = (int(idx), int(aux_stream))
+    concrete = (
+        is_concrete_tensor(tensor)
+        if tensor is not None
+        else (
+            not torch.compiler.is_compiling()
+            and get_proxy_mode() is None
+            and detect_fake_mode(()) is None
+        )
+    )
+    pair = _AUX_SCRATCH_BY_STREAM.get(key) if concrete else None
+    if pair is None:
+        with cuda_device_context(resolved, tensor=tensor):
+            if concrete and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("mhc_aux scratch buffers must be pre-allocated before CUDA graph capture")
+            from ignition.preparation.persistent import persistent_empty, persistent_zeros
+
             ws = persistent_empty((40 * MHC_AUX_MAX_ROWS * 25,), dtype=torch.float32, device=resolved)
             bar = persistent_zeros(((MHC_AUX_MAX_ROWS + 3) // 4,), dtype=torch.int32, device=resolved)
         pair = (ws, bar)
-        _AUX_SCRATCH_BY_STREAM[key] = pair
+        if concrete:
+            _AUX_SCRATCH_BY_STREAM[key] = pair
     return pair
 
 
@@ -94,38 +116,39 @@ def _launch_mhc_aux(
 ) -> None:
     rows, hidden = x.shape
     aux_launcher = getattr(pdl_lib, "launch_mhc_aux_5120_pdl", None) if pdl_lib is not None else None
-    if (aux_launcher is not None and hidden == 5120 and hc_mult == 4
-            and 1 <= rows <= MHC_AUX_MAX_ROWS
-            and x.is_contiguous() and residual.is_contiguous()
-            and post_mix.is_contiguous() and comb_res_mix.is_contiguous()
-            and new_residual.is_contiguous() and new_prev_mix.is_contiguous()
-            and new_post_mix.is_contiguous() and new_comb_res_mix.is_contiguous()):
-        ws, bar = _get_mhc_aux_scratch(x.device, aux_stream)
-        aux_launcher(
-            x, residual,
-            post_mix.view(rows, 4), comb_res_mix.view(rows, 16),
-            fn, mix_scales, mix_bases,
-            new_residual, new_prev_mix.view(rows, 4),
-            new_post_mix.view(rows, 4), new_comb_res_mix.view(rows, 16),
-            ws, bar,
-            float(hc_norm_eps), float(hc_pre_eps), float(hc_post_scale),
-            float(sinkhorn_eps), int(num_sinkhorn_iters), True,
+    with cuda_device_context(x.device, tensor=x):
+        if (aux_launcher is not None and hidden == 5120 and hc_mult == 4
+                and 1 <= rows <= MHC_AUX_MAX_ROWS
+                and x.is_contiguous() and residual.is_contiguous()
+                and post_mix.is_contiguous() and comb_res_mix.is_contiguous()
+                and new_residual.is_contiguous() and new_prev_mix.is_contiguous()
+                and new_post_mix.is_contiguous() and new_comb_res_mix.is_contiguous()):
+            ws, bar = _get_mhc_aux_scratch(x.device, aux_stream, tensor=x)
+            aux_launcher(
+                x, residual,
+                post_mix.view(rows, 4), comb_res_mix.view(rows, 16),
+                fn, mix_scales, mix_bases,
+                new_residual, new_prev_mix.view(rows, 4),
+                new_post_mix.view(rows, 4), new_comb_res_mix.view(rows, 16),
+                ws, bar,
+                float(hc_norm_eps), float(hc_pre_eps), float(hc_post_scale),
+                float(sinkhorn_eps), int(num_sinkhorn_iters), True,
+            )
+            return
+
+        import deep_gemm
+
+        deep_gemm.mega_mhc(
+            x, residual, prev_pre_mix, post_mix, comb_res_mix,
+            fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
+            hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
+            sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
+            new_residual=new_residual, new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
+            y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
         )
-        return
-
-    import deep_gemm
-
-    deep_gemm.mega_mhc(
-        x, residual, prev_pre_mix, post_mix, comb_res_mix,
-        fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
-        hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
-        sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
-        rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
-        new_residual=new_residual, new_prev_mix=new_prev_mix,
-        new_post_mix=new_post_mix, new_comb_res_mix=new_comb_res_mix,
-        y_bf16=y_bf16_dummy, y_fp8=None, y_gemm_sf=None,
-        y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
-    )
 
 
 def _f8_128x4_scale_int32_numel(rows: int, cols: int) -> int:
@@ -335,12 +358,13 @@ class PreparedMHCSeam:
         if is_sm103(self.device) and query.hidden_size == 5120:
             from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
-            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.pdl_lib = prepare_swizzle(kernel_cache, device=self.device)
             self.kernel = None
         else:
             self.pdl_lib = None
-            self.kernel, = load_programs(compile_mhc_seam(
-                dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
+            with cuda_device_context(self.device):
+                self.kernel, = load_programs(compile_mhc_seam(
+                    dict(query=MHC_SEAM_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
 
     def run(self, x, res, prev_pre, post_mix, comb, w_norm, y_bf16, y_fp8, y_sf, y_shared_sf, eps, out_scale):
         q = self.query
@@ -673,12 +697,13 @@ class PreparedRMSNormF8:
         if is_sm103(self.device):
             from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
-            self.pdl_lib = prepare_swizzle(kernel_cache)
+            self.pdl_lib = prepare_swizzle(kernel_cache, device=self.device)
             self.kernel = None
         else:
             self.pdl_lib = None
-            self.kernel, = load_programs(compile_rmsnorm_f8_128x4(
-                dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
+            with cuda_device_context(self.device):
+                self.kernel, = load_programs(compile_rmsnorm_f8_128x4(
+                    dict(query=RMSNORM_F8_CONTRACT.encode_query(query), num_warps=num_warps), self.device.index))
 
     def run(self, x, weight, y_fp8, y_sf, y_bf16, eps, out_scale):
         if self.pdl_lib is not None:
@@ -1290,7 +1315,11 @@ def bind_mhc_overlap_layer(
     hidden_size = layer.attn_layernorm.weight.numel()
     aux_handle = aux_stream.cuda_stream
     if is_sm103(layer.attn_layernorm.weight.device) and hidden_size == 5120:
-        _get_mhc_aux_scratch(layer.attn_layernorm.weight.device, aux_handle)
+        _get_mhc_aux_scratch(
+            layer.attn_layernorm.weight.device,
+            aux_handle,
+            tensor=layer.attn_layernorm.weight,
+        )
 
     attn_plans = {}
     attn_consumer = getattr(layer.self_attn, "q_a_kv_swa_proj", None) or getattr(layer.self_attn, "q_a_kv_proj", None)
@@ -1876,13 +1905,14 @@ def _engram_mhc_seam_and_aux(
     from pathlib import Path
     from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
-    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
-    lib.launch_engram_mhc_post_gate_seam_pdl(
-        x, residual, prev_pre_mix, post_mix, comb_res_mix,
-        kv, weight_fused, image_mask, rmsnorm_weight,
-        gated_res, y_bf16, y_fp8, y_sf,
-        eng_eps, eng_clamp, rmsnorm_eps, rmsnorm_scale, True,
-    )
+    with cuda_device_context(x.device, tensor=x):
+        lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None, device=x.device)
+        lib.launch_engram_mhc_post_gate_seam_pdl(
+            x, residual, prev_pre_mix, post_mix, comb_res_mix,
+            kv, weight_fused, image_mask, rmsnorm_weight,
+            gated_res, y_bf16, y_fp8, y_sf,
+            eng_eps, eng_clamp, rmsnorm_eps, rmsnorm_scale, True,
+        )
     main = torch.cuda.current_stream(x.device)
     auxiliary = torch.cuda.ExternalStream(aux_stream, device=x.device)
     auxiliary.wait_stream(main)
@@ -1928,13 +1958,14 @@ def _engram_mhc_post_gate(
     from pathlib import Path
     from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
-    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
-    lib.launch_engram_mhc_post_gate_seam_pdl(
-        x, residual, None, post_mix, comb_res_mix,
-        kv, weight_fused, image_mask, None,
-        gated_res, None, None, None,
-        eng_eps, eng_clamp, 1e-6, 1.0, False,
-    )
+    with cuda_device_context(x.device, tensor=x):
+        lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None, device=x.device)
+        lib.launch_engram_mhc_post_gate_seam_pdl(
+            x, residual, None, post_mix, comb_res_mix,
+            kv, weight_fused, image_mask, None,
+            gated_res, None, None, None,
+            eng_eps, eng_clamp, 1e-6, 1.0, False,
+        )
 
 
 @_engram_mhc_post_gate.register_fake
@@ -2178,12 +2209,12 @@ def bind_engram_mhc_fusion(
         return ()
 
     cache_path = None if kernel_cache is None else Path(kernel_cache).resolve()
-    lib = prepare_swizzle(cache_path)
-    cache_str = "" if cache_path is None else str(cache_path)
     device = eligible[0].attn_layernorm.weight.device
+    lib = prepare_swizzle(cache_path, device=device)
+    cache_str = "" if cache_path is None else str(cache_path)
     buffers = _FusedEngramIdentityBuffers(max(rows_small), max_prefill_rows, 5120, device)
     aux_handle = aux_stream.cuda_stream
-    _get_mhc_aux_scratch(device, aux_handle)
+    _get_mhc_aux_scratch(device, aux_handle, tensor=eligible[0].attn_layernorm.weight)
 
     # Warm aux mHC kernel / deep_gemm.mega_mhc(..., y_fp8=None) for small rows before CUDA graph capture.
     sample_layer = eligible[0]
