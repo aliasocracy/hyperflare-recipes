@@ -6,13 +6,23 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
+
+
+def _launch_device_context(device, tensor):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
 
 
 def residual_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -120,22 +130,24 @@ class PreparedInitialRMSNorm:
         )
         declarations = {} if examples is None else examples
         out = declaration_tensor(declarations, "ergo.initial_norm.out", (self.tokens, self.hidden), torch.bfloat16, source.device)
-        self.compiled = prepare_triton(
-            _initial_rms_norm_kernel,
-            (source, weight, out),
-            (self.tokens, 1, 1),
-            **self.options,
-        ).compiled
+        with _launch_device_context(source.device, source):
+            self.compiled = prepare_triton(
+                _initial_rms_norm_kernel,
+                (source, weight, out),
+                (self.tokens, 1, 1),
+                **self.options,
+            ).compiled
 
     def __call__(self, source: torch.Tensor) -> torch.Tensor:
         out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
-        launch_triton(
-            _initial_rms_norm_kernel,
-            self.compiled,
-            (source, self.weight, out),
-            (self.tokens, 1, 1),
-            **self.options,
-        )
+        with _launch_device_context(source.device, source):
+            launch_triton(
+                _initial_rms_norm_kernel,
+                self.compiled,
+                (source, self.weight, out),
+                (self.tokens, 1, 1),
+                **self.options,
+            )
         return out
 
 
@@ -201,23 +213,24 @@ class PreparedResidualBoundary:
         shared_scale_ex = shared_scale if self.has_shared else post_weight
         res_out = declaration_tensor(declarations, "ergo.boundary.residual_out", (self.tokens, self.hidden), torch.float32, branch.device)
         next_in = declaration_tensor(declarations, "ergo.boundary.next_in", (self.tokens, self.hidden), torch.bfloat16, branch.device)
-        self.compiled = prepare_triton(
-            _residual_boundary_kernel,
-            (
-                branch,
-                shared_ex,
-                shared_scale_ex,
-                post_weight,
-                branch_coef,
-                residual_coef,
-                residual,
-                next_weight,
-                res_out,
-                next_in,
-            ),
-            (self.tokens, 1, 1),
-            **self.options,
-        ).compiled
+        with _launch_device_context(branch.device, branch):
+            self.compiled = prepare_triton(
+                _residual_boundary_kernel,
+                (
+                    branch,
+                    shared_ex,
+                    shared_scale_ex,
+                    post_weight,
+                    branch_coef,
+                    residual_coef,
+                    residual,
+                    next_weight,
+                    res_out,
+                    next_in,
+                ),
+                (self.tokens, 1, 1),
+                **self.options,
+            ).compiled
 
     def __call__(
         self,
@@ -230,22 +243,23 @@ class PreparedResidualBoundary:
             raise ValueError("Ergo residual boundary shared argument must match its prepared specialization")
         residual_out = torch.empty((self.tokens, self.hidden), dtype=torch.float32, device=branch.device)
         next_input = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=branch.device)
-        launch_triton(
-            _residual_boundary_kernel,
-            self.compiled,
-            (
-                branch,
-                shared if self.has_shared else branch,
-                self.shared_scale if self.has_shared else self.post_weight,
-                self.post_weight,
-                self.branch_coef,
-                self.residual_coef,
-                residual,
-                self.next_weight,
-                residual_out,
-                next_input,
-            ),
-            (self.tokens, 1, 1),
-            **self.options,
-        )
+        with _launch_device_context(branch.device, branch):
+            launch_triton(
+                _residual_boundary_kernel,
+                self.compiled,
+                (
+                    branch,
+                    shared if self.has_shared else branch,
+                    self.shared_scale if self.has_shared else self.post_weight,
+                    self.post_weight,
+                    self.branch_coef,
+                    self.residual_coef,
+                    residual,
+                    self.next_weight,
+                    residual_out,
+                    next_input,
+                ),
+                (self.tokens, 1, 1),
+                **self.options,
+            )
         return residual_out, next_input
