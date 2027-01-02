@@ -204,17 +204,11 @@ class PreparedDecoderLayer:
         *,
         rms_norm_eps: float,
         post_norm_eps: float,
-        fuse_input_residual: bool = False,
-        defer_post_mlp_add: bool = False,
         next_input_norm_weight: torch.Tensor | None = None,
         has_pre_normalized_input: bool = False,
         session,
         name: str,
     ) -> None:
-        if has_pre_normalized_input and fuse_input_residual:
-            raise ValueError("has_pre_normalized_input and fuse_input_residual are mutually exclusive")
-        if next_input_norm_weight is not None and defer_post_mlp_add:
-            raise ValueError("next_input_norm_weight and defer_post_mlp_add are mutually exclusive")
         self.self_attn = attention
         self.mlp = mlp
         self.rms_norm_eps = float(rms_norm_eps)
@@ -224,8 +218,6 @@ class PreparedDecoderLayer:
         self.post_feedforward_norm_weight = weights.post_feedforward_norm
         self.next_input_norm_weight = next_input_norm_weight
         self.has_pre_normalized_input = bool(has_pre_normalized_input)
-        self.fuse_input_residual = bool(fuse_input_residual)
-        self.defer_post_mlp_add = bool(defer_post_mlp_add)
         self.input_norm = (
             None
             if self.has_pre_normalized_input
@@ -237,30 +229,14 @@ class PreparedDecoderLayer:
                 session=session,
                 name=name + ".input_norm",
                 zero_centered=True,
-                residual=scratch.mlp_output if self.fuse_input_residual else None,
             ).functional()
-        )
-        self.post_feedforward_norm = (
-            PreparedRMSNorm(
-                scratch.mlp_output,
-                weights.post_feedforward_norm,
-                scratch.normalized,
-                eps=self.post_norm_eps,
-                session=session,
-                name=name + ".post_feedforward_norm",
-                zero_centered=True,
-            ).functional()
-            if self.defer_post_mlp_add
-            else None
         )
 
-    def __call__(self, hidden: torch.Tensor, incoming_residual: torch.Tensor | None = None):
+    def __call__(self, hidden: torch.Tensor, incoming_normed: torch.Tensor | None = None):
         if self.has_pre_normalized_input:
-            if incoming_residual is None:
+            if incoming_normed is None:
                 raise ValueError("pre-normalized Muse-Glimmer layer requires incoming normalized activations")
-            normed = incoming_residual
-        elif self.fuse_input_residual:
-            normed = self.input_norm(hidden, incoming_residual)
+            normed = incoming_normed
         else:
             normed = self.input_norm(hidden)
         attn_out, _ = self.self_attn(normed)
@@ -284,8 +260,6 @@ class PreparedDecoderLayer:
                 pre_eps=self.rms_norm_eps,
                 zero_centered=True,
             )
-        if self.defer_post_mlp_add:
-            return hidden, self.post_feedforward_norm(mlp_out)
         hidden = post_rms_norm_residual_add(
             mlp_out,
             hidden,
