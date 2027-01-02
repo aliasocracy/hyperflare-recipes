@@ -422,7 +422,7 @@ def test_mistral5_triton_helpers_fake_functional_and_make_fx_never_enter_cuda_de
         )
 
     with FakeTensorMode():
-        dev = "cuda:1"
+        dev = "cuda:0"
         dim = 128
         q_dim = m5_localspark.LOCALSPARK_NUM_HEADS * m5_localspark.LOCALSPARK_HEAD_DIM
         rank = m5_localspark.LOCALSPARK_RANK
@@ -506,12 +506,12 @@ def test_mistral5_triton_helpers_fake_functional_and_make_fx_never_enter_cuda_de
 
     with FakeTensorMode():
         make_fx(_traced)(
-            torch.empty((2, 128), dtype=torch.bfloat16, device="cuda:1"),
-            torch.empty((2, 3, 128), dtype=torch.bfloat16, device="cuda:1"),
-            torch.empty((3,), dtype=torch.float32, device="cuda:1"),
-            torch.empty((128,), dtype=torch.bfloat16, device="cuda:1"),
-            torch.empty((2,), dtype=torch.int32, device="cuda:1"),
-            torch.empty((1,), dtype=torch.int32, device="cuda:1"),
+            torch.empty((2, 128), dtype=torch.bfloat16, device="cuda:0"),
+            torch.empty((2, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+            torch.empty((3,), dtype=torch.float32, device="cuda:0"),
+            torch.empty((128,), dtype=torch.bfloat16, device="cuda:0"),
+            torch.empty((2,), dtype=torch.int32, device="cuda:0"),
+            torch.empty((1,), dtype=torch.int32, device="cuda:0"),
         )
 
     assert calls.count("gkv_prep") == 6
