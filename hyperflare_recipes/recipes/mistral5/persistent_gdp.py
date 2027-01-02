@@ -44,6 +44,7 @@ from b12x.preparation.types import MemoryRequirements, PersistentMemory, Plan
 from b12x.quantization import mxfp8
 
 from hyperflare_recipes.components import collectives
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.mhc_overlap import _resolve_oneshot_channel
 from ignition.preparation.persistent import active_core_storage, persistent_zeros
 from ignition.preparation.scratch import ScratchArena, planned_scratch
@@ -624,7 +625,8 @@ class PreparedMistral5GdpWoAr:
                 int(device.ordinal),
                 **_compile_kwargs(cfg, rank=spec.rank),
             )
-            load_programs(runner)
+            with cuda_device_context(int(device.ordinal)):
+                load_programs(runner)
             return runner
 
         self.plan = Plan(
