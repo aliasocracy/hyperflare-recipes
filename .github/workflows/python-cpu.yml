@@ -275,6 +275,7 @@ jobs:
             tests/components/test_bf16_nvfp4_batch_staging.py \
             tests/components/test_bf16_experts_single_token.py \
             tests/components/test_mhc_sm103.py \
+            tests/components/test_collectives_dcp_capture_scope.py \
             tests/components/test_multi_ordinal_cuda_device_scope.py \
             tests/recipes/test_qwen38_hc_layer01_fusion.py \
             tests/recipes/test_qwen38_public_qsa_api.py
