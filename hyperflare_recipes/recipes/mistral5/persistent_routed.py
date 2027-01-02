@@ -42,6 +42,7 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import MemoryRequirements, PersistentMemory, Plan
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from ignition.preparation.scratch import ScratchArena, planned_scratch
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
@@ -712,7 +713,8 @@ class PreparedMistral5RoutedLocal:
                 int(device.ordinal),
                 **_compile_kwargs(cfg),
             )
-            load_programs(runner)
+            with cuda_device_context(int(device.ordinal)):
+                load_programs(runner)
             return runner
 
         self.plan = Plan(
@@ -1087,7 +1089,8 @@ class PreparedMistral5CompactPrefillExperts:
 
         def _materialize(_selection, device):
             runner = compile_mistral5_sparse_prefill_experts(int(device.ordinal), **compile_kw)
-            load_programs(runner)
+            with cuda_device_context(int(device.ordinal)):
+                load_programs(runner)
             return runner
 
         self.plan = Plan(
