@@ -359,38 +359,185 @@ class SharedColumnReads:
     """
 
     def __init__(self, group, peer_storage, device, capacity):
-        import torch
         import torch.distributed as dist
 
-        self.group, self.peer_storage, self.device = group, peer_storage, torch.device(device)
+        from hyperflare_recipes.components.shared_pages import (
+            _cuda_runtime_device,
+            _gather_statuses,
+            _resolve_cuda_device,
+        )
+
+        self.group = group
+        self.peer_storage = peer_storage
+        self.device = _resolve_cuda_device(device)
         self.rank, self.world = dist.get_rank(group), dist.get_world_size(group)
         self.capacity = capacity
+        self.pointer = None
+        self.bases: list[int] = []
+        self._open_remote_ptrs: list[int] = []
+        self._local_freed = True
+        self._closed = True
         self._closed_locally = False
-        self.pointer = peer_storage.cudaMalloc(capacity)
-        opened: list[int] = []
+        self._view_disabled = True
+
+        init_error: Exception | None = None
+        local_handle = None
         try:
-            handles = [None] * self.world
-            dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
-            self.bases = []
-            for rank, handle in enumerate(handles):
-                if rank == self.rank:
-                    self.bases.append(self.pointer)
-                else:
-                    peer_ptr = peer_storage.cudaIpcOpenMemHandleBytes(handle)
-                    opened.append(peer_ptr)
-                    self.bases.append(peer_ptr)
+            with _cuda_runtime_device(peer_storage, self.device):
+                self.pointer = peer_storage.cudaMalloc(capacity)
+                self._local_freed = False
+                self._closed = False
+                local_handle = peer_storage.cudaIpcGetMemHandleBytes(self.pointer)
+        except Exception as exc:
+            init_error = exc
         except BaseException:
-            for peer_ptr in opened:
+            # Before all_gather_object publishes the handle, no peer holds an IPC mapping.
+            if self.pointer is not None and not self._local_freed:
                 try:
-                    peer_storage.cudaIpcCloseMemHandle(peer_ptr)
+                    with _cuda_runtime_device(peer_storage, self.device):
+                        peer_storage.cudaFree(self.pointer)
+                        self._local_freed = True
+                        self.pointer = None
+                        self._closed = True
                 except Exception:
                     pass
-            try:
-                peer_storage.cudaFree(self.pointer)
-            finally:
-                self.pointer = None
-                self.bases = []
             raise
+
+        handles = [None] * self.world
+        try:
+            dist.all_gather_object(handles, None if init_error is not None else local_handle, group=group)
+        except Exception as gather_exc:
+            if init_error is not None:
+                gather_exc.add_note(f"prior local allocation failure before handle exchange: {init_error!r}")
+            raise
+
+        if any(handle is None for handle in handles):
+            error = init_error if init_error is not None else RuntimeError(
+                "peer rank failed during SharedColumnReads allocation"
+            )
+            if self.pointer is not None and not self._local_freed:
+                try:
+                    with _cuda_runtime_device(peer_storage, self.device):
+                        peer_storage.cudaFree(self.pointer)
+                        self._local_freed = True
+                        self.pointer = None
+                        self._closed = True
+                except Exception as free_exc:
+                    error.add_note(f"SharedColumnReads rollback cudaFree failure: {free_exc!r}")
+            else:
+                self._closed = True
+            raise error
+
+        open_error: Exception | None = None
+        opened: list[int] = []
+        bases: list[int] = []
+        try:
+            with _cuda_runtime_device(peer_storage, self.device):
+                for rank, handle in enumerate(handles):
+                    if rank == self.rank:
+                        bases.append(self.pointer)
+                    else:
+                        peer_ptr = peer_storage.cudaIpcOpenMemHandleBytes(handle)
+                        opened.append(peer_ptr)
+                        bases.append(peer_ptr)
+                self._open_remote_ptrs = list(opened)
+                self.bases = bases
+        except Exception as exc:
+            self._open_remote_ptrs = list(opened)
+            self.bases = bases
+            open_error = exc
+        except BaseException:
+            # Do not enter blocking collective rollback or free an exported pointer on KeyboardInterrupt/SystemExit.
+            self._open_remote_ptrs = list(opened)
+            self.bases = bases
+            raise
+
+        open_statuses = _gather_statuses(open_error is not None, group, prior_error=open_error)
+        if any(open_statuses):
+            error = open_error if open_error is not None else RuntimeError(
+                "peer rank failed during SharedColumnReads IPC mapping"
+            )
+            try:
+                self.close()
+            except Exception as close_exc:
+                error.add_note(f"SharedColumnReads rollback close failure: {close_exc!r}")
+            raise error
+        self._view_disabled = False
+
+    def _runtime_device_context(self):
+        device = getattr(self, "device", None)
+        if device is None:
+            return nullcontext()
+        from hyperflare_recipes.components.shared_pages import _cuda_runtime_device
+
+        return _cuda_runtime_device(self.peer_storage, device)
+
+    def _remote_ptrs(self) -> list[int]:
+        remote = getattr(self, "_open_remote_ptrs", None)
+        if remote is None:
+            remote = [
+                base
+                for rank, base in enumerate(getattr(self, "bases", ()))
+                if rank != self.rank and base is not None
+            ]
+            self._open_remote_ptrs = remote
+        return remote
+
+    def _is_fully_closed(self) -> bool:
+        if getattr(self, "_closed", False):
+            return True
+        return (
+            self.pointer is None
+            and not getattr(self, "bases", ())
+            and not getattr(self, "_open_remote_ptrs", ())
+        )
+
+    def _close_remote_handles(self) -> Exception | None:
+        """Close any remaining peer IPC mappings on ``self.device``, updating ownership inside the device scope."""
+        pending_remote = list(self._remote_ptrs())
+        self.bases = []
+        if not pending_remote:
+            return None
+        unmap_error: Exception | None = None
+        remaining_remote = list(pending_remote)
+        failed_remote: list[int] = []
+        try:
+            with self._runtime_device_context():
+                while remaining_remote:
+                    pointer = remaining_remote[0]
+                    try:
+                        self.peer_storage.cudaIpcCloseMemHandle(pointer)
+                    except Exception as exc:
+                        failed_remote.append(remaining_remote.pop(0))
+                        if unmap_error is None:
+                            unmap_error = exc
+                        else:
+                            unmap_error.add_note(f"secondary cudaIpcCloseMemHandle failure: {exc!r}")
+                    else:
+                        remaining_remote.pop(0)
+                self._open_remote_ptrs = failed_remote + remaining_remote
+        except Exception as exc:
+            if unmap_error is None:
+                unmap_error = exc
+            else:
+                unmap_error.add_note(f"CUDA device restore failure during unmap: {exc!r}")
+        finally:
+            self._open_remote_ptrs = failed_remote + remaining_remote
+        return unmap_error
+
+    def _free_local_pointer(self) -> Exception | None:
+        """Free the local staging pointer on ``self.device``, recording completion inside the device scope."""
+        if self.pointer is None or getattr(self, "_local_freed", False):
+            self._local_freed = True
+            return None
+        try:
+            with self._runtime_device_context():
+                self.peer_storage.cudaFree(self.pointer)
+                self._local_freed = True
+                self.pointer = None
+        except Exception as exc:
+            return exc
+        return None
 
     def reader(self, index):
         return index % self.world
@@ -399,6 +546,12 @@ class SharedColumnReads:
         """``rank``'s staged bytes at ``offset``, addressed from this rank's GPU."""
         import torch
 
+        if (
+            getattr(self, "_view_disabled", False)
+            or getattr(self, "_closed", False)
+            or getattr(self, "_closed_locally", False)
+        ):
+            raise RuntimeError("SharedColumnReads cannot create views after close")
         nbytes = prod(shape) * dtype.itemsize
         if offset < 0 or offset % 256 or offset + nbytes > self.capacity:
             raise ValueError("shared column staging lies outside its aligned capacity")
@@ -482,16 +635,17 @@ class SharedColumnReads:
         dist.barrier(group=self.group)
 
     def _release_local(self):
-        bases, self.bases = self.bases, []
-        pointer, self.pointer = self.pointer, None
-        for rank, base in enumerate(bases):
-            if rank != self.rank and base is not None:
-                try:
-                    self.peer_storage.cudaIpcCloseMemHandle(base)
-                except Exception:
-                    pass
-        if pointer is not None:
-            self.peer_storage.cudaFree(pointer)
+        self._view_disabled = True
+        unmap_error = self._close_remote_handles()
+        free_error = self._free_local_pointer()
+        if unmap_error is None and free_error is None:
+            self._closed = True
+            return
+        if unmap_error is not None:
+            if free_error is not None:
+                unmap_error.add_note(f"secondary cudaFree failure: {free_error!r}")
+            raise unmap_error
+        raise free_error
 
     def close_local(self):
         """Terminal, non-collective teardown: release peer IPC handles and local staging without a barrier (idempotent).
@@ -503,20 +657,74 @@ class SharedColumnReads:
         ``RuntimeError`` to prevent asymmetric barrier skips.
         """
         self._closed_locally = True
+        self._view_disabled = True
+        if self._is_fully_closed():
+            return
         self._release_local()
 
     def close(self):
         if getattr(self, "_closed_locally", False):
             raise RuntimeError("SharedColumnReads.close() cannot be called after close_local()")
-        if self.pointer is None and not self.bases:
+        if self._is_fully_closed():
             return
-        self.exchange()
-        bases, self.bases = self.bases, []
-        for rank, base in enumerate(bases):
-            if rank != self.rank and base is not None:
-                self.peer_storage.cudaIpcCloseMemHandle(base)
-        self.exchange()
-        self._release_local()
+
+        group = getattr(self, "group", None)
+        if group is None:
+            self.exchange()
+            self._view_disabled = True
+            unmap_error = self._close_remote_handles()
+            if unmap_error is not None:
+                raise unmap_error
+            self.exchange()
+            free_error = self._free_local_pointer()
+            if free_error is not None:
+                raise free_error
+            self._closed = True
+            return
+
+        import torch
+
+        from hyperflare_recipes.components.shared_pages import _gather_statuses
+
+        sync_error: Exception | None = None
+        device = getattr(self, "device", None)
+        if device is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+            try:
+                torch.cuda.synchronize(device)
+            except Exception as exc:
+                sync_error = exc
+        sync_statuses = _gather_statuses(sync_error is not None, group, prior_error=sync_error)
+        if any(sync_statuses):
+            if sync_error is not None:
+                raise sync_error
+            raise RuntimeError("peer rank failed to synchronize before SharedColumnReads.close()")
+
+        # Every importer unmaps before any owner frees its export.
+        self._view_disabled = True
+        unmap_error = self._close_remote_handles()
+        unmap_statuses = _gather_statuses(
+            bool(self._open_remote_ptrs) or unmap_error is not None,
+            group,
+            prior_error=unmap_error,
+        )
+        if any(unmap_statuses):
+            if unmap_error is not None:
+                raise unmap_error
+            raise RuntimeError(
+                "peer rank failed to close CUDA IPC handle; retaining SharedColumnReads local export"
+            )
+
+        free_error = self._free_local_pointer()
+        free_statuses = _gather_statuses(
+            (self.pointer is not None and not getattr(self, "_local_freed", False)) or free_error is not None,
+            group,
+            prior_error=free_error,
+        )
+        if any(free_statuses):
+            if free_error is not None:
+                raise free_error
+            raise RuntimeError("peer rank failed to free SharedColumnReads local staging buffer")
+        self._closed = True
 
 
 def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
