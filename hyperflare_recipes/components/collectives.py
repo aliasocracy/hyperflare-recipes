@@ -28,6 +28,8 @@ from b12x.preparation import CollectiveRequirement, PreparedCall
 
 from ignition.preparation.tuning import declare, register_finalizer
 
+from ._cuda_device import cuda_device_context, is_concrete_tensor
+
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
 _ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -1062,20 +1064,22 @@ def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, 
         if not _accepts_keyword(getattr(runtime, "all_gather_to_dst", None), "gate"):
             raise ValueError("SM-P2P all-gather does not support gated gathers")
         call_kwargs["gate"] = gate
-    if (
-        source.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and callable(capture)
-        and not _runtime_in_capture_context(runtime)
-    ):
-        with enter_runtime_capture(
-            runtime,
-            stream=torch.cuda.current_stream(source.device),
-            plan=plan,
+    with cuda_device_context(source.device, tensor=source):
+        if (
+            source.is_cuda
+            and is_concrete_tensor(source)
+            and torch.cuda.is_current_stream_capturing()
+            and callable(capture)
+            and not _runtime_in_capture_context(runtime)
         ):
+            with enter_runtime_capture(
+                runtime,
+                stream=torch.cuda.current_stream(source.device),
+                plan=plan,
+            ):
+                runtime.all_gather_to_dst(source, **call_kwargs)
+        else:
             runtime.all_gather_to_dst(source, **call_kwargs)
-    else:
-        runtime.all_gather_to_dst(source, **call_kwargs)
 
 
 def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor, *, gate=None) -> None:
@@ -3571,24 +3575,26 @@ class PreparedDynamicDcpReconstruct:
         )
         if self.plan is not None:
             recon_kwargs["plan"] = self.plan
-        if (
-            cache.is_cuda
-            and torch.cuda.is_current_stream_capturing()
-            and callable(capture)
-            and not _runtime_in_capture_context(self.runtime)
-        ):
-            with enter_runtime_capture(
-                self.runtime,
-                stream=torch.cuda.current_stream(cache.device),
-                accepts_stream=self._accepts_stream,
+        with cuda_device_context(cache.device, tensor=cache):
+            if (
+                cache.is_cuda
+                and is_concrete_tensor(cache)
+                and torch.cuda.is_current_stream_capturing()
+                and callable(capture)
+                and not _runtime_in_capture_context(self.runtime)
             ):
+                with enter_runtime_capture(
+                    self.runtime,
+                    stream=torch.cuda.current_stream(cache.device),
+                    accepts_stream=self._accepts_stream,
+                ):
+                    self.runtime.reconstruct(
+                        cache, page_table, dst, start_sp, end_sp, **recon_kwargs
+                    )
+            else:
                 self.runtime.reconstruct(
                     cache, page_table, dst, start_sp, end_sp, **recon_kwargs
                 )
-        else:
-            self.runtime.reconstruct(
-                cache, page_table, dst, start_sp, end_sp, **recon_kwargs
-            )
 
     def __call__(
         self,

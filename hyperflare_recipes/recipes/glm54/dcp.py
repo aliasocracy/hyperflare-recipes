@@ -40,6 +40,10 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    is_concrete_tensor,
+)
 from hyperflare_recipes.components.collectives import (
     PreparedDynamicDcpReconstruct,
     _capture_accepts_stream,
@@ -839,36 +843,41 @@ class Glm54DcpHeadExchange:
             raise ValueError(
                 f"Glm54DcpHeadExchange Q_AG rows ({rows}) out of bounds [1, {self.max_rows}]"
             )
-        plan = self._ag_plans.get(rows)
-        if plan is None:
-            if local_q.is_cuda and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"Glm54DcpHeadExchange Q_AG rows={rows} must be declared via declare_rows() before capture"
-                )
-            from b12x.comm import pcie
-
-            q = pcie.query_from_runtime(
-                self.runtime,
-                surface="DcpAllToAll.all_gather_heads",
-                call={"local_input": local_q, "out": out_q},
+        with cuda_device_context(local_q.device, tensor=local_q):
+            capturing = (
+                local_q.is_cuda
+                and is_concrete_tensor(local_q)
+                and torch.cuda.is_current_stream_capturing()
             )
-            plan = pcie.plan(q, runtime=self.runtime)
-            self._ag_plans[rows] = plan
-        cap = getattr(self.runtime, "capture", None)
-        if (
-            local_q.is_cuda
-            and torch.cuda.is_current_stream_capturing()
-            and callable(cap)
-            and not _runtime_in_capture_context(self.runtime)
-        ):
-            with enter_runtime_capture(
-                self.runtime,
-                stream=torch.cuda.current_stream(local_q.device),
-                accepts_stream=self._accepts_stream,
+            plan = self._ag_plans.get(rows)
+            if plan is None:
+                if capturing:
+                    raise RuntimeError(
+                        f"Glm54DcpHeadExchange Q_AG rows={rows} must be declared via declare_rows() before capture"
+                    )
+                from b12x.comm import pcie
+
+                q = pcie.query_from_runtime(
+                    self.runtime,
+                    surface="DcpAllToAll.all_gather_heads",
+                    call={"local_input": local_q, "out": out_q},
+                )
+                plan = pcie.plan(q, runtime=self.runtime)
+                self._ag_plans[rows] = plan
+            cap = getattr(self.runtime, "capture", None)
+            if (
+                capturing
+                and callable(cap)
+                and not _runtime_in_capture_context(self.runtime)
             ):
+                with enter_runtime_capture(
+                    self.runtime,
+                    stream=torch.cuda.current_stream(local_q.device),
+                    accepts_stream=self._accepts_stream,
+                ):
+                    self.runtime.all_gather_heads(local_q, out=out_q, plan=plan)
+            else:
                 self.runtime.all_gather_heads(local_q, out=out_q, plan=plan)
-        else:
-            self.runtime.all_gather_heads(local_q, out=out_q, plan=plan)
 
     def q_ag(
         self,
@@ -894,15 +903,20 @@ class Glm54DcpHeadExchange:
                 f"Glm54DcpHeadExchange LseRS rows ({rows}) out of bounds [1, {self.max_rows}]"
             )
         key = (rows, bool(natural_log))
-        lse_ex = self._lse_exchanges.get(key)
-        if lse_ex is None:
-            if partial_out.is_cuda and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"Glm54DcpHeadExchange LseRS rows={rows} must be declared via declare_rows() before capture"
-                )
-            self.declare_rows(rows, session=None, coordinator=None, natural_log=bool(natural_log))
-            lse_ex = self._lse_exchanges[key]
-        return lse_ex(partial_out, partial_lse)
+        with cuda_device_context(partial_out.device, tensor=partial_out):
+            lse_ex = self._lse_exchanges.get(key)
+            if lse_ex is None:
+                if (
+                    partial_out.is_cuda
+                    and is_concrete_tensor(partial_out)
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    raise RuntimeError(
+                        f"Glm54DcpHeadExchange LseRS rows={rows} must be declared via declare_rows() before capture"
+                    )
+                self.declare_rows(rows, session=None, coordinator=None, natural_log=bool(natural_log))
+                lse_ex = self._lse_exchanges[key]
+            return lse_ex(partial_out, partial_lse)
 
 class PreparedGlm54DcpReconstruct:
     """Dynamic ``[0, end_sp)`` SM-P2P prefill slab reconstructor over ``PreparedDynamicDcpReconstruct``."""

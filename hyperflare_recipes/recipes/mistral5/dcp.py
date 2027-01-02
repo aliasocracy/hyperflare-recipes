@@ -32,6 +32,10 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    is_concrete_tensor,
+)
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import declare
 
@@ -835,24 +839,26 @@ def _m5_dcp_kv_reconstruct_op(
     kw = dict(max_superpages=op.max_superpages)
     if op.plan is not None:
         kw["plan"] = op.plan
-    if (
-        c_key.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and callable(capture)
-        and not _runtime_in_capture_context(op.runtime)
-    ):
-        with enter_runtime_capture(op.runtime, stream=torch.cuda.current_stream(c_key.device)):
+    with cuda_device_context(c_key.device, tensor=c_key):
+        if (
+            c_key.is_cuda
+            and is_concrete_tensor(c_key)
+            and torch.cuda.is_current_stream_capturing()
+            and callable(capture)
+            and not _runtime_in_capture_context(op.runtime)
+        ):
+            with enter_runtime_capture(op.runtime, stream=torch.cuda.current_stream(c_key.device)):
+                op.runtime.reconstruct_m5_kv(
+                    c_key, c_val, c_ks, c_vs, c_idx, page_table,
+                    d_key, d_val, d_ks, d_vs, d_idx,
+                    start_sp, end_sp, **kw,
+                )
+        else:
             op.runtime.reconstruct_m5_kv(
                 c_key, c_val, c_ks, c_vs, c_idx, page_table,
                 d_key, d_val, d_ks, d_vs, d_idx,
                 start_sp, end_sp, **kw,
             )
-    else:
-        op.runtime.reconstruct_m5_kv(
-            c_key, c_val, c_ks, c_vs, c_idx, page_table,
-            d_key, d_val, d_ks, d_vs, d_idx,
-            start_sp, end_sp, **kw,
-        )
 
 
 @_m5_dcp_kv_reconstruct_op.register_fake
