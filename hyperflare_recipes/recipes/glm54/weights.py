@@ -447,7 +447,6 @@ class Glm54WeightLoader(DirectWeightLoader):
                 try:
                     shared.close()
                 except BaseException:
-                    shared.close_local()
                     super().__exit__(*sys.exc_info())
                     raise
             else:

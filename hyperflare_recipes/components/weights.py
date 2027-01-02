@@ -665,11 +665,13 @@ class SharedColumnReads:
     def close(self):
         if getattr(self, "_closed_locally", False):
             raise RuntimeError("SharedColumnReads.close() cannot be called after close_local()")
-        if self._is_fully_closed():
+        if getattr(self, "_closed", False):
             return
 
         group = getattr(self, "group", None)
         if group is None:
+            if self._is_fully_closed():
+                return
             self.exchange()
             self._view_disabled = True
             unmap_error = self._close_remote_handles()
@@ -686,6 +688,7 @@ class SharedColumnReads:
 
         from hyperflare_recipes.components.shared_pages import _gather_statuses
 
+        self._view_disabled = True
         sync_error: Exception | None = None
         device = getattr(self, "device", None)
         if device is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
@@ -700,7 +703,6 @@ class SharedColumnReads:
             raise RuntimeError("peer rank failed to synchronize before SharedColumnReads.close()")
 
         # Every importer unmaps before any owner frees its export.
-        self._view_disabled = True
         unmap_error = self._close_remote_handles()
         unmap_statuses = _gather_statuses(
             bool(self._open_remote_ptrs) or unmap_error is not None,

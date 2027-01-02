@@ -299,8 +299,8 @@ def test_shared_column_reads_restore_and_free_errors_never_double_close_or_doubl
     assert ipc_f.close_calls == [(0x2000, 1)]
     assert ipc_f.free_calls == [(0x1000, 1), (0x1000, 1)]
 
-    # 3. Restore failure after succeeding cudaFree must not double-free on retry.
-    _patch_dist(monkeypatch, world_size=2)
+    # 3. Restore failure after succeeding cudaFree must not double-free on retry, and retry must still drive collectives.
+    gathers_fr = _patch_dist(monkeypatch, world_size=2)
     ipc_fr = _FakePeerStorage(current_device=0)
     reads_fr = SharedColumnReads("g", ipc_fr, "cuda:1", 4096)
     orig_set = ipc_fr.cudaSetDevice
@@ -319,9 +319,49 @@ def test_shared_column_reads_restore_and_free_errors_never_double_close_or_doubl
     with pytest.raises(RuntimeError, match="free restore boom"):
         reads_fr.close()
     assert ipc_fr.free_calls == [(0x1000, 1)]
+    assert reads_fr._local_freed is True
+    assert reads_fr._closed is False
+    gathers_before_retry = len(gathers_fr)
 
     reads_fr.close()
     assert ipc_fr.free_calls == [(0x1000, 1)]
+    assert len(gathers_fr) == gathers_before_retry + 3
+    assert reads_fr._closed is True
+
+
+def test_shared_column_reads_peer_free_failure_retries_collectives_without_double_free(monkeypatch):
+    """When local cudaFree succeeds but a peer fails, retry close() still participates in all collectives without double-freeing."""
+    statuses = [
+        [False, False],  # init open-status exchange
+        [False, False],  # close #1 sync
+        [False, False],  # close #1 unmap
+        [False, True],   # close #1 free (peer failed -> keep _closed=False)
+        [False, False],  # close #2 sync
+        [False, False],  # close #2 unmap
+        [False, False],  # close #2 free (peer recovered)
+    ]
+    gathers = _patch_dist(monkeypatch, world_size=2, peer_statuses=statuses)
+    ipc = _FakePeerStorage(current_device=0)
+    reads = SharedColumnReads("g", ipc, "cuda:1", 4096)
+
+    with pytest.raises(RuntimeError, match="peer rank failed to free SharedColumnReads local staging buffer"):
+        reads.close()
+    assert ipc.close_calls == [(0x2000, 1)]
+    assert ipc.free_calls == [(0x1000, 1)]
+    assert reads._local_freed is True
+    assert reads._closed is False
+    assert gathers == [b"h0", False, False, False, False]
+
+    # Retry must still participate in all 3 collective status exchanges without double-closing or double-freeing.
+    reads.close()
+    assert ipc.close_calls == [(0x2000, 1)]
+    assert ipc.free_calls == [(0x1000, 1)]
+    assert reads._closed is True
+    assert gathers == [b"h0", False, False, False, False, False, False, False]
+
+    # Subsequent close() is a no-op once all ranks have confirmed completion.
+    reads.close()
+    assert len(gathers) == 8
 
 
 def test_shared_column_reads_init_rollback_coordinates_peer_unmap_and_skips_collective_on_kb_interrupt(monkeypatch):
@@ -370,6 +410,8 @@ def test_shared_column_reads_sync_failure_and_close_local_retry_safety(monkeypat
         reads_sync.close()
     assert ipc_sync.close_calls == []
     assert ipc_sync.free_calls == []
+    with pytest.raises(RuntimeError, match="after close"):
+        reads_sync.view(0, 0, (4,), torch.uint8)
 
     # close_local() scopes IPC ops to target device, retries failed unmap/free without double-close, and forbids close().
     _patch_dist(monkeypatch, world_size=3)
@@ -395,3 +437,38 @@ def test_shared_column_reads_sync_failure_and_close_local_retry_safety(monkeypat
     assert len(ipc_loc.close_calls) == 3 and len(ipc_loc.free_calls) == 2
     with pytest.raises(RuntimeError, match="cannot be called after close_local"):
         reads_loc.close()
+
+
+def test_weight_loaders_exit_preserves_withheld_export_and_runs_super_exit_on_close_failure(monkeypatch):
+    """DeepSeekWeightLoader and Glm54WeightLoader must not call close_local() when collective close() fails, and must still run super().__exit__()."""
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+    from hyperflare_recipes.recipes.glm54.weights import Glm54WeightLoader
+
+    for loader_cls in (DeepSeekWeightLoader, Glm54WeightLoader):
+        base_cls = loader_cls.__mro__[1]
+        close_local_calls: list[str] = []
+        super_exit_calls: list[tuple] = []
+
+        class _FailingShared:
+            def close(self):
+                raise RuntimeError("peer rank failed to close CUDA IPC handle; retaining SharedColumnReads local export")
+
+            def close_local(self):
+                close_local_calls.append("close_local")
+
+        monkeypatch.setattr(base_cls, "__exit__", lambda self, *exc: super_exit_calls.append(exc) or False)
+
+        loader = loader_cls.__new__(loader_cls)
+        loader.shared_columns = _FailingShared()
+        if loader_cls is DeepSeekWeightLoader:
+            loader._exl3_cache = {}
+            loader._expert_scale_scratch = {}
+            loader._replicated_attention = {}
+
+        with pytest.raises(RuntimeError, match="retaining SharedColumnReads local export"):
+            loader.__exit__(None, None, None)
+
+        assert close_local_calls == []
+        assert len(super_exit_calls) == 1
+        assert super_exit_calls[0][0] is RuntimeError
+        assert loader.shared_columns is None

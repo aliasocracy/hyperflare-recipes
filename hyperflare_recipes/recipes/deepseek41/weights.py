@@ -630,7 +630,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     try:
                         shared.close()
                     except BaseException:
-                        shared.close_local()
                         super().__exit__(*sys.exc_info())
                         raise
                 else:
