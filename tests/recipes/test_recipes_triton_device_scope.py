@@ -474,7 +474,7 @@ def test_recipes_triton_helpers_fake_functional_and_make_fx_never_enter_cuda_dev
     monkeypatch.setattr(torch.library, "wrap_triton", _fake_wrap_triton(lambda: calls.append("ple_wrap")))
 
     with FakeTensorMode():
-        dev = "cuda:1"
+        dev = "cuda:0"
         src = torch.empty((4, 128), dtype=torch.float32, device=dev)
         w = torch.empty((128,), dtype=torch.float32, device=dev)
         branch = torch.empty((4, 128), dtype=torch.bfloat16, device=dev)
@@ -554,10 +554,10 @@ def test_recipes_triton_helpers_fake_functional_and_make_fx_never_enter_cuda_dev
 
     with FakeTensorMode():
         make_fx(_traced)(
-            torch.empty((4, 128), dtype=torch.float32, device="cuda:1"),
-            torch.empty((4, 128), dtype=torch.bfloat16, device="cuda:1"),
-            torch.empty((4, 16), dtype=torch.bfloat16, device="cuda:1"),
-            torch.empty((4, 2048), dtype=torch.bfloat16, device="cuda:1"),
+            torch.empty((4, 128), dtype=torch.float32, device="cuda:0"),
+            torch.empty((4, 128), dtype=torch.bfloat16, device="cuda:0"),
+            torch.empty((4, 16), dtype=torch.bfloat16, device="cuda:0"),
+            torch.empty((4, 2048), dtype=torch.bfloat16, device="cuda:0"),
         )
 
     assert calls.count("ergo_p") == 2
