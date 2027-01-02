@@ -12,13 +12,16 @@ layout.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -563,10 +566,11 @@ def expand_embedding(
     if use_pdl:
         options["launch_pdl"] = True
     args = (x, out, x.stride(0), out.stride(0), out.stride(1))
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_expand_embedding_kernel, None, args, grid, **options)
     else:
-        _expand_embedding_kernel[grid](*args, **options)
+        with cuda_device_context(x.device, tensor=x):
+            _expand_embedding_kernel[grid](*args, **options)
     return out
 
 
@@ -629,10 +633,11 @@ def write_stream(
         out.stride(1),
         float(max_forget),
     )
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_write_stream_kernel, None, args, grid, **options)
     else:
-        _write_stream_kernel[grid](*args, **options)
+        with cuda_device_context(streams.device, tensor=streams):
+            _write_stream_kernel[grid](*args, **options)
     return out
 
 
@@ -819,10 +824,11 @@ def _launch_fused_wide(
     if use_pdl:
         options["launch_pdl"] = True
     grid = (num_rows, 1, 1)
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_wide_write_read_rms_norm_kernel, None, args, grid, **options)
     else:
-        _wide_write_read_rms_norm_kernel[grid](*args, **options)
+        with cuda_device_context(streams.device, tensor=streams):
+            _wide_write_read_rms_norm_kernel[grid](*args, **options)
     return new_streams, res_out_1, res_mx_1, res_out_2, res_mx_2
 
 
@@ -1065,7 +1071,8 @@ class PreparedWideWriteDualRead:
             self.eps_2,
             self.max_forget if self.write else 0.0,
         )
-        self.compiled = prepare_triton(_wide_write_read_rms_norm_kernel, warm_args, self.grid, **self.options).compiled
+        with cuda_device_context(streams.device, tensor=streams):
+            self.compiled = prepare_triton(_wide_write_read_rms_norm_kernel, warm_args, self.grid, **self.options).compiled
 
     def __call__(
         self,
@@ -1141,6 +1148,12 @@ class PreparedWideWriteDualRead:
             self.eps_2,
             self.max_forget if self.write else 0.0,
         )
-        launch_triton(_wide_write_read_rms_norm_kernel, self.compiled, args, self.grid, **self.options)
+        launch_ctx = (
+            nullcontext()
+            if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+            else cuda_device_context(streams.device, tensor=streams)
+        )
+        with launch_ctx:
+            launch_triton(_wide_write_read_rms_norm_kernel, self.compiled, args, self.grid, **self.options)
         second = (res_out_2, res_mx_2) if self.read2 else None
         return new_s, (res_out_1, res_mx_1), second

@@ -16,12 +16,21 @@ pre-conv verify inputs) and ``b12x.sequence.short_conv`` speculative-tail caches
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from ignition.preparation.triton import launch_triton, prepare_triton
+
+
+def _launch_device_context(device, tensor):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
 
 MAX_VERIFY_WIDTH = 4
 MTP_DEPTH = 3
@@ -611,115 +620,116 @@ class ConvSpeculativeState:
             BLOCK_ELEMS=self._block_elems,
             num_warps=4,
         )
-        self._snap_prog = prepare_triton(
-            _snapshot_conv_history_32l_kernel,
-            (
-                self.conv_base_addrs,
-                self.conv_slot_strides,
-                dummy_slots,
-                dummy_nseqs,
-                self.snapshot,
-                self.snapshot.stride(0),
-                self.snapshot.stride(1),
-                self.snapshot.stride(2),
-            ),
-            (self._snap_tiles, self.max_seqs, self.num_layers),
-            **self._snap_opts,
-        ).compiled
-
-        if self.verify_inputs is not None:
-            self._commit_opts = dict(
-                NUM_LAYERS=self.num_layers,
-                MAX_SEQS=self.max_seqs,
-                MAX_WIDTH=self.max_width,
-                CONV_DIM=self.conv_dim,
-                STATE_LEN=self.state_len,
-                POS_STRIDE=pos_stride,
-                CHAN_STRIDE=chan_stride,
-                HAS_NULL_SLOT=has_null,
-                NULL_SLOT=null_val,
-                BLOCK_C=self._block_c,
-                num_warps=4,
-            )
-            self._commit_prog = prepare_triton(
-                _commit_conv_history_32l_kernel,
+        with _launch_device_context(self.device, self.snapshot):
+            self._snap_prog = prepare_triton(
+                _snapshot_conv_history_32l_kernel,
                 (
                     self.conv_base_addrs,
                     self.conv_slot_strides,
+                    dummy_slots,
+                    dummy_nseqs,
                     self.snapshot,
-                    self.verify_inputs,
-                    dummy_slots,
-                    dummy_acc,
-                    dummy_nseqs,
-                    self.snapshot.stride(0),
-                    self.snapshot.stride(1),
-                    self.snapshot.stride(2),
-                    self.verify_inputs.stride(0),
-                    self.verify_inputs.stride(1),
-                    self.verify_inputs.stride(2),
-                ),
-                (self._commit_tiles, self.max_seqs, self.num_layers),
-                **self._commit_opts,
-            ).compiled
-
-            dummy_raw = torch.zeros((self.max_seqs * self.max_width, self.conv_dim), dtype=torch.bfloat16, device=self.device)
-            dummy_qsl = torch.zeros((self.max_seqs + 1,), dtype=torch.int32, device=self.device)
-            self._record_opts = dict(
-                MAX_SEQS=self.max_seqs,
-                MAX_WIDTH=self.max_width,
-                CONV_DIM=self.conv_dim,
-                BLOCK_C=self._block_c,
-                num_warps=4,
-            )
-            self._record_prog = prepare_triton(
-                _record_conv_verify_inputs_kernel,
-                (
-                    dummy_raw,
-                    dummy_qsl,
-                    dummy_nseqs,
-                    self.verify_inputs[0],
-                    dummy_raw.stride(0),
-                    self.verify_inputs[0].stride(0),
-                    self.verify_inputs[0].stride(1),
-                ),
-                self._grid_1l,
-                **self._record_opts,
-            ).compiled
-
-        if state_cols >= self.state_len + (self.max_width - 1):
-            tail_block_c = self._tail_block_c if pos_stride == 1 else self._block_c
-            self._tail_tiles = triton.cdiv(self.conv_dim, tail_block_c)
-            self._tail_opts = dict(
-                NUM_LAYERS=self.num_layers,
-                MAX_SEQS=self.max_seqs,
-                MAX_WIDTH=self.max_width,
-                CONV_DIM=self.conv_dim,
-                STATE_LEN=self.state_len,
-                TAIL_ONLY=self.tail_only,
-                POS_STRIDE=pos_stride,
-                CHAN_STRIDE=chan_stride,
-                HAS_NULL_SLOT=has_null,
-                NULL_SLOT=null_val,
-                BLOCK_C=tail_block_c,
-                num_warps=4,
-            )
-            self._tail_prog = prepare_triton(
-                _rollback_conv_tail_32l_kernel,
-                (
-                    self.conv_base_addrs,
-                    self.conv_slot_strides,
-                    self.snapshot,
-                    dummy_slots,
-                    dummy_slots,
-                    dummy_acc,
-                    dummy_nseqs,
                     self.snapshot.stride(0),
                     self.snapshot.stride(1),
                     self.snapshot.stride(2),
                 ),
-                (self._tail_tiles, self.max_seqs, self.num_layers),
-                **self._tail_opts,
+                (self._snap_tiles, self.max_seqs, self.num_layers),
+                **self._snap_opts,
             ).compiled
+
+            if self.verify_inputs is not None:
+                self._commit_opts = dict(
+                    NUM_LAYERS=self.num_layers,
+                    MAX_SEQS=self.max_seqs,
+                    MAX_WIDTH=self.max_width,
+                    CONV_DIM=self.conv_dim,
+                    STATE_LEN=self.state_len,
+                    POS_STRIDE=pos_stride,
+                    CHAN_STRIDE=chan_stride,
+                    HAS_NULL_SLOT=has_null,
+                    NULL_SLOT=null_val,
+                    BLOCK_C=self._block_c,
+                    num_warps=4,
+                )
+                self._commit_prog = prepare_triton(
+                    _commit_conv_history_32l_kernel,
+                    (
+                        self.conv_base_addrs,
+                        self.conv_slot_strides,
+                        self.snapshot,
+                        self.verify_inputs,
+                        dummy_slots,
+                        dummy_acc,
+                        dummy_nseqs,
+                        self.snapshot.stride(0),
+                        self.snapshot.stride(1),
+                        self.snapshot.stride(2),
+                        self.verify_inputs.stride(0),
+                        self.verify_inputs.stride(1),
+                        self.verify_inputs.stride(2),
+                    ),
+                    (self._commit_tiles, self.max_seqs, self.num_layers),
+                    **self._commit_opts,
+                ).compiled
+
+                dummy_raw = torch.zeros((self.max_seqs * self.max_width, self.conv_dim), dtype=torch.bfloat16, device=self.device)
+                dummy_qsl = torch.zeros((self.max_seqs + 1,), dtype=torch.int32, device=self.device)
+                self._record_opts = dict(
+                    MAX_SEQS=self.max_seqs,
+                    MAX_WIDTH=self.max_width,
+                    CONV_DIM=self.conv_dim,
+                    BLOCK_C=self._block_c,
+                    num_warps=4,
+                )
+                self._record_prog = prepare_triton(
+                    _record_conv_verify_inputs_kernel,
+                    (
+                        dummy_raw,
+                        dummy_qsl,
+                        dummy_nseqs,
+                        self.verify_inputs[0],
+                        dummy_raw.stride(0),
+                        self.verify_inputs[0].stride(0),
+                        self.verify_inputs[0].stride(1),
+                    ),
+                    self._grid_1l,
+                    **self._record_opts,
+                ).compiled
+
+            if state_cols >= self.state_len + (self.max_width - 1):
+                tail_block_c = self._tail_block_c if pos_stride == 1 else self._block_c
+                self._tail_tiles = triton.cdiv(self.conv_dim, tail_block_c)
+                self._tail_opts = dict(
+                    NUM_LAYERS=self.num_layers,
+                    MAX_SEQS=self.max_seqs,
+                    MAX_WIDTH=self.max_width,
+                    CONV_DIM=self.conv_dim,
+                    STATE_LEN=self.state_len,
+                    TAIL_ONLY=self.tail_only,
+                    POS_STRIDE=pos_stride,
+                    CHAN_STRIDE=chan_stride,
+                    HAS_NULL_SLOT=has_null,
+                    NULL_SLOT=null_val,
+                    BLOCK_C=tail_block_c,
+                    num_warps=4,
+                )
+                self._tail_prog = prepare_triton(
+                    _rollback_conv_tail_32l_kernel,
+                    (
+                        self.conv_base_addrs,
+                        self.conv_slot_strides,
+                        self.snapshot,
+                        dummy_slots,
+                        dummy_slots,
+                        dummy_acc,
+                        dummy_nseqs,
+                        self.snapshot.stride(0),
+                        self.snapshot.stride(1),
+                        self.snapshot.stride(2),
+                    ),
+                    (self._tail_tiles, self.max_seqs, self.num_layers),
+                    **self._tail_opts,
+                ).compiled
 
     def _require_bound(self) -> None:
         if not self._bound_states:
@@ -743,22 +753,23 @@ class ConvSpeculativeState:
         """Snapshot pre-verify conv history across all GDP layers in one launch."""
         self._require_bound()
         limit = self._resolve_batch_limit(batch_limit)
-        launch_triton(
-            _snapshot_conv_history_32l_kernel,
-            self._snap_prog,
-            (
-                self.conv_base_addrs,
-                self.conv_slot_strides,
-                source_state_indices,
-                num_seqs,
-                self.snapshot,
-                self.snapshot.stride(0),
-                self.snapshot.stride(1),
-                self.snapshot.stride(2),
-            ),
-            (self._snap_tiles, limit, self.num_layers),
-            **self._snap_opts,
-        )
+        with _launch_device_context(source_state_indices.device, source_state_indices):
+            launch_triton(
+                _snapshot_conv_history_32l_kernel,
+                self._snap_prog,
+                (
+                    self.conv_base_addrs,
+                    self.conv_slot_strides,
+                    source_state_indices,
+                    num_seqs,
+                    self.snapshot,
+                    self.snapshot.stride(0),
+                    self.snapshot.stride(1),
+                    self.snapshot.stride(2),
+                ),
+                (self._snap_tiles, limit, self.num_layers),
+                **self._snap_opts,
+            )
 
     @torch.no_grad()
     def record_verify_inputs(
@@ -773,21 +784,22 @@ class ConvSpeculativeState:
         if self.verify_inputs is None:
             raise RuntimeError("ConvSpeculativeState was created with allocate_verify_inputs=False")
         layer_buf = self.verify_inputs[layer_idx]
-        launch_triton(
-            _record_conv_verify_inputs_kernel,
-            self._record_prog,
-            (
-                raw_inputs,
-                query_start_loc,
-                num_seqs,
-                layer_buf,
-                raw_inputs.stride(0),
-                layer_buf.stride(0),
-                layer_buf.stride(1),
-            ),
-            self._grid_1l,
-            **self._record_opts,
-        )
+        with _launch_device_context(raw_inputs.device, raw_inputs):
+            launch_triton(
+                _record_conv_verify_inputs_kernel,
+                self._record_prog,
+                (
+                    raw_inputs,
+                    query_start_loc,
+                    num_seqs,
+                    layer_buf,
+                    raw_inputs.stride(0),
+                    layer_buf.stride(0),
+                    layer_buf.stride(1),
+                ),
+                self._grid_1l,
+                **self._record_opts,
+            )
 
     @torch.no_grad()
     def verify_layer_conv(
@@ -819,26 +831,53 @@ class ConvSpeculativeState:
         key = (has_bias, has_fresh, bool(round_before_silu))
         bias_arg = conv_bias if conv_bias is not None else conv_weight[:, 0]
         fresh_arg = state_is_fresh if state_is_fresh is not None else num_seqs
-        entry = self._verify_prog_cache.get(key)
-        if entry is None:
-            opts = dict(
-                MAX_SEQS=self.max_seqs,
-                MAX_WIDTH=self.max_width,
-                CONV_DIM=self.conv_dim,
-                KERNEL_SIZE=GDP_CONV_KERNEL_SIZE,
-                STATE_LEN=self.state_len,
-                POS_STRIDE=self._pos_stride,
-                CHAN_STRIDE=self._chan_stride,
-                HAS_BIAS=has_bias,
-                HAS_FRESH=has_fresh,
-                HAS_NULL_SLOT=(self.null_state_index is not None),
-                NULL_SLOT=(-1 if self.null_state_index is None else int(self.null_state_index)),
-                ROUND_BEFORE_SILU=bool(round_before_silu),
-                BLOCK_C=self._block_c,
-                num_warps=4,
-            )
-            prog = prepare_triton(
+        with _launch_device_context(raw_inputs.device, raw_inputs):
+            entry = self._verify_prog_cache.get(key)
+            if entry is None:
+                opts = dict(
+                    MAX_SEQS=self.max_seqs,
+                    MAX_WIDTH=self.max_width,
+                    CONV_DIM=self.conv_dim,
+                    KERNEL_SIZE=GDP_CONV_KERNEL_SIZE,
+                    STATE_LEN=self.state_len,
+                    POS_STRIDE=self._pos_stride,
+                    CHAN_STRIDE=self._chan_stride,
+                    HAS_BIAS=has_bias,
+                    HAS_FRESH=has_fresh,
+                    HAS_NULL_SLOT=(self.null_state_index is not None),
+                    NULL_SLOT=(-1 if self.null_state_index is None else int(self.null_state_index)),
+                    ROUND_BEFORE_SILU=bool(round_before_silu),
+                    BLOCK_C=self._block_c,
+                    num_warps=4,
+                )
+                prog = prepare_triton(
+                    _verify_layer_short_conv_kernel,
+                    (
+                        raw_inputs,
+                        conv_weight,
+                        bias_arg,
+                        conv_state,
+                        query_start_loc,
+                        source_state_indices,
+                        fresh_arg,
+                        num_seqs,
+                        out,
+                        layer_buf,
+                        raw_inputs.stride(0),
+                        out.stride(0),
+                        conv_state.stride(0),
+                        layer_buf.stride(0),
+                        layer_buf.stride(1),
+                    ),
+                    self._grid_1l,
+                    **opts,
+                ).compiled
+                entry = (prog, opts)
+                self._verify_prog_cache[key] = entry
+            prog, opts = entry
+            launch_triton(
                 _verify_layer_short_conv_kernel,
+                prog,
                 (
                     raw_inputs,
                     conv_weight,
@@ -858,33 +897,7 @@ class ConvSpeculativeState:
                 ),
                 self._grid_1l,
                 **opts,
-            ).compiled
-            entry = (prog, opts)
-            self._verify_prog_cache[key] = entry
-        prog, opts = entry
-        launch_triton(
-            _verify_layer_short_conv_kernel,
-            prog,
-            (
-                raw_inputs,
-                conv_weight,
-                bias_arg,
-                conv_state,
-                query_start_loc,
-                source_state_indices,
-                fresh_arg,
-                num_seqs,
-                out,
-                layer_buf,
-                raw_inputs.stride(0),
-                out.stride(0),
-                conv_state.stride(0),
-                layer_buf.stride(0),
-                layer_buf.stride(1),
-            ),
-            self._grid_1l,
-            **opts,
-        )
+            )
         return out
 
     @torch.no_grad()
@@ -901,27 +914,28 @@ class ConvSpeculativeState:
         if self.verify_inputs is None:
             raise RuntimeError("commit_history requires allocate_verify_inputs=True")
         dst_slots = source_state_indices if final_state_indices is None else final_state_indices
-        launch_triton(
-            _commit_conv_history_32l_kernel,
-            self._commit_prog,
-            (
-                self.conv_base_addrs,
-                self.conv_slot_strides,
-                self.snapshot,
-                self.verify_inputs,
-                dst_slots,
-                accepted_lens,
-                num_seqs,
-                self.snapshot.stride(0),
-                self.snapshot.stride(1),
-                self.snapshot.stride(2),
-                self.verify_inputs.stride(0),
-                self.verify_inputs.stride(1),
-                self.verify_inputs.stride(2),
-            ),
-            (self._commit_tiles, self.max_seqs, self.num_layers),
-            **self._commit_opts,
-        )
+        with _launch_device_context(dst_slots.device, dst_slots):
+            launch_triton(
+                _commit_conv_history_32l_kernel,
+                self._commit_prog,
+                (
+                    self.conv_base_addrs,
+                    self.conv_slot_strides,
+                    self.snapshot,
+                    self.verify_inputs,
+                    dst_slots,
+                    accepted_lens,
+                    num_seqs,
+                    self.snapshot.stride(0),
+                    self.snapshot.stride(1),
+                    self.snapshot.stride(2),
+                    self.verify_inputs.stride(0),
+                    self.verify_inputs.stride(1),
+                    self.verify_inputs.stride(2),
+                ),
+                (self._commit_tiles, self.max_seqs, self.num_layers),
+                **self._commit_opts,
+            )
 
     @torch.no_grad()
     def rollback_speculative_tail(
@@ -942,24 +956,25 @@ class ConvSpeculativeState:
             )
         limit = self._resolve_batch_limit(batch_limit)
         dst_slots = source_state_indices if final_state_indices is None else final_state_indices
-        launch_triton(
-            _rollback_conv_tail_32l_kernel,
-            self._tail_prog,
-            (
-                self.conv_base_addrs,
-                self.conv_slot_strides,
-                self.snapshot,
-                source_state_indices,
-                dst_slots,
-                accepted_lens,
-                num_seqs,
-                self.snapshot.stride(0),
-                self.snapshot.stride(1),
-                self.snapshot.stride(2),
-            ),
-            (self._tail_tiles, limit, self.num_layers),
-            **self._tail_opts,
-        )
+        with _launch_device_context(dst_slots.device, dst_slots):
+            launch_triton(
+                _rollback_conv_tail_32l_kernel,
+                self._tail_prog,
+                (
+                    self.conv_base_addrs,
+                    self.conv_slot_strides,
+                    self.snapshot,
+                    source_state_indices,
+                    dst_slots,
+                    accepted_lens,
+                    num_seqs,
+                    self.snapshot.stride(0),
+                    self.snapshot.stride(1),
+                    self.snapshot.stride(2),
+                ),
+                (self._tail_tiles, limit, self.num_layers),
+                **self._tail_opts,
+            )
 
 
 __all__ = [
