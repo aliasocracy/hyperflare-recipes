@@ -238,6 +238,7 @@ jobs:
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_ergo_qk_norm_rope_ptx.py \
             tests/components/test_ergo_residual_norm_evict_first.py \
+            tests/components/test_ergo_split_down_device_scope.py \
             tests/components/test_multi_ordinal_triton_scope.py \
             tests/components/test_ergo_window_stage.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \
