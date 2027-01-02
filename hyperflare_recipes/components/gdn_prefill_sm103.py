@@ -15,6 +15,7 @@ null row instead, which is the same initial state.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -27,6 +28,7 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 from ignition.preparation.triton import launch_triton, warmup_triton
 from ignition.preparation.tuning import declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
 from .native_operator import native_contract, native_plan
 
 _ZERO_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
@@ -66,9 +68,10 @@ class _ChunkedState:
         self.query, self.kernel = query, chunk_gated_delta_rule
 
     def run(self, q, k, v, g, beta, state, cu_seqlens, indices, output):
-        self.kernel(q, k, v, g=g, beta=beta, initial_state=state, output_final_state=True, cu_seqlens=cu_seqlens,
-                    use_qk_l2norm_in_kernel=True, output=output, output_state=state, state_indices=indices,
-                    use_cp=False, max_seqlen=self.query.tokens)
+        with cuda_device_context(q.device, tensor=q):
+            self.kernel(q, k, v, g=g, beta=beta, initial_state=state, output_final_state=True, cu_seqlens=cu_seqlens,
+                        use_qk_l2norm_in_kernel=True, output=output, output_state=state, state_indices=indices,
+                        use_cp=False, max_seqlen=self.query.tokens)
 
 
 @torch.library.custom_op("flare::sm103_gdn_prefill", mutates_args=("state", "output"))
@@ -88,6 +91,12 @@ def _tracing():
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
     return torch.compiler.is_compiling() or get_proxy_mode() is not None
+
+
+def _launch_device_context(device, tensor):
+    if _tracing():
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
 
 
 @dataclass(frozen=True)
@@ -167,9 +176,10 @@ class PreparedGdnPrefill:
         register_finalizer(session, finalize)
         self.zero_args = (state, metadata.fresh, metadata.final_state_indices, metadata.num_seqs, state.stride(0))
         self.zero_grid = (sequences, value_heads, 1)
-        self.zero_compiled = warmup_triton(_zero_fresh_rows.fn, self.zero_args, self.zero_grid,
-                                           num_warps=_ZERO_CONFIG.num_warps,
-                                           num_stages=_ZERO_CONFIG.num_stages, BLOCK=_ZERO_BLOCK)
+        with cuda_device_context(state.device, tensor=state):
+            self.zero_compiled = warmup_triton(_zero_fresh_rows.fn, self.zero_args, self.zero_grid,
+                                               num_warps=_ZERO_CONFIG.num_warps,
+                                               num_stages=_ZERO_CONFIG.num_stages, BLOCK=_ZERO_BLOCK)
 
     def _run_chunked(self):
         self.chunked.run(self.q, self.k, self.v, self.g, self.beta, self.state, self.metadata.query_start_loc,
@@ -220,7 +230,8 @@ class PreparedGdnPrefill:
                 indices = metadata.final_state_indices
             if metadata is None:
                 raise ValueError("functional SM103 GDN requires metadata at invocation")
-            launch_triton(_zero_fresh_rows, self.zero_compiled, zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
+            with _launch_device_context(mixed_qkv.device, mixed_qkv):
+                launch_triton(_zero_fresh_rows, self.zero_compiled, zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
             torch.ops.flare.sm103_gdn_prefill(q, k, v, g, beta, self.state,
                 metadata.query_start_loc, indices, output, self.plan._handle)
             return output
@@ -231,7 +242,8 @@ class PreparedGdnPrefill:
         softplus = F.softplus(self.a.float() + self.dt_bias.float(), threshold=20.0)
         self.g.copy_(torch.exp(-torch.exp(self.A_log.float()) * softplus))
         self.beta.copy_(torch.sigmoid(self.b.float()).to(torch.bfloat16).float())
-        launch_triton(_zero_fresh_rows, self.zero_compiled, self.zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
+        with _launch_device_context(self.state.device, self.state):
+            launch_triton(_zero_fresh_rows, self.zero_compiled, self.zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
         if _tracing():
             torch.ops.flare.sm103_gdn_prefill(self.q, self.k, self.v, self.g, self.beta, self.state,
                                               self.metadata.query_start_loc, self.indices, self.output,

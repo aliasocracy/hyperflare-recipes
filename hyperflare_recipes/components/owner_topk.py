@@ -9,6 +9,7 @@ import triton.language as tl
 
 from hyperflare_recipes.components._cuda_device import (
     concrete_data_ptr,
+    cuda_device_context,
     is_fake_or_meta_tensor,
     unwrap_functional_tensor,
 )
@@ -643,25 +644,26 @@ def owner_topk_fused(
         block_size, num_warps = _fused_launch_config(width)
         grid = (rows_i,) if encode_bf16 else (owner_rows_i,)
         args = (indices, scores.view(torch.int32), counts_arg, active, rank, out)
-        if concrete and unwrap_functional_tensor(indices) is indices and compiled is not None:
-            compiled[(grid[0], 1, 1)](*args)
-        else:
-            torch.library.wrap_triton(_fused_owner_topk_kernel)[grid](
-                *args,
-                ROWS=rows_i,
-                OWNER_ROWS=owner_rows_i,
-                WORLD=world_i,
-                LOCAL_TOPK=local_topk_i,
-                WIDTH=width,
-                K=topk_i,
-                HAS_COUNTS=has_counts,
-                ENCODE_BF16=bool(encode_bf16),
-                CONVERT_L2G=convert_l2g,
-                GROUP_RECS=group_recs_const,
-                BLOCK_SIZE=block_size,
-                CUTOFF_LAST=bool(cutoff_last),
-                num_warps=num_warps,
-            )
+        with cuda_device_context(indices.device, tensor=indices):
+            if concrete and unwrap_functional_tensor(indices) is indices and compiled is not None:
+                compiled[(grid[0], 1, 1)](*args)
+            else:
+                torch.library.wrap_triton(_fused_owner_topk_kernel)[grid](
+                    *args,
+                    ROWS=rows_i,
+                    OWNER_ROWS=owner_rows_i,
+                    WORLD=world_i,
+                    LOCAL_TOPK=local_topk_i,
+                    WIDTH=width,
+                    K=topk_i,
+                    HAS_COUNTS=has_counts,
+                    ENCODE_BF16=bool(encode_bf16),
+                    CONVERT_L2G=convert_l2g,
+                    GROUP_RECS=group_recs_const,
+                    BLOCK_SIZE=block_size,
+                    CUTOFF_LAST=bool(cutoff_last),
+                    num_warps=num_warps,
+                )
     elif is_fake_or_meta_tensor(indices):
         return
     else:
@@ -874,27 +876,28 @@ class PreparedOwnerTopK:
             out = torch.empty((self.owner_rows, self.topk), dtype=torch.int32, device=dev)
             grid = (self.owner_rows,)
         block_size, num_warps = _fused_launch_config(self.width)
-        compiled = warmup_triton(
-            _fused_owner_topk_kernel,
-            (indices, score_bits, counts, active, rank, out),
-            grid,
-            ROWS=self.rows,
-            OWNER_ROWS=self.owner_rows,
-            WORLD=self.world,
-            LOCAL_TOPK=self.local_topk,
-            WIDTH=self.width,
-            K=self.topk,
-            HAS_COUNTS=self._has_counts,
-            ENCODE_BF16=self._encode_bf16,
-            CONVERT_L2G=self.converts_l2g,
-            GROUP_RECS=self.group_records if self.converts_l2g else 1,
-            BLOCK_SIZE=block_size,
-            CUTOFF_LAST=self._cutoff_last,
-            num_warps=num_warps,
-        )
-        init_handles = getattr(compiled, "_init_handles", None)
-        if callable(init_handles):
-            init_handles()
+        with cuda_device_context(dev, tensor=indices):
+            compiled = warmup_triton(
+                _fused_owner_topk_kernel,
+                (indices, score_bits, counts, active, rank, out),
+                grid,
+                ROWS=self.rows,
+                OWNER_ROWS=self.owner_rows,
+                WORLD=self.world,
+                LOCAL_TOPK=self.local_topk,
+                WIDTH=self.width,
+                K=self.topk,
+                HAS_COUNTS=self._has_counts,
+                ENCODE_BF16=self._encode_bf16,
+                CONVERT_L2G=self.converts_l2g,
+                GROUP_RECS=self.group_records if self.converts_l2g else 1,
+                BLOCK_SIZE=block_size,
+                CUTOFF_LAST=self._cutoff_last,
+                num_warps=num_warps,
+            )
+            init_handles = getattr(compiled, "_init_handles", None)
+            if callable(init_handles):
+                init_handles()
         self._compiled_fused = compiled
 
     def __getstate__(self):
@@ -1012,15 +1015,16 @@ class PreparedOwnerTopK:
         else:
             packed = torch.empty((self.owner_rows, self.width, 2), dtype=torch.float32, device=indices.device)
             owner_active = torch.empty((self.owner_rows,), dtype=torch.bool, device=indices.device)
-        if counts is None:
-            torch.library.wrap_triton(_owner_candidates)[(self.owner_rows, triton.cdiv(self.width, 1024))](
-                indices, scores.view(torch.int32), active_t, self.rank, packed.view(torch.int32), owner_active,
-                ROWS=self.rows, OWNER_ROWS=self.owner_rows, WIDTH=self.width, BLOCK=1024, num_warps=4)
-        else:
-            torch.library.wrap_triton(_owner_candidates_counted)[(self.owner_rows, triton.cdiv(self.width, 1024))](
-                indices, scores.view(torch.int32), counts, active_t, self.rank, packed.view(torch.int32), owner_active,
-                ROWS=self.rows, OWNER_ROWS=self.owner_rows, WORLD=self.world,
-                TOPK=self.local_topk, WIDTH=self.width, BLOCK=1024, num_warps=4)
+        with cuda_device_context(indices.device, tensor=indices):
+            if counts is None:
+                torch.library.wrap_triton(_owner_candidates)[(self.owner_rows, triton.cdiv(self.width, 1024))](
+                    indices, scores.view(torch.int32), active_t, self.rank, packed.view(torch.int32), owner_active,
+                    ROWS=self.rows, OWNER_ROWS=self.owner_rows, WIDTH=self.width, BLOCK=1024, num_warps=4)
+            else:
+                torch.library.wrap_triton(_owner_candidates_counted)[(self.owner_rows, triton.cdiv(self.width, 1024))](
+                    indices, scores.view(torch.int32), counts, active_t, self.rank, packed.view(torch.int32), owner_active,
+                    ROWS=self.rows, OWNER_ROWS=self.owner_rows, WORLD=self.world,
+                    TOPK=self.local_topk, WIDTH=self.width, BLOCK=1024, num_warps=4)
         if self.packed is not None:
             self.candidates()
             self.fold()

@@ -470,8 +470,9 @@ class PreparedOwnedRowBroadcast:
         received = self.reduction(send)
         if received.is_cuda:
             grid = (self.rows, triton.cdiv(self.row_bytes, 1024))
-            torch.library.wrap_triton(_decode_owned_rows)[grid](
-                received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
+            with cuda_device_context(received.device, tensor=received):
+                torch.library.wrap_triton(_decode_owned_rows)[grid](
+                    received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
         else:
             output.view(torch.uint8).reshape(self.rows, self.row_bytes).copy_(received.to(torch.uint8))
         return output
@@ -485,9 +486,10 @@ class PreparedOwnedRowBroadcast:
             out_dst = torch.empty(shape, dtype=dtype, device=source.device) if output is None else output
             send = torch.empty((self.rows, self.row_bytes), dtype=torch.bfloat16, device=source.device)
         grid = (self.rows, triton.cdiv(self.row_bytes, 1024))
-        torch.library.wrap_triton(_encode_owned_rows)[grid](
-            source.view(torch.uint8), self.rank, send,
-            ROWS=self.rows, OWNER_ROWS=self.owner_rows, ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
+        with cuda_device_context(source.device, tensor=source):
+            torch.library.wrap_triton(_encode_owned_rows)[grid](
+                source.view(torch.uint8), self.rank, send,
+                ROWS=self.rows, OWNER_ROWS=self.owner_rows, ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
         return self.reduce_and_decode(send, output=out_dst)
 
 

@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._cuda_device import cuda_device_context
+
 
 _BLOCK = 512
 
@@ -136,9 +138,10 @@ class PreparedCandidateRows:
             counts = torch.empty((self.rows, self.tiles), dtype=torch.int32, device=packed.device)
             exceptional = torch.empty_like(counts)
         grid = (self.rows, self.tiles)
-        torch.library.wrap_triton(_count)[grid](packed, active, counts, exceptional,
-            WIDTH=self.width, TILES=self.tiles, BLOCK=_BLOCK, num_warps=4)
-        torch.library.wrap_triton(_unpack)[grid](packed, active, counts, exceptional,
-            values, indices, lengths, WIDTH=self.width, TILES=self.tiles,
-            TOPK=self.topk, BLOCK=_BLOCK, COUNT_BLOCK=triton.next_power_of_2(self.tiles), num_warps=4)
+        with cuda_device_context(packed.device, tensor=packed):
+            torch.library.wrap_triton(_count)[grid](packed, active, counts, exceptional,
+                WIDTH=self.width, TILES=self.tiles, BLOCK=_BLOCK, num_warps=4)
+            torch.library.wrap_triton(_unpack)[grid](packed, active, counts, exceptional,
+                values, indices, lengths, WIDTH=self.width, TILES=self.tiles,
+                TOPK=self.topk, BLOCK=_BLOCK, COUNT_BLOCK=triton.next_power_of_2(self.tiles), num_warps=4)
         return values, indices, lengths

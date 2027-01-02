@@ -9,6 +9,8 @@ import triton.language as tl
 
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+from ._cuda_device import cuda_device_context
+
 _MASK_BLOCK = 4096
 
 
@@ -107,13 +109,15 @@ class PreparedProbabilityMask:
         self.prepared = True
         if not columns:
             return
-        self.kernel = prepare_triton(_mask_probabilities,
-            (self.source if self.snapshot is None else self.snapshot, self.destination, self.valid,
-             self.valid if self.limits is None else self.limits, self.dummy),
-            (batch * columns, triton.cdiv(vocab, _MASK_BLOCK), 1),
-            COLUMNS=columns, VOCAB=vocab,
-            LIMITED=self.limits is not None, LIMIT_OFFSET=self.limit_offset,
-            BLOCK=_MASK_BLOCK, num_warps=8)
+        source = self.source if self.snapshot is None else self.snapshot
+        with cuda_device_context(source.device, tensor=source):
+            self.kernel = prepare_triton(_mask_probabilities,
+                (source, self.destination, self.valid,
+                 self.valid if self.limits is None else self.limits, self.dummy),
+                (batch * columns, triton.cdiv(vocab, _MASK_BLOCK), 1),
+                COLUMNS=columns, VOCAB=vocab,
+                LIMITED=self.limits is not None, LIMIT_OFFSET=self.limit_offset,
+                BLOCK=_MASK_BLOCK, num_warps=8)
 
     def stage(self):
         if self.snapshot is not None:
@@ -123,12 +127,15 @@ class PreparedProbabilityMask:
         if not self.prepared:
             raise RuntimeError("probability masking requires prepare() before capture")
         if self.kernel is not None:
-            self.kernel()
+            source = self.source if self.snapshot is None else self.snapshot
+            with cuda_device_context(source.device, tensor=source):
+                self.kernel()
 
     def run_disjoint(self, source, destination, valid, limits, dummy):
         if not self.prepared:
             raise RuntimeError("probability masking requires prepare() before capture")
         if self.kernel is not None:
             args = (source, destination, valid, valid if limits is None else limits, dummy)
-            launch_triton(self.kernel.kernel, self.kernel.compiled, args, self.kernel.grid,
-                          **self.kernel.options)
+            with cuda_device_context(source.device, tensor=source):
+                launch_triton(self.kernel.kernel, self.kernel.compiled, args, self.kernel.grid,
+                              **self.kernel.options)

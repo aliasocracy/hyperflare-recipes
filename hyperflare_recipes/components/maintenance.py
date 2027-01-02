@@ -17,6 +17,8 @@ from ignition.components.sampling import (
     _write_completion,
 )
 
+from ._cuda_device import cuda_device_context
+
 
 @triton.jit
 def _stage(Slots, Epochs, Count, Sources, Destinations, Operations, StateCount, TransferErrors,
@@ -132,12 +134,13 @@ class PreparedMaintenance:
         self._stage = None
 
     def prepare(self):
-        self.transfer.prepare()
-        if self.admission is not None:
-            self.admission.prepare()
-        self._stage = _compile(_stage, self.stage_args, (self.slots, 1, 1))
-        self._agree = _compile(_agree, self.agree_args, (1, 1, 1))
-        self._complete = _compile(_complete, self.complete_args, (self.slots, 1, 1))
+        with cuda_device_context(self.requests.generation.device, tensor=self.requests.generation):
+            self.transfer.prepare()
+            if self.admission is not None:
+                self.admission.prepare()
+            self._stage = _compile(_stage, self.stage_args, (self.slots, 1, 1))
+            self._agree = _compile(_agree, self.agree_args, (1, 1, 1))
+            self._complete = _compile(_complete, self.complete_args, (self.slots, 1, 1))
 
     def functional(self):
         if self._stage is None:
@@ -155,17 +158,18 @@ class PreparedMaintenance:
     def validate(self):
         if self._stage is None:
             raise RuntimeError("maintenance prepare() must complete before capture")
-        self.transfer.validate()
         from ignition.preparation.triton import launch_triton
 
         device = self.requests.generation.device
-        validation = torch.zeros((1, max(8, 2 * self.slots)), dtype=torch.bfloat16, device=device)
-        admission_errors = (self.admission.validate() if self.admission is not None
-                            else torch.zeros(self.slots, dtype=torch.int32, device=device))
-        args = list(self._stage.args)
-        args[8], args[11] = admission_errors, validation
-        launch_triton(self._stage.kernel, self._stage.compiled, tuple(args), self._stage.grid,
-                      **self._stage.options)
+        with cuda_device_context(device, tensor=self.requests.generation):
+            self.transfer.validate()
+            validation = torch.zeros((1, max(8, 2 * self.slots)), dtype=torch.bfloat16, device=device)
+            admission_errors = (self.admission.validate() if self.admission is not None
+                                else torch.zeros(self.slots, dtype=torch.int32, device=device))
+            args = list(self._stage.args)
+            args[8], args[11] = admission_errors, validation
+            launch_triton(self._stage.kernel, self._stage.compiled, tuple(args), self._stage.grid,
+                          **self._stage.options)
         return validation, admission_errors
 
     def apply(self, totals, *, admission_errors):
@@ -175,13 +179,14 @@ class PreparedMaintenance:
 
         args = list(self._agree.args)
         args[0], args[2] = totals, admission_errors
-        launch_triton(self._agree.kernel, self._agree.compiled, tuple(args), self._agree.grid,
-                      **self._agree.options)
-        if self.snapshot:
-            self.history()
-        self.transfer.apply()
-        if not self.snapshot:
-            self.history()
-        if self.admission is not None:
-            self.admission.apply(admission_errors)
-        self._complete()
+        with cuda_device_context(totals.device, tensor=totals):
+            launch_triton(self._agree.kernel, self._agree.compiled, tuple(args), self._agree.grid,
+                          **self._agree.options)
+            if self.snapshot:
+                self.history()
+            self.transfer.apply()
+            if not self.snapshot:
+                self.history()
+            if self.admission is not None:
+                self.admission.apply(admission_errors)
+            self._complete()

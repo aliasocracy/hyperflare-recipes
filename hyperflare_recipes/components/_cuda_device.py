@@ -8,7 +8,11 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 import torch
+from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+_TORCH_DEVICE_TYPE = torch.device
 
 
 @torch.compiler.assume_constant_result
@@ -49,8 +53,6 @@ def is_fake_or_meta_tensor(tensor: object) -> bool:
 
 def is_concrete_tensor(tensor: object) -> bool:
     """Return True when ``tensor`` (unwrapping ``FunctionalTensor``) is concrete (not compiling, proxied, fake, or meta)."""
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
     return (
         not torch.compiler.is_compiling()
         and get_proxy_mode() is None
@@ -67,9 +69,9 @@ def concrete_data_ptr(tensor: object) -> int | None:
 
 
 def _normalize_device(device) -> torch.device:
-    dev = torch.device(device)
+    dev = device if isinstance(device, _TORCH_DEVICE_TYPE) else _TORCH_DEVICE_TYPE(device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-        return torch.device("cuda", int(torch.cuda.current_device()))
+        return _TORCH_DEVICE_TYPE("cuda", int(torch.cuda.current_device()))
     return dev
 
 
@@ -81,9 +83,6 @@ def cuda_device_context(device, *, tensor: object | None = None):
     is not a CUDA device, or when an explicit CUDA ordinal lies outside
     ``[0, torch.cuda.device_count())``.
     """
-    from torch._guards import detect_fake_mode
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
     if device is None or isinstance(device, bool):
         return nullcontext()
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
@@ -97,9 +96,9 @@ def cuda_device_context(device, *, tensor: object | None = None):
         if _has_cuda_device(device):
             return torch.cuda.device(device)
         return nullcontext()
-    if not isinstance(device, (torch.device, str)):
+    if not isinstance(device, (_TORCH_DEVICE_TYPE, str)):
         return nullcontext()
-    dev = torch.device(device)
+    dev = device if isinstance(device, _TORCH_DEVICE_TYPE) else _TORCH_DEVICE_TYPE(device)
     if dev.type != "cuda":
         return nullcontext()
     if not _has_cuda_device(dev.index):
@@ -143,7 +142,7 @@ def resolve_cuda_target(
     if target.type != "cuda":
         raise ValueError(f"{op_name} requires a CUDA device, got {target!r}")
     if target.index is None:
-        target = torch.device("cuda", int(torch.cuda.current_device()))
+        target = _TORCH_DEVICE_TYPE("cuda", int(torch.cuda.current_device()))
     ordinal = int(target.index)
     for operand in operands:
         if operand is not None:
@@ -151,7 +150,7 @@ def resolve_cuda_target(
             if op_dev.type != "cuda":
                 raise ValueError(f"{op_name} requires CUDA operands on {target}, got {op_dev!r}")
             if op_dev.index is None:
-                op_dev = torch.device("cuda", int(torch.cuda.current_device()))
+                op_dev = _TORCH_DEVICE_TYPE("cuda", int(torch.cuda.current_device()))
             if int(op_dev.index) != ordinal:
                 raise ValueError(f"{op_name} requires all operands on {target}, got cuda:{int(op_dev.index)}")
     return ordinal, target
@@ -164,7 +163,11 @@ def guard_sm103_extension_load(
     capture_error: str,
 ) -> torch.device | None:
     """Validate SM103 CUDA capability on ``device`` and reject cold loads during capture."""
-    target = None if device is None else torch.device(device)
+    target = (
+        None
+        if device is None
+        else (device if isinstance(device, _TORCH_DEVICE_TYPE) else _TORCH_DEVICE_TYPE(device))
+    )
     if target is not None and target.type != "cuda":
         raise ValueError(capability_error)
     with cuda_device_context(target):

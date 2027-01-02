@@ -246,6 +246,7 @@ jobs:
             tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_gated_norm_ptx.py \
             tests/components/test_attention_components_device_scope.py \
+            tests/components/test_component_triton_device_scope.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/components/test_tether_weights.py \
