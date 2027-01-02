@@ -322,7 +322,7 @@ def test_unified_export_variants_optional_resident_for_lcm_shards(tmp_path: Path
 def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
     hidden_size: int, intermediate_size: int, n64_repack: bool,
 ):
-    from flashinfer.experimental.b12x.moe.fused_moe._impl import (
+    from b12x.moe.fused_moe._impl import (
         _copy_qweight_to_w4a8_rp_inplace,
         _w4a8_rp_shape,
     )
@@ -468,7 +468,7 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
 
 @pytest.mark.parametrize("group_rows", [None, 384])
 def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
-    from flashinfer.experimental.b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
+    from b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
 
     hidden, inter = 384, 352
     gen = torch.Generator().manual_seed(42)

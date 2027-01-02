@@ -10,7 +10,7 @@ import pickle
 
 import pytest
 import torch
-from flashinfer.experimental.b12x.gemm import bf16_gemv
+from b12x.gemm import bf16_gemv
 
 from hyperflare_recipes.components.decode_gemv import (
     DECODE_GEMV_CONTRACT,
