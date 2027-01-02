@@ -169,6 +169,7 @@ jobs:
             tests/components/test_megamoe_csf_packing.py \
             tests/recipes/test_minimax_m3_nvfp4.py \
             tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_sm103_mhc_aux_device_scope.py \
             tests/components/test_sm103_expert_mover_contracts.py \
             tests/components/test_sm103_nvfp4_csf_moe.py \
             tests/components/test_active_sm_awareness.py \
